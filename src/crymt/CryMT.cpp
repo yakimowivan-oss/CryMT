@@ -9081,14 +9081,16 @@ void RunTestCommands()
                 g_giControl.specShadow = v, keepGi = true;
             else if (_stricmp(name, "envsun") == 0) // ... the environment's sun hidden in the sun's shadow 1 / 0
                 g_giControl.envSun = v, keepGi = true;
-            else if (_stricmp(name, "suitenv") == 0) // the nanosuit's reflection: x1 x2 x4 x8
-                g_giControl.suitEnv = v >= 8 ? 3 : v >= 4 ? 2 : v >= 2 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "suitenv") == 0) // the nanosuit's reflection: x4 x8 x16 x32
+                g_giControl.suitEnv = v >= 32 ? 3 : v >= 16 ? 2 : v >= 8 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "envshape") == 0) // ... the environment BRDF's strength, percent (0 25 50 75 100)
                 g_giControl.envShape = std::min(std::max(v, 0), 100), keepGi = true;
             else if (_stricmp(name, "matssr") == 0) // SSR on the materials 0 off, 1 on, 2 debug
                 g_giControl.matSsr = v, keepGi = true;
             else if (_stricmp(name, "matssrstrength") == 0) // ... its strength (0 .. 4)
                 g_giControl.matSsrStrength = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 400), keepGi = true;
+            else if (_stricmp(name, "waterblur") == 0) // the water's SSR blur 0..3
+                g_giControl.waterBlur = std::min(std::max(v, 0), 3), keepGi = true;
             else if (_stricmp(name, "matssrweapon") == 0) // ... the weapon: 0 none, 1 exact, 2 the screen as a probe
                 g_giControl.matSsrWeapon = v, keepGi = true;
             else if (_stricmp(name, "matssrrough") == 0) // ... the roughness it reaches to (0.1 .. 1)

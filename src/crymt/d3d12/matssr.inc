@@ -71,6 +71,27 @@
         return panel < 0 ? MatSsrWeaponBase() : std::min(panel, 2);
     }
 
+    // The water's SSR blur (CRYMT_WATER_SSR_BLUR, the reflections page's "Размытие SSR воды"): 0 none, 1 low, 2 medium
+    // (default), 3 high: the waves' roughness for the hit's footprint (the frame texture's texel 12.x).
+    static int WaterBlurBase()
+    {
+        static const int env = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_WATER_SSR_BLUR", v, 8) ? std::min(std::max(_wtoi(v), 0), 3) : 2;
+        }();
+        return env;
+    }
+    static int WaterBlurLevel()
+    {
+        const int panel = g_giControl.waterBlur;
+        return panel < 0 ? WaterBlurBase() : std::min(panel, 3);
+    }
+    static float WaterBlurAlpha()
+    {
+        static const float kAlpha[4] = {0.0f, 0.03f, 0.06f, 0.12f};
+        return kAlpha[WaterBlurLevel()];
+    }
+
     // The two targets (RGBA16F, the scene's size) beside the scene's colour for an opaque draw of a patched material;
     // cleared to zero (no reflection) at the frame's first such draw.
     void BindReflTargets()

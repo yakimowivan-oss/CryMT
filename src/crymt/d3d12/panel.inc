@@ -112,7 +112,8 @@
         static const char* const cellLight[] = {"ОДИН ЦВЕТ|ONE COLOUR", "ЦВЕТ + НАПРАВЛЕНИЕ|COLOUR + DIRECTION",
                                                 "6 НАПРАВЛЕНИЙ|6 DIRECTIONS"};
         static const char* const pct5[] = {"0%", "25%", "50%", "75%", "100%"};
-        static const char* const suitEnv[] = {"x1", "x2", "x4", "x8"};
+        static const char* const suitEnv[] = {"x4", "x8", "x16", "x32"};
+        static const char* const waterBlur[] = {"ВЫКЛ|OFF", "СЛАБОЕ|LOW", "СРЕДНЕЕ|MEDIUM", "СИЛЬНОЕ|HIGH"};
         static const char* const matSsr[] = {"ВЫКЛ|OFF", "ВКЛ|ON", "ОТЛАДКА (ПОПАДАНИЯ)|DEBUG (HITS)", "ОТЛАДКА ОРУЖИЯ|DEBUG (WEAPON)"};
         static const char* const matSsrRough[] = {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8"};
         static const char* const matSsrWeapon[] = {"ВЫКЛ|OFF", "ТОЧНО (ЧТО НА ЭКРАНЕ)|EXACT (ON SCREEN)", "ЭКРАН КАК ЗОНД|SCREEN AS PROBE"};
@@ -348,6 +349,9 @@
              [](int v) { g_giControl.envCubeDown = v; }, true, nullptr},
             {3, "Снимок кубкарты (logs\\play)|Cube map picture (logs\\play)", 0, 1, 1, true, cubePicture, 0, nullptr, [] { return 0; },
              [] { return 0; }, [](int) { g_cubeDumpWanted = true; }, false, nullptr},
+            // The water's SSR hit from the blur pyramid by its footprint (the shimmer on bumpy water).
+            {3, "Размытие SSR воды|Water SSR blur", 0, 3, 1, false, waterBlur, 0, nullptr, [] { return WaterBlurLevel(); },
+             [] { return WaterBlurBase(); }, [](int v) { g_giControl.waterBlur = v; }, true, nullptr},
             {3, "Небо в отражении воды|Sky in the water's reflection", 2, 20, 1, false, nullptr, 0.1f, "x%.1f",
              [] { return static_cast<int>(lroundf(WaterSky() * 10.0f)); }, [] { return static_cast<int>(lroundf(WaterSkyBase() * 10.0f)); },
              [](int v) { g_giControl.waterSky = v / 10.0f; }, true, nullptr},

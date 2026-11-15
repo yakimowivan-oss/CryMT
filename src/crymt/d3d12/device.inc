@@ -514,6 +514,13 @@ bool Device::ApplyOnce(bool indexed)
             PassNameEnd();
         }
     }
+    // The blur pyramid for the water's SSR when the materials' pass has not made it this frame (its own once a frame).
+    if (m_ps && g_ssrBlurPlaceholder && m_ssrBlurFrame != m_frame && m_ssrPrevOn && WaterBlurLevel() > 0 && PsReads(g_ssrBlurPlaceholder))
+    {
+        PassName("CryMT SSR blur");
+        RunSsrBlur();
+        PassNameEnd();
+    }
     if (m_ps && g_sssPlaceholder && m_sssTriedFrame != m_frame && m_zTargetFrame == m_frame && PsReads(g_sssPlaceholder))
     {
         m_sssTriedFrame = m_frame;
@@ -804,6 +811,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     Require(&m_hiz, kSrvState);
                 if (s == kPS && v->info == g_ssrPartPlaceholder && m_ssrPrevOn && LastParticleLayer())
                     Require(LastParticleLayer()->info, kSrvState);
+                if (s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlur.res)
+                    Require(&m_ssrBlur, kSrvState);
                 // The deferred shadow pass (patched ShadowMaskGen: it reads the frame texture) draws into the screen's
                 // shadow mask (the sun in red, as the shaders read it): kept for GTAO.
                 if (s == kPS && v->info == g_jitterPlaceholder && m_rtv[0] && m_rtv[0]->samples == 1 && m_rtv[0] != m_shadowMaskRtv)
@@ -894,6 +903,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 src[i] = m_hizSrv;
             if (v && s == kPS && v->info == g_ssrPartPlaceholder && m_ssrPrevOn && LastParticleLayer())
                 src[i] = LastParticleLayer()->cpu;
+            if (v && s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr)
+                src[i] = m_ssrBlurSrv;
             if (v && s == kPS && v->info == g_ssrPrevPlaceholder && m_ssrPrevOn && m_ssrPrevSrv.ptr)
             {
                 src[i] = m_ssrPrevSrv;

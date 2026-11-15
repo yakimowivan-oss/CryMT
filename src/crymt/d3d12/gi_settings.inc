@@ -77,7 +77,7 @@
         bool specShadow = true;            // CRYMT_SPECSHADOW=0: ... the lights' highlights keep the engine's 5 % in shadow
         bool envSun = true;                // CRYMT_ENVSUN=0: ... the environment's sun not hidden in the sun's shadow
         int envShape = 100;                // CRYMT_PBR_ENV_STRENGTH: ... the environment BRDF's strength, percent (0 25 50 75 100)
-        int suitEnv = 2;                   // CRYMT_SUIT_ENV (1 2 4 8): the nanosuit's reflection strength, as a level 0..3 (x1 .. x8)
+        int suitEnv = 2;                   // CRYMT_SUIT_ENV (4 8 16 32): the nanosuit's reflection strength, as a level 0..3 (x4 .. x32)
         bool farProbes = true;             // CRYMT_GI_FARPROBES=0: the cones' occlusion everywhere (with the probes past 32 m:
                                            // their occlusion, no cones traced there)
         bool skyOcclusion = false;         // CRYMT_GI_SKYOCC=1: the cones' occlusion from their part above the horizon only (the
@@ -240,7 +240,7 @@
             if (GetEnvironmentVariableW(L"CRYMT_SUIT_ENV", text, 32))
             {
                 const int m = _wtoi(text);
-                v.suitEnv = m >= 8 ? 3 : m >= 4 ? 2 : m >= 2 ? 1 : 0;
+                v.suitEnv = m >= 32 ? 3 : m >= 16 ? 2 : m >= 8 ? 1 : 0;
             }
             v.lampTest = GetEnvironmentVariableW(L"CRYMT_GI_LAMPTEST", text, 32) && wcscmp(text, L"0") != 0;
             if (GetEnvironmentVariableW(L"CRYMT_GI_MIPOPACITY", text, 32))

@@ -189,6 +189,7 @@ const ResourceInfo* g_waterEnvPlaceholder; // Textures/CryMT/waterenv.dds (Water
 const ResourceInfo* g_hizPlaceholder;      // Textures/CryMT/hiz.dds (Water.cfx's CryMT_HiZSampler), see IsHizPlaceholder
 const ResourceInfo* g_ssrPrevPlaceholder;  // Textures/CryMT/ssrprev.dds (Water.cfx's CryMT_WaterPrevSampler), see IsSsrPrevPlaceholder
 const ResourceInfo* g_ssrPartPlaceholder;  // Textures/CryMT/ssrpart.dds (Water.cfx's CryMT_WaterPartSampler), see IsSsrPartPlaceholder
+const ResourceInfo* g_ssrBlurPlaceholder;  // Textures/CryMT/ssrblur.dds (Water.cfx's CryMT_WaterBlurSampler), see IsSsrBlurPlaceholder
 const ResourceInfo* g_vfogPlaceholder;     // Textures/CryMT/vfog.dds (PostProcess.cfx's CryMT_VFogSampler), see IsVfogPlaceholder
 
 // The 2D environment map from the engine's cube (Device::RunEnv2D; the first-person weapons' Metal reads its own 2D map

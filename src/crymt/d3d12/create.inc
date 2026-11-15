@@ -433,6 +433,21 @@ bool IsSsrPartPlaceholder(const D3D10_TEXTURE2D_DESC& d, const D3D10_SUBRESOURCE
     return true;
 }
 
+// Textures/CryMT/ssrblur.dds: CryMT's 2x1 placeholder for the previous frame's blur pyramid (the water's SSR): the first
+// texel zero, the second 50505050 (the mark).
+bool IsSsrBlurPlaceholder(const D3D10_TEXTURE2D_DESC& d, const D3D10_SUBRESOURCE_DATA* init)
+{
+    if (!init || !init->pSysMem || d.Width != 2 || d.Height != 1 || d.ArraySize != 1 ||
+        (d.Format != DXGI_FORMAT_R8G8B8A8_UNORM && d.Format != DXGI_FORMAT_B8G8R8A8_UNORM && d.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+         d.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB))
+        return false;
+    const auto* p = static_cast<const uint8_t*>(init->pSysMem);
+    for (int i = 0; i < 8; i++)
+        if (p[i] != (i < 4 ? 0 : 0x50))
+            return false;
+    return true;
+}
+
 // Textures/CryMT/ssrprev.dds: CryMT's 2x1 placeholder for the previous frame's scene (the water's SSR, patched Water.cfx):
 // the first texel zero, the second 4E4E4E4E (the mark).
 bool IsSsrPrevPlaceholder(const D3D10_TEXTURE2D_DESC& d, const D3D10_SUBRESOURCE_DATA* init)
@@ -634,6 +649,11 @@ HRESULT Device::CreateTexture2D(const D3D10_TEXTURE2D_DESC* desc, const D3D10_SU
     {
         g_ssrPartPlaceholder = Info(t);
         Log("water particle-layer placeholder texture recognized");
+    }
+    else if (IsSsrBlurPlaceholder(*desc, init))
+    {
+        g_ssrBlurPlaceholder = Info(t);
+        Log("water blur-pyramid placeholder texture recognized");
     }
     else if (desc->Width == 4 && desc->Height <= 4 && Gi().on)
     {

@@ -435,6 +435,31 @@ float4 CryMT_WaterFrame(float i)
   return tex2Dlod(CryMT_WaterFrameSampler, float4((i + 0.5) / 16, 0.5, 0, 0));
 }
 
+// The previous frame's scene halved level by level (the back end's blur pyramid, in place of Textures/CryMT/ssrblur.dds;
+// its alpha 1 where it is there, the placeholder's 0).
+sampler2D CryMT_WaterBlurSampler = sampler_state
+{
+  Texture = Textures/CryMT/ssrblur.dds;
+  MinFilter = LINEAR;
+  MagFilter = LINEAR;
+  MipFilter = LINEAR;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
+// The previous frame's scene at uv over a footprint of so many pixels (the waves' spread of the reflected rays at the
+// hit's distance on the screen; the frame texture's texel 12.x their roughness): sharp under a pixel, then the blur
+// pyramid's levels (level L of it = 2^(L + 1) pixels). Water SSR's shimmer on bumpy water is the rays' spread aliased.
+half3 CryMT_WaterPrevAt(float2 uv, float footprintPx)
+{
+  half3 sharp = tex2Dlod(CryMT_WaterPrevSampler, float4(uv, 0, 0)).rgb;
+  float lod = log2(max(footprintPx, 1));
+  if (lod <= 0)
+    return sharp;
+  half4 blurred = tex2Dlod(CryMT_WaterBlurSampler, float4(uv, 0, min(max(lod - 1, 0), 5)));
+  return blurred.a > 0.5 ? lerp(sharp, blurred.rgb, saturate(lod)) : sharp;
+}
+
 // The previous frame's particle layer (the back end's, in place of Textures/CryMT/ssrpart.dds): per pixel the depth along
 // the view (metres) of the nearest dense particle, 65000 none; read only when the frame texture's texel 11.y is 1.
 sampler2D CryMT_WaterPartSampler = sampler_state
@@ -567,7 +592,7 @@ half4 CryMT_WaterReflection(half4 planar, half3 viewVec, half3 normal, float4 sc
     {
       half3 sky = tex2Dlod(sceneMap, float4(uvSky, 0, 0)).rgb;
       if (prevOn && CryMT_PrevUv(float4(Rh, 0), uvPrev))
-        sky = tex2Dlod(CryMT_WaterPrevSampler, float4(uvPrev, 0, 0)).rgb;
+        sky = CryMT_WaterPrevAt(uvPrev, CryMT_WaterFrame(12).x * 0.1 * screenSize.y);
       sky = (sky >= 0 && sky < 1000) ? sky : base.rgb; // no NaN, infinite or negative (black after tone mapping)
       base.rgb = lerp(base.rgb, sky, wSky);
     }
@@ -584,7 +609,7 @@ half4 CryMT_WaterReflection(half4 planar, half3 viewVec, half3 normal, float4 sc
   {
     half3 seen = tex2Dlod(sceneMap, float4(hit.xy, 0, 0)).rgb;
     if (prevOn && CryMT_PrevUv(float4(hit.xy * wHit, wHit, 1), uvPrev))
-      seen = tex2Dlod(CryMT_WaterPrevSampler, float4(uvPrev, 0, 0)).rgb;
+      seen = CryMT_WaterPrevAt(uvPrev, CryMT_WaterFrame(12).x * length((hit.xy - uvP) * screenSize));
     seen = (seen >= 0 && seen < 1000) ? seen : base.rgb;
     result.rgb = lerp(base.rgb, seen, confidence);
   }
@@ -1167,11 +1192,12 @@ float CryMT_EnvShapeWeak()
   return saturate(r - 2 * floor(r / 2));
 }
 
-// The nanosuit's reflection strength (the panel's "Отражение нанокостюма": x1 x2 x4 x8, default x4).
+// The nanosuit's reflection strength (the panel's "Отражение нанокостюма": x4 x8 x16 x32, default x16; the every-material
+// base is 0.04 x 0.35 of the cube at normal view: at x8 the first-person arms gained +1.4 levels on average).
 float CryMT_SuitScale()
 {
   float bits = floor(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).r / 2);
-  return exp2(fmod(bits + 2, 4));
+  return exp2(fmod(bits + 2, 4) + 2);
 }
 #else
 float CryMT_EnvShapeWeak()
@@ -2347,6 +2373,10 @@ std::wstring InstallGi()
     // The particle layer for the water's SSR: 2x1, the first texel zero, the second 4F4F4F4F (the mark).
     std::string ssrPart = foliage;
     memset(&ssrPart[132], 0x4F, 4);
+    // The blur pyramid's placeholder (the water's rough SSR): 2x1, the mark 50505050; zero alpha in the first texel: the
+    // water takes the sharp scene without it.
+    std::string ssrBlur = foliage;
+    memset(&ssrBlur[132], 0x50, 4);
     // The screen-space shadows' placeholder: 2x1, the first texel zero (no shadow), the second 005C005C (the mark: its
     // red is zero in either byte order, as fragLib reads the whole screen from it).
     std::string sss = foliage;
@@ -2394,6 +2424,7 @@ std::wstring InstallGi()
                               {"Textures/CryMT/hiz.dds", hiz},
                               {"Textures/CryMT/ssrprev.dds", ssrPrev},
                               {"Textures/CryMT/ssrpart.dds", ssrPart},
+                              {"Textures/CryMT/ssrblur.dds", ssrBlur},
                               {"Textures/CryMT/env.dds", env},
                               {"Textures/CryMT/gi.dds", dds},
                               {"Textures/CryMT/jitter.dds", jitter},
