@@ -1294,8 +1294,9 @@ void upsample(uint3 id : SV_DispatchThreadID)
     {
         // 32: the particles' GI (options 2^21); 64 x half TerrainAO's distance (options >> 16, 5 bits): a / 2 < 2048.
         uint control = mask | ((((uint)options >> 21) & 1u) << 5) | ((((uint)options >> 16) & 31u) << 6);
-        outTex[id.xy] = float4(0, ((uint)options & 32) ? 1 : 0, (float)(((uint)frame >> 11) & 15), 2.0 * control); // green:
-                                // the game's POM; blue: PBR-lite's off flags (frame + 2048 x flags; fragLib's CryMT_PBRFlags)
+        outTex[id.xy] = float4((float)(((uint)frame >> 15) & 7) * 0.25, ((uint)options & 32) ? 1 : 0, (float)(((uint)frame >> 11) & 15),
+                               2.0 * control); // red: PBR-lite's environment BRDF taken back (frame + 32768 x (4 - its level 0..4));
+                                               // green: the game's POM; blue: PBR-lite's off flags (frame + 2048 x flags)
         return;
     }
     if (d < kWeaponDepth)

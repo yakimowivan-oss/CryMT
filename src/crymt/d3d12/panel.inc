@@ -111,6 +111,9 @@
         static const char* const opacity[] = {"ЭКРАН И ГЕОМЕТРИЯ|SCREEN+GEOMETRY", "ГЕОМЕТРИЯ|GEOMETRY"};
         static const char* const cellLight[] = {"ОДИН ЦВЕТ|ONE COLOUR", "ЦВЕТ + НАПРАВЛЕНИЕ|COLOUR + DIRECTION",
                                                 "6 НАПРАВЛЕНИЙ|6 DIRECTIONS"};
+        static const char* const pct5[] = {"0%", "25%", "50%", "75%", "100%"};
+        static const char* const specShadow[] = {"КАК В ИГРЕ (5%)|GAME'S (5%)", "НЕТ|NONE"};
+        static const char* const envSun[] = {"ВИДНО|SHOWN", "СКРЫТО|HIDDEN"};
         static const char* const env[] = {"КАРТЫ ИГРЫ|GAME'S MAPS", "ВОКСЕЛЬНЫЙ КУБ|VOXEL CUBE", "КУБ ДВИЖКА|ENGINE CUBE"};
         static const char* const water[] = {"ПЛАНАРНОЕ|PLANAR", "КУБКАРТА|CUBE MAP", "SSR + КУБКАРТА|SSR + CUBE MAP"};
         static const char* const waterSource[] = {"ВОКСЕЛИ|VOXELS", "ДВИЖОК|ENGINE"};
@@ -352,6 +355,29 @@
             {3, "Все материалы|Every material", 0, 16, 1, false, nullptr, 0.5f, "x%.1f",
              [] { return static_cast<int>(lroundf(g_giControl.envAllScale * 2.0f)); }, [] { return 2; },
              [](int v) { g_giControl.envAllScale = v / 2.0f; }, true, nullptr},
+            // PBR-lite on the materials (fragLib's kPbrLite): all of it, the environment BRDF's strength (grazing sheen on
+            // rough surfaces), the lights' highlights in shadow, the sky's sun in the reflection in shade.
+            {3, "PBR-lite (блик, Френель, отражение)|PBR-lite (highlight, Fresnel, reflection)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.pbrLite; return v < 0 ? (GiBase().pbrLite ? 1 : 0) : v; },
+             [] { return GiBase().pbrLite ? 1 : 0; }, [](int v) { g_giControl.pbrLite = v; }, true, nullptr},
+            {3, "Форма отражения (EnvBRDF)|Reflection shape (EnvBRDF)", 0, 4, 1, false, pct5, 0, nullptr,
+             [] {
+                 const int on = g_giControl.pbrEnv < 0 ? (GiBase().pbrEnv ? 1 : 0) : g_giControl.pbrEnv.load();
+                 const int v = g_giControl.envShape < 0 ? GiBase().envShape : g_giControl.envShape.load();
+                 return on ? std::min(std::max((v + 12) / 25, 0), 4) : 0;
+             },
+             [] { return GiBase().pbrEnv ? std::min(std::max((GiBase().envShape + 12) / 25, 0), 4) : 0; },
+             [](int v) {
+                 g_giControl.pbrEnv = v > 0 ? 1 : 0; // 0 %: the shape off (the horizon too)
+                 g_giControl.envShape = v * 25;
+             },
+             true, nullptr},
+            {3, "Блик в тени|Highlight in shadow", 0, 1, 1, true, specShadow, 0, nullptr,
+             [] { const int v = g_giControl.specShadow; return v < 0 ? (GiBase().specShadow ? 1 : 0) : v; },
+             [] { return GiBase().specShadow ? 1 : 0; }, [](int v) { g_giControl.specShadow = v; }, true, nullptr},
+            {3, "Солнце в отражении в тени|Sun in the reflection in shade", 0, 1, 1, true, envSun, 0, nullptr,
+             [] { const int v = g_giControl.envSun; return v < 0 ? (GiBase().envSun ? 1 : 0) : v; },
+             [] { return GiBase().envSun ? 1 : 0; }, [](int v) { g_giControl.envSun = v; }, true, nullptr},
             // Engine
             // The last tone curve: the engine's, Khronos PBR Neutral, AgX, AgX punchy (kTonemapDecl), to compare; the
             // exposure against each one's own, matched to the engine's mid tones.

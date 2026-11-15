@@ -1144,7 +1144,18 @@ bool CryMT_PBROff(float part)
   float f = CryMT_PBRFlags();
   return fmod(f, 2) > 0.5 || fmod(floor(f / part), 2) > 0.5;
 }
+
+// The environment BRDF's share taken back (the control texel's red, 0 .. 1: the panel's "Форма отражения" 100 .. 0 %).
+float CryMT_EnvShapeWeak()
+{
+  return saturate(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).r);
+}
 #else
+float CryMT_EnvShapeWeak()
+{
+  return 1;
+}
+
 bool CryMT_PBRLiteOff()
 {
   return true;
@@ -1197,7 +1208,7 @@ half CryMT_EnvShape(half3 specCol, half NdotE, half specPow, float3 R, float3 ng
   float NoV = saturate(NdotE);
   float rough = sqrt(sqrt(2 / (max(specPow, 0) + 2)));
   float f0 = clamp(dot(specCol, float3(0.2126, 0.7152, 0.0722)), 0.04, 1);
-  float shape = CryMT_EnvBRDF(f0, rough, NoV) / max(CryMT_EnvBRDF(f0, 0, NoV), 0.001);
+  float shape = lerp(CryMT_EnvBRDF(f0, rough, NoV) / max(CryMT_EnvBRDF(f0, 0, NoV), 0.001), 1, CryMT_EnvShapeWeak());
   float lng = dot(ng, ng);
   float h = 1;
   if (lng > 1e-6)

@@ -9081,6 +9081,8 @@ void RunTestCommands()
                 g_giControl.specShadow = v, keepGi = true;
             else if (_stricmp(name, "envsun") == 0) // ... the environment's sun hidden in the sun's shadow 1 / 0
                 g_giControl.envSun = v, keepGi = true;
+            else if (_stricmp(name, "envshape") == 0) // ... the environment BRDF's strength, percent (0 25 50 75 100)
+                g_giControl.envShape = std::min(std::max(v, 0), 100), keepGi = true;
             else if (_stricmp(name, "tonemap") == 0) // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy
                 g_giControl.tonemap = v, keepGi = true;
             else if (_stricmp(name, "tonemapexp") == 0) // ... its exposure, times its own (0.25 .. 4)
