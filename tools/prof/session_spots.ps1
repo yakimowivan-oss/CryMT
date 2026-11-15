@@ -1,4 +1,4 @@
-# GI variants at several spots in ONE game run (the user, 2026-11-15: a restart per variant took 10-15 min of waiting):
+﻿# GI variants at several spots in ONE game run (the user, 2026-11-15: a restart per variant took 10-15 min of waiting):
 # the level loads once; per spot the camera is put there, then per variant its crymt_gictl commands, a wait, a capture.
 # Captures go to logs\spot\out_<spot>_<variant>_frame.ppm / _gi.f16 / _dist.r32 as user_spots.ps1 writes them, so
 # bands.py and gi_bands.py read them as they are.
@@ -39,7 +39,7 @@ foreach ($name in $Spots) {
         $order += , @($name, $v[0])
     }
 }
-$c += ";crymt_wait 2;quit"
+$c += ";crymt_wait 6;quit" # the last capture is written after its frame: quitting at 2 s lost it
 $play = 'D:\Games\Crysis\CryMT\logs\play'
 $before = @(Get-ChildItem $play -File | ForEach-Object { $_.Name })
 & .\tools\prof\spot_run.ps1 -Map $Map -StartTime $Time -Variants 'farprobes' -Width $Width -Height $Height -Tag session -Commands $c -Mode $Mode | Out-Null

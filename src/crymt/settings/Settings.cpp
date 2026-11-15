@@ -1121,15 +1121,36 @@ std::string Crlf(const std::string& s)
 const char* const kPbrLite = R"(// CryMT PBR-lite for the game's own materials, no new textures (the user, 2026-11-15): the specular lobe's AA by the
 // normal's change over the pixel (as Kaplanyan & Hill: alpha^2 += min(2 (|dN/dx|^2 + |dN/dy|^2), 0.18), alpha^2 = 2 /
 // (n + 2): a highlight no longer glitters between pixels on bumpy rocks and edges) and Schlick's Fresnel on the
-// specular colour (towards white at grazing views, damped for rough surfaces). The GI texture's top-left texel's blue
-// 1: off (crymt_gictl pbrlite 0, CRYMT_PBRLITE=0). The lobe's shape (GGX) is shadeLib's (kLobe).
+// specular colour (towards white at grazing views, damped for rough surfaces). The lobe's shape (GGX) is shadeLib's
+// (kLobe). The environment's reflection (CryMT_EnvShape) and the specular in shadow (CryMT_SpecShadow,
+// CryMT_SunEnvOcc) since the same day's evening.
+// Live switches: the GI texture's top-left texel's blue holds the back end's flags (whole numbers): 1 all of PBR-lite
+// off (crymt_gictl pbrlite 0, CRYMT_PBRLITE=0), 2 the environment's shape (pbrenv, CRYMT_PBR_ENV), 4 the lights'
+// specular in shadow (specshadow, CRYMT_SPECSHADOW), 8 the sun in the environment in shadow (envsun, CRYMT_ENVSUN).
 #if D3D10
+float CryMT_PBRFlags()
+{
+  return floor(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).b + 0.5);
+}
+
 bool CryMT_PBRLiteOff()
 {
-  return tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).b > 0.5;
+  return fmod(CryMT_PBRFlags(), 2) > 0.5;
+}
+
+// Whether a part (2, 4, 8) is off, or all of PBR-lite.
+bool CryMT_PBROff(float part)
+{
+  float f = CryMT_PBRFlags();
+  return fmod(f, 2) > 0.5 || fmod(floor(f / part), 2) > 0.5;
 }
 #else
 bool CryMT_PBRLiteOff()
+{
+  return true;
+}
+
+bool CryMT_PBROff(float part)
 {
   return true;
 }
@@ -1150,6 +1171,60 @@ half3 CryMT_SpecFresnel(half3 spec, half3 acc, half NdotE, half specPow)
   half f = 1 - saturate(NdotE);
   half f2 = f * f;
   return lerp(spec, acc, f2 * f2 * f * saturate((specPow - 4) / 60));
+}
+
+// Karis' analytic environment BRDF (UE4 on mobile, 2014): the split sum's scale and bias for F0 at a roughness.
+float CryMT_EnvBRDF(float f0, float rough, float NoV)
+{
+  const float4 c0 = float4(-1, -0.0275, -0.572, 0.022);
+  const float4 c1 = float4(1, 0.0425, 1.04, -0.04);
+  float4 r = rough * c0 + c1;
+  float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
+  float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
+  return f0 * ab.x + ab.y;
+}
+
+// The environment's reflection shaped as the split sum's environment BRDF says against a mirror's of the same F0 (the
+// game's and CryMT's Fresnel stay: a rough surface loses most of its grazing sheen, 2-6 x at grazing views for powers
+// 8-32, a smooth one stays), times the horizon occlusion (Jimenez et al. 2016: a normal-mapped reflection pointing
+// below the geometric surface fades: (1 + 1.3 R.Ng)^2). F0 the specular colour's luminance (at least 0.04).
+// Ambient occlusion is not applied here: the engine shades the reflection by the ambient (cAmbientAcc), which holds the
+// SSAO / GTAO and the GI's occlusion already.
+half CryMT_EnvShape(half3 specCol, half NdotE, half specPow, float3 R, float3 ng, float3 n)
+{
+  if (CryMT_PBROff(2))
+    return 1;
+  float NoV = saturate(NdotE);
+  float rough = sqrt(sqrt(2 / (max(specPow, 0) + 2)));
+  float f0 = clamp(dot(specCol, float3(0.2126, 0.7152, 0.0722)), 0.04, 1);
+  float shape = CryMT_EnvBRDF(f0, rough, NoV) / max(CryMT_EnvBRDF(f0, 0, NoV), 0.001);
+  float lng = dot(ng, ng);
+  float h = 1;
+  if (lng > 1e-6)
+  {
+    ng *= (dot(ng, n) < 0 ? -1 : 1) * rsqrt(lng); // the side the shading normal is on (two-sided materials)
+    h = saturate(1 + 1.3 * dot(normalize(R), ng));
+  }
+  return shape * h * h;
+}
+
+// The lights' specular in shadow: the engine lifts a light's shadow by 0.05 for the diffuse and the specular alike
+// ("make shadowed areas more interesting"), so 5 % of the sun's highlight stayed in shade (the user, 2026-11-15:
+// glints like the sun's on objects in shadow, not in VisAreas: no sun there; the GGX lobe's higher peak showed them
+// more). The light's specular colour times unlifted / lifted: the diffuse keeps the lift.
+half CryMT_SpecShadow(half raw, half lifted)
+{
+  return CryMT_PBROff(4) ? 1 : raw / max(lifted, 0.001);
+}
+
+// The sun in the environment map where the sun is hidden (its shadow): the cube holds the sky's sun and its glow, and
+// in shade it glinted like the sun itself. The share hidden by the reflection's closeness to the sun, as wide as the
+// material's lobe (Phong's power about a quarter of Blinn's), at least ~30 degrees for the sky's glow.
+half CryMT_SunEnvOcc(half raw, float3 R, float3 L, half specPow)
+{
+  if (CryMT_PBROff(8))
+    return 0;
+  return (1 - raw) * pow(saturate(dot(normalize(R), L)), clamp(specPow * 0.25, 4, 64));
 }
 
 )";
@@ -1633,6 +1708,7 @@ std::wstring InstallGi()
     const bool pbrSet = GetEnvironmentVariableW(L"CRYMT_PBRLITE_SHADERS", pbrv, 16) != 0;
     const bool pbrAA = !pbrSet || _wcsicmp(pbrv, L"all") == 0 || _wcsicmp(pbrv, L"aa") == 0;
     const bool pbrFresnel = !pbrSet || _wcsicmp(pbrv, L"all") == 0 || _wcsicmp(pbrv, L"fresnel") == 0;
+    const bool pbrEnv = !pbrSet || _wcsicmp(pbrv, L"all") == 0 || _wcsicmp(pbrv, L"env") == 0;
     const std::string dbLoop = "#if %DYN_BRANCHING\n  float2 tcLI = LightInfoTC_DB.xy;\n  float tcIter = LightInfoTC_DB.z;\n"
                                "  float tcIterParam = LightInfoTC_DB.w;\n  for (int i=0; i<LightsNum_DB; i++, tcLI.x+=tcIter)\n#else\n";
     const bool ok = // The ocean's reflection from CryMT's cube when it is bound (kWaterEnvDecl).
@@ -1678,11 +1754,29 @@ std::wstring InstallGi()
                     // the engine composes its own (shaded by the light reaching the surface, times the gloss map and the
                     // specular colour), Schlick's fresnel; Metal stronger (it defines CRYMT_ENV_STRENGTH).
                     Replace(frag, "  // do custom pass setup\n  frag_custom_begin(pPass);", kEnvAll) &&
-                    // PBR-lite's parts in fragLib (CRYMT_PBRLITE_SHADERS: all, aa, fresnel, none).
+                    // PBR-lite's parts in fragLib (CRYMT_PBRLITE_SHADERS: all, aa, fresnel, env, none; env: the environment's
+                    // shape and the specular in shadow).
                     (!pbrAA || Replace(frag, "  // do custom pass setup\n  frag_custom_begin(pPass);", std::string("  // do custom pass setup\n  frag_custom_begin(pPass);") + kPbrLiteAA)) &&
                     (!pbrFresnel || Replace(frag, "  half3 cSpecular = pPass.cSpecularAcc.xyz * pPass.cGlossMap.xyz;                    // 2 alu\n",
                                             "  half3 cSpecular = pPass.cSpecularAcc.xyz * pPass.cGlossMap.xyz;                    // 2 alu\n"
                                             "  cSpecular = CryMT_SpecFresnel(cSpecular, pPass.cSpecularAcc.xyz, pPass.fNdotE, pPass.fSpecPow); // CryMT PBR-lite\n")) &&
+                    (!pbrEnv ||
+                     // the field in the real struct fragPass, shadeLib.cfi's (fragLib.cfi's is documentation inside a comment)
+                     (Replace(shadeLib, "  half3 cEnvironment;    // environment map\n",
+                              "  half3 cEnvironment;    // environment map\n  half crymtSunEnv;      // CryMT PBR-lite: the share of the environment's sun hidden (its shadow)\n") &&
+                      Replace(frag, "      fOcclShadow = saturate( 1 - dot(pPass.cShadowOcclMap, ShadowChanMask));                    // 1 alu\n",
+                              "      fOcclShadow = saturate( 1 - dot(pPass.cShadowOcclMap, ShadowChanMask));                    // 1 alu\n"
+                              "    half crymtSpecShadow = CryMT_SpecShadow(saturate(1 - dot(pPass.cShadowOcclMap, ShadowChanMask)), fOcclShadow); // CryMT PBR-lite\n") &&
+                      Replace(frag, "      pLight.fOcclShadow = fOcclShadow;\n",
+                              "      pLight.fOcclShadow = fOcclShadow;\n      pLight.cSpecular.xyz *= crymtSpecShadow; // CryMT PBR-lite: no highlight in shadow\n") &&
+                      Replace(frag, "    if (pPass.bParallaxOcclusionMapping)\n    {\n      float3 light = mul(pPass.mTangentToWS, vLight.xyz);\n",
+                              "    if (nType == LT_DIRECTIONAL) // CryMT PBR-lite: the sun in the environment hidden in its shadow\n"
+                              "      pPass.crymtSunEnv = CryMT_SunEnvOcc(saturate(1 - dot(pPass.cShadowOcclMap, ShadowChanMask)), pPass.vReflVec, vLight, pPass.fSpecPow);\n\n"
+                              "    if (pPass.bParallaxOcclusionMapping)\n    {\n      float3 light = mul(pPass.mTangentToWS, vLight.xyz);\n") &&
+                      Replace(frag, "    pPass.cEnvironment.xyz *= ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) ;                 // 2 alu\n",
+                              "    pPass.cEnvironment.xyz *= ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) ;                 // 2 alu\n"
+                              "    pPass.cEnvironment.xyz *= (1 - pPass.crymtSunEnv) * CryMT_EnvShape(pPass.cGlossMap.xyz * MatSpecColor.xyz, pPass.fNdotE,\n"
+                              "                                                                     pPass.fSpecPow, pPass.vReflVec, pPass.mTangentToWS[2], pPass.vNormal); // CryMT PBR-lite\n"))) &&
                     // The terrain's and decals' parallax occlusion mapping (kPom).
                     Replace(frag, "half4 frag_shared_output(inout fragPass pPass)\n{", std::string(kPom) + "half4 frag_shared_output(inout fragPass pPass)\n{") &&
                     Replace(frag, "   \tfloat2 offsetBest = ParallaxOcclusionMap(bumpTC.xy, lodBump, viewDir, 15, dispAmount);\n",

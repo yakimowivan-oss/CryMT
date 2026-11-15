@@ -36,6 +36,8 @@ struct GiControl
     std::atomic<int> probeFast{-1}, farProbes{-1}, skyOcc{-1}, cellAxes{-1};
     std::atomic<int> pomOld{-1}; // the game's parallax occlusion mapping 1 / CryMT's 0; -1 as CRYMT_POM_OLD
     std::atomic<int> pbrLite{-1}; // PBR-lite's specular AA and Fresnel 1 / 0; -1 as CRYMT_PBRLITE
+    std::atomic<int> pbrEnv{-1}, specShadow{-1}, envSun{-1}; // ... its environment shape, no highlight in shadow, the
+                                                             // environment's sun hidden in shadow 1 / 0; -1 as CRYMT_*
     std::atomic<int> resetSerial{0}; // crymt_gictl: the GI's history (probes, accumulation) starts over at each change
     std::atomic<int> fixCopies{1}; // DLSS's picture into the copies of the scene made before it this frame
     std::atomic<int> dlssPreset{-1}; // the DLAA model, the panel's list index (K J L M F E); -1 as CRYMT_DLSS_PRESET
