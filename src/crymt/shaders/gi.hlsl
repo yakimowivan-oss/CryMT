@@ -1294,8 +1294,10 @@ void upsample(uint3 id : SV_DispatchThreadID)
     {
         // 32: the particles' GI (options 2^21); 64 x half TerrainAO's distance (options >> 16, 5 bits): a / 2 < 2048.
         uint control = mask | ((((uint)options >> 21) & 1u) << 5) | ((((uint)options >> 16) & 31u) << 6);
-        outTex[id.xy] = float4((float)(((uint)frame >> 16) & 7) * 0.25, ((uint)options & 32) ? 1 : 0, (float)(((uint)frame >> 11) & 31),
-                               2.0 * control); // red: PBR-lite's environment BRDF taken back (frame + 65536 x (4 - its level 0..4));
+        outTex[id.xy] = float4((float)(((uint)frame >> 16) & 7) * 0.25 + 2 * (float)(((uint)frame >> 19) & 3), ((uint)options & 32) ? 1 : 0,
+                               (float)(((uint)frame >> 11) & 31),
+                               2.0 * control); // red: PBR-lite's environment BRDF taken back (frame + 65536 x (4 - its level 0..4))
+                                               // + 2 x the nanosuit's reflection bits (frame + 524288 x ((level - 2) & 3));
                                                // green: the game's POM; blue: the materials' flags (frame + 2048 x flags:
                                                // 1 PBR-lite on, 2 4 8 parts off, 16 2D maps take the engine's cube)
         return;

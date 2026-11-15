@@ -9081,6 +9081,8 @@ void RunTestCommands()
                 g_giControl.specShadow = v, keepGi = true;
             else if (_stricmp(name, "envsun") == 0) // ... the environment's sun hidden in the sun's shadow 1 / 0
                 g_giControl.envSun = v, keepGi = true;
+            else if (_stricmp(name, "suitenv") == 0) // the nanosuit's reflection: x1 x2 x4 x8
+                g_giControl.suitEnv = v >= 8 ? 3 : v >= 4 ? 2 : v >= 2 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "envshape") == 0) // ... the environment BRDF's strength, percent (0 25 50 75 100)
                 g_giControl.envShape = std::min(std::max(v, 0), 100), keepGi = true;
             else if (_stricmp(name, "matssr") == 0) // SSR on the materials 0 off, 1 on, 2 debug

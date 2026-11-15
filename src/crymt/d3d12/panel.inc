@@ -112,6 +112,7 @@
         static const char* const cellLight[] = {"ОДИН ЦВЕТ|ONE COLOUR", "ЦВЕТ + НАПРАВЛЕНИЕ|COLOUR + DIRECTION",
                                                 "6 НАПРАВЛЕНИЙ|6 DIRECTIONS"};
         static const char* const pct5[] = {"0%", "25%", "50%", "75%", "100%"};
+        static const char* const suitEnv[] = {"x1", "x2", "x4", "x8"};
         static const char* const matSsr[] = {"ВЫКЛ|OFF", "ВКЛ|ON", "ОТЛАДКА (ПОПАДАНИЯ)|DEBUG (HITS)", "ОТЛАДКА ОРУЖИЯ|DEBUG (WEAPON)"};
         static const char* const matSsrRough[] = {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8"};
         static const char* const matSsrWeapon[] = {"ВЫКЛ|OFF", "ТОЧНО (ЧТО НА ЭКРАНЕ)|EXACT (ON SCREEN)", "ЭКРАН КАК ЗОНД|SCREEN AS PROBE"};
@@ -386,6 +387,10 @@
             {3, "SSR до шероховатости|SSR up to roughness", 0, 5, 1, false, matSsrRough, 0, nullptr,
              [] { return std::min(std::max((MatSsrRough() - 25) / 10, 0), 5); }, [] { return std::min(std::max((MatSsrRoughBase() - 25) / 10, 0), 5); },
              [](int v) { g_giControl.matSsrRough = 30 + v * 10; }, true, nullptr},
+            // The nanosuit's (Cloth with anisotropic specular) environment reflection, times its base.
+            {3, "Отражение нанокостюма|Nanosuit reflection", 0, 3, 1, false, suitEnv, 0, nullptr,
+             [] { const int v = g_giControl.suitEnv; return v < 0 ? GiBase().suitEnv : std::min(v, 3); },
+             [] { return GiBase().suitEnv; }, [](int v) { g_giControl.suitEnv = v; }, true, nullptr},
             {3, "Блик в тени|Highlight in shadow", 0, 1, 1, true, specShadow, 0, nullptr,
              [] { const int v = g_giControl.specShadow; return v < 0 ? (GiBase().specShadow ? 1 : 0) : v; },
              [] { return GiBase().specShadow ? 1 : 0; }, [](int v) { g_giControl.specShadow = v; }, true, nullptr},

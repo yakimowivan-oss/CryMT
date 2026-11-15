@@ -1159,13 +1159,27 @@ bool CryMT_PBROff(float part)
   return (part < 3 && fmod(f, 2) < 0.5) || fmod(floor(f / part), 2) > 0.5;
 }
 
-// The environment BRDF's share taken back (the control texel's red, 0 .. 1: the panel's "Форма отражения" 100 .. 0 %).
+// The control texel's red: the environment BRDF's share taken back (0 .. 1: the panel's "Форма отражения" 100 .. 0 %)
+// plus 2 x the nanosuit's reflection level, stored as (level - 2) & 3 so the default (x4) is 0.
 float CryMT_EnvShapeWeak()
 {
-  return saturate(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).r);
+  float r = tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).r;
+  return saturate(r - 2 * floor(r / 2));
+}
+
+// The nanosuit's reflection strength (the panel's "Отражение нанокостюма": x1 x2 x4 x8, default x4).
+float CryMT_SuitScale()
+{
+  float bits = floor(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).r / 2);
+  return exp2(fmod(bits + 2, 4));
 }
 #else
 float CryMT_EnvShapeWeak()
+{
+  return 1;
+}
+
+float CryMT_SuitScale()
 {
   return 1;
 }
@@ -1540,7 +1554,7 @@ const char* const kCustomEnv = R"(
     half3 crymtEnv = pPass.cEnvironment.xyz * (pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz) * (1 - pPass.crymtSunEnv) *
                      CryMT_EnvShape(pPass.cGlossMap.xyz * MatSpecColor.xyz, pPass.fNdotE, CryMT_EnvPow(pPass.fSpecPow, pPass.crymtEnvCube),
                                     pPass.vReflVec, pPass.mTangentToWS[2], pPass.vNormal);
-    half3 crymtAdd = crymtEnv * pPass.cGlossMap.xyz * MatSpecColor.xyz;
+    half3 crymtAdd = crymtEnv * pPass.cGlossMap.xyz * MatSpecColor.xyz * CryMT_SuitScale();
     cOut.xyz += crymtAdd;
     pPass.crymtReflK = CryMT_ReflK(crymtAdd, pPass.crymtEnvCube);
     pPass.crymtReflDir = half4(normalize(pPass.vReflVec.xyz), CryMT_ReflAbove(pPass.vReflVec.xyz, pPass.mTangentToWS[2], pPass.vNormal.xyz));

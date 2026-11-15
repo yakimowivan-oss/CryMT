@@ -41,6 +41,7 @@ struct GiControl
     std::atomic<int> pomOld{-1}; // the game's parallax occlusion mapping 1 / CryMT's 0; -1 as CRYMT_POM_OLD
     std::atomic<int> pbrLite{-1}; // PBR-lite's specular AA and Fresnel 1 / 0; -1 as CRYMT_PBRLITE
     std::atomic<int> envShape{-1}; // ... the environment BRDF's strength, percent; -1 as CRYMT_PBR_ENV_STRENGTH
+    std::atomic<int> suitEnv{-1};  // the nanosuit's reflection strength level 0..3 (x1 x2 x4 x8); -1 as CRYMT_SUIT_ENV
     std::atomic<int> pbrEnv{-1}, specShadow{-1}, envSun{-1}; // ... its environment shape, no highlight in shadow, the
                                                              // environment's sun hidden in shadow 1 / 0; -1 as CRYMT_*
     std::atomic<int> resetSerial{0}; // crymt_gictl: the GI's history (probes, accumulation) starts over at each change

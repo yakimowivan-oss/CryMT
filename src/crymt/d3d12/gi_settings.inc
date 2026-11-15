@@ -77,6 +77,7 @@
         bool specShadow = true;            // CRYMT_SPECSHADOW=0: ... the lights' highlights keep the engine's 5 % in shadow
         bool envSun = true;                // CRYMT_ENVSUN=0: ... the environment's sun not hidden in the sun's shadow
         int envShape = 100;                // CRYMT_PBR_ENV_STRENGTH: ... the environment BRDF's strength, percent (0 25 50 75 100)
+        int suitEnv = 2;                   // CRYMT_SUIT_ENV (1 2 4 8): the nanosuit's reflection strength, as a level 0..3 (x1 .. x8)
         bool farProbes = true;             // CRYMT_GI_FARPROBES=0: the cones' occlusion everywhere (with the probes past 32 m:
                                            // their occlusion, no cones traced there)
         bool skyOcclusion = false;         // CRYMT_GI_SKYOCC=1: the cones' occlusion from their part above the horizon only (the
@@ -236,6 +237,11 @@
             v.envSun = !(GetEnvironmentVariableW(L"CRYMT_ENVSUN", text, 32) && wcscmp(text, L"0") == 0);
             if (GetEnvironmentVariableW(L"CRYMT_PBR_ENV_STRENGTH", text, 32))
                 v.envShape = std::min(std::max(_wtoi(text), 0), 100);
+            if (GetEnvironmentVariableW(L"CRYMT_SUIT_ENV", text, 32))
+            {
+                const int m = _wtoi(text);
+                v.suitEnv = m >= 8 ? 3 : m >= 4 ? 2 : m >= 2 ? 1 : 0;
+            }
             v.lampTest = GetEnvironmentVariableW(L"CRYMT_GI_LAMPTEST", text, 32) && wcscmp(text, L"0") != 0;
             if (GetEnvironmentVariableW(L"CRYMT_GI_MIPOPACITY", text, 32))
                 v.mipOpacity = _wtoi(text);
@@ -396,6 +402,7 @@
         g.specShadow = g_giControl.specShadow >= 0 ? g_giControl.specShadow != 0 : b.specShadow;
         g.envSun = g_giControl.envSun >= 0 ? g_giControl.envSun != 0 : b.envSun;
         g.envShape = g_giControl.envShape >= 0 ? g_giControl.envShape.load() : b.envShape;
+        g.suitEnv = g_giControl.suitEnv >= 0 ? std::min(g_giControl.suitEnv.load(), 3) : b.suitEnv;
         if (g_giControl.gtaoHistory >= 0) // the AO page's "Накопление GTAO": off, 0.5, 0.7, 0.9
         {
             static constexpr float kWeights[4] = {0.0f, 0.5f, 0.7f, 0.9f};
