@@ -237,6 +237,7 @@ struct Stats
     uint64_t engineCubeUnbinds;                   // its source let go as a render target (ReleaseOutput)
     uint64_t engineCubeHdrRuns;                   // faces taken into the HDR copy (RunCubeUpdate)
     uint64_t hizRuns; // RunHiz: frames whose depth pyramid was built (the water's SSR)
+    uint64_t matSsrRuns, matSsrSkipped; // RunMatSsr: passes, frames it could not run (no cube, previous frame, pyramid)
     // RunVfog: frames whose fog volume was made; fog passes left as the engine's: no GI volumes this frame, the fog's
     // constants not found in its buffers, another target than the scene's (reflections, cube faces)
     uint64_t vfogRuns, vfogNoVolume, vfogNoConstants, vfogOtherTarget;

@@ -22,6 +22,7 @@ ALL = {
     'kEnv2DShader': (['env2d'], 'cs_5_0'),
     'kDepthAlignShader': (['AlignDepth'], 'cs_5_0'),
     'kBendSssShader': (['main'], 'cs_5_0'),
+    'kMatSsrShader': (['ps'], 'ps_5_0'),  # its vs: -t vs_5_0
 }
 
 def extract(name):

@@ -222,6 +222,11 @@ const char* const kHizShader =
 #include "shaders/hiz.hlsl"
     ;
 
+// Screen-space reflections on the materials (Device::RunMatSsr; d3d12/matssr.inc): see the shader's header.
+const char* const kMatSsrShader =
+#include "shaders/matssr.hlsl"
+    ;
+
 // The engine's environment cube as the back end keeps it (Device::RunCubeUpdate): HDR, in D3D's cube layout, with all its
 // mip levels. cubeDecode: one face from the engine's RGBK cube (rgb a 16), flipped vertically (the engine's face images
 // are), mixed into the old content by `blend` (1 replaces); cubeDown: the next level of all six faces, each texel the
@@ -389,6 +394,7 @@ public:
 #include "d3d12/gi_setup.inc"
 #include "d3d12/sss.inc"
 #include "d3d12/hiz.inc"
+#include "d3d12/matssr.inc"
 #include "d3d12/fog.inc"
 #include "d3d12/cube.inc"
 #include "d3d12/gi.inc"
@@ -881,6 +887,15 @@ private:
     Srv12* m_partSrv[2] = {};
     UINT m_partW = 0, m_partH = 0;
     uint64_t m_partFrame[2] = {~0ull, ~0ull};
+    // The materials' SSR (d3d12/matssr.inc): their two targets (k and roughness, the direction), the pass.
+    ID3D10Texture2D* m_reflTex[2] = {};
+    Rtv12* m_reflRtv[2] = {};
+    Srv12* m_reflSrv[2] = {};
+    UINT m_reflW = 0, m_reflH = 0;
+    uint64_t m_reflFrame = ~0ull, m_matSsrTriedFrame = ~0ull, m_reflDraws = 0;
+    ID3D12RootSignature* m_matSsrRoot = nullptr;
+    ID3D12PipelineState* m_matSsrPso = nullptr;
+    bool m_matSsrFailed = false;
     uint64_t m_partDraws = 0;
     ID3D10Texture2D* m_bendTex = nullptr; // BindBendVelocity
     Rtv12* m_bendRtv = nullptr;
@@ -1599,6 +1614,8 @@ void Dx12WriteStats(FILE* f, double frames)
     fprintf(f, "  foliage mask: written in %llu frames; R32F draws with depth %.1f per frame, with SV_Target1 %.1f\n", static_cast<unsigned long long>(s.foliageFrames),
             s.zpassDraws / frames, s.zpassTarget1 / frames);
     fprintf(f, "  water SSR: depth pyramid built in %llu frames\n", static_cast<unsigned long long>(s.hizRuns));
+    fprintf(f, "  materials SSR: %llu passes, %llu skipped\n", static_cast<unsigned long long>(s.matSsrRuns),
+            static_cast<unsigned long long>(s.matSsrSkipped));
     fprintf(f, "  volumetric fog (GI in the fog): made in %llu frames; left to the engine: no GI volumes %llu, no fog constants %llu, other target %llu\n",
             static_cast<unsigned long long>(s.vfogRuns), static_cast<unsigned long long>(s.vfogNoVolume), static_cast<unsigned long long>(s.vfogNoConstants),
             static_cast<unsigned long long>(s.vfogOtherTarget));

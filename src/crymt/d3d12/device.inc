@@ -382,6 +382,20 @@ ID3D12PipelineState* Device::Pso(bool indexed)
         r.blend.RenderTarget[1].LogicOpEnable = FALSE;
         r.blend.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     }
+    if (numRtv >= 5 && k.rtv[1] == DXGI_FORMAT_UNKNOWN && k.rtv[2] == DXGI_FORMAT_UNKNOWN &&
+        k.rtv[3] == DXGI_FORMAT_R16G16B16A16_FLOAT && k.rtv[4] == DXGI_FORMAT_R16G16B16A16_FLOAT)
+    {
+        // The materials' reflection targets (BindReflTargets): written as they are; the empty slots between never.
+        const D3D12_RENDER_TARGET_BLEND_DESC first = r.blend.RenderTarget[0];
+        r.blend.IndependentBlendEnable = TRUE;
+        for (int i = 1; i < 8; i++)
+        {
+            r.blend.RenderTarget[i] = first;
+            r.blend.RenderTarget[i].BlendEnable = FALSE;
+            r.blend.RenderTarget[i].LogicOpEnable = FALSE;
+            r.blend.RenderTarget[i].RenderTargetWriteMask = i == 3 || i == 4 ? D3D12_COLOR_WRITE_ENABLE_ALL : 0;
+        }
+    }
     r.sampleMask = m_sampleMask;
     r.raster = m_raster ? m_raster->d12 : Raster12From(kDefaultRaster); // no padding
     if (cubeCull == 1)
@@ -510,6 +524,20 @@ bool Device::ApplyOnce(bool indexed)
             PassNameEnd();
         }
     }
+    // The materials' SSR: once a frame, before the scene's fog pass (the opaque scene is done), when they wrote their
+    // reflection targets this frame and the fog draws into the scene's colour (not a cube face's).
+    if (m_ps && m_ps->vfogSlot >= 0 && m_matSsrTriedFrame != m_frame && m_reflFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+        m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT && static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_reflW &&
+        static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_reflH)
+    {
+        m_matSsrTriedFrame = m_frame;
+        if (MatSsrMode() > 0)
+        {
+            PassName("CryMT materials SSR");
+            RunMatSsr();
+            PassNameEnd();
+        }
+    }
     // The GI in the fog: once a frame, before the scene's fog pass (the patched FogPass: its pixel shader declares
     // CryMT_VFogSampler). The engine's post-process code binds the pass's textures itself: what it leaves in that slot
     // is logged (the first few times), as the pass without CryMT's back end reads it.
@@ -557,6 +585,15 @@ bool Device::ApplyOnce(bool indexed)
     // The particles' layer for the water's SSR (SV_Target2) beside the bias mask.
     if (m_ps && m_ps->particleLayer && m_biasRtv && m_rtv[1] == m_biasRtv && !m_rtv[2])
         BindParticleLayer();
+    // The materials' reflection targets (their SSR, SV_Target3 and 4) beside the scene's colour, for opaque draws;
+    // any other draw: off again.
+    if (m_ps && m_ps->reflOut && !m_engineCubePass && m_rtv[0] && !m_rtv[1] && !m_rtv[2] && m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+        m_rtv[0]->samples == 1 && m_foliageW && static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_foliageW &&
+        static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH && !(m_blend && m_blend->d12.RenderTarget[0].BlendEnable) &&
+        MatSsrMode() > 0)
+        BindReflTargets();
+    else
+        UnbindReflTargets();
     if (m_pastScene && m_rtv[0] && m_rtv[0]->info == m_doneColour)
     {
         m_note.lateDraws++;

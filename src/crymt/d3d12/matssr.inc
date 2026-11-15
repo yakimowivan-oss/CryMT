@@ -1,0 +1,290 @@
+// CryMT D3D12 back end, class Device: screen-space reflections on the materials (shaders/matssr.hlsl).
+// Included inside the class in D3D12Backend.cpp.
+//
+// The patched Illum / Metal pixel shaders (Settings.cpp: CryMT_IlluminationPS, CryMT_MetalPS) write per pixel what their
+// environment term added per unit of the cube's radiance (k) with the cube level's roughness (SV_Target3), and the
+// reflection's direction (SV_Target4). For opaque scene draws the back end binds two targets there (BindReflTargets);
+// once a frame, before the scene's fog pass (the opaque scene is done), a full-screen pass marches the depth pyramid and
+// adds k (previous frame's scene - cube) where the ray meets the scene (RunMatSsr). Needs the engine cube for the
+// materials (the subtraction reads the same cube) and the water's previous-frame machinery (WaterPrevFrame).
+
+    // CRYMT_MATSSR: 0 off, 1 on (default), 2 debug (hits magenta); the reflections page's "SSR на материалах".
+    static int MatSsrBase()
+    {
+        static const int env = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_MATSSR", v, 8) ? std::min(std::max(_wtoi(v), 0), 2) : 1;
+        }();
+        return env;
+    }
+    static int MatSsrMode()
+    {
+        const int panel = g_giControl.matSsr;
+        return panel < 0 ? MatSsrBase() : std::min(panel, 2);
+    }
+    // Its strength, percent (CRYMT_MATSSR_STRENGTH, 100), and the roughness it reaches to (CRYMT_MATSSR_ROUGH, percent of
+    // the cube's level / 6: 60; faded over 15 below).
+    static int MatSsrStrengthBase()
+    {
+        static const int env = [] {
+            wchar_t v[16] = {};
+            const int p = GetEnvironmentVariableW(L"CRYMT_MATSSR_STRENGTH", v, 16) ? _wtoi(v) : 100;
+            return std::min(std::max(p, 0), 400);
+        }();
+        return env;
+    }
+    static int MatSsrStrength()
+    {
+        const int panel = g_giControl.matSsrStrength;
+        return panel >= 0 ? panel : MatSsrStrengthBase();
+    }
+    static int MatSsrRoughBase()
+    {
+        static const int env = [] {
+            wchar_t v[16] = {};
+            const int p = GetEnvironmentVariableW(L"CRYMT_MATSSR_ROUGH", v, 16) ? _wtoi(v) : 60;
+            return std::min(std::max(p, 10), 100);
+        }();
+        return env;
+    }
+    static int MatSsrRough()
+    {
+        const int panel = g_giControl.matSsrRough;
+        return panel > 0 ? panel : MatSsrRoughBase();
+    }
+
+    // The two targets (RGBA16F, the scene's size) beside the scene's colour for an opaque draw of a patched material;
+    // cleared to zero (no reflection) at the frame's first such draw.
+    void BindReflTargets()
+    {
+        const UINT w = m_foliageW, h = m_foliageH;
+        if (!m_reflRtv[0] || w != m_reflW || h != m_reflH)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                if (m_reflSrv[i])
+                    m_reflSrv[i]->Release();
+                if (m_reflRtv[i])
+                    m_reflRtv[i]->Release();
+                if (m_reflTex[i])
+                    m_reflTex[i]->Release();
+                m_reflSrv[i] = nullptr;
+                m_reflRtv[i] = nullptr;
+                m_reflTex[i] = nullptr;
+            }
+            m_reflFrame = ~0ull;
+            D3D10_TEXTURE2D_DESC td{};
+            td.Width = w;
+            td.Height = h;
+            td.MipLevels = td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D10_USAGE_DEFAULT;
+            td.BindFlags = D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE;
+            for (int i = 0; i < 2; i++)
+            {
+                ID3D10Texture2D* tex = nullptr;
+                ID3D10RenderTargetView* rtv = nullptr;
+                ID3D10ShaderResourceView* srv = nullptr;
+                if (FAILED(CreateTexture2D(&td, nullptr, &tex)) || FAILED(CreateRenderTargetView(tex, nullptr, &rtv)) ||
+                    FAILED(CreateShaderResourceView(tex, nullptr, &srv)))
+                {
+                    if (rtv)
+                        rtv->Release();
+                    if (tex)
+                        tex->Release();
+                    Log("materials' reflection targets %ux%u: failed", w, h);
+                    m_reflW = m_reflH = 0;
+                    return;
+                }
+                m_reflTex[i] = tex;
+                m_reflRtv[i] = static_cast<Rtv12*>(rtv);
+                m_reflSrv[i] = static_cast<Srv12*>(srv);
+            }
+            m_reflW = w;
+            m_reflH = h;
+            Log("materials' reflection targets %ux%u (their SSR)", w, h);
+        }
+        if (m_reflFrame != m_frame)
+        {
+            static const FLOAT kZero[4] = {};
+            ClearRenderTargetView(m_reflRtv[0], kZero);
+            ClearRenderTargetView(m_reflRtv[1], kZero);
+            m_reflFrame = m_frame;
+        }
+        m_reflDraws++;
+        for (int i = 0; i < 2; i++)
+        {
+            m_reflRtv[i]->info->outputBound++;
+            Bind(m_rtv[3 + i], m_reflRtv[i]);
+        }
+        m_omDirty = m_psoDirty = true;
+    }
+
+    // A draw whose pixel shader does not write them: the targets off again (what a shader leaves unwritten is undefined).
+    void UnbindReflTargets()
+    {
+        if (!m_rtv[3] || m_rtv[3] != m_reflRtv[0])
+            return;
+        Bind(m_rtv[3], static_cast<Rtv12*>(nullptr));
+        Bind(m_rtv[4], static_cast<Rtv12*>(nullptr));
+        m_omDirty = m_psoDirty = true;
+    }
+
+    bool EnsureMatSsrPipeline()
+    {
+        if (m_matSsrPso || m_matSsrFailed)
+            return m_matSsrPso != nullptr;
+        m_matSsrFailed = true;
+        using CompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+        auto compile = compiler ? reinterpret_cast<CompileFn>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
+        if (!compile || !g_serializeRoot)
+            return false;
+        ID3DBlob* code[2] = {};
+        const char* entries[2] = {"vs", "ps"};
+        const char* targets[2] = {"vs_5_0", "ps_5_0"};
+        for (int i = 0; i < 2; i++)
+        {
+            ID3DBlob* errors = nullptr;
+            if (FAILED(compile(kMatSsrShader, strlen(kMatSsrShader), "CryMT_MatSsr", nullptr, nullptr, entries[i], targets[i], 1 << 15, 0, &code[i], &errors)))
+            {
+                Log("materials SSR shader %s: %s", entries[i], errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
+                if (errors)
+                    errors->Release();
+                if (code[0])
+                    code[0]->Release();
+                return false;
+            }
+            if (errors)
+                errors->Release();
+        }
+        D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 6, 0, 0, 0};
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.Num32BitValues = 8;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = {1, &range};
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC samplers[2]{};
+        for (int i = 0; i < 2; i++)
+        {
+            samplers[i].Filter = i ? D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_POINT;
+            samplers[i].AddressU = samplers[i].AddressV = samplers[i].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            samplers[i].MaxLOD = D3D12_FLOAT32_MAX;
+            samplers[i].ShaderRegister = i;
+            samplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        }
+        D3D12_ROOT_SIGNATURE_DESC rd{};
+        rd.NumParameters = 2;
+        rd.pParameters = params;
+        rd.NumStaticSamplers = 2;
+        rd.pStaticSamplers = samplers;
+        ID3DBlob* blob = nullptr;
+        ID3DBlob* rootErrors = nullptr;
+        HRESULT hr = g_serializeRoot(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &rootErrors);
+        if (SUCCEEDED(hr))
+            hr = g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                            reinterpret_cast<void**>(&m_matSsrRoot));
+        if (blob)
+            blob->Release();
+        if (rootErrors)
+            rootErrors->Release();
+        if (SUCCEEDED(hr))
+        {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = m_matSsrRoot;
+            pd.VS = {code[0]->GetBufferPointer(), code[0]->GetBufferSize()};
+            pd.PS = {code[1]->GetBufferPointer(), code[1]->GetBufferSize()};
+            // Added onto the scene: rgb plus (the replacement may be negative: a darker scene than the cube), alpha kept.
+            D3D12_RENDER_TARGET_BLEND_DESC& b = pd.BlendState.RenderTarget[0];
+            b.BlendEnable = TRUE;
+            b.SrcBlend = b.DestBlend = D3D12_BLEND_ONE;
+            b.BlendOp = D3D12_BLEND_OP_ADD;
+            b.SrcBlendAlpha = D3D12_BLEND_ZERO;
+            b.DestBlendAlpha = D3D12_BLEND_ONE;
+            b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            b.LogicOp = D3D12_LOGIC_OP_NOOP;
+            b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
+            pd.SampleMask = UINT_MAX;
+            pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            pd.RasterizerState.DepthClipEnable = TRUE;
+            pd.DepthStencilState.DepthEnable = FALSE;
+            pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            pd.NumRenderTargets = 1;
+            pd.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            pd.SampleDesc.Count = 1;
+            hr = g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_matSsrPso));
+        }
+        code[0]->Release();
+        code[1]->Release();
+        if (FAILED(hr))
+            m_matSsrPso = nullptr;
+        m_matSsrFailed = FAILED(hr);
+        Log("materials SSR pipeline: %s", SUCCEEDED(hr) ? "ready" : "failed");
+        return SUCCEEDED(hr);
+    }
+
+    // Before the scene's fog pass (m_rtv[0]: the scene's colour): the depth pyramid if the water has not made it yet, then
+    // the full-screen pass added onto the scene.
+    void RunMatSsr()
+    {
+        Rtv12* scene = m_rtv[0];
+        if (!scene || !m_reflSrv[0] || !m_reflSrv[1] || !m_ssrPrevOn || !m_ssrPrevSrv.ptr || !m_jitterCpu.ptr || !EnvEngineOn() ||
+            !m_ldrCubeReady || !m_ldrCubeSrv.ptr)
+        {
+            m_stats.matSsrSkipped++;
+            return;
+        }
+        if (m_hizFrame != m_frame && m_zTargetFrame == m_frame)
+        {
+            m_hizTriedFrame = m_frame; // the water's turn taken: it reads this one
+            PassName("CryMT HiZ");
+            RunHiz();
+            PassNameEnd();
+        }
+        if (m_hizFrame != m_frame || !EnsureMatSsrPipeline())
+        {
+            m_stats.matSsrSkipped++;
+            return;
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+        while (!m_srvRing.TryAlloc(6, cpu, gpu))
+        {
+            Submit();
+            WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+            PollFence();
+            m_srvRing.Reclaim();
+        }
+        const D3D12_CPU_DESCRIPTOR_HANDLE views[6] = {m_reflSrv[0]->cpu, m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv};
+        for (int i = 0; i < 6; i++)
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + i * g.srvInc}, views[i], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        Require(m_reflSrv[0]->info, kSrvState);
+        Require(m_reflSrv[1]->info, kSrvState);
+        Require(&m_hiz, kSrvState);
+        Require(&m_ldrCube, kSrvState);
+        Require(scene->info, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        FlushBarriers();
+        const int mode = MatSsrMode();
+        const float k[8] = {static_cast<float>(m_reflW), static_cast<float>(m_reflH), MatSsrRough() / 100.0f, MatSsrStrength() / 100.0f,
+                            mode == 2 ? 1.0f : 0.0f, 120.0f, 0.0f, 0.0f};
+        m_list->SetGraphicsRootSignature(m_matSsrRoot);
+        m_list->SetPipelineState(m_matSsrPso);
+        m_list->SetGraphicsRoot32BitConstants(0, 8, k, 0);
+        m_list->SetGraphicsRootDescriptorTable(1, gpu);
+        const D3D12_VIEWPORT viewport = {0, 0, static_cast<float>(m_reflW), static_cast<float>(m_reflH), 0, 1};
+        const D3D12_RECT scissor = {0, 0, static_cast<LONG>(m_reflW), static_cast<LONG>(m_reflH)};
+        m_list->RSSetViewports(1, &viewport);
+        m_list->RSSetScissorRects(1, &scissor);
+        m_list->OMSetRenderTargets(1, &scene->cpu, FALSE, nullptr);
+        m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_list->DrawInstanced(3, 1, 0, 0);
+        RestoreListState();
+        m_stats.matSsrRuns++;
+        if (m_stats.matSsrRuns == 1)
+            Log("materials SSR: first pass at frame %llu (%ux%u, %d material draws wrote the targets)", static_cast<unsigned long long>(m_frame),
+                m_reflW, m_reflH, static_cast<int>(m_reflDraws));
+    }

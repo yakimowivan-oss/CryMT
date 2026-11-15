@@ -112,6 +112,8 @@
         static const char* const cellLight[] = {"ОДИН ЦВЕТ|ONE COLOUR", "ЦВЕТ + НАПРАВЛЕНИЕ|COLOUR + DIRECTION",
                                                 "6 НАПРАВЛЕНИЙ|6 DIRECTIONS"};
         static const char* const pct5[] = {"0%", "25%", "50%", "75%", "100%"};
+        static const char* const matSsr[] = {"ВЫКЛ|OFF", "ВКЛ|ON", "ОТЛАДКА (ПОПАДАНИЯ)|DEBUG (HITS)"};
+        static const char* const matSsrRough[] = {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8"};
         static const char* const specShadow[] = {"КАК В ИГРЕ (5%)|GAME'S (5%)", "НЕТ|NONE"};
         static const char* const envSun[] = {"ВИДНО|SHOWN", "СКРЫТО|HIDDEN"};
         static const char* const env[] = {"КАРТЫ ИГРЫ|GAME'S MAPS", "ВОКСЕЛЬНЫЙ КУБ|VOXEL CUBE", "КУБ ДВИЖКА|ENGINE CUBE"};
@@ -372,6 +374,15 @@
                  g_giControl.envShape = v * 25;
              },
              true, nullptr},
+            // SSR on the materials (d3d12/matssr.inc): off / on / debug; its strength; the roughness it reaches to.
+            {3, "SSR на материалах|SSR on materials", 0, 2, 1, true, matSsr, 0, nullptr, [] { return MatSsrMode(); },
+             [] { return MatSsrBase(); }, [](int v) { g_giControl.matSsr = v; }, true, nullptr},
+            {3, "Сила SSR материалов|Materials SSR strength", 0, 8, 1, false, nullptr, 0.25f, "x%.2f",
+             [] { return std::min(std::max((MatSsrStrength() + 12) / 25, 0), 8); }, [] { return std::min(std::max((MatSsrStrengthBase() + 12) / 25, 0), 8); },
+             [](int v) { g_giControl.matSsrStrength = v * 25; }, true, nullptr},
+            {3, "SSR до шероховатости|SSR up to roughness", 0, 5, 1, false, matSsrRough, 0, nullptr,
+             [] { return std::min(std::max((MatSsrRough() - 25) / 10, 0), 5); }, [] { return std::min(std::max((MatSsrRoughBase() - 25) / 10, 0), 5); },
+             [](int v) { g_giControl.matSsrRough = 30 + v * 10; }, true, nullptr},
             {3, "Блик в тени|Highlight in shadow", 0, 1, 1, true, specShadow, 0, nullptr,
              [] { const int v = g_giControl.specShadow; return v < 0 ? (GiBase().specShadow ? 1 : 0) : v; },
              [] { return GiBase().specShadow ? 1 : 0; }, [](int v) { g_giControl.specShadow = v; }, true, nullptr},

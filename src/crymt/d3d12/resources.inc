@@ -880,6 +880,7 @@ public:
     int vfogSlot = -1;      // the patched fog pass's CryMT_VFogSampler texture slot (RunVfog's volume goes there)
     int vfogParamSlot = -1; // ... its CryMT_VFogParamSampler slot (the parameters, with the mark)
     int postParamSlot = -1; // the patched final HDR pass's CryMT_PostParamSampler slot (tone mapping: UpdatePostParams)
+    bool reflOut = false;   // SV_Target3: the patched Illum / Metal with their reflection's data (BindReflTargets)
 
     // SM4 token stream (the SHDR chunk): opcode in bits 0-10, length in 24-30 (custom data: the next token).
     static bool HasDiscard(const std::vector<uint8_t>& dxbc)
@@ -1044,6 +1045,8 @@ public:
                 outputs.push_back({o.SemanticName, o.SemanticIndex, o.Register, o.Mask, o.ComponentType, o.SystemValueType});
                 if (_stricmp(o.SemanticName, "SV_Target") == 0 && o.SemanticIndex == 1) // reflected with system value 0
                     writesTarget1 = true;
+                if (_stricmp(o.SemanticName, "SV_Target") == 0 && o.SemanticIndex == 3)
+                    reflOut = true;
                 if (_stricmp(o.SemanticName, "SV_Target") == 0 && o.SemanticIndex == 2)
                 {
                     writesTarget2 = true;
