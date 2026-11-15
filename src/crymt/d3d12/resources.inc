@@ -879,6 +879,7 @@ public:
     UINT fogOffset[4] = {};
     int vfogSlot = -1;      // the patched fog pass's CryMT_VFogSampler texture slot (RunVfog's volume goes there)
     int vfogParamSlot = -1; // ... its CryMT_VFogParamSampler slot (the parameters, with the mark)
+    int postParamSlot = -1; // the patched final HDR pass's CryMT_PostParamSampler slot (tone mapping: UpdatePostParams)
 
     // SM4 token stream (the SHDR chunk): opcode in bits 0-10, length in 24-30 (custom data: the next token).
     static bool HasDiscard(const std::vector<uint8_t>& dxbc)
@@ -979,6 +980,8 @@ public:
                 vfogSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_VFogParamSampler") == 0)
                 vfogParamSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PostParamSampler") == 0)
+                postParamSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_CBUFFER)
                 cbMask |= ((1u << b.BindCount) - 1) << b.BindPoint;
             else if (b.Type == D3D10_SIT_SAMPLER)

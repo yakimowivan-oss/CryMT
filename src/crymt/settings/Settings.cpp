@@ -1336,7 +1336,82 @@ const wchar_t* kPostProcess = L"Shaders\\HWScripts\\CryFX\\PostProcess.cfx";
 const wchar_t* kHumanSkin = L"Shaders\\HWScripts\\CryFX\\HumanSkin.cfx";
 const wchar_t* kWaterSurface = L"Shaders\\HWScripts\\CryFX\\WaterSurface.cfx";
 // (GT7 tone mapping, Polyphony Digital's operator in HDRFinalScenePS, was tried 2026-11-15 and removed the same day:
-// the user did not like it; tag experiments-2026-11-15.)
+// too much contrast, a white sky; tag experiments-2026-11-15.)
+// CryMT tone mapping to compare with the engine's (the user, 2026-11-15; the panel's engine page "Тонмаппинг"):
+// Khronos PBR Neutral, AgX, AgX with the punchy look in place of the engine's last curve (1 - exp(-k x)) in
+// HDRFinalScenePS, only when CryMT's back end fills CryMT_PostParamSampler's slot with its mark (x the mode 1..3, y the
+// exposure scale, w 4242; the placeholder is zero: the engine's curve). The engine's eye adaptation, blue shift, bloom
+// and colour matrix stay. CE2 works in gamma space: the exposed value k x goes to linear by 2.2, times y, through the
+// operator and back by 1 / 2.2. PBR Neutral from its specification (KhronosGroup/ToneMapping, Apache-2.0); AgX (Troy
+// Sobotka's display transform) as three.js's minimal version (MIT, Copyright (c) 2010-2026 three.js authors; its
+// polynomial Benjamin Wrensch's, the look an ASC CDL): ToneMapping.LICENSE.txt.
+const char* const kTonemapDecl = R"(// CryMT tone mapping: Khronos PBR Neutral (from its specification), AgX (as three.js's
+// minimal version, MIT, Copyright (c) 2010-2026 three.js authors)
+#if D3D10
+sampler2D CryMT_PostParamSampler = sampler_state
+{
+  Texture = Textures/CryMT/vfogp.dds;
+  MinFilter = POINT;
+  MagFilter = POINT;
+  MipFilter = POINT;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
+// Linear in, linear out (0..1).
+float3 CryMT_PbrNeutral(float3 c)
+{
+  float x = min(c.r, min(c.g, c.b));
+  c -= x < 0.08 ? x - 6.25 * x * x : 0.04;
+  float p = max(c.r, max(c.g, c.b));
+  if (p < 0.76)
+    return c;
+  float pn = 1 - 0.0576 / (p - 0.52);
+  float g = 1 - 1 / (0.15 * (p - pn) + 1);
+  return lerp(c * (pn / p), pn.xxx, g);
+}
+
+float3 CryMT_AgX(float3 c, bool punchy)
+{
+  const float3x3 toRec2020 = {0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0113, 0.0164, 0.0880, 0.8956};
+  const float3x3 fromRec2020 = {1.6605, -0.5876, -0.0728, -0.1246, 1.1329, -0.0083, -0.0182, -0.1006, 1.1187};
+  const float3x3 inset = {0.856627153315983, 0.0951212405381588, 0.0482516061458583,
+                          0.137318972929847, 0.761241990602591, 0.101439036467562,
+                          0.11189821299995, 0.0767994186031903, 0.811302368396859};
+  const float3x3 outset = {1.1271005818144368, -0.11060664309660323, -0.016493938717834573,
+                           -0.1413297634984383, 1.157823702216272, -0.016493938717834257,
+                           -0.14132976349843826, -0.11060664309660294, 1.2519364065950405};
+  c = mul(inset, mul(toRec2020, c));
+  c = saturate((log2(max(c, 1e-10)) + 12.47393) / 16.5);
+  float3 c2 = c * c, c4 = c2 * c2;
+  c = 15.5 * c4 * c2 - 40.14 * c4 * c + 31.96 * c4 - 6.868 * c2 * c + 0.4298 * c2 + 0.1191 * c - 0.00232;
+  if (punchy)
+  {
+    c = pow(max(c, 0), 1.35);
+    float l = dot(c, float3(0.2627, 0.6780, 0.0593));
+    c = l + 1.4 * (c - l);
+  }
+  c = pow(max(mul(outset, c), 0), 2.2);
+  return saturate(mul(fromRec2020, c));
+}
+
+half3 CryMT_Tonemap(half3 engine, half3 exposed)
+{
+  float4 p = tex2Dlod(CryMT_PostParamSampler, float4(0.5, 0.5, 0, 0));
+  if (abs(p.w - 4242) > 0.5 || p.x < 0.5)
+    return engine;
+  float3 lin = pow(max((float3)exposed, 0), 2.2) * p.y;
+  float3 o = p.x < 1.5 ? CryMT_PbrNeutral(lin) : CryMT_AgX(lin, p.x > 2.5);
+  return pow(saturate(o), 1 / 2.2);
+}
+#else
+half3 CryMT_Tonemap(half3 engine, half3 exposed)
+{
+  return engine;
+}
+#endif
+
+)";
 // Rivers (WaterSurface.cfx: river_village.mtl, river_harbor.mtl; lakes and pools are WaterVols.cfx) take the water's
 // reflection as the ocean and lakes do (CryMT_WaterReflection: the engine's cube in HDR and SSR), in place of their
 // planar or static cube one - only when the back end gives the engine's cube (CryMT_WaterFrame(7).y > 0.5), not the
@@ -1553,6 +1628,7 @@ std::wstring InstallGi()
     const bool fplusLoop = !(GetEnvironmentVariableW(L"CRYMT_FPLUS_SHADERS", fpv, 8) && fpv[0] == L'0');
     // CRYMT_VFOG_SHADERS=0 (tests): the fog pass as the game's (the editor showed no fog, 2026-11-15).
     const bool vfogShaders = !(GetEnvironmentVariableW(L"CRYMT_VFOG_SHADERS", fpv, 8) && fpv[0] == L'0');
+    const bool tonemapShaders = !(GetEnvironmentVariableW(L"CRYMT_TONEMAP_SHADERS", fpv, 8) && fpv[0] == L'0');
     wchar_t pbrv[16] = {};
     const bool pbrSet = GetEnvironmentVariableW(L"CRYMT_PBRLITE_SHADERS", pbrv, 16) != 0;
     const bool pbrAA = !pbrSet || _wcsicmp(pbrv, L"all") == 0 || _wcsicmp(pbrv, L"aa") == 0;
@@ -1682,6 +1758,13 @@ std::wstring InstallGi()
                             "\tCryMT_VFog(IN.baseTC.xy, cameraToWorldPos, sceneDepth, localFogColor); // CryMT: the GI in the fog\n"
                             "\t\n\tlocalFogColor.a = 1.0 - localFogColor.a;\n") &&
                     Replace(postProcess, "    PixelShader = compile PROFILE_PS FogPassPS();\n", "    PixelShader = compile PROFILE_PS CryMT_FogPassPS();\n"))) &&
+                    // The tone mapping to compare (kTonemapDecl): after the engine's curve, from the same exposed value.
+                    (!tonemapShaders ||
+                    (Replace(postProcess, "pixout HDRFinalScenePS(vert2frag IN)\n", std::string(kTonemapDecl) + "pixout CryMT_HDRFinalScenePS(vert2frag IN)\n") &&
+                    Replace(postProcess, "\t\tvSample.xyz = 1 - exp( -fAdaptedLumDest * vSample.xyz ); \n",
+                            "\t\thalf3 cryPre = vSample.xyz; // CryMT\n\t\tvSample.xyz = 1 - exp( -fAdaptedLumDest * vSample.xyz ); \n"
+                            "\t\tvSample.xyz = CryMT_Tonemap(vSample.xyz, cryPre * fAdaptedLumDest); // CryMT: the panel's tone mapping\n") &&
+                    Replace(postProcess, "    PixelShader = compile PROFILE_PS HDRFinalScenePS();\n", "    PixelShader = compile PROFILE_PS CryMT_HDRFinalScenePS();\n"))) &&
                     // Rivers: the water's reflection with the engine's cube (kRiverReflection).
                     Replace(waterSurface, "sampler2D screenMapSampler = sampler_state\n", std::string(kWaterEnvDecl) + "sampler2D screenMapSampler = sampler_state\n") &&
                     Replace(waterSurface, "    reflectColor = tex2D(envMapSampler, vReflect.xy).xyz * cSunShading;  \n  #endif\n\n#endif\n",

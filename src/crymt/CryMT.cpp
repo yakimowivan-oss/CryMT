@@ -9030,7 +9030,7 @@ void RunTestCommands()
         if (sscanf_s(command + 12, "%31s %f", name, static_cast<unsigned>(sizeof(name)), &value) == 2)
         {
             const int v = static_cast<int>(value);
-            bool known = true;
+            bool known = true, keepGi = false;
             if (_stricmp(name, "gi") == 0)
                 g_giControl.enabled = v != 0;
             else if (_stricmp(name, "gtao") == 0)
@@ -9075,10 +9075,15 @@ void RunTestCommands()
                 g_giControl.pomOld = v;
             else if (_stricmp(name, "pbrlite") == 0) // PBR-lite's specular AA and Fresnel 1 / 0
                 g_giControl.pbrLite = v;
+            else if (_stricmp(name, "tonemap") == 0) // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy
+                g_giControl.tonemap = v, keepGi = true;
+            else if (_stricmp(name, "tonemapexp") == 0) // ... its exposure, times its own (0.25 .. 4)
+                g_giControl.tonemapExposure = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 25), 400), keepGi = true;
             else
                 known = false;
             g_giControl.active = true;
-            g_giControl.resetSerial++;
+            if (!keepGi) // the GI's history starts over (not for the picture's last steps)
+                g_giControl.resetSerial++;
             FocusLog("frame %llu: crymt_gictl %s %.3f%s", static_cast<unsigned long long>(g_frame), name, value, known ? "" : " (unknown name)");
         }
         return;

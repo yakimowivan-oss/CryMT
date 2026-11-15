@@ -36,5 +36,12 @@ AMD FidelityFX SDK 1.1.4: Stochastic Screen Space Reflections (ffx_sssr_intersec
            reflections (CryMT's patch of Water.cfx, written by CryMTSettings.exe).
   License: MIT, Copyright (C) 2024 Advanced Micro Devices, Inc. (fidelityfx.license.txt)
 
+Tone mapping to compare (CryMT's patch of PostProcess.cfx, written by CryMTSettings.exe)
+  Khronos PBR Neutral: implemented from its specification
+           (https://github.com/KhronosGroup/ToneMapping, Apache License 2.0).
+  AgX:     Troy Sobotka's display transform as three.js's minimal version (its matrices and
+           Benjamin Wrensch's polynomial), ported to HLSL.
+  License: MIT, Copyright (c) 2010-2026 three.js authors (tonemapping.license.txt)
+
 Crysis
   Crysis and CryEngine are trademarks of Crytek. The package contains no game files.

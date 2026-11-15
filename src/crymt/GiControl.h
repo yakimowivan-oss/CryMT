@@ -30,6 +30,8 @@ struct GiControl
     std::atomic<int> vfogSun{-1};   // ... the sun's shadow maps in it, percent (0 off); -1 as CRYMT_VFOG_SUN
     std::atomic<int> vfogHaze{-1};  // ... the near air's share of light taken, percent (0 none); -1 as CRYMT_VFOG_HAZE
     std::atomic<int> vfogSamples{-1}; // ... the sun's shadow samples per cell (1, 4, 8); -1 as CRYMT_VFOG_SAMPLES
+    std::atomic<int> tonemap{-1};   // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy; -1 as CRYMT_TONEMAP
+    std::atomic<int> tonemapExposure{-1}; // ... its exposure, percent of its own; -1 as CRYMT_TONEMAP_EXPOSURE
     // GI v2's probes and the cones, live for tests in one run (crymt_gictl); -1 as their CRYMT_GI_* variables say
     std::atomic<int> probeFast{-1}, farProbes{-1}, skyOcc{-1}, cellAxes{-1};
     std::atomic<int> pomOld{-1}; // the game's parallax occlusion mapping 1 / CryMT's 0; -1 as CRYMT_POM_OLD

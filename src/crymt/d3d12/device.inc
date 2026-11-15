@@ -849,6 +849,9 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             // The GI in the fog: the patched fog pass's two slots always filled (the engine's post-process code binds only
             // its own textures; whatever another pass left in these stays: the editor, 2026-11-15): this frame's volume
             // and parameters for the scene's fog pass, else typed null views (no mark: the pass keeps the engine's fog).
+            // The final HDR pass's parameters (tone mapping), always filled: the engine binds its own textures only.
+            if (s == kPS && m_ps && static_cast<int>(i) == m_ps->postParamSlot)
+                src[i] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
             if (s == kPS && m_ps && m_ps->vfogSlot >= 0 && (static_cast<int>(i) == m_ps->vfogSlot || static_cast<int>(i) == m_ps->vfogParamSlot))
             {
                 const bool valid = m_vfogFrame == m_frame && m_rtv[0] && m_rtv[0]->info == m_vfogTarget && m_vfogParamSrv.ptr;

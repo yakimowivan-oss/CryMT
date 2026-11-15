@@ -956,6 +956,11 @@ private:
     TextureCore m_vfogParam{}; // the fog pass's parameters (1x1 RGBA32F: the near air, the mark 4242), written by the pass
     D3D12_CPU_DESCRIPTOR_HANDLE m_vfogParamSrv{}, m_vfogParamUav{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_vfogNull3d{}; // a null 3D view: the volume's slot when there is none (reads zero)
+    // The final HDR pass's parameters (UpdatePostParams; the patched HDRFinalScenePS, Settings.cpp kTonemapDecl): 1x1
+    // RGBA32F x the tone mapping (0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy), y its exposure scale, w 4242.
+    ID3D12Resource* m_postParam = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE m_postParamSrv{};
+    float m_postParamLast[4] = {-1, -1, -1, -1};
     ID3D12RootSignature* m_vfogRoot = nullptr;
     ID3D12PipelineState* m_vfogPso = nullptr;
     bool m_vfogFailed = false;

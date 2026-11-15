@@ -232,6 +232,95 @@
         memcpy(m_frameLast, data, sizeof(data));
     }
 
+    // The tone mapping (the engine page's "Тонмаппинг", CRYMT_TONEMAP 0..3; Settings.cpp kTonemapDecl): 0 the engine's
+    // curve, 1 Khronos PBR Neutral, 2 AgX, 3 AgX with the punchy look.
+    static int TonemapBase()
+    {
+        static const int env = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_TONEMAP", v, 8) ? std::min(std::max(_wtoi(v), 0), 3) : 0;
+        }();
+        return env;
+    }
+    static int TonemapMode()
+    {
+        const int panel = g_giControl.tonemap;
+        return panel < 0 ? TonemapBase() : std::min(panel, 3);
+    }
+    // Each operator's exposure against the engine's: the frame's median luminance as the engine's (mine at noon, y1 y3
+    // y5; tools\prof\tonemap_compare.py). Matched over the mid tones instead (k x = 0.3 .. 1: 0.55, 0.44, 0.77,
+    // tools\prof\tonemap_curves.py) the frames came out darker, median 33-56 against 58-70: most of a frame lies below
+    // them. The panel's "Экспозиция" a percent of it (CRYMT_TONEMAP_EXPOSURE, 100).
+    static float TonemapScaleFor(int mode)
+    {
+        static const float scale[4] = {1.0f, 1.29f, 0.65f, 1.29f};
+        return scale[std::min(std::max(mode, 0), 3)];
+    }
+    static int TonemapExposureBase()
+    {
+        static const int env = [] {
+            wchar_t v[16] = {};
+            const int p = GetEnvironmentVariableW(L"CRYMT_TONEMAP_EXPOSURE", v, 16) ? _wtoi(v) : 0;
+            return p >= 25 && p <= 400 ? p : 100;
+        }();
+        return env;
+    }
+    static int TonemapExposure()
+    {
+        const int panel = g_giControl.tonemapExposure;
+        return panel > 0 ? panel : TonemapExposureBase();
+    }
+
+    // The final HDR pass's parameters (the back end fills its CryMT_PostParamSampler slot): made once, copied when they
+    // change.
+    void UpdatePostParams()
+    {
+        if (!m_postParam)
+        {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = 1;
+            d.Height = 1;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            d.SampleDesc.Count = 1;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSrvState, nullptr, __uuidof(ID3D12Resource),
+                                                      reinterpret_cast<void**>(&m_postParam))))
+            {
+                m_postParam = nullptr;
+                return;
+            }
+            m_postParamSrv = g_srvCpu.Alloc();
+            g.dev->CreateShaderResourceView(m_postParam, nullptr, m_postParamSrv);
+        }
+        const int mode = TonemapMode();
+        const float data[4] = {static_cast<float>(mode), TonemapScaleFor(mode) * TonemapExposure() / 100.0f, 0.0f, 4242.0f};
+        if (!memcmp(data, m_postParamLast, sizeof(data)))
+            return;
+        const UploadAlloc up = FrameUpload(256, 512);
+        if (!up.cpu)
+            return;
+        memcpy(up.cpu, data, sizeof(data));
+        m_barriers.push_back(Transition(m_postParam, kSrvState, D3D12_RESOURCE_STATE_COPY_DEST));
+        FlushBarriers();
+        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+        dst.pResource = m_postParam;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.pResource = up.res;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint.Offset = up.offset;
+        src.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 1, 256};
+        NoteCopy("postparams", dst, 0, 0, 0, src, nullptr);
+        m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        m_barriers.push_back(Transition(m_postParam, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
+        memcpy(m_postParamLast, data, sizeof(data));
+        static const char* const names[4] = {"the engine's", "PBR Neutral", "AgX", "AgX punchy"};
+        Log("tone mapping: %s (exposure scale %.3f)", names[mode], data[1]);
+    }
+
     // The Forward+ test (CRYMT_FPLUS=1 or the engine page's Num1): -1 until the panel sets it.
     static bool FPlusOn()
     {
@@ -453,6 +542,8 @@
         m_pastScene = false;
         if (info->valid && g_jitterPlaceholder)
             UpdateFrameTexture(info);
+        if (info->valid)
+            UpdatePostParams();
         if (info->valid && g_fplusPlaceholder)
             UpdateFPlus(info);
         g_wantPassMatrices.store(Gi().on && ((Gi().geometry && (Gi().shadowGeometry || Gi().cubeGeometry || Gi().cubeInject)) ||

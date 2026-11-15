@@ -8,6 +8,8 @@ param([string[]]$Spots = @('y1', 'y3', 'y5'), [string[]]$Variants = @('nogi=gi 0
       [double]$Settle = 4, [double]$Wait = 3, [int]$Width = 2560, [int]$Height = 1440, [string]$Mode = 'dlaa')
 Set-Location D:\Games\Crysis-RE
 $Spots = @($Spots | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+# powershell -File passes a list as one string 'a=..,b=..': split it before each next name=
+$Variants = @($Variants | ForEach-Object { $_ -split ',(?=[^,=;]+=)' } | Where-Object { $_ })
 if (Get-Process Crysis, EditorLauncher, Editor -ErrorAction SilentlyContinue) { 'game or editor running - stop'; return }
 if (-not (Test-Path D:\Games\Crysis\Game\zzCryMT.pak)) { 'Game\zzCryMT.pak missing: no GI (run CryMTSettings.exe --gi-install)'; return }
 # map, CamPos x y z, Angl pitch yaw (degrees) as the overlay shows them; feet = z - 1.2 (as user_spots.ps1)
@@ -17,6 +19,8 @@ $all = @{
     m1 = @(2401, 2274, 236, 0, -159); stair = @(1248, 1548, 107.2, -3, -32)
     # the user's POM ground on mine (2026-11-15): standing and lying down
     pom1 = @(2337, 2296, 238, -42, -138); pom2 = @(2337, 2296, 237, -21, -129); pom3 = @(2337, 2296, 238, -21, -129)
+    # y1 looking up: the sky's highlights (tone mapping)
+    sky1 = @(2389, 2345, 236, 14, -1)
 }
 $vars = @()
 foreach ($v in $Variants) { $p = $v -split '=', 2; $vars += , @($p[0], $p[1]) }

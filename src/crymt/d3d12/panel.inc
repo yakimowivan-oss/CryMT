@@ -131,6 +131,9 @@
         static const char* const fogHaze[] = {"ВЫКЛ|OFF", "10%", "20%", "35%", "50%"};
         static const int fogHazeValues[5] = {0, 10, 20, 35, 50};
         static const char* const fogSamples[] = {"1", "4", "8"};
+        static const char* const tonemap[] = {"ДВИЖОК|ENGINE", "PBR NEUTRAL", "AGX", "AGX PUNCHY"};
+        static const char* const tonemapExposure[] = {"x0.6", "x0.8", "x1", "x1.25", "x1.6"};
+        static const int tonemapExposures[5] = {60, 80, 100, 125, 160};
         static const char* const dlssModel[] = {"K (ТРАНСФОРМЕР)|K (TRANSFORMER)", "J", "L (DLSS 4.5)|L (DLSS 4.5)", "M (DLSS 4.5)|M (DLSS 4.5)",
                                                 "F (CNN)|F (CNN)", "E (CNN)|E (CNN)"};
         static const char* const dlssCompare[] = {"ВЫКЛ|OFF", "СПРАВА K|RIGHT: K", "СПРАВА J|RIGHT: J", "СПРАВА L|RIGHT: L", "СПРАВА M|RIGHT: M",
@@ -350,6 +353,28 @@
              [] { return static_cast<int>(lroundf(g_giControl.envAllScale * 2.0f)); }, [] { return 2; },
              [](int v) { g_giControl.envAllScale = v / 2.0f; }, true, nullptr},
             // Engine
+            // The last tone curve: the engine's, Khronos PBR Neutral, AgX, AgX punchy (kTonemapDecl), to compare; the
+            // exposure against each one's own, matched to the engine's mid tones.
+            {4, "Тонмаппинг|Tone mapping", 0, 3, 1, true, tonemap, 0, nullptr, [] { return TonemapMode(); },
+             [] { return TonemapBase(); }, [](int v) { g_giControl.tonemap = v; }, true, nullptr},
+            {4, "Экспозиция тонмаппинга|Tone mapping exposure", 0, 4, 1, false, tonemapExposure, 0, nullptr,
+             [] {
+                 const int v = TonemapExposure();
+                 int best = 0;
+                 for (int i = 1; i < 5; i++)
+                     if (abs(tonemapExposures[i] - v) < abs(tonemapExposures[best] - v))
+                         best = i;
+                 return best;
+             },
+             [] {
+                 const int v = TonemapExposureBase();
+                 int best = 0;
+                 for (int i = 1; i < 5; i++)
+                     if (abs(tonemapExposures[i] - v) < abs(tonemapExposures[best] - v))
+                         best = i;
+                 return best;
+             },
+             [](int v) { g_giControl.tonemapExposure = tonemapExposures[v]; }, true, nullptr},
             {4, "Кэш дальних теней|Far shadow cache", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.gsmCache > 0 ? 1 : 0; },
              [] { const int d = g_giControl.gsmDefault; return d < 0 ? (g_giControl.gsmCache > 0 ? 1 : 0) : d; },
              [](int v) {
