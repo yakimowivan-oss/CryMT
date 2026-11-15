@@ -22,13 +22,13 @@
         const int panel = g_giControl.matSsr;
         return panel < 0 ? MatSsrBase() : std::min(panel, 2);
     }
-    // Its strength, percent (CRYMT_MATSSR_STRENGTH, 100), and the roughness it reaches to (CRYMT_MATSSR_ROUGH, percent of
+    // Its strength, percent (CRYMT_MATSSR_STRENGTH, 200), and the roughness it reaches to (CRYMT_MATSSR_ROUGH, percent of
     // the cube's level / 6: 60; faded over 15 below).
     static int MatSsrStrengthBase()
     {
         static const int env = [] {
             wchar_t v[16] = {};
-            const int p = GetEnvironmentVariableW(L"CRYMT_MATSSR_STRENGTH", v, 16) ? _wtoi(v) : 100;
+            const int p = GetEnvironmentVariableW(L"CRYMT_MATSSR_STRENGTH", v, 16) ? _wtoi(v) : 200; // x2 for the tests (the user)
             return std::min(std::max(p, 0), 400);
         }();
         return env;

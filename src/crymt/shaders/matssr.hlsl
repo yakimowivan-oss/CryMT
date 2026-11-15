@@ -97,7 +97,7 @@ float HiZConfidence(float3 hit, float2 uv, float nearZ)
     if (hit.x < 0 || hit.y < 0 || hit.x > 1 || hit.y > 1)
         return 0;
     const float2 m = abs(hit.xy - uv);
-    if (m.x < 2 / screenSize.x && m.y < 2 / screenSize.y)
+    if (m.x < 3 / screenSize.x && m.y < 3 / screenSize.y)
         return 0;
     const float surfaceZ = hiz.SampleLevel(pointClamp, hit.xy, 0);
     if (surfaceZ <= 0)
@@ -118,7 +118,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
     if (max(kr.r, max(kr.g, kr.b)) <= 0 || fade <= 0)
         return 0;
     const float4 rd = reflDir.Load(p);
-    if (rd.w < 0.5)
+    if (rd.w <= 0) // not written, or the ray leaves below the geometric surface (the material's CryMT_ReflAbove)
         return 0;
     const float3 r = normalize(rd.xyz);
     const float nearZ = F(7).z;
@@ -146,11 +146,17 @@ float4 ps(float4 position : SV_Position) : SV_Target
     float2 uvPrev;
     if (!PrevUv(float4(hit.xy * wHit, wHit, 1), uvPrev))
         return 0;
-    const float weight = confidence * fade * strength;
+    const float weight = confidence * fade * strength * rd.w;
     if (debug > 0.5)
         return float4(float3(1, 0, 1) * weight, 0);
-    const float3 seen = prevScene.SampleLevel(linearClamp, uvPrev, 0).rgb;
-    const float3 cubeSeen = cube.SampleLevel(linearClamp, r, kr.a * 6).rgb;
-    return float4(kr.rgb * (seen - cubeSeen) * weight, 0);
+    float3 seen = prevScene.SampleLevel(linearClamp, uvPrev, 0).rgb;
+    // No NaN, infinite or negative values (the copy is not cleaned; the engine's tone mapping makes them black, and they
+    // would spread through the next frames' reflections); bright ones capped.
+    if (any(!(seen >= 0 && seen < 65504)))
+        return 0;
+    seen = min(seen, 64);
+    const float3 cubeSeen = max(cube.SampleLevel(linearClamp, r, kr.a * 6).rgb, 0);
+    // Never more taken away than the cube's part added (k cube): the pixel cannot go below what it was without it.
+    return float4(max(kr.rgb * (seen - cubeSeen) * weight, -kr.rgb * cubeSeen), 0);
 }
 )CRYMT"

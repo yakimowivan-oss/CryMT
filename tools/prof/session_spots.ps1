@@ -1,4 +1,4 @@
-﻿# GI variants at several spots in ONE game run (the user, 2026-11-15: a restart per variant took 10-15 min of waiting):
+# GI variants at several spots in ONE game run (the user, 2026-11-15: a restart per variant took 10-15 min of waiting):
 # the level loads once; per spot the camera is put there, then per variant its crymt_gictl commands, a wait, a capture.
 # Captures go to logs\spot\out_<spot>_<variant>_frame.ppm / _gi.f16 / _dist.r32 as user_spots.ps1 writes them, so
 # bands.py and gi_bands.py read them as they are.
@@ -20,6 +20,9 @@ $all = @{
     # the user's POM ground on mine (2026-11-15): standing and lying down
     pom1 = @(2337, 2296, 238, -42, -138); pom2 = @(2337, 2296, 237, -21, -129); pom3 = @(2337, 2296, 238, -21, -129)
     # y1 looking up: the sky's highlights (tone mapping)
+    # fleet (the user's, 2026-11-15; test at -Map fleet -Time 4): engine room (1.5 m right of the user's 1518 167: the
+    # camera was in the wall), deck in the rain, the flooded corridor by the burning stairs
+    f1 = @(1516.6, 166.6, 122, -10, -163); f2 = @(1538, 178, 122, -3, 117); f3 = @(1585, 1757, 102, -11, 99)
     sky1 = @(2389, 2345, 236, 14, -1)
 }
 $vars = @()

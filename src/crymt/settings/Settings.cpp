@@ -568,6 +568,7 @@ half4 CryMT_WaterReflection(half4 planar, half3 viewVec, half3 normal, float4 sc
       half3 sky = tex2Dlod(sceneMap, float4(uvSky, 0, 0)).rgb;
       if (prevOn && CryMT_PrevUv(float4(Rh, 0), uvPrev))
         sky = tex2Dlod(CryMT_WaterPrevSampler, float4(uvPrev, 0, 0)).rgb;
+      sky = (sky >= 0 && sky < 1000) ? sky : base.rgb; // no NaN, infinite or negative (black after tone mapping)
       base.rgb = lerp(base.rgb, sky, wSky);
     }
   }
@@ -584,6 +585,7 @@ half4 CryMT_WaterReflection(half4 planar, half3 viewVec, half3 normal, float4 sc
     half3 seen = tex2Dlod(sceneMap, float4(hit.xy, 0, 0)).rgb;
     if (prevOn && CryMT_PrevUv(float4(hit.xy * wHit, wHit, 1), uvPrev))
       seen = tex2Dlod(CryMT_WaterPrevSampler, float4(uvPrev, 0, 0)).rgb;
+    seen = (seen >= 0 && seen < 1000) ? seen : base.rgb;
     result.rgb = lerp(base.rgb, seen, confidence);
   }
   // Particles (smoke, dust, fire) write no depth: the rays above pass through them. The previous frame's particle layer
@@ -618,6 +620,7 @@ half4 CryMT_WaterReflection(half4 planar, half3 viewVec, half3 normal, float4 sc
       {
         float2 edge = smoothstep(0, 0.05, uv) * (1 - smoothstep(0.95, 1, uv));
         half3 particle = pf.y > 1.5 ? half3(4, 0, 4) : tex2Dlod(CryMT_WaterPrevSampler, float4(pu, 0, 0)).rgb; // 2: debug
+        particle = (particle >= 0 && particle < 1000) ? particle : result.rgb;
         result.rgb = lerp(result.rgb, particle, edge.x * edge.y);
         break;
       }
@@ -1140,11 +1143,12 @@ bool CryMT_PBRLiteOff()
   return fmod(CryMT_PBRFlags(), 2) > 0.5;
 }
 
-// Whether a part (2, 4, 8) is off, or all of PBR-lite.
+// Whether a part is off: 2 (the environment's shape) also with all of PBR-lite off; 4 and 8 (the specular in shadow, the
+// sun in shade: fixes of the game's look, not PBR) only by their own flag.
 bool CryMT_PBROff(float part)
 {
   float f = CryMT_PBRFlags();
-  return fmod(f, 2) > 0.5 || fmod(floor(f / part), 2) > 0.5;
+  return (part < 3 && fmod(f, 2) > 0.5) || fmod(floor(f / part), 2) > 0.5;
 }
 
 // The environment BRDF's share taken back (the control texel's red, 0 .. 1: the panel's "Форма отражения" 100 .. 0 %).
@@ -1240,6 +1244,17 @@ half4 CryMT_ReflK(half3 envFinal, half4 cubeSample)
   if (m < 1e-4)
     return 0;
   return half4(min(envFinal / max(cubeSample.rgb, 0.05 * m), 8), cubeSample.a);
+}
+
+// How far above the geometric surface the reflection leaves (0 below it, 1 from ~15 degrees up): a normal-mapped
+// reflection pointing into the surface met the same surface a few pixels on (black speckles on rough floors, 2026-11-15).
+half CryMT_ReflAbove(float3 R, float3 ng, float3 n)
+{
+  float lng = dot(ng, ng);
+  if (lng < 1e-6)
+    return 1;
+  ng *= (dot(ng, n) < 0 ? -1 : 1) * rsqrt(lng);
+  return saturate(dot(normalize(R), ng) * 4);
 }
 
 // The lights' specular in shadow: the engine lifts a light's shadow by 0.05 for the diffuse and the specular alike
@@ -1466,6 +1481,8 @@ pixout_cryrefl CryMT_IlluminationPS(vert2FragGeneral IN)
   pixout_cryrefl R;
   R.Color = OUT.Color;
   R.ReflK = pPass.crymtReflK;
+  if (pPass.bVertexColors) // they multiply the whole pixel after the composition
+    R.ReflK.rgb *= pPass.IN.Color.rgb;
   R.ReflDir = pPass.crymtReflDir;
   return R;
 }
@@ -1505,6 +1522,8 @@ pixout_cryrefl CryMT_MetalPS(vert2FragGeneral IN)
   pixout_cryrefl R;
   R.Color = OUT.Color;
   R.ReflK = pPass.crymtReflK;
+  if (pPass.bVertexColors) // they multiply the whole pixel after the composition
+    R.ReflK.rgb *= pPass.IN.Color.rgb;
   R.ReflDir = pPass.crymtReflDir;
   return R;
 }
@@ -1889,7 +1908,7 @@ std::wstring InstallGi()
                      (Replace(frag, "    pPass.cSpecularAcc.xyz += pPass.cEnvironment.xyz;                                // 1 alu        \n",
                               "    pPass.crymtReflK = CryMT_ReflK(pPass.cEnvironment.xyz * lerp(pPass.cGlossMap.xyz, 1, CryMT_SpecFresnelWeight(pPass.fNdotE, pPass.fSpecPow)) *\n"
                               "                                   MatSpecColor.xyz, pPass.crymtEnvCube); // CryMT materials SSR\n"
-                              "    pPass.crymtReflDir = half4(normalize(pPass.vReflVec.xyz), 1);\n"
+                              "    pPass.crymtReflDir = half4(normalize(pPass.vReflVec.xyz), CryMT_ReflAbove(pPass.vReflVec.xyz, pPass.mTangentToWS[2], pPass.vNormal.xyz));\n"
                               "    pPass.cSpecularAcc.xyz += pPass.cEnvironment.xyz;                                // 1 alu        \n") &&
                       Replace(illum, "pixout IlluminationPS(vert2FragGeneral IN)\n", std::string(kReflPS_Illum) + "pixout IlluminationPS(vert2FragGeneral IN)\n") &&
                       Replace(illum, "    PixelShader = compile ps_Auto IlluminationPS() GeneralPS;\n", "    PixelShader = compile ps_Auto CryMT_IlluminationPS() GeneralPS;\n") &&
