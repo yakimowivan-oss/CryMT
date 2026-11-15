@@ -71,8 +71,8 @@
         bool cellAxes = false;             // CRYMT_GI_CELLAXES=1: a cone's own surface test by the cell read, not the cone's width
                                            // (mine yard 2026-11-15: occlusion -0.01..-0.04, light up to x2: mixed, off)
         bool pomOld = false;               // CRYMT_POM_OLD=1: the game's parallax occlusion mapping (fragLib's CryMT_POM off)
-        bool pbrLite = false;              // CRYMT_PBRLITE=1: specular AA, Fresnel and the environment BRDF on the materials
-                                           // (fragLib's kPbrLite; off by default since 2026-11-15, the user's choice for now)
+        bool pbrLite = true;               // CRYMT_PBRLITE=0: no specular AA, Fresnel and environment BRDF on the materials
+                                           // (fragLib's kPbrLite; on by default again, the user's panel of 2026-11-15)
         bool pbrEnv = true;                // CRYMT_PBR_ENV=0: ... no environment BRDF and horizon on the reflection
         bool specShadow = true;            // CRYMT_SPECSHADOW=0: ... the lights' highlights keep the engine's 5 % in shadow
         bool envSun = true;                // CRYMT_ENVSUN=0: ... the environment's sun not hidden in the sun's shadow
@@ -230,7 +230,7 @@
             v.cellAxes = GetEnvironmentVariableW(L"CRYMT_GI_CELLAXES", text, 32) && wcscmp(text, L"0") != 0;
             v.farProbes = !(GetEnvironmentVariableW(L"CRYMT_GI_FARPROBES", text, 32) && wcscmp(text, L"0") == 0);
             v.pomOld = GetEnvironmentVariableW(L"CRYMT_POM_OLD", text, 32) && wcscmp(text, L"0") != 0;
-            v.pbrLite = GetEnvironmentVariableW(L"CRYMT_PBRLITE", text, 32) && wcscmp(text, L"0") != 0;
+            v.pbrLite = !(GetEnvironmentVariableW(L"CRYMT_PBRLITE", text, 32) && wcscmp(text, L"0") == 0);
             v.pbrEnv = !(GetEnvironmentVariableW(L"CRYMT_PBR_ENV", text, 32) && wcscmp(text, L"0") == 0);
             v.specShadow = !(GetEnvironmentVariableW(L"CRYMT_SPECSHADOW", text, 32) && wcscmp(text, L"0") == 0);
             v.envSun = !(GetEnvironmentVariableW(L"CRYMT_ENVSUN", text, 32) && wcscmp(text, L"0") == 0);

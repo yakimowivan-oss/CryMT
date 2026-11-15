@@ -1238,6 +1238,14 @@ half CryMT_EnvShape(half3 specCol, half NdotE, half specPow, float3 R, float3 ng
   return shape * h * h;
 }
 
+// The power the environment BRDF takes: the Blinn power of the cube level's roughness where the reflection has one (a
+// shader's own roughness, Metal's and Cloth's Ward lobes, set its level), else the material's power.
+half CryMT_EnvPow(half specPow, half4 envCube)
+{
+  float r2 = envCube.a * envCube.a;
+  return envCube.a > 0 ? 2 / max(r2 * r2, 1e-4) - 2 : specPow;
+}
+
 // The weight CryMT_SpecFresnel lerps the specular to its accumulation with (0 without PBR-lite).
 half CryMT_SpecFresnelWeight(half NdotE, half specPow)
 {
@@ -1507,6 +1515,107 @@ const char* const kEnvLevelAgain = R"(
 #endif
 )";
 
+// CryMT: Cloth's own composition (bCustomComposition) left the environment out, so the nanosuit reflected nothing. With
+// anisotropic specular (the nanosuit; Cloth draws no specular at all without it, so plain cloth stays as it was) its
+// level comes from its Ward lobe as Metal's (kMetalEnvLevel) and the composition adds the reflection as fragLib's does
+// (the lighting, the sun hidden, the environment BRDF, its gloss and specular colour), with the materials' SSR data.
+// Not with the multiplayer nanosuit's own reflection (%NANOSUIT_EFFECTS).
+const char* const kClothEnvLevel = R"(
+#if %ANISO_SPECULAR
+#if !%NANOSUIT_EFFECTS
+  if (pPass.crymtEnvCube.a > 0) // CryMT: the environment's level from the Ward lobe (fragLib reads again)
+    pPass.crymtEnvCube.a = -1 - saturate(sqrt(1 / max(pPass.pCustom.vSurfaceRoughness.x * pPass.pCustom.vSurfaceRoughness.y * pPass.fSpecPow, 1e-3)));
+  pPass.crymtReflDir.w = -1; // CryMT: fragLib adds the environment's reflection after this shader's own composition
+#endif
+#endif
+)";
+// fragLib, after a shader's own composition (frag_custom_end): the functions and samplers are declared there, not where
+// Cloth's functions stand (as Metal's first try showed).
+const char* const kCustomEnv = R"(
+#if D3D10
+  if (pPass.bCustomComposition && pPass.crymtReflDir.w < -0.5 && pPass.nReflectionMapping && pPass.nQuality > QUALITY_LOW)
+  {
+    // CryMT: the environment's reflection for a shader's own composition that asks for it (Cloth with anisotropic
+    // specular: the nanosuit), as frag_final_composition adds it; with the materials' SSR data.
+    half3 crymtEnv = pPass.cEnvironment.xyz * (pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz) * (1 - pPass.crymtSunEnv) *
+                     CryMT_EnvShape(pPass.cGlossMap.xyz * MatSpecColor.xyz, pPass.fNdotE, CryMT_EnvPow(pPass.fSpecPow, pPass.crymtEnvCube),
+                                    pPass.vReflVec, pPass.mTangentToWS[2], pPass.vNormal);
+    half3 crymtAdd = crymtEnv * pPass.cGlossMap.xyz * MatSpecColor.xyz;
+    cOut.xyz += crymtAdd;
+    pPass.crymtReflK = CryMT_ReflK(crymtAdd, pPass.crymtEnvCube);
+    pPass.crymtReflDir = half4(normalize(pPass.vReflVec.xyz), CryMT_ReflAbove(pPass.vReflVec.xyz, pPass.mTangentToWS[2], pPass.vNormal.xyz));
+  }
+#endif
+)";
+
+// CryMT: the wet layer (rain; WetLayer.cfx, a pass over the wet objects) drew a grey sheen from a fixed texture
+// (frost_refl2's alpha, sphere-mapped): the materials' engine cube in its place (Textures/CryMT/env.dds: the back end
+// shows the materials' cube there; black without it: the game's sheen then), sharp (level 1), the same Fresnel, shadow and
+// strength; and its data for the materials' SSR in two more targets (k: what it adds per unit of the cube's radiance;
+// the direction), a fifth output marking the layer (the back end binds the targets for this blended pass too).
+const char* const kWetDecl = R"(#if D3D10
+samplerCUBE CryMT_WetEnvSampler = sampler_state
+{
+  Texture = Textures/CryMT/env.dds;
+  MinFilter = LINEAR;
+  MagFilter = LINEAR;
+  MipFilter = LINEAR;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
+half3 CryMT_WetEnv(half3 crymtGame, half3 crymtR, half3 crymtN, half crymtBump, half crymtFresnel, out float4 crymtK, out float4 crymtDir)
+{
+  half3 crymtRefl = normalize(crymtR + crymtN * crymtBump);
+  half3 crymtCube = texCUBElod(CryMT_WetEnvSampler, float4(crymtRefl, 1)).rgb;
+  crymtK = 0;
+  crymtDir = 0;
+  if (max(crymtCube.r, max(crymtCube.g, crymtCube.b)) <= 0)
+    return crymtGame;
+  crymtK = float4(crymtFresnel, crymtFresnel, crymtFresnel, 1.0 / 6);
+  crymtDir = float4(crymtRefl, 1);
+  return crymtCube * crymtFresnel;
+}
+#else
+half3 CryMT_WetEnv(half3 crymtGame, half3 crymtR, half3 crymtN, half crymtBump, half crymtFresnel, out float4 crymtK, out float4 crymtDir)
+{
+  crymtK = 0;
+  crymtDir = 0;
+  return crymtGame;
+}
+#endif
+
+)";
+const char* const kWetPS = R"(#if D3D10
+struct pixout_crywet
+{
+  float4 Color   : COLOR0;
+  float4 ReflK   : COLOR3;
+  float4 ReflDir : COLOR4;
+  float Mark     : COLOR5; // the wet layer's mark for the back end (goes nowhere)
+};
+
+pixout_crywet CryMT_WetPS(vtxCommonOut IN)
+{
+  float4 crymtK, crymtD;
+  pixout crymtC = CryMT_WetBody(IN, crymtK, crymtD);
+  pixout_crywet crymtOut;
+  crymtOut.Color = crymtC.Color;
+  crymtOut.ReflK = crymtK;
+  crymtOut.ReflDir = crymtD;
+  crymtOut.Mark = 0;
+  return crymtOut;
+}
+#else
+pixout CryMT_WetPS(vtxCommonOut IN)
+{
+  float4 crymtK, crymtD;
+  return CryMT_WetBody(IN, crymtK, crymtD);
+}
+#endif
+
+)";
+
 // The materials' SSR: Illum's and Metal's pixel shaders with two more outputs (see the back end's RunMatSsr); renamed so
 // no precompiled build of the old ones (ShaderCache.pak) is used.
 const char* const kReflPS_Illum = R"(// CryMT materials SSR: the pixel shader with the reflection's data in two more targets (k and roughness, the
@@ -1586,6 +1695,47 @@ pixout_cryrefl CryMT_MetalPS(vert2FragGeneral IN)
 }
 #else
 pixout CryMT_MetalPS(vert2FragGeneral IN)
+{
+  pixout OUT = (pixout)0;
+  fragPass pPass = (fragPass) 0;
+  frag_unify(pPass, IN);
+  half4 cFinal = frag_shared_output(pPass);
+  HDROutput(OUT, cFinal, 1);
+  return OUT;
+}
+#endif
+
+)";
+const char* const kReflPS_Cloth = R"(// CryMT materials SSR: the pixel shader with the reflection's data in two more targets (k and roughness, the
+// direction), which the back end binds for opaque scene draws (RunMatSsr); elsewhere they go nowhere.
+#if D3D10
+struct pixout_cryrefl
+{
+  float4 Color   : COLOR0;
+  float4 ReflK   : COLOR3;
+  float4 ReflDir : COLOR4;
+};
+
+pixout_cryrefl CryMT_ClothPS(vert2FragGeneral IN)
+{
+  pixout OUT = (pixout)0;
+  fragPass pPass = (fragPass) 0;
+  frag_unify(pPass, IN);
+  half4 cFinal = frag_shared_output(pPass);
+  HDROutput(OUT, cFinal, 1);
+  pixout_cryrefl R;
+  R.Color = OUT.Color;
+  R.ReflK = pPass.crymtReflK;
+  if (pPass.bVertexColors) // they multiply the whole pixel after the composition
+    R.ReflK.rgb *= pPass.IN.Color.rgb;
+  R.ReflDir = pPass.crymtReflDir;
+#if %_RT_NEAREST
+  R.ReflDir.w += 2; // the first-person weapon and hands (their own depth range): the pass looks the direction up
+#endif
+  return R;
+}
+#else
+pixout CryMT_ClothPS(vert2FragGeneral IN)
 {
   pixout OUT = (pixout)0;
   fragPass pPass = (fragPass) 0;
@@ -1870,7 +2020,7 @@ std::wstring InstallGi()
         CopyTree(UserShaders(), backup);
     const std::wstring tmp = g_dir + L"cache\\shaders_src";
     SHCreateDirectoryExW(nullptr, tmp.c_str(), nullptr);
-    if (!Run(L"tar.exe -xf \"" + g_game + L"Game\\Shaders.pak\" -C \"" + tmp + L"\" Shaders/HWScripts/CryFX/fragLib.cfi Shaders/HWScripts/CryFX/Terrain.cfx Shaders/HWScripts/CryFX/ShadowMaskGen.cfx Shaders/HWScripts/CryFX/CommonZPass.cfi Shaders/HWScripts/CryFX/Particles.cfi Shaders/HWScripts/CryFX/Metal.cfx Shaders/HWScripts/CryFX/Vegetation.cfx Shaders/HWScripts/CryFX/Water.cfx Shaders/HWScripts/CryFX/WaterVols.cfx Shaders/HWScripts/CryFX/ModificatorVT.cfi Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi Shaders/HWScripts/CryFX/PostProcess.cfx Shaders/HWScripts/CryFX/HumanSkin.cfx Shaders/HWScripts/CryFX/WaterSurface.cfx Shaders/HWScripts/CryFX/shadeLib.cfi Shaders/HWScripts/CryFX/Illum.cfx"))
+    if (!Run(L"tar.exe -xf \"" + g_game + L"Game\\Shaders.pak\" -C \"" + tmp + L"\" Shaders/HWScripts/CryFX/fragLib.cfi Shaders/HWScripts/CryFX/Terrain.cfx Shaders/HWScripts/CryFX/ShadowMaskGen.cfx Shaders/HWScripts/CryFX/CommonZPass.cfi Shaders/HWScripts/CryFX/Particles.cfi Shaders/HWScripts/CryFX/Metal.cfx Shaders/HWScripts/CryFX/Vegetation.cfx Shaders/HWScripts/CryFX/Water.cfx Shaders/HWScripts/CryFX/WaterVols.cfx Shaders/HWScripts/CryFX/ModificatorVT.cfi Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi Shaders/HWScripts/CryFX/PostProcess.cfx Shaders/HWScripts/CryFX/HumanSkin.cfx Shaders/HWScripts/CryFX/WaterSurface.cfx Shaders/HWScripts/CryFX/shadeLib.cfi Shaders/HWScripts/CryFX/Illum.cfx Shaders/HWScripts/CryFX/Cloth.cfx Shaders/HWScripts/CryFX/WetLayer.cfx"))
         return T(L"не удалось распаковать Shaders.pak", L"could not unpack Shaders.pak");
     std::string frag = Lf(ReadAll(tmp + L"\\" + kFragLib)), terrain = Lf(ReadAll(tmp + L"\\" + kTerrain)),
                 shadowMask = Lf(ReadAll(tmp + L"\\" + kShadowMask)), zpass = Lf(ReadAll(tmp + L"\\" + kZPass)),
@@ -1880,7 +2030,9 @@ std::wstring InstallGi()
                 motionBlur = Lf(ReadAll(tmp + L"\\" + kMotionBlurPass)), postProcess = Lf(ReadAll(tmp + L"\\" + kPostProcess)),
                 skin = Lf(ReadAll(tmp + L"\\" + kHumanSkin)), waterSurface = Lf(ReadAll(tmp + L"\\" + kWaterSurface)),
                 shadeLib = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\shadeLib.cfi")),
-                illum = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\Illum.cfx"));
+                illum = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\Illum.cfx")),
+                cloth = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\Cloth.cfx")),
+                wet = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\WetLayer.cfx"));
     // PBR-lite's lobe (kLobe): the game's Blinn / Phong renamed *_Game, the GGX ones after them (shadeLib itself uses
     // Phong further on). CRYMT_PBR_LOBE=0: shadeLib as it is.
     wchar_t lobeVar[8] = {};
@@ -1980,7 +2132,23 @@ std::wstring InstallGi()
                       Replace(illum, "pixout IlluminationPS(vert2FragGeneral IN)\n", std::string(kReflPS_Illum) + "pixout IlluminationPS(vert2FragGeneral IN)\n") &&
                       Replace(illum, "    PixelShader = compile ps_Auto IlluminationPS() GeneralPS;\n", "    PixelShader = compile ps_Auto CryMT_IlluminationPS() GeneralPS;\n") &&
                       Replace(metal, "pixout MetalPS(vert2FragGeneral IN)\n", std::string(kReflPS_Metal) + "pixout MetalPS(vert2FragGeneral IN)\n") &&
-                      Replace(metal, "    PixelShader = compile ps_Auto MetalPS() GeneralPS;\n", "    PixelShader = compile ps_Auto CryMT_MetalPS() GeneralPS;\n"))) &&
+                      Replace(metal, "    PixelShader = compile ps_Auto MetalPS() GeneralPS;\n", "    PixelShader = compile ps_Auto CryMT_MetalPS() GeneralPS;\n") &&
+                      // Cloth (the nanosuit): the reflection in its own composition, its SSR data (kClothEnv, kClothEnvLevel)
+                      Replace(cloth, "  pPass.fSpecPow *= pPass.cGlossMap.w;  \n  pPass.cGlossMap.w = 1;\n",
+                              std::string("  pPass.fSpecPow *= pPass.cGlossMap.w;  \n  pPass.cGlossMap.w = 1;\n") + kClothEnvLevel) &&
+                      Replace(frag, "  frag_custom_end(pPass, cOut.xyz);\n", std::string("  frag_custom_end(pPass, cOut.xyz);\n") + kCustomEnv) &&
+                      Replace(cloth, "pixout ClothPS(vert2FragGeneral IN)\n", std::string(kReflPS_Cloth) + "pixout ClothPS(vert2FragGeneral IN)\n") &&
+                      Replace(cloth, "    PixelShader = compile ps_3_0 ClothPS() GeneralPS;\n", "    PixelShader = compile ps_3_0 CryMT_ClothPS() GeneralPS;\n") &&
+                      Replace(cloth, "    PixelShader = compile ps_Auto ClothPS() GeneralPS;\n", "    PixelShader = compile ps_Auto CryMT_ClothPS() GeneralPS;\n") &&
+                      // The wet layer (rain): the engine's cube in place of its grey sheen texture, its SSR data (kWetDecl)
+                      Replace(wet, "sampler2D envMapSampler = sampler_state\n", std::string(kWetDecl) + "sampler2D envMapSampler = sampler_state\n") &&
+                      Replace(wet, "pixout WetPS(vtxCommonOut IN)\n{\n  pixout OUT;  \n",
+                              "pixout CryMT_WetBody(vtxCommonOut IN, out float4 crymtK, out float4 crymtDir)\n{\n  pixout OUT;  \n  crymtK = 0;\n  crymtDir = 0;\n") &&
+                      Replace(wet, "  envMap = saturate(envMap *2-1) * fFresnel;\n",
+                              "  envMap = saturate(envMap *2-1) * fFresnel;\n  envMap = CryMT_WetEnv(envMap, vReflectionWS, vNormal, IN.tcBase.w, fFresnel, crymtK, crymtDir); // CryMT\n") &&
+                      Replace(wet, "  half4 cFinal = 0;\n", "  crymtK.rgb *= fOcclShadowAcc * WetMultiplier; // CryMT\n  half4 cFinal = 0;\n") &&
+                      Replace(wet, "//////////////////////////////// technique ////////////////\n", std::string(kWetPS) + "//////////////////////////////// technique ////////////////\n") &&
+                      Replace(wet, "    PixelShader = compile ps_Auto WetPS() GeneralPS;\n", "    PixelShader = compile ps_Auto CryMT_WetPS() GeneralPS;\n"))) &&
                     (!pbrEnv ||
                      // the field in the real struct fragPass, shadeLib.cfi's (fragLib.cfi's is documentation inside a comment)
                      (Replace(shadeLib, "  half3 cEnvironment;    // environment map\n",
@@ -1997,7 +2165,8 @@ std::wstring InstallGi()
                       Replace(frag, "    pPass.cEnvironment.xyz *= ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) ;                 // 2 alu\n",
                               "    pPass.cEnvironment.xyz *= ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) ;                 // 2 alu\n"
                               "    pPass.cEnvironment.xyz *= (1 - pPass.crymtSunEnv) * CryMT_EnvShape(pPass.cGlossMap.xyz * MatSpecColor.xyz, pPass.fNdotE,\n"
-                              "                                                                     pPass.fSpecPow, pPass.vReflVec, pPass.mTangentToWS[2], pPass.vNormal); // CryMT PBR-lite\n"))) &&
+                              "                                                                     CryMT_EnvPow(pPass.fSpecPow, pPass.crymtEnvCube), pPass.vReflVec,\n"
+                              "                                                                     pPass.mTangentToWS[2], pPass.vNormal); // CryMT PBR-lite\n"))) &&
                     // The terrain's and decals' parallax occlusion mapping (kPom).
                     Replace(frag, "half4 frag_shared_output(inout fragPass pPass)\n{", std::string(kPom) + "half4 frag_shared_output(inout fragPass pPass)\n{") &&
                     Replace(frag, "   \tfloat2 offsetBest = ParallaxOcclusionMap(bumpTC.xy, lodBump, viewDir, 15, dispAmount);\n",
@@ -2203,6 +2372,8 @@ std::wstring InstallGi()
                               {"Shaders/HWScripts/CryFX/WaterSurface.cfx", Crlf(waterSurface)},
                               {"Shaders/HWScripts/CryFX/shadeLib.cfi", Crlf(shadeLib)},
                               {"Shaders/HWScripts/CryFX/Illum.cfx", Crlf(illum)},
+                              {"Shaders/HWScripts/CryFX/Cloth.cfx", Crlf(cloth)},
+                              {"Shaders/HWScripts/CryFX/WetLayer.cfx", Crlf(wet)},
                               {"Textures/CryMT/vfog.dds", vfog},
                               {"Textures/CryMT/vfogp.dds", vfogParams},
                               {"Textures/CryMT/waterenv.dds", waterEnv},

@@ -538,6 +538,10 @@ bool Device::ApplyOnce(bool indexed)
             RunMatSsr();
             PassNameEnd();
         }
+        // Cleared: what draws after this writes there (the weapon, the wet layer) takes the late pass alone.
+        static const FLOAT kZero[4] = {};
+        ClearRenderTargetView(m_reflRtv[0], kZero);
+        ClearRenderTargetView(m_reflRtv[1], kZero);
     }
     // The GI in the fog: once a frame, before the scene's fog pass (the patched FogPass: its pixel shader declares
     // CryMT_VFogSampler). The engine's post-process code binds the pass's textures itself: what it leaves in that slot
@@ -590,19 +594,19 @@ bool Device::ApplyOnce(bool indexed)
     // any other draw: off again.
     if (m_ps && m_ps->reflOut && !m_engineCubePass && m_rtv[0] && !m_rtv[1] && !m_rtv[2] && m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
         m_rtv[0]->samples == 1 && m_foliageW && static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_foliageW &&
-        static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH && !(m_blend && m_blend->d12.RenderTarget[0].BlendEnable) &&
+        static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH && (m_ps->wetLayer || !(m_blend && m_blend->d12.RenderTarget[0].BlendEnable)) &&
         MatSsrMode() > 0)
         BindReflTargets();
     else
     {
-        // The materials drawn after the main pass (the first-person weapon and hands): their own pass once they are
-        // done, at the first other draw into the same scene target.
+        // The materials drawn after the main pass (the first-person weapon and hands, the wet layer): their own pass
+        // once they are done, at the first other draw into the same scene target.
         if (m_reflLateFrame == m_frame && m_matSsrLateFrame != m_frame && m_rtv[0] && m_rtv[0]->info == m_reflScene &&
             !m_engineCubePass && MatSsrMode() > 0)
         {
             m_matSsrLateFrame = m_frame;
             PassName("CryMT materials SSR (late)");
-            RunMatSsr(true);
+            RunMatSsr(false); // the targets hold only what was drawn after the main pass (cleared there)
             PassNameEnd();
         }
         UnbindReflTargets();

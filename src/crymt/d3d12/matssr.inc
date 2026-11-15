@@ -23,13 +23,13 @@
         const int panel = g_giControl.matSsr;
         return panel < 0 ? MatSsrBase() : std::min(panel, 3);
     }
-    // Its strength, percent (CRYMT_MATSSR_STRENGTH, 200), and the roughness it reaches to (CRYMT_MATSSR_ROUGH, percent of
+    // Its strength, percent (CRYMT_MATSSR_STRENGTH, 100), and the roughness it reaches to (CRYMT_MATSSR_ROUGH, percent of
     // the cube's level / 6: 80 since the rough ones take the blurred scene; faded over 15 below).
     static int MatSsrStrengthBase()
     {
         static const int env = [] {
             wchar_t v[16] = {};
-            const int p = GetEnvironmentVariableW(L"CRYMT_MATSSR_STRENGTH", v, 16) ? _wtoi(v) : 200; // x2 for the tests (the user)
+            const int p = GetEnvironmentVariableW(L"CRYMT_MATSSR_STRENGTH", v, 16) ? _wtoi(v) : 100; // the user's panel
             return std::min(std::max(p, 0), 400);
         }();
         return env;
@@ -421,7 +421,7 @@
             m_stats.matSsrSkipped++;
             return;
         }
-        if (!nearestOnly && m_hizFrame != m_frame && m_zTargetFrame == m_frame)
+        if (m_hizFrame != m_frame && m_zTargetFrame == m_frame)
         {
             m_hizTriedFrame = m_frame; // the water's turn taken: it reads this one
             PassName("CryMT HiZ");
@@ -433,8 +433,7 @@
             m_stats.matSsrSkipped++;
             return;
         }
-        if (!nearestOnly)
-            RunSsrBlur();
+        RunSsrBlur(); // once a frame
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         while (!m_srvRing.TryAlloc(7, cpu, gpu))
