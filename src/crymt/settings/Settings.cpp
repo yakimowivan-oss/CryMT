@@ -1469,7 +1469,7 @@ void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half
 
 )";
 
-// CryMT: Metal's lobe is Ward's (the surface roughness, anisotropic) or Cook-Torrance's (Beckmann m = Glossiness), not the
+// CryMT: Metal's lobe is Ward's (anisotropic: the shape factors and the power) or Cook-Torrance's (Beckmann m = Glossiness), not the
 // power fragLib took the environment's level from (Metal's power is small: its reflections came from the cube's
 // blurriest levels, 2026-11-15). Metal puts its roughness (alpha) into crymtEnvCube.a as -1 - alpha; fragLib, after
 // frag_custom_begin (the samplers are declared there, not yet where Metal's functions stand: the first try failed to
@@ -1479,7 +1479,9 @@ const char* const kMetalEnvLevel = R"(
   if (pPass.crymtEnvCube.a > 0) // CryMT: the environment's level from Metal's own roughness (fragLib reads again)
   {
   #if %ANISO_SPECULAR
-    pPass.crymtEnvCube.a = -1 - saturate(0.5 * (pPass.pCustom.vSurfaceRoughness.x + pPass.pCustom.vSurfaceRoughness.y));
+    // Ward's lobe falls as exp(-theta^2 Exp s^2) per axis (s: the shape's inverse factors in vSurfaceRoughness, Exp the
+    // power): alpha per axis 1 / (s sqrt(Exp)), the isotropic equivalent their geometric mean.
+    pPass.crymtEnvCube.a = -1 - saturate(sqrt(1 / max(pPass.pCustom.vSurfaceRoughness.x * pPass.pCustom.vSurfaceRoughness.y * pPass.fSpecPow, 1e-3)));
   #else
     pPass.crymtEnvCube.a = -1 - saturate(Glossiness);
   #endif
