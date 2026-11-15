@@ -1129,9 +1129,10 @@ const char* const kPbrLite = R"(// CryMT PBR-lite for the game's own materials, 
 // specular colour (towards white at grazing views, damped for rough surfaces). The lobe's shape (GGX) is shadeLib's
 // (kLobe). The environment's reflection (CryMT_EnvShape) and the specular in shadow (CryMT_SpecShadow,
 // CryMT_SunEnvOcc) since the same day's evening.
-// Live switches: the GI texture's top-left texel's blue holds the back end's flags (whole numbers): 1 all of PBR-lite
-// off (crymt_gictl pbrlite 0, CRYMT_PBRLITE=0), 2 the environment's shape (pbrenv, CRYMT_PBR_ENV), 4 the lights'
-// specular in shadow (specshadow, CRYMT_SPECSHADOW), 8 the sun in the environment in shadow (envsun, CRYMT_ENVSUN).
+// Live switches: the GI texture's top-left texel's blue holds the back end's flags (whole numbers): 1 PBR-lite on
+// (crymt_gictl pbrlite 1, CRYMT_PBRLITE=1; off by default, and without the GI's texture), 2 the environment's shape off
+// (pbrenv, CRYMT_PBR_ENV), 4 the lights' specular in shadow off (specshadow, CRYMT_SPECSHADOW), 8 the sun in the
+// environment in shadow off (envsun, CRYMT_ENVSUN), 16 2D environment maps take the engine's cube (its mode).
 #if D3D10
 float CryMT_PBRFlags()
 {
@@ -1140,7 +1141,14 @@ float CryMT_PBRFlags()
 
 bool CryMT_PBRLiteOff()
 {
-  return fmod(CryMT_PBRFlags(), 2) > 0.5;
+  return fmod(CryMT_PBRFlags(), 2) < 0.5;
+}
+
+// 2D environment maps (sphere-mapped: the weapons) take the engine's cube in their place: the right directions (the 2D
+// map made from the cube mixes up and down), and the materials' SSR can take its part.
+bool CryMT_EnvCubeFor2D()
+{
+  return fmod(floor(CryMT_PBRFlags() / 16), 2) > 0.5;
 }
 
 // Whether a part is off: 2 (the environment's shape) also with all of PBR-lite off; 4 and 8 (the specular in shadow, the
@@ -1148,7 +1156,7 @@ bool CryMT_PBRLiteOff()
 bool CryMT_PBROff(float part)
 {
   float f = CryMT_PBRFlags();
-  return (part < 3 && fmod(f, 2) > 0.5) || fmod(floor(f / part), 2) > 0.5;
+  return (part < 3 && fmod(f, 2) < 0.5) || fmod(floor(f / part), 2) > 0.5;
 }
 
 // The environment BRDF's share taken back (the control texel's red, 0 .. 1: the panel's "Форма отражения" 100 .. 0 %).
@@ -1160,6 +1168,11 @@ float CryMT_EnvShapeWeak()
 float CryMT_EnvShapeWeak()
 {
   return 1;
+}
+
+bool CryMT_EnvCubeFor2D()
+{
+  return false;
 }
 
 bool CryMT_PBRLiteOff()
@@ -1456,6 +1469,42 @@ void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half
 
 )";
 
+// CryMT: Metal's lobe is Ward's (the surface roughness, anisotropic) or Cook-Torrance's (Beckmann m = Glossiness), not the
+// power fragLib took the environment's level from (Metal's power is small: its reflections came from the cube's
+// blurriest levels, 2026-11-15). Metal puts its roughness (alpha) into crymtEnvCube.a as -1 - alpha; fragLib, after
+// frag_custom_begin (the samplers are declared there, not yet where Metal's functions stand: the first try failed to
+// compile), reads the cube again at level 6 sqrt(alpha) from the same map and scales the reflection by the new read
+// against the old (its factors stay); the materials' SSR takes the same read.
+const char* const kMetalEnvLevel = R"(
+  if (pPass.crymtEnvCube.a > 0) // CryMT: the environment's level from Metal's own roughness (fragLib reads again)
+  {
+  #if %ANISO_SPECULAR
+    pPass.crymtEnvCube.a = -1 - saturate(0.5 * (pPass.pCustom.vSurfaceRoughness.x + pPass.pCustom.vSurfaceRoughness.y));
+  #else
+    pPass.crymtEnvCube.a = -1 - saturate(Glossiness);
+  #endif
+  }
+)";
+const char* const kEnvLevelAgain = R"(
+#if D3D10
+#if !%TEMP_VEGETATION
+#if !%TEMP_TERRAIN
+  if (pPass.crymtEnvCube.a < 0) // CryMT: a shader's own roughness for the environment (Metal's): read again at its level
+  {
+    float crymtLodM = 6 * sqrt(saturate(-1 - pPass.crymtEnvCube.a));
+  #if %_TT3_TCUBE
+    half3 crymtNew = texCUBElod(envMapSamplerCUBE, float4(pPass.vReflVec.xyz, crymtLodM)).rgb;
+  #else
+    half3 crymtNew = texCUBElod(CryMT_EnvSampler, float4(pPass.vReflVec.xyz, crymtLodM)).rgb;
+  #endif
+    pPass.cEnvironment *= min(crymtNew / max(pPass.crymtEnvCube.rgb, 1e-4), 16);
+    pPass.crymtEnvCube = half4(crymtNew, crymtLodM / 6);
+  }
+#endif
+#endif
+#endif
+)";
+
 // The materials' SSR: Illum's and Metal's pixel shaders with two more outputs (see the back end's RunMatSsr); renamed so
 // no precompiled build of the old ones (ShaderCache.pak) is used.
 const char* const kReflPS_Illum = R"(// CryMT materials SSR: the pixel shader with the reflection's data in two more targets (k and roughness, the
@@ -1484,6 +1533,9 @@ pixout_cryrefl CryMT_IlluminationPS(vert2FragGeneral IN)
   if (pPass.bVertexColors) // they multiply the whole pixel after the composition
     R.ReflK.rgb *= pPass.IN.Color.rgb;
   R.ReflDir = pPass.crymtReflDir;
+#if %_RT_NEAREST
+  R.ReflDir.w += 2; // the first-person weapon and hands (their own depth range): the pass looks the direction up
+#endif
   return R;
 }
 #else
@@ -1525,6 +1577,9 @@ pixout_cryrefl CryMT_MetalPS(vert2FragGeneral IN)
   if (pPass.bVertexColors) // they multiply the whole pixel after the composition
     R.ReflK.rgb *= pPass.IN.Color.rgb;
   R.ReflDir = pPass.crymtReflDir;
+#if %_RT_NEAREST
+  R.ReflDir.w += 2; // the first-person weapon and hands (their own depth range): the pass looks the direction up
+#endif
   return R;
 }
 #else
@@ -1910,6 +1965,16 @@ std::wstring InstallGi()
                               "                                   MatSpecColor.xyz, pPass.crymtEnvCube); // CryMT materials SSR\n"
                               "    pPass.crymtReflDir = half4(normalize(pPass.vReflVec.xyz), CryMT_ReflAbove(pPass.vReflVec.xyz, pPass.mTangentToWS[2], pPass.vNormal.xyz));\n"
                               "    pPass.cSpecularAcc.xyz += pPass.cEnvironment.xyz;                                // 1 alu        \n") &&
+                      Replace(frag, "      pPass.cEnvironment = GetEnvironment2DMap(envMapSampler, pPass.vReflVec.xy);      \n",
+                              "      pPass.cEnvironment = GetEnvironment2DMap(envMapSampler, pPass.vReflVec.xy);      \n"
+                              "#if D3D10\n"
+                              "      if (CryMT_EnvCubeFor2D()) // CryMT: the engine's cube in their place (the materials' SSR takes its part)\n"
+                              "      {\n"
+                              "        half crymtLod2 = 3; // as the 2D map made from the cube (RunEnv2D: level 3, GGX alpha 0.25): the game reads 2D maps without a level by the power\n"
+                              "        pPass.cEnvironment = texCUBElod(CryMT_EnvSampler, float4(pPass.vReflVec.xyz, crymtLod2)).rgb;\n"
+                              "        pPass.crymtEnvCube = half4(pPass.cEnvironment, crymtLod2 / 6);\n"
+                              "      }\n"
+                              "#endif\n") &&
                       Replace(illum, "pixout IlluminationPS(vert2FragGeneral IN)\n", std::string(kReflPS_Illum) + "pixout IlluminationPS(vert2FragGeneral IN)\n") &&
                       Replace(illum, "    PixelShader = compile ps_Auto IlluminationPS() GeneralPS;\n", "    PixelShader = compile ps_Auto CryMT_IlluminationPS() GeneralPS;\n") &&
                       Replace(metal, "pixout MetalPS(vert2FragGeneral IN)\n", std::string(kReflPS_Metal) + "pixout MetalPS(vert2FragGeneral IN)\n") &&
@@ -1936,6 +2001,9 @@ std::wstring InstallGi()
                     Replace(frag, "   \tfloat2 offsetBest = ParallaxOcclusionMap(bumpTC.xy, lodBump, viewDir, 15, dispAmount);\n",
                             "   \tfloat2 offsetBest = CryMT_POMOld() ? ParallaxOcclusionMap(bumpTC.xy, lodBump, viewDir, 15, dispAmount)\n"
                             "                                       : CryMT_POM(bumpTC.xy, lodBump, viewDir, dispAmount); // CryMT\n") &&
+                    Replace(metal, "  pPass.pCustom.vSurfaceRoughness = pPass.IN.baseTC.wz;\n",
+                            std::string("  pPass.pCustom.vSurfaceRoughness = pPass.IN.baseTC.wz;\n") + kMetalEnvLevel) &&
+                    Replace(frag, "  // do custom pass setup\n  frag_custom_begin(pPass);", std::string("  // do custom pass setup\n  frag_custom_begin(pPass);") + kEnvLevelAgain) &&
                     Replace(metal, "void frag_custom_begin(inout fragPass pPass)\n{\n",
                             "void frag_custom_begin(inout fragPass pPass)\n{\n  // CryMT: Metal's environment reflection at 1.0 (fragLib's is 0.35; no preprocessor: CryFX failed on it)\n"
                             "  if (pPass.nReflectionMapping == 3)\n    pPass.cEnvironment *= 2.85;\n") &&

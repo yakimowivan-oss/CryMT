@@ -12,16 +12,18 @@ Texture2D<float> hiz : register(t2);          // near / w, 7 levels, the nearest
 Texture2D<float4> frameTex : register(t3);    // CryMT's frame texture (16 x 1)
 Texture2D<float4> prevScene : register(t4);   // the previous frame's finished scene
 TextureCube<float4> cube : register(t5);      // the materials' cube
+Texture2D<float4> blurScene : register(t6);   // the previous frame's scene halved level by level (RunSsrBlur), 6 levels
 SamplerState pointClamp : register(s0);
 SamplerState linearClamp : register(s1);
 cbuffer Constants : register(b0)
 {
     float2 screenSize;
-    float maxRough;   // no reflection from this roughness on (faded over 0.15 below it)
-    float strength;   // times the replacement
-    float debug;      // 1: where a hit was found, magenta (x confidence)
+    float maxRough;    // no reflection from this roughness on (faded over 0.15 below it)
+    float strength;    // times the replacement
+    float debug;       // 1: where a hit was found, magenta (x confidence), the weapon's cyan
     float maxDistance; // metres: no rays from further pixels
-    float2 pad;
+    float nearestOnly; // 1: only the nearest objects (the weapon drawn after the main pass: the late pass)
+    float weaponMode;  // the nearest objects: 0 none, 1 exact (on-screen directions only), 2 the screen as a probe
 };
 
 void vs(uint id : SV_VertexID, out float4 pos : SV_Position)
@@ -115,41 +117,113 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const int3 p = int3(position.xy, 0);
     const float4 kr = reflK.Load(p);
     const float fade = saturate((maxRough - kr.a) / 0.15);
-    if (max(kr.r, max(kr.g, kr.b)) <= 0 || fade <= 0)
+    if ((max(kr.r, max(kr.g, kr.b)) <= 0 || fade <= 0) && debug < 1.5)
         return 0;
     const float4 rd = reflDir.Load(p);
-    if (rd.w <= 0) // not written, or the ray leaves below the geometric surface (the material's CryMT_ReflAbove)
+    if (debug > 1.5)
+    {
+        // Why the nearest objects' pixels take no reflection: red no reflection data (k 0), orange too rough, blue the
+        // ray below the geometric surface, yellow it points back, green it would be taken.
+        if (rd.w < 1.5)
+            return 0;
+        float3 c = float3(0, 1, 0);
+        const float3 rr = normalize(rd.xyz);
+        if (max(kr.r, max(kr.g, kr.b)) <= 0)
+            c = float3(1, 0, 0);
+        else if (fade <= 0)
+            c = float3(1, 0.5, 0);
+        else if (rd.w - 2 <= 0)
+            c = float3(0, 0, 1);
+        else if (dot(rr, F(5).xyz) <= 0.02)
+            c = float3(1, 1, 0);
+        return float4(c * 0.5, 0);
+    }
+    // w: how far the reflection leaves above the geometric surface (the material's CryMT_ReflAbove; 0 below it or not
+    // written), + 2 for the nearest objects (the first-person weapon and hands, %_RT_NEAREST: their own depth range).
+    const bool nearest = rd.w >= 1.5;
+    const float above = nearest ? rd.w - 2 : rd.w;
+    if (above <= 0 || (nearestOnly > 0.5 && !nearest))
         return 0;
     const float3 r = normalize(rd.xyz);
     const float nearZ = F(7).z;
-    const float zP = hiz.Load(p);
-    if (zP <= 0 || nearZ <= 0)
-        return 0;
-    const float wP = nearZ / zP;
-    if (wP > maxDistance)
+    if (nearZ <= 0)
         return 0;
     const float2 uvP = position.xy / screenSize;
     const float4 f0 = F(0), c0 = F(2), c1 = F(3), c3 = F(5);
-    // The ray's direction as a homogeneous screen point (u w, v w, w) with the jitter; its far end where it stays in front.
+    // The ray's direction as a homogeneous screen point (u w, v w, w) with the jitter.
     const float xR = dot(r, c0.xyz), yR = dot(r, c1.xyz), wR = dot(r, c3.xyz);
     const float3 Rh = float3(0.5 * xR + (0.5 + f0.x) * wR, -0.5 * yR + (0.5 + f0.y) * wR, wR);
-    const float t0 = wR < 0 ? 0.5 * wP / -wR : wP;
-    const float3 Eh = float3(uvP * wP, wP) + t0 * Rh;
-    const float3 origin = float3(uvP, nearZ / wP);
-    const float3 endPoint = float3(Eh.xy / Eh.z, nearZ / Eh.z);
-    bool valid;
-    const float3 hit = HiZMarch(origin, endPoint - origin, valid);
-    const float confidence = valid ? HiZConfidence(hit, uvP, nearZ) : 0;
-    if (confidence <= 0)
-        return 0;
-    const float wHit = nearZ / max(hit.z, 1e-7);
+    float confidence;
     float2 uvPrev;
-    if (!PrevUv(float4(hit.xy * wHit, wHit, 1), uvPrev))
-        return 0;
-    const float weight = confidence * fade * strength * rd.w;
+    float distPx; // the hit's distance on the screen (pixels): the rough reflection's footprint grows with it
+    float extraLod = 0;
+    if (nearest)
+    {
+        // A weapon at the camera sees what the camera sees in that direction (the parallax of a few decimetres is
+        // nothing against the scene's distances): the screen point the direction lands on, unless the weapon is there.
+        // Most of a weapon's directions leave the screen (its top reflects what is above the view): mode 2 takes the
+        // nearest point of the screen for them, blurred and weaker the further off it they point - not exact, but the
+        // weapon takes the surroundings' colours and lights, moving with the scene.
+        if (weaponMode < 0.5 || wR <= 0.02)
+            return 0;
+        const float2 uvR = Rh.xy / Rh.z;
+        const float2 off = max(max(-uvR, uvR - 1), 0);
+        const float outside = length(off * float2(screenSize.x / screenSize.y, 1)); // in screen heights
+        float2 uvS = uvR;
+        if (outside > 0)
+        {
+            if (weaponMode < 1.5)
+                return 0;
+            uvS = clamp(uvR, 0.02, 0.98);
+            confidence = exp(-2 * outside);
+            extraLod = min(outside * 8, 5);
+        }
+        else
+        {
+            const float2 edge = smoothstep(0, 0.06, uvR) * (1 - smoothstep(0.94, 1, uvR));
+            confidence = weaponMode > 1.5 ? 1 : edge.x * edge.y;
+        }
+        if (confidence <= 0.02)
+            return 0;
+        const float zR = hiz.SampleLevel(pointClamp, uvS, 0);
+        if (zR > 0 && nearZ / zR < 2)
+            return 0;
+        if (!PrevUv(float4(uvS * Rh.z, Rh.z, 0), uvPrev))
+            return 0;
+        distPx = 0.25 * screenSize.y;
+    }
+    else
+    {
+        const float zP = hiz.Load(p);
+        if (zP <= 0)
+            return 0;
+        const float wP = nearZ / zP;
+        if (wP > maxDistance)
+            return 0;
+        // Its far end where it stays in front.
+        const float t0 = wR < 0 ? 0.5 * wP / -wR : wP;
+        const float3 Eh = float3(uvP * wP, wP) + t0 * Rh;
+        const float3 origin = float3(uvP, nearZ / wP);
+        const float3 endPoint = float3(Eh.xy / Eh.z, nearZ / Eh.z);
+        bool valid;
+        const float3 hit = HiZMarch(origin, endPoint - origin, valid);
+        confidence = valid ? HiZConfidence(hit, uvP, nearZ) : 0;
+        if (confidence <= 0)
+            return 0;
+        const float wHit = nearZ / max(hit.z, 1e-7);
+        if (!PrevUv(float4(hit.xy * wHit, wHit, 1), uvPrev))
+            return 0;
+        distPx = length((hit.xy - uvP) * screenSize);
+    }
+    const float weight = confidence * fade * strength * above;
     if (debug > 0.5)
-        return float4(float3(1, 0, 1) * weight, 0);
-    float3 seen = prevScene.SampleLevel(linearClamp, uvPrev, 0).rgb;
+        return float4((nearest ? float3(0, 1, 1) : float3(1, 0, 1)) * weight, 0); // the weapon's cyan, the world's magenta
+    // Rough surfaces: the scene blurred as wide as the lobe's footprint at the hit (alpha = roughness^2 times the
+    // distance; the halved levels from 1 on), sharp ones the scene itself.
+    const float footprint = max(kr.a * kr.a * distPx, 1);
+    const float lod = log2(footprint) + extraLod;
+    float3 seen = lod < 1 ? prevScene.SampleLevel(linearClamp, uvPrev, 0).rgb
+                          : blurScene.SampleLevel(linearClamp, uvPrev, min(lod - 1, 5)).rgb;
     // No NaN, infinite or negative values (the copy is not cleaned; the engine's tone mapping makes them black, and they
     // would spread through the next frames' reflections); bright ones capped.
     if (any(!(seen >= 0 && seen < 65504)))

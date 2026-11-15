@@ -527,6 +527,7 @@ bool Device::ApplyOnce(bool indexed)
     // The materials' SSR: once a frame, before the scene's fog pass (the opaque scene is done), when they wrote their
     // reflection targets this frame and the fog draws into the scene's colour (not a cube face's).
     if (m_ps && m_ps->vfogSlot >= 0 && m_matSsrTriedFrame != m_frame && m_reflFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+        m_rtv[0]->info == m_reflScene &&
         m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT && static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_reflW &&
         static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_reflH)
     {
@@ -593,7 +594,19 @@ bool Device::ApplyOnce(bool indexed)
         MatSsrMode() > 0)
         BindReflTargets();
     else
+    {
+        // The materials drawn after the main pass (the first-person weapon and hands): their own pass once they are
+        // done, at the first other draw into the same scene target.
+        if (m_reflLateFrame == m_frame && m_matSsrLateFrame != m_frame && m_rtv[0] && m_rtv[0]->info == m_reflScene &&
+            !m_engineCubePass && MatSsrMode() > 0)
+        {
+            m_matSsrLateFrame = m_frame;
+            PassName("CryMT materials SSR (late)");
+            RunMatSsr(true);
+            PassNameEnd();
+        }
         UnbindReflTargets();
+    }
     if (m_pastScene && m_rtv[0] && m_rtv[0]->info == m_doneColour)
     {
         m_note.lateDraws++;

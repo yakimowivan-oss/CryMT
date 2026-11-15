@@ -8,22 +8,23 @@
 // adds k (previous frame's scene - cube) where the ray meets the scene (RunMatSsr). Needs the engine cube for the
 // materials (the subtraction reads the same cube) and the water's previous-frame machinery (WaterPrevFrame).
 
-    // CRYMT_MATSSR: 0 off, 1 on (default), 2 debug (hits magenta); the reflections page's "SSR на материалах".
+    // CRYMT_MATSSR: 0 off, 1 on (default), 2 debug (hits magenta, the weapon's cyan), 3 the weapon's pixels coloured by
+    // why they take none; the reflections page's "SSR на материалах".
     static int MatSsrBase()
     {
         static const int env = [] {
             wchar_t v[8] = {};
-            return GetEnvironmentVariableW(L"CRYMT_MATSSR", v, 8) ? std::min(std::max(_wtoi(v), 0), 2) : 1;
+            return GetEnvironmentVariableW(L"CRYMT_MATSSR", v, 8) ? std::min(std::max(_wtoi(v), 0), 3) : 1;
         }();
         return env;
     }
     static int MatSsrMode()
     {
         const int panel = g_giControl.matSsr;
-        return panel < 0 ? MatSsrBase() : std::min(panel, 2);
+        return panel < 0 ? MatSsrBase() : std::min(panel, 3);
     }
     // Its strength, percent (CRYMT_MATSSR_STRENGTH, 200), and the roughness it reaches to (CRYMT_MATSSR_ROUGH, percent of
-    // the cube's level / 6: 60; faded over 15 below).
+    // the cube's level / 6: 80 since the rough ones take the blurred scene; faded over 15 below).
     static int MatSsrStrengthBase()
     {
         static const int env = [] {
@@ -42,7 +43,7 @@
     {
         static const int env = [] {
             wchar_t v[16] = {};
-            const int p = GetEnvironmentVariableW(L"CRYMT_MATSSR_ROUGH", v, 16) ? _wtoi(v) : 60;
+            const int p = GetEnvironmentVariableW(L"CRYMT_MATSSR_ROUGH", v, 16) ? _wtoi(v) : 80; // with the blurred scene
             return std::min(std::max(p, 10), 100);
         }();
         return env;
@@ -51,6 +52,23 @@
     {
         const int panel = g_giControl.matSsrRough;
         return panel > 0 ? panel : MatSsrRoughBase();
+    }
+
+    // The first-person weapon and hands (CRYMT_MATSSR_WEAPON): 0 none, 1 exact (only directions that land on the screen),
+    // 2 the screen as a probe (default: off-screen directions take the nearest screen point, blurred and weaker the
+    // further off; most of a weapon's directions leave the screen).
+    static int MatSsrWeaponBase()
+    {
+        static const int env = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_MATSSR_WEAPON", v, 8) ? std::min(std::max(_wtoi(v), 0), 2) : 2;
+        }();
+        return env;
+    }
+    static int MatSsrWeapon()
+    {
+        const int panel = g_giControl.matSsrWeapon;
+        return panel < 0 ? MatSsrWeaponBase() : std::min(panel, 2);
     }
 
     // The two targets (RGBA16F, the scene's size) beside the scene's colour for an opaque draw of a patched material;
@@ -113,6 +131,12 @@
             m_reflFrame = m_frame;
         }
         m_reflDraws++;
+        m_reflScene = m_rtv[0]->info;
+        if (m_matSsrTriedFrame == m_frame) // after the main pass: the first-person weapon and hands (their late pass)
+        {
+            m_reflLateFrame = m_frame;
+            m_stats.reflLateDraws++;
+        }
         for (int i = 0; i < 2; i++)
         {
             m_reflRtv[i]->info->outputBound++;
@@ -159,7 +183,7 @@
             if (errors)
                 errors->Release();
         }
-        D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 6, 0, 0, 0};
+        D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 7, 0, 0, 0};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.Num32BitValues = 8;
@@ -227,10 +251,169 @@
         return SUCCEEDED(hr);
     }
 
-    // Before the scene's fog pass (m_rtv[0]: the scene's colour): the depth pyramid if the water has not made it yet, then
-    // the full-screen pass added onto the scene.
-    void RunMatSsr()
+    bool EnsureSsrBlurPipeline()
     {
+        if (m_ssrBlurPso[0] || m_ssrBlurFailed)
+            return m_ssrBlurPso[0] != nullptr;
+        m_ssrBlurFailed = true;
+        using CompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+        auto compile = compiler ? reinterpret_cast<CompileFn>(GetProcAddress(compiler, "D3DCompile")) : nullptr;
+        if (!compile || !g_serializeRoot)
+            return false;
+        ID3DBlob* code[2] = {};
+        const char* entries[2] = {"downFirst", "downNext"};
+        for (int i = 0; i < 2; i++)
+        {
+            ID3DBlob* errors = nullptr;
+            if (FAILED(compile(kSsrBlurShader, strlen(kSsrBlurShader), "CryMT_SsrBlur", nullptr, nullptr, entries[i], "cs_5_0", 1 << 15, 0, &code[i], &errors)))
+            {
+                Log("SSR blur shader %s: %s", entries[i], errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
+                if (errors)
+                    errors->Release();
+                if (code[0])
+                    code[0]->Release();
+                return false;
+            }
+            if (errors)
+                errors->Release();
+        }
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 1}};
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.Num32BitValues = 4;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = {2, ranges};
+        D3D12_ROOT_SIGNATURE_DESC rd{};
+        rd.NumParameters = 2;
+        rd.pParameters = params;
+        ID3DBlob* blob = nullptr;
+        ID3DBlob* rootErrors = nullptr;
+        HRESULT hr = g_serializeRoot(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &rootErrors);
+        if (SUCCEEDED(hr))
+            hr = g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                            reinterpret_cast<void**>(&m_ssrBlurRoot));
+        if (blob)
+            blob->Release();
+        if (rootErrors)
+            rootErrors->Release();
+        for (int i = 0; i < 2; i++)
+        {
+            if (SUCCEEDED(hr))
+            {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+                pd.pRootSignature = m_ssrBlurRoot;
+                pd.CS = {code[i]->GetBufferPointer(), code[i]->GetBufferSize()};
+                hr = g.dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_ssrBlurPso[i]));
+            }
+            code[i]->Release();
+        }
+        if (FAILED(hr))
+            m_ssrBlurPso[0] = m_ssrBlurPso[1] = nullptr;
+        m_ssrBlurFailed = FAILED(hr);
+        Log("SSR blur pipeline: %s", SUCCEEDED(hr) ? "ready" : "failed");
+        return SUCCEEDED(hr);
+    }
+
+    // The previous frame's scene (the GI's copy, m_ssrPrevRes) halved level by level: level 0 half its size, 6 levels.
+    void RunSsrBlur()
+    {
+        if (m_ssrBlurFrame == m_frame || !m_ssrPrevRes || !m_ssrPrevSrv.ptr || !EnsureSsrBlurPipeline())
+            return;
+        const D3D12_RESOURCE_DESC sd = m_ssrPrevRes->GetDesc();
+        const UINT sw = static_cast<UINT>(sd.Width), sh = sd.Height;
+        const UINT w = std::max(1u, sw / 2), h = std::max(1u, sh / 2);
+        if (!m_ssrBlur.res || m_ssrBlur.width != w || m_ssrBlur.height != h)
+        {
+            DeferRelease(m_ssrBlur.res);
+            m_ssrBlur.res = nullptr;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = w;
+            d.Height = h;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = kSsrBlurLevels;
+            d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            d.SampleDesc.Count = 1;
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_ssrBlur.res))))
+            {
+                m_ssrBlur.res = nullptr;
+                m_ssrBlur.width = m_ssrBlur.height = 0;
+                return;
+            }
+            m_ssrBlur.width = w;
+            m_ssrBlur.height = h;
+            m_ssrBlur.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            m_ssrBlur.samples = 1;
+            m_ssrBlur.mips = kSsrBlurLevels;
+            m_ssrBlur.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            if (!m_ssrBlurSrv.ptr)
+                m_ssrBlurSrv = g_srvCpu.Alloc();
+            g.dev->CreateShaderResourceView(m_ssrBlur.res, nullptr, m_ssrBlurSrv);
+            for (UINT m = 0; m < kSsrBlurLevels; m++)
+            {
+                if (!m_ssrBlurUav[m].ptr)
+                    m_ssrBlurUav[m] = g_srvCpu.Alloc();
+                D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+                ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                ud.Texture2D.MipSlice = m;
+                g.dev->CreateUnorderedAccessView(m_ssrBlur.res, nullptr, &ud, m_ssrBlurUav[m]);
+            }
+            Log("SSR blur %ux%u, %u levels", w, h, kSsrBlurLevels);
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu0;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu0;
+        while (!m_srvRing.TryAlloc(3 * kSsrBlurLevels, cpu0, gpu0))
+        {
+            Submit();
+            WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+            PollFence();
+            m_srvRing.Reclaim();
+        }
+        Require(&m_ssrBlur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        FlushBarriers();
+        m_list->SetComputeRootSignature(m_ssrBlurRoot);
+        UINT pw = sw, ph = sh;
+        for (UINT m = 0; m < kSsrBlurLevels; m++)
+        {
+            const UINT dw = std::max(1u, w >> m), dh = std::max(1u, h >> m);
+            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 3 * m * g.srvInc};
+            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 3 * m * g.srvInc};
+            g.dev->CopyDescriptorsSimple(1, cpu, m ? g_nullSrv : m_ssrPrevSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, m_ssrBlurUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, m_ssrBlurUav[m ? m - 1 : 0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if (m > 0)
+            {
+                D3D12_RESOURCE_BARRIER uav{};
+                uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                uav.UAV.pResource = m_ssrBlur.res;
+                m_list->ResourceBarrier(1, &uav);
+            }
+            const uint32_t k[4] = {dw, dh, pw, ph};
+            m_list->SetPipelineState(m_ssrBlurPso[m ? 1 : 0]);
+            m_list->SetComputeRoot32BitConstants(0, 4, k, 0);
+            m_list->SetComputeRootDescriptorTable(1, gpu);
+            m_list->Dispatch((dw + 7) / 8, (dh + 7) / 8, 1);
+            pw = dw;
+            ph = dh;
+        }
+        Require(&m_ssrBlur, kSrvState);
+        FlushBarriers();
+        RestoreListState();
+        m_ssrBlurFrame = m_frame;
+    }
+
+    // Before the scene's fog pass (m_rtv[0]: the scene's colour): the depth pyramid if the water has not made it yet, the
+    // blurred previous scene, then the full-screen pass added onto the scene. nearestOnly: the late pass for the
+    // materials drawn after it (the first-person weapon and hands), their pixels only.
+    void RunMatSsr(bool nearestOnly = false)
+    {
+        UnbindReflTargets(); // read now
         Rtv12* scene = m_rtv[0];
         if (!scene || !m_reflSrv[0] || !m_reflSrv[1] || !m_ssrPrevOn || !m_ssrPrevSrv.ptr || !m_jitterCpu.ptr || !EnvEngineOn() ||
             !m_ldrCubeReady || !m_ldrCubeSrv.ptr)
@@ -238,7 +421,7 @@
             m_stats.matSsrSkipped++;
             return;
         }
-        if (m_hizFrame != m_frame && m_zTargetFrame == m_frame)
+        if (!nearestOnly && m_hizFrame != m_frame && m_zTargetFrame == m_frame)
         {
             m_hizTriedFrame = m_frame; // the water's turn taken: it reads this one
             PassName("CryMT HiZ");
@@ -250,27 +433,33 @@
             m_stats.matSsrSkipped++;
             return;
         }
+        if (!nearestOnly)
+            RunSsrBlur();
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        while (!m_srvRing.TryAlloc(6, cpu, gpu))
+        while (!m_srvRing.TryAlloc(7, cpu, gpu))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
             PollFence();
             m_srvRing.Reclaim();
         }
-        const D3D12_CPU_DESCRIPTOR_HANDLE views[6] = {m_reflSrv[0]->cpu, m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv};
-        for (int i = 0; i < 6; i++)
+        const bool blur = m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr;
+        const D3D12_CPU_DESCRIPTOR_HANDLE views[7] = {m_reflSrv[0]->cpu, m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv,
+                                                      blur ? m_ssrBlurSrv : m_ssrPrevSrv};
+        for (int i = 0; i < 7; i++)
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + i * g.srvInc}, views[i], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         Require(m_reflSrv[0]->info, kSrvState);
         Require(m_reflSrv[1]->info, kSrvState);
         Require(&m_hiz, kSrvState);
         Require(&m_ldrCube, kSrvState);
+        if (blur)
+            Require(&m_ssrBlur, kSrvState);
         Require(scene->info, D3D12_RESOURCE_STATE_RENDER_TARGET);
         FlushBarriers();
         const int mode = MatSsrMode();
         const float k[8] = {static_cast<float>(m_reflW), static_cast<float>(m_reflH), MatSsrRough() / 100.0f, MatSsrStrength() / 100.0f,
-                            mode == 2 ? 1.0f : 0.0f, 120.0f, 0.0f, 0.0f};
+                            mode == 2 ? 1.0f : mode == 3 ? 2.0f : 0.0f, 120.0f, nearestOnly ? 1.0f : 0.0f, static_cast<float>(MatSsrWeapon())};
         m_list->SetGraphicsRootSignature(m_matSsrRoot);
         m_list->SetPipelineState(m_matSsrPso);
         m_list->SetGraphicsRoot32BitConstants(0, 8, k, 0);
@@ -283,7 +472,10 @@
         m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_list->DrawInstanced(3, 1, 0, 0);
         RestoreListState();
-        m_stats.matSsrRuns++;
+        if (nearestOnly)
+            m_stats.matSsrLateRuns++;
+        else
+            m_stats.matSsrRuns++;
         if (m_stats.matSsrRuns == 1)
             Log("materials SSR: first pass at frame %llu (%ux%u, %d material draws wrote the targets)", static_cast<unsigned long long>(m_frame),
                 m_reflW, m_reflH, static_cast<int>(m_reflDraws));

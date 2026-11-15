@@ -9087,6 +9087,8 @@ void RunTestCommands()
                 g_giControl.matSsr = v, keepGi = true;
             else if (_stricmp(name, "matssrstrength") == 0) // ... its strength (0 .. 4)
                 g_giControl.matSsrStrength = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 400), keepGi = true;
+            else if (_stricmp(name, "matssrweapon") == 0) // ... the weapon: 0 none, 1 exact, 2 the screen as a probe
+                g_giControl.matSsrWeapon = v, keepGi = true;
             else if (_stricmp(name, "matssrrough") == 0) // ... the roughness it reaches to (0.1 .. 1)
                 g_giControl.matSsrRough = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 10), 100), keepGi = true;
             else if (_stricmp(name, "tonemap") == 0) // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy

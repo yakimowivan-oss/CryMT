@@ -227,6 +227,11 @@ const char* const kMatSsrShader =
 #include "shaders/matssr.hlsl"
     ;
 
+// ... the previous frame's scene halved level by level for their rough reflections (Device::RunSsrBlur).
+const char* const kSsrBlurShader =
+#include "shaders/ssrblur.hlsl"
+    ;
+
 // The engine's environment cube as the back end keeps it (Device::RunCubeUpdate): HDR, in D3D's cube layout, with all its
 // mip levels. cubeDecode: one face from the engine's RGBK cube (rgb a 16), flipped vertically (the engine's face images
 // are), mixed into the old content by `blend` (1 replaces); cubeDown: the next level of all six faces, each texel the
@@ -896,6 +901,16 @@ private:
     ID3D12RootSignature* m_matSsrRoot = nullptr;
     ID3D12PipelineState* m_matSsrPso = nullptr;
     bool m_matSsrFailed = false;
+    const void* m_reflScene = nullptr;   // the scene target the materials drew into with them (the passes draw there)
+    uint64_t m_reflLateFrame = ~0ull, m_matSsrLateFrame = ~0ull; // materials drawn after the main pass (the weapon): its late pass
+    // The previous frame's scene halved level by level (RunSsrBlur): rough reflections.
+    static constexpr UINT kSsrBlurLevels = 6;
+    TextureCore m_ssrBlur{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_ssrBlurSrv{}, m_ssrBlurUav[kSsrBlurLevels]{};
+    ID3D12RootSignature* m_ssrBlurRoot = nullptr;
+    ID3D12PipelineState* m_ssrBlurPso[2] = {};
+    bool m_ssrBlurFailed = false;
+    uint64_t m_ssrBlurFrame = ~0ull;
     uint64_t m_partDraws = 0;
     ID3D10Texture2D* m_bendTex = nullptr; // BindBendVelocity
     Rtv12* m_bendRtv = nullptr;
@@ -1614,8 +1629,9 @@ void Dx12WriteStats(FILE* f, double frames)
     fprintf(f, "  foliage mask: written in %llu frames; R32F draws with depth %.1f per frame, with SV_Target1 %.1f\n", static_cast<unsigned long long>(s.foliageFrames),
             s.zpassDraws / frames, s.zpassTarget1 / frames);
     fprintf(f, "  water SSR: depth pyramid built in %llu frames\n", static_cast<unsigned long long>(s.hizRuns));
-    fprintf(f, "  materials SSR: %llu passes, %llu skipped\n", static_cast<unsigned long long>(s.matSsrRuns),
-            static_cast<unsigned long long>(s.matSsrSkipped));
+    fprintf(f, "  materials SSR: %llu passes, %llu skipped; late (the weapon): %llu draws, %llu passes\n",
+            static_cast<unsigned long long>(s.matSsrRuns), static_cast<unsigned long long>(s.matSsrSkipped),
+            static_cast<unsigned long long>(s.reflLateDraws), static_cast<unsigned long long>(s.matSsrLateRuns));
     fprintf(f, "  volumetric fog (GI in the fog): made in %llu frames; left to the engine: no GI volumes %llu, no fog constants %llu, other target %llu\n",
             static_cast<unsigned long long>(s.vfogRuns), static_cast<unsigned long long>(s.vfogNoVolume), static_cast<unsigned long long>(s.vfogNoConstants),
             static_cast<unsigned long long>(s.vfogOtherTarget));

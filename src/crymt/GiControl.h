@@ -35,6 +35,7 @@ struct GiControl
     std::atomic<int> matSsr{-1};          // SSR on the materials 0 off, 1 on, 2 debug; -1 as CRYMT_MATSSR
     std::atomic<int> matSsrStrength{-1};  // ... its strength, percent; -1 as CRYMT_MATSSR_STRENGTH
     std::atomic<int> matSsrRough{-1};     // ... the roughness it reaches to, percent; -1 as CRYMT_MATSSR_ROUGH
+    std::atomic<int> matSsrWeapon{-1};    // ... the weapon: 0 none, 1 exact, 2 the screen as a probe; -1 as CRYMT_MATSSR_WEAPON
     // GI v2's probes and the cones, live for tests in one run (crymt_gictl); -1 as their CRYMT_GI_* variables say
     std::atomic<int> probeFast{-1}, farProbes{-1}, skyOcc{-1}, cellAxes{-1};
     std::atomic<int> pomOld{-1}; // the game's parallax occlusion mapping 1 / CryMT's 0; -1 as CRYMT_POM_OLD
