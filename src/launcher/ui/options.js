@@ -251,6 +251,10 @@ window.CRYMT = (function () {
          ini: ['CVars', 'e_vegetation_sprites_distance_ratio'], codec: num(1.5),
          hint: L('Когда дальние деревья становятся плоскими спрайтами. Меньше — раньше и быстрее (0.3: на 35% меньше вершин), но деревья плоские ближе к камере. Very High = 1.5.', 'When distant trees turn into flat sprites. Lower is earlier and faster (0.3: 35% fewer vertices), but flat trees come closer. Very High = 1.5.'),
          affects: L('треугольники, FPS', 'triangles, FPS')},
+        {id: 'aniso16', section: 'engine', label: L('Анизотропная фильтрация 16x', 'Anisotropic filtering 16x'), type: 'toggle', def: true, needs: 'dx12Mode',
+         ini: ['Env', 'CRYMT_ANISO'], codec: defOn,
+         hint: L('Все текстуры с трилинейной фильтрацией получают анизотропную 16x: игра задаёт фильтр в материале для каждой текстуры отдельно, и большинство остаются трилинейными (земля, стены, дороги под углом мылятся). Работает в режимах DirectX 12 (не в «Только MT»).', 'Every texture with trilinear filtering gets anisotropic 16x: the game sets the filter per texture in the materials and most stay trilinear (ground, walls, roads blur at an angle). Works in the DirectX 12 modes (not in "MT only").'),
+         affects: L('чёткость текстур под углом', 'texture sharpness at an angle'), cost: L('≈ 0.1–0.3 мс', '≈ 0.1–0.3 ms')},
     ];
 
     const PRESETS = [

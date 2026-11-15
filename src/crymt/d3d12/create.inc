@@ -1025,6 +1025,20 @@ HRESULT Device::CreateSamplerState(const D3D10_SAMPLER_DESC* desc, ID3D10Sampler
         }();
         d.MipLODBias = desc->MipLODBias + (desc->ComparisonFunc ? 0.0f : extraBias);
         d.MaxAnisotropy = std::min(16u, std::max(1u, desc->MaxAnisotropy));
+        // CRYMT_ANISO (the launcher's "Анизотропная фильтрация 16x", default 16; 0 or 1: the game's own): every trilinear
+        // sampler without comparison (not the shadow maps' ones) and every anisotropic one at that anisotropy. The game sets
+        // the filter per texture in the materials (trilinear by default), and its r_TexMaxAnisotropy only caps the
+        // anisotropic ones; screen-space and data textures read at one texel a pixel are unchanged by it.
+        static const UINT forcedAniso = [] {
+            char text[16] = {};
+            const int v = GetEnvironmentVariableA("CRYMT_ANISO", text, sizeof(text)) ? atoi(text) : 16;
+            return static_cast<UINT>(std::min(std::max(v, 0), 16));
+        }();
+        if (forcedAniso > 1 && (d.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR || d.Filter == D3D12_FILTER_ANISOTROPIC))
+        {
+            d.Filter = D3D12_FILTER_ANISOTROPIC;
+            d.MaxAnisotropy = std::max(d.MaxAnisotropy, forcedAniso);
+        }
         d.ComparisonFunc = desc->ComparisonFunc ? static_cast<D3D12_COMPARISON_FUNC>(desc->ComparisonFunc) : D3D12_COMPARISON_FUNC_NEVER;
         memcpy(d.BorderColor, desc->BorderColor, sizeof(d.BorderColor));
         d.MinLOD = desc->MinLOD;
