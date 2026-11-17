@@ -10957,9 +10957,10 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         }
         wchar_t mask[16] = {};
         int fences = GetEnvironmentVariableW(L"CRYMT_FENCE", mask, 16) ? _wtoi(mask) : 0;
-        // Releasing main before shadow prep crashes on the first async frame (terrain LOD for shadow
-        // sectors reads engine state main has already moved on), so it stays an experiment.
-        g_shadowBarrier = GetEnvironmentVariableW(L"CRYMT_EARLYBARRIER", mask, 16) == 0;
+        // The early release (main let go when preprocess is done, before shadow prep; per-thread render levels and the
+        // casters' poses taken on main make it safe): on by default since 2026-11-18 (the user; 18 bench runs clean, MT
+        // +4..+12 %, the barrier's wait 1.1-1.8 -> 0.3-1.0 ms). CRYMT_EARLYBARRIER=0 keeps the barrier. Not in the editor.
+        g_shadowBarrier = g_editor || (GetEnvironmentVariableW(L"CRYMT_EARLYBARRIER", mask, 16) && wcscmp(mask, L"0") == 0);
         g_casterCensus = GetEnvironmentVariableW(L"CRYMT_CASTERCENSUS", nullptr, 0) != 0;
         if (GetEnvironmentVariableW(L"CRYMT_PAK_RESTORED", mask, 16))
             SetupLog(wcscmp(mask, L"1") == 0 ? "GI: Game\\zzCryMT.pak was missing, the loader put it back (CryMTSettings.exe --gi-install)"
