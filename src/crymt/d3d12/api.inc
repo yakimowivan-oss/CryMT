@@ -616,7 +616,15 @@
                     }
             }
         }
-        if (++m_drawsSinceSubmit >= 2048 && !m_activeQueries)
+        // The GPU starts on a list only when it is submitted, and the renderer waits for the GPU to finish each frame
+        // (its event query sync loop at the frame's end): submitting every N draws lets the GPU work while the rest is
+        // recorded. CRYMT_SUBMITDRAWS (default 512 since 2026-11-18; was 2048). Harbor DLAA QHD: 2048 97.3 / 95.6 FPS
+        // (2.5 submissions a frame, main waits 1.7 ms for the previous flush), 512 104.0 (8.1, 1.26 ms), 256 102.7 (15.8).
+        static const UINT submitDraws = [] {
+            char text[16] = {};
+            return static_cast<UINT>(GetEnvironmentVariableA("CRYMT_SUBMITDRAWS", text, sizeof(text)) ? std::max(32, atoi(text)) : 512);
+        }();
+        if (++m_drawsSinceSubmit >= submitDraws && !m_activeQueries)
             Submit();
     }
 
