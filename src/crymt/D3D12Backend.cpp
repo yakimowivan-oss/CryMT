@@ -1609,6 +1609,7 @@ void Dx12WriteStats(FILE* f, double frames)
                 g_pipes.queue.size(), static_cast<unsigned long long>(g_pipes.deferred), static_cast<unsigned long long>(g_pipes.deferredDraws));
         fprintf(f, "  pipelines by level: session %u, %llu queued ahead (menus + %llu level loads), %zu (pipeline, level) uses noted\n", g_pipes.session,
                 static_cast<unsigned long long>(g_pipes.queuedAhead), static_cast<unsigned long long>(g_pipes.levelSets), g_pipes.usedNow.size());
+        fprintf(f, "  CryMT's shaders: %u from the disk cache, %u compiled\n", g_shaderCacheHits.load(), g_shaderCacheMisses.load());
     }
     dlss::WriteStats(f);
     fprintf(f, "  object motion: the motion blur target copied after its pass %llu times; bent vegetation's motion in %llu motion passes\n",

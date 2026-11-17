@@ -249,6 +249,107 @@ struct Stats
 constexpr int kListStamps = 256;
 std::atomic<bool> g_statsResetAsked{false}; // Dx12ResetStats: m_stats and the pass times start over at the next Present
 
+// CryMT's own shaders (the GI, motion, fog, SSR, cube ... compute shaders: C++ raw strings compiled with D3DCompile)
+// through a disk cache of their bytecode, CryMT\cache\shaders\<key>.cso (2026-11-18): the first DLAA frame of every
+// start spent 22-33 s of the stream thread compiling the GI's shaders (RunMotion -> EnsureGiPipeline), even with the GI
+// off. Key: FNV-1a 64 of the source, its defines, entry, target, both flag words and the compiler DLL's link time, so
+// any change to a shader makes a new entry. Every call site gets the compiler through CachedCompileProc.
+using D3DCompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*, UINT, UINT, ID3DBlob**, ID3DBlob**);
+using D3DCreateBlobFn = HRESULT(WINAPI*)(SIZE_T, ID3DBlob**);
+D3DCompileFn g_realCompile;
+D3DCreateBlobFn g_createBlob;
+uint32_t g_compilerStamp;
+std::atomic<uint32_t> g_shaderCacheHits{0}, g_shaderCacheMisses{0};
+
+uint64_t Fnv64(uint64_t h, const void* data, size_t size)
+{
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; i++)
+        h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+HRESULT WINAPI CachedD3DCompile(const void* src, SIZE_T size, const char* name, const void* defines, void* include, const char* entry, const char* target,
+                                UINT flags1, UINT flags2, ID3DBlob** code, ID3DBlob** errors)
+{
+    if (include || !code || !g_createBlob)
+        return g_realCompile(src, size, name, defines, include, entry, target, flags1, flags2, code, errors);
+    uint64_t h = Fnv64(14695981039346656037ull, src, size);
+    for (const auto* m = static_cast<const D3D_SHADER_MACRO*>(defines); m && m->Name; m++)
+    {
+        h = Fnv64(h, m->Name, strlen(m->Name) + 1);
+        h = Fnv64(h, m->Definition ? m->Definition : "", strlen(m->Definition ? m->Definition : "") + 1);
+    }
+    h = Fnv64(h, entry ? entry : "", strlen(entry ? entry : "") + 1);
+    h = Fnv64(h, target ? target : "", strlen(target ? target : "") + 1);
+    const uint32_t words[3] = {flags1, flags2, g_compilerStamp};
+    h = Fnv64(h, words, sizeof(words));
+    static const std::wstring dir = [] {
+        std::wstring d = CryMTCacheW(L"shaders");
+        CreateDirectoryW(d.c_str(), nullptr);
+        return d + L"\\";
+    }();
+    wchar_t file[24];
+    swprintf_s(file, L"%016llx.cso", static_cast<unsigned long long>(h));
+    const std::wstring path = dir + file;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f != INVALID_HANDLE_VALUE)
+    {
+        LARGE_INTEGER bytes{};
+        ID3DBlob* blob = nullptr;
+        DWORD read = 0;
+        const bool ok = GetFileSizeEx(f, &bytes) && bytes.QuadPart > 0 && bytes.QuadPart < (64 << 20) &&
+                        SUCCEEDED(g_createBlob(static_cast<SIZE_T>(bytes.QuadPart), &blob)) &&
+                        ReadFile(f, blob->GetBufferPointer(), static_cast<DWORD>(bytes.QuadPart), &read, nullptr) && read == bytes.QuadPart;
+        CloseHandle(f);
+        if (ok)
+        {
+            *code = blob;
+            if (errors)
+                *errors = nullptr;
+            g_shaderCacheHits++;
+            return S_OK;
+        }
+        if (blob)
+            blob->Release();
+    }
+    g_shaderCacheMisses++;
+    const HRESULT hr = g_realCompile(src, size, name, defines, include, entry, target, flags1, flags2, code, errors);
+    if (SUCCEEDED(hr) && *code)
+    {
+        // Written under a temporary name and moved in place: a reader never sees half a file.
+        wchar_t tmp[48];
+        swprintf_s(tmp, L"%016llx.%lu.tmp", static_cast<unsigned long long>(h), GetCurrentThreadId());
+        const std::wstring tmpPath = dir + tmp;
+        HANDLE w = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (w != INVALID_HANDLE_VALUE)
+        {
+            DWORD written = 0;
+            const bool ok = WriteFile(w, (*code)->GetBufferPointer(), static_cast<DWORD>((*code)->GetBufferSize()), &written, nullptr) &&
+                            written == (*code)->GetBufferSize();
+            CloseHandle(w);
+            if (!ok || !MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+                DeleteFileW(tmpPath.c_str());
+        }
+    }
+    return hr;
+}
+
+// D3DCompile through the cache (null without the compiler).
+FARPROC CachedCompileProc(HMODULE compiler)
+{
+    static std::once_flag once;
+    std::call_once(once, [compiler] {
+        if (!compiler)
+            return;
+        g_realCompile = reinterpret_cast<D3DCompileFn>(GetProcAddress(compiler, "D3DCompile"));
+        g_createBlob = reinterpret_cast<D3DCreateBlobFn>(GetProcAddress(compiler, "D3DCreateBlob"));
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(compiler);
+        g_compilerStamp = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(compiler) + dos->e_lfanew)->FileHeader.TimeDateStamp;
+    });
+    return g_realCompile ? reinterpret_cast<FARPROC>(&CachedD3DCompile) : nullptr;
+}
+
 // Pipeline states are created before their first draw. Every pipeline state drawn with is recorded on disk as a recipe
 // (its states, with its shaders and input layout by content), and each run starts creating all recorded ones on worker
 // threads as soon as the device exists, in the order they were first needed, so draws find them ready instead of
