@@ -8,7 +8,7 @@
 # The ini's [Env] overrides env vars: take CRYMT_FPSLIMIT out of CryMT.ini first (tools\prof\ini_env.ps1).
 param([int]$Width = 2560, [int]$Height = 1440, [string]$Out = "$PSScriptRoot\..\..\logs\preset_bench.jsonl", [int]$MaxSec = 600,
       [string[]]$Tests = @('cpu2', 'gpu', 'village', 'harbor'), [string[]]$Presets = @('vanilla', 'mt', 'dx12', 'dlaa', 'full'),
-      [string]$Split = '')
+      [string]$Split = '', [int]$SampleAt = 45)
 # powershell -File passes a list as one string: split it again.
 $Tests = @($Tests | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $Presets = @($Presets | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
@@ -44,7 +44,17 @@ foreach ($t in $Tests) {
         if ($presetCmd[$p]) { $env:CRYMT_TESTCMD = $presetCmd[$p]; $env:CRYMT_TESTCMDSEC = '1' }
         $proc = Start-Process "$g\Bin64\Crysis.exe" -ArgumentList $gameArgs -WorkingDirectory "$g\Bin64" -PassThru
         Remove-Item Env:CRYMT_FRAMELOG, Env:CRYMT_TESTCMD, Env:CRYMT_TESTCMDSEC -ErrorAction SilentlyContinue
-        $done = $proc.WaitForExit($MaxSec * 1000)
+        # 2026-11-18: some runs had every CPU phase ~1.45x slower with the same work and GPU (the PC, not the build): one
+        # sample in the run of the CPU clock (% of base) and of other processes' CPU (% of one core, top 3 over 10 %).
+        $cpuPerf = $null; $bg = ''
+        if (-not $proc.WaitForExit($SampleAt * 1000)) {
+            try {
+                $cpuPerf = (Get-CimInstance Win32_PerfFormattedData_Counters_ProcessorInformation -Filter "Name='_Total'").PercentProcessorPerformance
+                $bg = (@(Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.Name -notmatch '^(_Total|Idle|Crysis.*|WmiPrvSE.*)$' -and $_.PercentProcessorTime -gt 10 } |
+                       Sort-Object PercentProcessorTime -Descending | Select-Object -First 3 | ForEach-Object { "$($_.Name)=$($_.PercentProcessorTime)" }) -join ' ')
+            } catch { $bg = 'sample failed' }
+        }
+        $done = $proc.WaitForExit([Math]::Max(1, $MaxSec - [int]((Get-Date) - $t0).TotalSeconds) * 1000)
         if (-not $done) { Stop-Process -Id $proc.Id -Force }
         Start-Sleep -Seconds 3
         Get-Process CryMTReport -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -65,8 +75,9 @@ foreach ($t in $Tests) {
         $ok = $done -and $proc.ExitCode -eq 0 -and $passes.Count -ge 2
         $rec = [ordered]@{test = $t; preset = $p; ok = $ok; exit = $(if ($done) { $proc.ExitCode } else { 'timeout' }); fault = ($fa -ne $fb); sec = [int]((Get-Date) - $t0).TotalSeconds
                           avg = $(if ($passes.Count -ge 2) { $passes[1].avg } else { $null }); min = $(if ($passes.Count -ge 2) { $passes[1].min } else { $null })
-                          pass1 = $(if ($passes.Count -ge 1) { $passes[0].avg } else { $null }); width = $Width; height = $Height; time = (Get-Date -Format s)}
+                          pass1 = $(if ($passes.Count -ge 1) { $passes[0].avg } else { $null }); width = $Width; height = $Height; time = (Get-Date -Format s)
+                          cpuPerf = $cpuPerf; bg = $bg}
         ($rec | ConvertTo-Json -Compress) | Add-Content $Out
-        "{0,-8} {1,-8} ok={2,-5} avg={3,-7} min={4,-7} pass1={5,-7} {6} s" -f $t, $p, $ok, $rec.avg, $rec.min, $rec.pass1, $rec.sec
+        "{0,-8} {1,-8} ok={2,-5} avg={3,-7} min={4,-7} pass1={5,-7} {6} s  cpu={7}% {8}" -f $t, $p, $ok, $rec.avg, $rec.min, $rec.pass1, $rec.sec, $cpuPerf, $bg
     }
 }
