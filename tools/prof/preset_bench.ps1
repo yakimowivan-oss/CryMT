@@ -1,10 +1,23 @@
 # The launcher's preset numbers: every preset on the chosen tests, through the dbghelp loader like a player's start
 # (-crymt=<mode>, -crymt-gi=0|1; CryMT.ini is not changed), 2 passes per run, the second counts (the first loads
 # textures and compiles shaders). Writes JSON lines and a table.
-#   powershell -File tools\prof\preset_bench.ps1 [-Width 2560 -Height 1440] [-Out <file.jsonl>]
+#   powershell -File tools\prof\preset_bench.ps1 [-Width 2560 -Height 1440] [-Out <file.jsonl>] [-Split <tag>]
+# -Split <tag>: CryMT's per-frame split (CRYMT_FRAMELOG=1) for every CryMT preset, copied to logs\bench\<tag>\
+# <test>_<preset>.frames/.detail/.stats.txt (tools\prof\bench_split.py reads them). Extra preset dlaa_cb = MT + DLAA with
+# the coverage buffer on (e_cbuffer 1 as a test command, after the ini's [CVars] e_cbuffer=0): its cost.
+# The ini's [Env] overrides env vars: take CRYMT_FPSLIMIT out of CryMT.ini first (tools\prof\ini_env.ps1).
 param([int]$Width = 2560, [int]$Height = 1440, [string]$Out = "$PSScriptRoot\..\..\logs\preset_bench.jsonl", [int]$MaxSec = 600,
-      [string[]]$Tests = @('cpu2', 'gpu', 'village', 'harbor'), [string[]]$Presets = @('vanilla', 'mt', 'dx12', 'dlaa', 'full'))
+      [string[]]$Tests = @('cpu2', 'gpu', 'village', 'harbor'), [string[]]$Presets = @('vanilla', 'mt', 'dx12', 'dlaa', 'full'),
+      [string]$Split = '')
+# powershell -File passes a list as one string: split it again.
+$Tests = @($Tests | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$Presets = @($Presets | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $g = 'D:\Games\Crysis'
+if (-not (Test-Path "$g\Bin64\dbghelp.dll")) { throw 'no Bin64\dbghelp.dll (the CryMT loader): every preset would run vanilla' }
+$iniText = [IO.File]::ReadAllText("$g\CryMT\CryMT.ini")
+if ($iniText -match '(?m)^CRYMT_FPSLIMIT=\s*[^\s;]') { throw 'CryMT.ini has CRYMT_FPSLIMIT: take it out for the bench (tools\prof\ini_env.ps1)' }
+$splitDir = if ($Split) { "$PSScriptRoot\..\..\logs\bench\$Split" } else { '' }
+if ($splitDir) { New-Item -ItemType Directory -Force $splitDir | Out-Null }
 $testDefs = @{
     cpu2 = @{Level = 'ice'; Cfg = 'crymt_q_cpu'; Log = 'benchmark_cpu.log'}
     cpu = @{Level = 'island'; Cfg = 'crymt_q_cpu'; Log = 'benchmark_cpu.log'}
@@ -13,7 +26,9 @@ $testDefs = @{
     island = @{Level = 'island'; Cfg = 'crymt_q_autotest'; Log = 'autotest.log'}
     harbor = @{Level = 'harbor'; Cfg = 'crymt_q_autotest'; Log = 'autotest.log'}
 }
-$presetArgs = [ordered]@{vanilla = '-crymt=off'; mt = '-crymt=mt'; dx12 = '-crymt=dx12 -crymt-gi=0'; dlaa = '-crymt=dlaa -crymt-gi=0'; full = '-crymt=dlaa -crymt-gi=1'}
+$presetArgs = [ordered]@{vanilla = '-crymt=off'; mt = '-crymt=mt'; dx12 = '-crymt=dx12 -crymt-gi=0'; dlaa = '-crymt=dlaa -crymt-gi=0'; full = '-crymt=dlaa -crymt-gi=1'
+                         dlaa_cb = '-crymt=dlaa -crymt-gi=0'}
+$presetCmd = @{dlaa_cb = 'e_cbuffer 1'}
 New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
 foreach ($t in $Tests) {
     $test = $testDefs[$t]
@@ -24,11 +39,23 @@ foreach ($t in $Tests) {
         $fb = if (Test-Path $fault) { (Get-Item $fault).Length } else { 0 }
         $t0 = Get-Date
         $gameArgs = "-dx10 -DEVMODE $($presetArgs[$p]) +r_Width $Width +r_Height $Height +r_Fullscreen 0 +map $($test.Level) +exec $($test.Cfg)"
+        $mtLogs = "$g\CryMT\logs\mt"
+        if ($splitDir) { Remove-Item "$mtLogs\crymt_frames.txt", "$mtLogs\crymt_detail.txt" -ErrorAction SilentlyContinue; $env:CRYMT_FRAMELOG = '1' }
+        if ($presetCmd[$p]) { $env:CRYMT_TESTCMD = $presetCmd[$p]; $env:CRYMT_TESTCMDSEC = '1' }
         $proc = Start-Process "$g\Bin64\Crysis.exe" -ArgumentList $gameArgs -WorkingDirectory "$g\Bin64" -PassThru
+        Remove-Item Env:CRYMT_FRAMELOG, Env:CRYMT_TESTCMD, Env:CRYMT_TESTCMDSEC -ErrorAction SilentlyContinue
         $done = $proc.WaitForExit($MaxSec * 1000)
         if (-not $done) { Stop-Process -Id $proc.Id -Force }
         Start-Sleep -Seconds 3
         Get-Process CryMTReport -ErrorAction SilentlyContinue | Stop-Process -Force
+        # 2026-11-18: the loader was gone and five "presets" ran vanilla unnoticed: CryMT writes crymt_stats.txt at quit.
+        $stats = Get-Item "$g\CryMT\logs\mt\crymt_stats.txt" -ErrorAction SilentlyContinue
+        if ($p -ne 'vanilla' -and (-not $stats -or $stats.LastWriteTime -lt $t0)) { throw "$t $p`: CryMT did not run (crymt_stats.txt not written)" }
+        if ($splitDir -and $p -ne 'vanilla') {
+            foreach ($f in 'frames', 'detail', 'stats') { Copy-Item "$mtLogs\crymt_$f.txt" "$splitDir\$($t)_$p.$f.txt" -Force -ErrorAction SilentlyContinue }
+            $census = Get-Item "$mtLogs\d3d10_census.txt" -ErrorAction SilentlyContinue  # D3D12 modes only (else stale)
+            if ($census -and $census.LastWriteTime -ge $t0) { Copy-Item $census.FullName "$splitDir\$($t)_$p.census.txt" -Force }
+        }
         # The log has "Play Time: .., Average FPS: x" and then "Min FPS: y at frame .." for every pass.
         $new = @(Get-Content $log -ErrorAction SilentlyContinue | Select-Object -Skip $before)
         $avgs = @($new | Select-String 'Average FPS:\s*([\d.]+)' | ForEach-Object { [double]$_.Matches[0].Groups[1].Value })

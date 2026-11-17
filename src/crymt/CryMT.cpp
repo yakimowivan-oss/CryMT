@@ -9553,15 +9553,31 @@ using ExitProcessFn = void(WINAPI*)(UINT);
 using TerminateProcessFn = BOOL(WINAPI*)(HANDLE, UINT);
 ExitProcessFn g_origExitProcess;
 TerminateProcessFn g_origTerminateProcess;
+// The frame log (CRYMT_FRAMELOG) is written every 3000 frames; a benchmark ends with TerminateProcess (no DLL detach),
+// so the last block (a benchmark's second pass) was lost (2026-11-18). Written once more here, at the game's exit.
+void WriteLogsAtExit()
+{
+    static std::atomic<bool> done{false};
+    if (!g_frameLogOn || done.exchange(true))
+        return;
+    WriteStats();
+    WriteFrameLog();
+    if (g_mode == 2)
+        WriteDetailLog();
+}
 void WINAPI HookExitProcess(UINT code)
 {
     WaitSaveWriter(10000);
+    WriteLogsAtExit();
     g_origExitProcess(code);
 }
 BOOL WINAPI HookTerminateProcess(HANDLE process, UINT code)
 {
     if (process == GetCurrentProcess() || GetProcessId(process) == GetCurrentProcessId())
+    {
         WaitSaveWriter(10000);
+        WriteLogsAtExit();
+    }
     return g_origTerminateProcess(process, code);
 }
 
