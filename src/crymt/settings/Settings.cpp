@@ -2445,6 +2445,8 @@ std::wstring InstallGi()
 
 void RemoveGi()
 {
+    // The loader keeps the pak in CryMT\paks\ while a preset runs without it (DbgHelpProxy PlacePak).
+    DeleteFileW((g_dir + L"paks\\" + kPak).c_str());
     if (!Exists(g_game + L"Game\\" + kPlaceholder) && !Exists(g_game + L"Game\\" + kPak))
         return;
     DeleteFileW((g_game + L"Game\\" + kPak).c_str());

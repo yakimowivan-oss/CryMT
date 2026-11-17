@@ -54,6 +54,25 @@ std::wstring ChosenMode(const std::wstring& ini)
     return value;
 }
 
+// CryMT's shader pak by preset (the user, 2026-11-18: the presets other than Full keep the game's own shaders):
+// Game\zzCryMT.pak only for MT + DLAA (its motion vectors, bias mask) and the GI (Full); vanilla, MT and MT + DX12 run
+// without it, the pak waiting in CryMT\paks\ (a move on one volume: instant). Not in the editor (the launcher sets its
+// pak). CRYMT_PAK_KEEP=1 (tests): left where it is.
+void PlacePak(const std::wstring& root, bool wanted)
+{
+    if (GetEnvironmentVariableW(L"CRYMT_PAK_KEEP", nullptr, 0))
+        return;
+    const std::wstring live = root + L"Game\\zzCryMT.pak", stored = root + L"CryMT\\paks\\zzCryMT.pak";
+    const bool hasLive = GetFileAttributesW(live.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (wanted && !hasLive && GetFileAttributesW(stored.c_str()) != INVALID_FILE_ATTRIBUTES)
+        MoveFileExW(stored.c_str(), live.c_str(), 0);
+    else if (!wanted && hasLive)
+    {
+        CreateDirectoryW((root + L"CryMT\\paks").c_str(), nullptr);
+        MoveFileExW(live.c_str(), stored.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+}
+
 void LoadCryMT(HMODULE self)
 {
     wchar_t exe[MAX_PATH];
@@ -74,7 +93,11 @@ void LoadCryMT(HMODULE self)
     const std::wstring ini = dir + L"CryMT.ini";
     const std::wstring mode = ChosenMode(ini);
     if (mode != L"mt" && mode != L"dx12" && mode != L"dlaa")
+    {
+        if (!editor && mode == L"off")
+            PlacePak(root, false); // vanilla: the game's shaders
         return;
+    }
     SetEnvironmentVariableW(L"CRYMT_MODE", L"2");
     SetEnvironmentVariableW(L"CRYMT_LEVEL", L"2");
     SetEnvironmentVariableW(L"CRYMT_FILL", L"1");
@@ -124,12 +147,16 @@ void LoadCryMT(HMODULE self)
         GetPrivateProfileStringW(L"CryMT", L"GI", L"0", gi, 8, ini.c_str());
     if (mode != L"mt" && gi[0] && wcscmp(gi, L"0") != 0)
         SetEnvironmentVariableW(L"CRYMT_GI", gi); // GI, D3D12 modes; needs the patched shaders
-    // GI needs CryMT's shader pak (Game\zzCryMT.pak). The launcher removes it for a run without CryMT (the editor's stock
-    // mode); a later start that does not go through the launcher (a shortcut, a .cmd, the tests) then had GI on and no GI
-    // at all (2026-11-15). It is put back here, before the engine mounts its paks (CryMTSettings.exe --gi-install, up to a
-    // minute); CryMT.dll logs it (CRYMT_PAK_RESTORED). CRYMT_PAK_RESTORE=0: not.
+    const bool pakWanted = mode == L"dlaa" || GetEnvironmentVariableW(L"CRYMT_GI", nullptr, 0) != 0;
+    if (!editor)
+        PlacePak(root, pakWanted);
+    // GI and DLAA need CryMT's shader pak (Game\zzCryMT.pak). The launcher removes it for a run without CryMT (the
+    // editor's stock mode); a later start that does not go through the launcher (a shortcut, a .cmd, the tests) then had
+    // GI on and no GI at all (2026-11-15). It is put back here (from CryMT\paks\ above, else rebuilt), before the engine
+    // mounts its paks (CryMTSettings.exe --gi-install, up to a minute); CryMT.dll logs it (CRYMT_PAK_RESTORED).
+    // CRYMT_PAK_RESTORE=0: not.
     wchar_t restore[8] = {};
-    if (GetEnvironmentVariableW(L"CRYMT_GI", nullptr, 0) &&
+    if (pakWanted &&
         !(GetEnvironmentVariableW(L"CRYMT_PAK_RESTORE", restore, 8) && wcscmp(restore, L"0") == 0) &&
         GetFileAttributesW((root + L"Game\\zzCryMT.pak").c_str()) == INVALID_FILE_ATTRIBUTES &&
         GetFileAttributesW((dir + L"CryMTSettings.exe").c_str()) != INVALID_FILE_ATTRIBUTES)
