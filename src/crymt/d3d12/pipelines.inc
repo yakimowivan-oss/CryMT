@@ -373,16 +373,27 @@ enum : uint32_t
     kRecordShader = 1,          // content hash, bytecode
     kRecordLayout = 2,          // content hash, count, per element: name length, name, index, format, slot, offset, class, step
     kRecordPipeline = 3,        // PsoName, PsoRecipe
-    kPipelineFileVersion = 2,
+    kRecordSession = 4,         // the session's number (one per game start, the highest + 1)
+    kRecordUse = 5,             // PsoName, level (hash of its folder, 0 before any level: menus), session: drawn there then
+    // Version 3 (2026-11-18): pipelines are created ahead only for what was drawn on the level being loaded (and in the
+    // menus) in the last kKeepSessions sessions. Version 2 created every recipe ever recorded at each start: 92 K on 6
+    // workers (~70 s of each, the first minute of every level 2-3x slower) for ~2.5 K used; the old file is dropped.
+    kPipelineFileVersion = 3,
 };
+constexpr uint32_t kKeepSessions = 30;
+std::atomic<uint32_t> g_psoEpoch{0}; // bumped at a level load: the contexts forget their pipeline map (uses noted again)
 
 struct PipelineStore
 {
     enum State : uint8_t
     {
-        kQueued,
+        kQueued, // known; created by a worker if in the queue, else by the first draw that needs it
         kCreating,
         kReady
+    };
+    struct Use
+    {
+        uint32_t level, session;
     };
     struct Entry
     {
@@ -390,6 +401,7 @@ struct PipelineStore
         ID3D12PipelineState* pso;
         State state;
         bool record = false; // queued at draw time: its pipeline record goes to the file once created
+        std::vector<Use> uses; // from the file: on which levels it was drawn, the last session each
     };
 
     std::mutex lock;
@@ -405,6 +417,10 @@ struct PipelineStore
     uint64_t deferred = 0, deferredDraws = 0; // pipelines created in the background at draw time, draws skipped meanwhile
     double waitMs = 0, workerMs = 0;
     int workers = 0, activeWorkers = 0;
+    bool opened = false;
+    uint32_t session = 1, level = 0;     // this session's number; the level being drawn (0: menus)
+    uint64_t queuedAhead = 0, levelSets = 0; // recipes queued ahead (menus + levels), level loads that queued some
+    std::unordered_set<uint64_t> usedNow; // (pipeline, level) pairs noted this session
 
     const std::vector<uint8_t>* Shader(uint64_t hash) const
     {
@@ -432,6 +448,65 @@ void Put(std::vector<uint8_t>& out, const T& v)
 {
     const auto* p = reinterpret_cast<const uint8_t*>(&v);
     out.insert(out.end(), p, p + sizeof(T));
+}
+
+// With the store locked: the pipeline was drawn on the current level; the first time this session it goes to the file.
+void NoteUseLocked(const PsoName& name)
+{
+    const uint64_t key = name.h[0] ^ (name.h[1] * 31) ^ (static_cast<uint64_t>(g_pipes.level) * 0x9E3779B97F4A7C15ull);
+    if (!g_pipes.usedNow.insert(key).second)
+        return;
+    std::vector<uint8_t> payload;
+    Put(payload, name);
+    Put(payload, g_pipes.level);
+    Put(payload, g_pipes.session);
+    AppendRecord(kRecordUse, payload);
+}
+
+DWORD WINAPI PipelineWorker(void*);
+
+// With the store locked: up to 4 workers below normal priority (6 at once slowed the game's own threads through the
+// shared cores).
+void StartWorkersLocked()
+{
+    const DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    const int want = g_pipes.queue.empty() ? 0 : static_cast<int>(std::max<DWORD>(1, std::min<DWORD>(4, cpus / 2 > 1 ? cpus / 2 - 1 : 1)));
+    g_pipes.workers = std::max(g_pipes.workers, want);
+    while (g_pipes.activeWorkers < want)
+    {
+        g_pipes.activeWorkers++;
+        if (HANDLE t = CreateThread(nullptr, 0, PipelineWorker, nullptr, 0, nullptr))
+        {
+            SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+            CloseHandle(t);
+        }
+        else
+        {
+            g_pipes.activeWorkers--;
+            break;
+        }
+    }
+}
+
+// With the store locked: queues the known recipes drawn on this level in the last kKeepSessions sessions.
+uint64_t QueueLevelLocked(uint32_t level)
+{
+    uint64_t n = 0;
+    for (auto& [name, e] : g_pipes.entries)
+    {
+        if (e.state != PipelineStore::kQueued)
+            continue;
+        for (const PipelineStore::Use& u : e.uses)
+            if (u.level == level && u.session + kKeepSessions >= g_pipes.session)
+            {
+                g_pipes.queue.push_back(name);
+                n++;
+                break;
+            }
+    }
+    g_pipes.queuedAhead += n;
+    StartWorkersLocked();
+    return n;
 }
 
 extern bool g_asyncPipelines;
@@ -497,6 +572,8 @@ void OpenPipelines()
     std::lock_guard<std::mutex> guard(g_pipes.lock);
     size_t at = 0;
     bool valid = false;
+    uint32_t lastSession = 0;
+    std::vector<std::pair<PsoName, PipelineStore::Use>> uses;
     while (at + 8 <= data.size())
     {
         uint32_t head[2];
@@ -553,11 +630,38 @@ void OpenPipelines()
             memcpy(&r, p + sizeof(name), sizeof(r));
             if (!g_pipes.Shader(r.vs) || (r.gs && !g_pipes.Shader(r.gs)) || (r.ps && !g_pipes.Shader(r.ps)) || (r.layout && !g_pipes.Layout(r.layout)))
                 continue;
-            if (g_pipes.entries.try_emplace(name, PipelineStore::Entry{r, nullptr, PipelineStore::kQueued}).second)
-                g_pipes.queue.push_back(name);
+            g_pipes.entries.try_emplace(name, PipelineStore::Entry{r, nullptr, PipelineStore::kQueued}); // queued by level below
+        }
+        else if (head[0] == kRecordSession && bytes == 4)
+        {
+            uint32_t s;
+            memcpy(&s, p, 4);
+            lastSession = std::max(lastSession, s);
+        }
+        else if (head[0] == kRecordUse && bytes == sizeof(PsoName) + 8)
+        {
+            std::pair<PsoName, PipelineStore::Use> u;
+            memcpy(&u.first, p, sizeof(PsoName));
+            memcpy(&u.second, p + sizeof(PsoName), 8);
+            uses.push_back(u);
         }
     }
-    g_pipes.onDisk = g_pipes.queue.size();
+    for (const auto& [name, use] : uses)
+    {
+        const auto it = g_pipes.entries.find(name);
+        if (it == g_pipes.entries.end())
+            continue;
+        bool merged = false;
+        for (PipelineStore::Use& u : it->second.uses)
+            if (u.level == use.level)
+            {
+                u.session = std::max(u.session, use.session);
+                merged = true;
+            }
+        if (!merged)
+            it->second.uses.push_back(use);
+    }
+    g_pipes.onDisk = g_pipes.entries.size();
     if (valid && at != data.size())
     {
         // A save was interrupted: rewrite the good part so new records do not land behind the broken one.
@@ -575,24 +679,42 @@ void OpenPipelines()
         g_pipes.fileFresh = true;
         const uint32_t header[2] = {kPipelineFileVersion, sizeof(PsoRecipe)};
         AppendRecord(kRecordHeader, std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(header), reinterpret_cast<const uint8_t*>(header) + sizeof(header)));
+        lastSession = 0;
     }
-    // Workers below normal priority, leaving the game's own threads a core or two.
-    const DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    g_pipes.workers = g_pipes.queue.empty() ? 0 : static_cast<int>(std::max<DWORD>(1, std::min<DWORD>(6, cpus / 2 > 1 ? cpus / 2 - 1 : 1)));
-    for (int i = 0; i < g_pipes.workers; i++)
-    {
-        g_pipes.activeWorkers++;
-        if (HANDLE t = CreateThread(nullptr, 0, PipelineWorker, nullptr, 0, nullptr))
-        {
-            SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
-            CloseHandle(t);
-        }
-        else
-            g_pipes.activeWorkers--;
-    }
+    g_pipes.session = lastSession + 1;
+    std::vector<uint8_t> payload;
+    Put(payload, g_pipes.session);
+    AppendRecord(kRecordSession, payload);
+    g_pipes.opened = true;
+    const uint64_t menus = QueueLevelLocked(0); // the menus, the HUD, the loading screen
     g_pipes.savedAt = GetTickCount();
-    Log("pipelines: %llu recipes on disk (%zu bytes, %zu shaders, %zu layouts), %d workers", static_cast<unsigned long long>(g_pipes.onDisk), data.size(),
-        g_pipes.shaders.size(), g_pipes.layouts.size(), g_pipes.workers);
+    Log("pipelines: %llu recipes on disk (%zu bytes, %zu shaders, %zu layouts), session %u, %llu queued for the menus, %d workers",
+        static_cast<unsigned long long>(g_pipes.onDisk), data.size(), g_pipes.shaders.size(), g_pipes.layouts.size(), g_pipes.session,
+        static_cast<unsigned long long>(menus), g_pipes.workers);
+}
+
+// Main thread, a level load starts (CryMT.cpp HookLoadLevel): what was drawn on this level is created ahead from now on,
+// and new uses are noted under it.
+void PipelinesForLevel(const char* folder)
+{
+    uint32_t h = 2166136261u; // FNV-1a of the folder, lower case, '\\' as '/'
+    for (const char* c = folder ? folder : ""; *c; c++)
+    {
+        char ch = *c == '\\' ? '/' : static_cast<char>(tolower(static_cast<unsigned char>(*c)));
+        h = (h ^ static_cast<uint8_t>(ch)) * 16777619u;
+    }
+    h |= 1; // never 0 (the menus)
+    uint64_t n;
+    {
+        std::lock_guard<std::mutex> guard(g_pipes.lock);
+        if (!g_pipes.opened)
+            return;
+        g_pipes.level = h;
+        n = QueueLevelLocked(h);
+        g_pipes.levelSets += n != 0;
+    }
+    g_psoEpoch.fetch_add(1, std::memory_order_relaxed);
+    Log("pipelines: level %s (%08x): %llu queued ahead", folder ? folder : "?", h, static_cast<unsigned long long>(n));
 }
 
 // Context thread: the pipeline with this name if it was created ahead (waiting for it if a worker is on it); null when
@@ -626,6 +748,7 @@ ID3D12PipelineState* TakePipeline(const PsoName& name)
         return nullptr;
     }
     g_pipes.taken++;
+    NoteUseLocked(name);
     return e.pso;
 }
 
@@ -672,7 +795,10 @@ void PublishPipeline(const PsoName& name, const PsoRecipe& r, ID3D12PipelineStat
     it->second.state = PipelineStore::kReady;
     g_pipes.readyCv.notify_all();
     if (pso)
+    {
         g_pipes.created++;
+        NoteUseLocked(name);
+    }
     else
         g_pipes.failed++;
     if (!fresh || !pso)
@@ -741,6 +867,8 @@ ID3D12PipelineState* TakePipelineAsync(const PsoName& name, const PsoRecipe& r, 
     }
     pending = false;
     g_pipes.taken++;
+    if (e.pso)
+        NoteUseLocked(name);
     return e.pso;
 }
 

@@ -5605,6 +5605,7 @@ bool Dx12WantsEngineEnvCube();                  // D3D12Backend.cpp: the water r
 bool Dx12WaterReplacesPlanar();                 // ... the water's reflection is CryMT's (the planar pass is not needed)
 void Dx12EngineEnvCube(ID3D10Resource* cube);   // ... this one (null: none)
 void Dx12DumpEngineCube();                      // ... as one picture at the next present (logs\play\cube_*_envcube.bmp)
+void Dx12PipelinesForLevel(const char* folder); // ... a level load: its pipelines created ahead, new ones noted for it
 void Dx12VoxSnap(const char* name);             // D3D12Backend.cpp: the voxel grid to logs/play/voxsnap_<name>.bin
 void Dx12EngineEnvCubeFov(float tanHalf);       // ... its faces' field of view (tan of the half angle; 1 = 90 degrees)
 float g_envCubePos[3];
@@ -7142,6 +7143,7 @@ void __fastcall HookUnloadLevel(void* engine, bool force)
 bool __fastcall HookLoadLevel(void* engine, const char* folder, const char* mission)
 {
     BeginLevelChange();
+    Dx12PipelinesForLevel(folder);
     return g_origLoadLevel(engine, folder, mission);
 }
 

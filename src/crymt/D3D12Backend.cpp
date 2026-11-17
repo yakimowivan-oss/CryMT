@@ -800,6 +800,7 @@ private:
     DescriptorRing m_samplerHeap; // used linearly; sampler tables are cached
     std::unordered_map<SamplerKey, D3D12_GPU_DESCRIPTOR_HANDLE, BytesHash> m_samplerTables;
     std::unordered_map<PsoKey, ID3D12PipelineState*, BytesHash> m_psos;
+    uint32_t m_psoEpoch = 0; // g_psoEpoch the map was made under
     ID3D12Resource* m_zeroCb = nullptr;
     Srv12* m_giSrv = nullptr;          // CRYMT_GITEST texture
     D3D12_CPU_DESCRIPTOR_HANDLE m_giCpu{}; // the view pixel shaders see in place of the placeholder (none: the placeholder)
@@ -1452,6 +1453,11 @@ void Dx12DumpEngineCube()
     dx12::g_cubeDumpWanted = true;
 }
 
+void Dx12PipelinesForLevel(const char* folder)
+{
+    dx12::PipelinesForLevel(folder);
+}
+
 bool Dx12WaterReplacesPlanar()
 {
     return dx12::g_device && dx12::Device::WaterCubeOn();
@@ -1601,6 +1607,8 @@ void Dx12WriteStats(FILE* f, double frames)
                 static_cast<unsigned long long>(g_pipes.taken), static_cast<unsigned long long>(g_pipes.waited), g_pipes.waitMs,
                 static_cast<unsigned long long>(g_pipes.claimed), static_cast<unsigned long long>(g_pipes.created), static_cast<unsigned long long>(g_pipes.failed),
                 g_pipes.queue.size(), static_cast<unsigned long long>(g_pipes.deferred), static_cast<unsigned long long>(g_pipes.deferredDraws));
+        fprintf(f, "  pipelines by level: session %u, %llu queued ahead (menus + %llu level loads), %zu (pipeline, level) uses noted\n", g_pipes.session,
+                static_cast<unsigned long long>(g_pipes.queuedAhead), static_cast<unsigned long long>(g_pipes.levelSets), g_pipes.usedNow.size());
     }
     dlss::WriteStats(f);
     fprintf(f, "  object motion: the motion blur target copied after its pass %llu times; bent vegetation's motion in %llu motion passes\n",

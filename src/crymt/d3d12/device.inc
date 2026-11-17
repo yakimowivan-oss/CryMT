@@ -343,6 +343,14 @@ ID3D12PipelineState* Device::Pso(bool indexed)
     k.topologyType = static_cast<uint8_t>(TopologyType(m_topology));
     k.stripCut = StripTopology(m_topology) ? (m_ibFormat == DXGI_FORMAT_R32_UINT ? 2 : 1) : 0;
 
+    // A level load (PipelinesForLevel) bumps the epoch: the map starts over, so every pipeline drawn on the new level is
+    // looked up in the store once and noted for it (a pipeline the previous level made would not be).
+    const uint32_t epoch = g_psoEpoch.load(std::memory_order_relaxed);
+    if (epoch != m_psoEpoch)
+    {
+        m_psos.clear();
+        m_psoEpoch = epoch;
+    }
     const auto found = m_psos.find(k);
     if (found != m_psos.end())
         return found->second;
