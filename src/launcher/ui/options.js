@@ -278,7 +278,7 @@ window.CRYMT = (function () {
                 {id: 'gpu', label: 'GPU', hint: L('island: видеокарта', 'island: graphics card')},
                 {id: 'village', label: 'Village', hint: L('village: как в игре', 'village: like play')},
                 {id: 'harbor', label: 'Harbor', hint: L('harbor: много объектов и ИИ', 'harbor: many objects and AI')}],
-        fps: {"vanilla": {"cpu2": [71.1, 0], "gpu": [121.3, 64.7], "village": [83.2, 41.6], "harbor": [79.1, 42.6]}, "mt": {"cpu2": [119.3, 62.0], "gpu": [176.4, 78.9], "village": [110.8, 59.9], "harbor": [89.0, 52.0]}, "dx12": {"cpu2": [126.3, 58.6], "gpu": [168.8, 132.1], "village": [108.7, 51.7], "harbor": [109.9, 71.3]}, "dlaa": {"cpu2": [122.5, 64.8], "village": [104.6, 57.4], "harbor": [102.2, 67.6], "gpu": [142.3, 99.6]}, "full": {"cpu2": [93.6, 66.7], "gpu": [128.0, 69.8], "village": [90.5, 40.6], "harbor": [91.1, 55.2]}}, // BENCH-DATA
+        fps: {"vanilla": {"cpu2": [69.1, 17.5], "gpu": [133.6, 71.8], "village": [93.4, 45.9], "harbor": [87.8, 47.9]}, "mt": {"cpu2": [134.8, 61.4], "gpu": [189.7, 87.7], "village": [123.1, 74.8], "harbor": [124.1, 75.8]}, "dx12": {"cpu2": [125.0, 62.3], "gpu": [179.5, 66.0], "village": [122.7, 56.4], "harbor": [122.4, 75.7]}, "dlaa": {"cpu2": [128.0, 74.2], "gpu": [157.8, 119.3], "village": [113.2, 52.4], "harbor": [110.0, 75.4]}, "full": {"cpu2": [69.2, 52.5], "gpu": [99.5, 80.2], "village": [80.9, 34.8], "harbor": [82.7, 38.6]}}, // BENCH-DATA
     };
 
     // In-game keys (CryMT's panel; changes last until the game exits, the launcher keeps the lasting ones).
