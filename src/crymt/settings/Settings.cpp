@@ -2435,6 +2435,42 @@ std::wstring InstallGi()
                               {"Textures/CryMT/fplus.dds", fplus},
                               {"Textures/CryMT/sss.dds", sss}}))
         return T(L"не удалось записать Game\\zzCryMT.pak", L"could not write Game\\zzCryMT.pak");
+    // The presets' paks (the user, 2026-11-18: the presets other than Full keep the game's own shaders); the loader
+    // (DbgHelpProxy PlacePak) puts the right one in Game\ at each start: CryMT\paks\zzCryMT.pak = this whole one (the GI,
+    // Full), zzCryMT_dlaa.pak = MT + DLAA's: the game's own sources with only what DLAA needs - the bias mask (the ocean,
+    // rivers' and lakes' surface, particles), the shadow mask's jitter, the exact object motion and the vegetation's
+    // bending motion (the motion blur pass, ModificatorVT and the z-prepass as in the whole pak: without the z-prepass's
+    // patch the bending motion and the bias mask were off). Vanilla, MT and MT + DX12 run without a pak.
+    std::string waterL = Lf(ReadAll(tmp + L"\\" + kWater)), waterVolsL = Lf(ReadAll(tmp + L"\\" + kWaterVols)),
+                particlesL = Lf(ReadAll(tmp + L"\\" + kParticles)), shadowMaskL = Lf(ReadAll(tmp + L"\\" + kShadowMask));
+    const bool liteOk =
+        Replace(waterL, "pixout WaterPS(v2fWater IN)\n", "pixout CryMT_WaterCore(v2fWater IN)\n") &&
+        Replace(waterL, "//////////////////////////////// technique ////////////////\n\ntechnique Water\n",
+                std::string(kWaterMask) + "//////////////////////////////// technique ////////////////\n\ntechnique Water\n") &&
+        Replace(waterVolsL, "pixout WaterSurfacePS(v2fReflect IN)\n", "pixout CryMT_WaterVolCore(v2fReflect IN)\n") &&
+        Replace(waterVolsL, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
+                std::string(kWaterVolsMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
+        Replace(particlesL, "pixout ParticlePS(v2f IN)\n", "pixout CryMT_ParticleCore(v2f IN)\n") &&
+        Replace(particlesL, "    PixelShader = compile ps_Auto ParticlePS() GeneralPS;    \n", "    PixelShader = compile ps_Auto CryMT_ParticlePS() GeneralPS;    \n") &&
+        Replace(particlesL, "    PixelShader = compile ps_Auto ParticlePS() GeneralPS; \n", "    PixelShader = compile ps_Auto CryMT_ParticlePS() GeneralPS; \n") &&
+        Replace(particlesL, "/////////////////////////////////\n// technique\n", std::string(kParticleMask) + "/////////////////////////////////\n// technique\n") &&
+        Replace(shadowMaskL, "float4 vBasisMagnitudes\t: PB_TempData[14];\n", std::string("float4 vBasisMagnitudes\t: PB_TempData[14];\n") + kJitterDecl) &&
+        Replace(shadowMaskL, "    P0 = CalcHomogeneousPos(SceneDepth, IN.WPos.xy);",
+                "    P0 = CalcHomogeneousPos(SceneDepth, IN.WPos.xy - CryMT_JitterPixels(IN.ScreenTC.xy)); // CryMT: the DLAA jitter");
+    const std::wstring paks = g_dir + L"paks";
+    CreateDirectoryW(paks.c_str(), nullptr);
+    if (!liteOk || !WriteStoredZip(paks + L"\\zzCryMT_dlaa.pak", {{"Shaders/HWScripts/CryFX/Water.cfx", Crlf(waterL)},
+                                                                  {"Shaders/HWScripts/CryFX/WaterVols.cfx", Crlf(waterVolsL)},
+                                                                  {"Shaders/HWScripts/CryFX/Particles.cfi", Crlf(particlesL)},
+                                                                  {"Shaders/HWScripts/CryFX/ShadowMaskGen.cfx", Crlf(shadowMaskL)},
+                                                                  {"Shaders/HWScripts/CryFX/CommonZPass.cfi", Crlf(zpass)}, // the bending motion's VS, the bias mask's size (the foliage mask)
+                                                                  {"Shaders/HWScripts/CryFX/ModificatorVT.cfi", Crlf(modificator)},
+                                                                  {"Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi", Crlf(motionBlur)},
+                                                                  {"Textures/CryMT/jitter.dds", jitter},
+                                                                  {"Textures/CryMT/foliage.dds", foliage},
+                                                                  {"Textures/CryMT/sss.dds", sss}}))
+        DeleteFileW((paks + L"\\zzCryMT_dlaa.pak").c_str()); // the loader then gives DLAA the whole pak
+    CopyFileW(pak.c_str(), (paks + L"\\" + kPak).c_str(), FALSE);
     // Loose copies from earlier versions: -DEVMODE would read them before the pak.
     DeleteFileW((g_game + L"Game\\" + kFragLib).c_str());
     DeleteFileW((g_game + L"Game\\" + kTerrain).c_str());
@@ -2445,8 +2481,9 @@ std::wstring InstallGi()
 
 void RemoveGi()
 {
-    // The loader keeps the pak in CryMT\paks\ while a preset runs without it (DbgHelpProxy PlacePak).
+    // The presets' paks the loader takes from (DbgHelpProxy PlacePak).
     DeleteFileW((g_dir + L"paks\\" + kPak).c_str());
+    DeleteFileW((g_dir + L"paks\\zzCryMT_dlaa.pak").c_str());
     if (!Exists(g_game + L"Game\\" + kPlaceholder) && !Exists(g_game + L"Game\\" + kPak))
         return;
     DeleteFileW((g_game + L"Game\\" + kPak).c_str());
