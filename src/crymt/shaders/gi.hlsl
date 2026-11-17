@@ -1298,8 +1298,8 @@ void upsample(uint3 id : SV_DispatchThreadID)
                                (float)(((uint)frame >> 11) & 31),
                                2.0 * control); // red: PBR-lite's environment BRDF taken back (frame + 65536 x (4 - its level 0..4))
                                                // + 2 x the nanosuit's reflection bits (frame + 524288 x ((level - 1) & 3));
-                                               // green: the game's POM; blue: the materials' flags (frame + 2048 x flags:
-                                               // 1 PBR-lite on, 2 4 8 parts off, 16 2D maps take the engine's cube)
+                                               // green: CryMT's POM; blue: the materials' flags (frame + 2048 x flags:
+                                               // 1 PBR-lite on, 2 env shape off, 4 8 fixes on, 16 2D maps take the cube)
         return;
     }
     if (d < kWeaponDepth)

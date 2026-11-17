@@ -1177,11 +1177,13 @@ bool CryMT_EnvCubeFor2D()
 }
 
 // Whether a part is off: 2 (the environment's shape) also with all of PBR-lite off; 4 and 8 (the specular in shadow, the
-// sun in shade: fixes of the game's look, not PBR) only by their own flag.
+// sun in shade: fixes of the game's look, not PBR) ON only by their own flag (2026-11-18, the user: the MT presets keep
+// the game's look; without the GI's texture every flag reads 0 = the game's).
 bool CryMT_PBROff(float part)
 {
   float f = CryMT_PBRFlags();
-  return (part < 3 && fmod(f, 2) < 0.5) || fmod(floor(f / part), 2) > 0.5;
+  bool bit = fmod(floor(f / part), 2) > 0.5;
+  return part < 3 ? (fmod(f, 2) < 0.5 || bit) : !bit;
 }
 
 // The control texel's red: the environment BRDF's share taken back (0 .. 1: the panel's "Форма отражения" 100 .. 0 %)
@@ -1375,16 +1377,16 @@ const char* const kPom = R"(// CryMT: parallax occlusion mapping for the terrain
 // ~8 degrees to the surface (gone at 2; fading from 17 flattened the ruts), the start dithered by a hash of the texture position (the DLAA jitter moves it each frame: the
 // layers' steps become noise the temporal AA averages, as DTAAPOM), a second linear search in fifths inside the step
 // where the ray went under (as CRPM's contact refinement), then the crossing between its two ends. The GI texture's
-// top-left texel's green 1: shadeLib's own (crymt_gictl pomold, the A/B).
+// top-left texel's green 1: this POM; 0 (crymt_gictl pomold, or no GI texture: the MT presets, 2026-11-18) shadeLib's own.
 #if D3D10
 bool CryMT_POMOld()
 {
-  return tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).g > 0.5;
+  return tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).g < 0.5;
 }
 #else
 bool CryMT_POMOld()
 {
-  return false;
+  return true;
 }
 #endif
 

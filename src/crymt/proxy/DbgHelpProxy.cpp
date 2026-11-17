@@ -166,6 +166,18 @@ void LoadCryMT(HMODULE self)
         setIfUnset(L"CRYMT_ENVMAP", L"voxels");
         setIfUnset(L"CRYMT_ENVCUBE", L"0");
     }
+    // The MT presets (no GI: MT + DX12, MT + DLAA) keep the game's look, CryMT's own effects are the Full preset's (the
+    // user, 2026-11-18): the water's planar reflection (no SSR, no engine cube: the materials keep the game's maps), no
+    // contact shadows (Bend), the game's texture filtering, no SSR on materials. PBR-lite, POM and the shading fixes
+    // follow the GI texture's flags (none without GI). A test script's variable or an [Env] line still wins.
+    if (!(mode != L"mt" && gi[0] && wcscmp(gi, L"0") != 0))
+    {
+        setIfUnset(L"CRYMT_WATERCUBE", L"0");
+        setIfUnset(L"CRYMT_ENVMAP", L"game");
+        setIfUnset(L"CRYMT_CONTACTSHADOWS", L"0");
+        setIfUnset(L"CRYMT_ANISO", L"0");
+        setIfUnset(L"CRYMT_MATSSR", L"0");
+    }
     wchar_t env[4096] = {};
     GetPrivateProfileSectionW(L"Env", env, 4096, ini.c_str());
     for (wchar_t* p = env; *p; p += wcslen(p) + 1)
