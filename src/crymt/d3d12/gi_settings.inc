@@ -77,7 +77,8 @@
         bool specShadow = true;            // CRYMT_SPECSHADOW=0: ... the lights' highlights keep the engine's 5 % in shadow
         bool envSun = true;                // CRYMT_ENVSUN=0: ... the environment's sun not hidden in the sun's shadow
         int envShape = 100;                // CRYMT_PBR_ENV_STRENGTH: ... the environment BRDF's strength, percent (0 25 50 75 100)
-        int suitEnv = 2;                   // CRYMT_SUIT_ENV (4 8 16 32): the nanosuit's reflection strength, as a level 0..3 (x4 .. x32)
+        int suitEnv = 1;                   // CRYMT_SUIT_ENV (4 8 16 32): the nanosuit's reflection strength, as a level 0..3 (x4 .. x32);
+                                           // default x8 (the user, 2026-11-18)
         bool farProbes = true;             // CRYMT_GI_FARPROBES=0: the cones' occlusion everywhere (with the probes past 32 m:
                                            // their occlusion, no cones traced there)
         bool skyOcclusion = false;         // CRYMT_GI_SKYOCC=1: the cones' occlusion from their part above the horizon only (the

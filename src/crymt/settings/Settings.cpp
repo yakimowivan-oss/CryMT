@@ -1185,19 +1185,19 @@ bool CryMT_PBROff(float part)
 }
 
 // The control texel's red: the environment BRDF's share taken back (0 .. 1: the panel's "Форма отражения" 100 .. 0 %)
-// plus 2 x the nanosuit's reflection level, stored as (level - 2) & 3 so the default (x4) is 0.
+// plus 2 x the nanosuit's reflection level, stored as (level - 1) & 3 so the default (x8) is 0.
 float CryMT_EnvShapeWeak()
 {
   float r = tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).r;
   return saturate(r - 2 * floor(r / 2));
 }
 
-// The nanosuit's reflection strength (the panel's "Отражение нанокостюма": x4 x8 x16 x32, default x16; the every-material
+// The nanosuit's reflection strength (the panel's "Отражение нанокостюма": x4 x8 x16 x32, default x8 (the user); the every-material
 // base is 0.04 x 0.35 of the cube at normal view: at x8 the first-person arms gained +1.4 levels on average).
 float CryMT_SuitScale()
 {
   float bits = floor(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).r / 2);
-  return exp2(fmod(bits + 2, 4) + 2);
+  return exp2(fmod(bits + 1, 4) + 2);
 }
 #else
 float CryMT_EnvShapeWeak()
