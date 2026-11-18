@@ -1,0 +1,107 @@
+r"""Makes src\crymt_wars: CryMT's source for Crysis Wars 6729 (git-ignored), from src\crymt with
+  - every 0x3xxxxxxx literal of the address map (tools\prof\addrmap.py) replaced by the Wars address,
+  - the build-specific edits below (module stamps, interface slots, an RVA),
+  - RenderLevelSites.h generated for Wars' Cry3DEngine (tools\prof\level_sites.py).
+Then: build.ps1 -Only CryMTWars -> build\CryMT_Wars.dll (install as CryMT\CryMT.dll in the Wars folder).
+  tools\venv\Scripts\python.exe tools\build_wars.py
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(ROOT, 'src', 'crymt')
+DST = os.path.join(ROOT, 'src', 'crymt_wars')
+WARS = r'D:\Games\Crysis Wars'
+PY = os.path.join(ROOT, 'tools', 'venv', 'Scripts', 'python.exe')
+MAP = os.path.join(ROOT, 'logs', 'addrmap_wars.tsv')
+
+# (file, old, new, expected count): exact text edits; the build stops when a count differs (the source moved on).
+EDITS = [
+    ('CryMT.cpp', '{L"CrySystem.dll", 0x47D6E0A0, 0x2FC000, 0x36500000},', '{L"CrySystem.dll", 0x49D158E7, 0x303000, 0x36500000},', 1),
+    ('CryMT.cpp', '{L"CryRenderD3D10.dll", 0x47D6DBAA, 0xA9E000, 0x38000000},', '{L"CryRenderD3D10.dll", 0x49D15813, 0xAA1000, 0x38000000},', 1),
+    ('CryMT.cpp', '{L"Cry3DEngine.dll", 0x47D6E566, 0x25C000, 0x30000000},', '{L"Cry3DEngine.dll", 0x49D159CA, 0x25E000, 0x30000000},', 1),
+    ('CryMT.cpp', '{L"CryAnimation.dll", 0x47D6E4D7, 0x1BC000, 0x31500000},', '{L"CryAnimation.dll", 0x49D15989, 0x1BC000, 0x31500000},', 1),
+    ('CryMT.cpp', 'stamp == 0x47D6DE82', 'stamp == 0x49D15892', 2),            # CryAction
+    ('CryMT.cpp', 'stamp == 0x47D6E17A', 'stamp == 0x49D15913', 1),            # CryInput
+    ('CryMT.cpp', 'TimeDateStamp != 0x47D6E2DF', 'TimeDateStamp != 0x49D15938', 1),  # CryPhysics (same size 0x451000)
+    ('CryMT.cpp', '[0x280 / 8]', '[0x290 / 8]', 2),                          # ISystem::GetViewCamera: +2 slots in Wars
+    ('CryMT.cpp', '(tod))[4])(tod)', '(tod))[5])(tod)', 1),                  # ITimeOfDay::GetTime (ResetVariables at 3)
+    ('CryMT.cpp', '(tod))[3])(tod, hours, force)', '(tod))[4])(tod, hours, force)', 1),  # ITimeOfDay::SetTime
+    ('CryMT.cpp', 'mod + 0xBBAA8', 'mod + 0xBBAD8', 1),                      # CRenderProxy's IRenderNode vtable (RTTI)
+    ('CryMT.cpp', 'is not the Crysis 1.2.1 64-bit build 6156 module', 'is not the Crysis Wars 64-bit build 6729 module', 1),
+]
+
+
+def main():
+    if not os.path.exists(MAP):
+        sys.exit('no %s: run tools\\prof\\addrmap.py "%s" -src manual=tools\\prof\\addrmap_wars_manual.tsv out=%s' % (MAP, WARS, MAP))
+    amap = {}
+    for line in open(MAP):
+        p = line.rstrip('\n').split('\t')
+        if len(p) >= 3 and p[2] != '-':
+            amap[int(p[1], 16)] = int(p[2], 16)
+    if os.path.exists(DST):
+        shutil.rmtree(DST)
+    # Source files only: src\crymt\build holds junctions to cache, logs (tens of GB) and streamline (2026-11-18: the
+    # first version copied through them for minutes).
+    def ignore(d, names):
+        out = {n for n in names if n == 'build' and d == SRC}
+        for n in names:
+            p = os.path.join(d, n)
+            if os.path.isdir(p) and (os.path.islink(p) or os.path.isjunction(p) if hasattr(os.path, 'isjunction') else os.path.islink(p)):
+                out.add(n)
+        return out
+    shutil.copytree(SRC, DST, ignore=ignore)
+    print('copied: %d files' % sum(len(f) for _, _, f in os.walk(DST)), flush=True)
+    used = set()
+    lit = re.compile(r'0x(3[0-9A-Fa-f]{7})\b')
+    for dirpath, _, files in os.walk(DST):
+        for fn in files:
+            if not fn.endswith(('.cpp', '.h', '.inc')):
+                continue
+            path = os.path.join(dirpath, fn)
+            text = open(path, encoding='utf-8', newline='').read()
+
+            def sub(m):
+                v = int(m.group(1), 16)
+                if v in amap:
+                    used.add(v)
+                    return '0x%08X' % amap[v]
+                return m.group(0)
+            new = lit.sub(sub, text)
+            if new != text:
+                open(path, 'w', encoding='utf-8', newline='').write(new)
+    missing = [a for a in amap if a not in used]
+    print('literals: %d of %d map entries used' % (len(used), len(amap)), flush=True)
+    if missing:
+        sys.exit('map entries not found in the source: %s' % ' '.join('%X' % a for a in missing[:10]))
+    for fn, old, new, count in EDITS:
+        path = os.path.join(DST, fn)
+        text = open(path, encoding='utf-8', newline='').read()
+        n = text.count(old)
+        if n != count:
+            sys.exit('%s: "%s" found %d times, expected %d' % (fn, old, n, count))
+        open(path, 'w', encoding='utf-8', newline='').write(text.replace(old, new))
+    print('edits: %d applied' % len(EDITS), flush=True)
+    # Wars' table of the render level's 100 sites: generated once (the Wars DLL never changes; level_sites.py takes 1-2
+    # minutes of disassembly), kept in tools\prof\wars; --regen makes it again.
+    hdr = os.path.join(DST, 'RenderLevelSites.h')
+    kept = os.path.join(ROOT, 'tools', 'prof', 'wars', 'RenderLevelSites.h')
+    if '--regen' in sys.argv or not os.path.exists(kept):
+        print('RenderLevelSites.h: generating for Wars (1-2 minutes) ...', flush=True)
+        r = subprocess.run([PY, os.path.join(ROOT, 'tools', 'prof', 'level_sites.py'), '--header', kept, '--dll',
+                            os.path.join(WARS, 'Bin64', 'Cry3DEngine.dll'), '--target', '%X' % amap[0x302008E0]], capture_output=True, text=True)
+        if r.returncode != 0 or 'header written: 100 sites' not in r.stdout:
+            sys.exit('level_sites.py failed: ' + r.stdout[-300:] + r.stderr[-300:])
+    text = open(kept, encoding='utf-8').read()
+    if 'stamp 0x49D159CA' not in text or 'level 0x%08X' % amap[0x302008E0] not in text:
+        sys.exit('%s is not for Wars Cry3DEngine 0x49D159CA / level %X: run with --regen' % (kept, amap[0x302008E0]))
+    shutil.copyfile(kept, hdr)
+    print('RenderLevelSites.h: Wars, 100 sites (level %X)' % amap[0x302008E0], flush=True)
+    print('ready: build.ps1 -Only CryMTWars')
+
+
+main()

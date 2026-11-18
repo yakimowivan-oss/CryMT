@@ -35,3 +35,4 @@
 *.rdc
 *.ppm
 *.key
+/src/crymt_wars/
