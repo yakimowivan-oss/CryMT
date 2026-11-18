@@ -2380,12 +2380,13 @@ HMODULE WINAPI ReserveLoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags)
 std::vector<std::pair<void*, std::wstring>> ReserveModuleRanges(const wchar_t* const* only = nullptr, size_t count = 0)
 {
     std::vector<std::pair<void*, std::wstring>> reserved;
-    wchar_t dir[MAX_PATH];
-    const DWORD n = GetModuleFileNameW(nullptr, dir, MAX_PATH);
-    wchar_t* slash = n ? wcsrchr(dir, L'\\') : nullptr;
-    if (!slash)
+    // The game's Bin64 next to CryMT's folder (<game>\CryMT\ -> <game>\Bin64\), not the executable's folder: an editor host
+    // (Sandbox X, 2026-11-19) runs from its own folder and loads the game's DLLs from Bin64.
+    std::wstring dir = CryMTDirW();
+    const size_t up = dir.size() > 1 ? dir.find_last_of(L'\\', dir.size() - 2) : std::wstring::npos;
+    if (up == std::wstring::npos)
         return reserved;
-    slash[1] = 0;
+    dir = dir.substr(0, up + 1) + L"Bin64\\";
     WIN32_FIND_DATAW found;
     HANDLE find = FindFirstFileW((std::wstring(dir) + L"*.dll").c_str(), &found);
     if (find == INVALID_HANDLE_VALUE)

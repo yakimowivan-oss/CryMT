@@ -121,10 +121,13 @@ void LoadCryMT(HMODULE self)
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     const wchar_t* name = wcsrchr(exe, L'\\');
     // The Sandbox Editor only when CryMT's launcher started it with CRYMT_EDITOR=1 in its environment (it loads this
-    // proxy into the suspended editor): a plain start of the editor stays stock.
-    wchar_t editorMark[4] = {};
-    const bool editor = name && (_wcsicmp(name + 1, L"EditorLauncher.exe") == 0 || _wcsicmp(name + 1, L"Editor.exe") == 0) &&
-                        GetEnvironmentVariableW(L"CRYMT_EDITOR", editorMark, 4) && wcscmp(editorMark, L"1") == 0;
+    // proxy into the suspended editor): a plain start of the editor stays stock. Another editor host (2026-11-19: the
+    // user's Sandbox X, SandboxX.exe in its own folder, loads this proxy by full path before CrySystem) says
+    // CRYMT_HOST=SandboxX with CRYMT_EDITOR=1: the editor's mode; the shader pak is placed here (no launcher there).
+    wchar_t editorMark[4] = {}, hostName[32] = {};
+    const bool editorEnv = GetEnvironmentVariableW(L"CRYMT_EDITOR", editorMark, 4) && wcscmp(editorMark, L"1") == 0;
+    const bool hostEditor = editorEnv && GetEnvironmentVariableW(L"CRYMT_HOST", hostName, 32) && _wcsicmp(hostName, L"SandboxX") == 0;
+    const bool editor = name && editorEnv && (_wcsicmp(name + 1, L"EditorLauncher.exe") == 0 || _wcsicmp(name + 1, L"Editor.exe") == 0 || hostEditor);
     if (!name || (!editor && _wcsicmp(name + 1, L"Crysis.exe") != 0)) // not the dedicated server or tools
         return;
     if (GetEnvironmentVariableW(L"CRYMT_MODE", nullptr, 0))
@@ -189,9 +192,11 @@ void LoadCryMT(HMODULE self)
         GetPrivateProfileStringW(L"CryMT", L"GI", L"0", gi, 8, ini.c_str());
     if (mode != L"mt" && gi[0] && wcscmp(gi, L"0") != 0)
         SetEnvironmentVariableW(L"CRYMT_GI", gi); // GI, D3D12 modes; needs the patched shaders
-    const PakWant pakWant = GetEnvironmentVariableW(L"CRYMT_GI", nullptr, 0) ? kPakFull : mode == L"dlaa" ? kPakDlaa : kPakNone;
+    // In an editor host there is no DLAA: the whole pak with the GI, none without.
+    const PakWant pakWant = GetEnvironmentVariableW(L"CRYMT_GI", nullptr, 0) ? kPakFull : mode == L"dlaa" && !hostEditor ? kPakDlaa : kPakNone;
     const bool pakWanted = pakWant != kPakNone;
-    if (!editor)
+    const bool placePak = !editor || hostEditor; // Editor.exe: CryMT's launcher sets its pak
+    if (placePak)
         PlacePak(root, pakWant);
     // GI and DLAA need CryMT's shader pak (Game\zzCryMT.pak). The launcher removes it for a run without CryMT (the
     // editor's stock mode); a later start that does not go through the launcher (a shortcut, a .cmd, the tests) then had
@@ -216,7 +221,7 @@ void LoadCryMT(HMODULE self)
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
-        if (!editor)
+        if (placePak)
             PlacePak(root, pakWant); // the install leaves the whole pak in Game\: DLAA takes its own
         const bool back = GetFileAttributesW((root + L"Game\\zzCryMT.pak").c_str()) != INVALID_FILE_ATTRIBUTES;
         SetEnvironmentVariableW(L"CRYMT_PAK_RESTORED", back ? L"1" : L"0");

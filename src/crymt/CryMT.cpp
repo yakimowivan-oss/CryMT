@@ -1210,11 +1210,8 @@ void StartReporter()
     const std::wstring exe = dir + L"CryMTReport.exe";
     if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES)
         return;
-    wchar_t path[MAX_PATH];
-    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH); // ...\Bin64\Crysis.exe
-    std::wstring root(path, n);
-    root.resize(root.find_last_of(L'\\'));
-    root.resize(root.find_last_of(L'\\') + 1);
+    // The game's folder: the one holding CryMT's (<game>\CryMT\), not the executable's (an editor host runs from its own).
+    std::wstring root = dir.substr(0, dir.find_last_of(L'\\', dir.size() - 2) + 1);
     // Directories end with a backslash, doubled before the closing quote so it does not escape it.
     std::wstring cmd = L"\"" + exe + L"\" " + std::to_wstring(GetCurrentProcessId()) + L" \"" + dir + L"\\\" \"" + root + L"\\\"";
     STARTUPINFOW si{};
