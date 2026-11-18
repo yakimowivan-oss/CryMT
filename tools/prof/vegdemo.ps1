@@ -32,3 +32,4 @@ foreach ($v in $Variants) {
     if ($Stream) { python D:\Games\Crysis-RE\tools\prof\flickstream.py "D:\Games\Crysis-RE\logs\play\${tag}_stream.raw" }
     if ($files.Count -ge 3) { python D:\Games\Crysis-RE\tools\prof\flickaba.py "D:\Games\Crysis-RE\logs\play\$tag.png" @files threshold=10 region=0,80,960,420 | Select-Object -First 1 }
 }
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

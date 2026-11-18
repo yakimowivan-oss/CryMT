@@ -35,3 +35,4 @@ $t0 = Get-Date
 while ($p -and -not $p.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt $MaxRunSec) { Start-Sleep -Seconds 2 }
 if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force; 'force-stopped' }
 python "D:\Games\Crysis-RE\tools\prof\streamspikes.py" $raw $From $Threshold $Tag
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

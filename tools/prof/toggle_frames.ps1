@@ -40,3 +40,4 @@ for ($i = 1; $i -lt $groups.Count -and $i - 1 -lt $names.Count; $i++) {
 }
 $new | Remove-Item -Force -ErrorAction SilentlyContinue
 "steps $($names -join ', '): captures $($groups.Count - 1)"
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

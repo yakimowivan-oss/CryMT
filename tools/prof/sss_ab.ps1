@@ -15,3 +15,4 @@ $cmds = "crymt_waitlevel;crymt_wait 2;$move" + 'crymt_wait 6;' +
         'crymt_contact 0;crymt_wait 1;crymt_capture 2;crymt_wait 2;' +
         "crymt_contact 2;crymt_wait 1;crymt_statsreset;crymt_wait $Measure;quit"
 & "$PSScriptRoot\spot_run.ps1" -Variants sss -Tag "sss_$Where" -Width $Width -Height $Height -Commands $cmds
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

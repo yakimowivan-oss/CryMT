@@ -193,3 +193,4 @@ foreach ($v in ($Variants | ForEach-Object { $_ -split ',' })) {
     foreach ($e in $vars.Keys) { Remove-Item "Env:$e" -ErrorAction SilentlyContinue }
     "$v done"
 }
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

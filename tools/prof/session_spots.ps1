@@ -58,3 +58,4 @@ for ($i = 0; $i -lt [math]::Min($order.Count, $stamps.Count - 1); $i++) {
     }
 }
 "session: $($order.Count) captures for $($Spots.Count) spots x $($vars.Count) variants"
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

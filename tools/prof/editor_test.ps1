@@ -40,3 +40,4 @@ foreach ($f in 'crymt_stats.txt', 'd3d12.txt', 'crymt_fault.txt', 'd3dlayer.txt'
     if (Test-Path "$logs\$f") { Copy-Item "$logs\$f" "$out\$Tag.$f" -Force }
 }
 Get-ChildItem "$g\CryMT\logs\play\${Tag}_*.ppm" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName $out -Force; $_.Name }
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

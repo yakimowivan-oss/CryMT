@@ -33,3 +33,4 @@ foreach ($v in $Variants) {
 }
 Remove-Item Env:CRYMT_FPSLIMIT
 $out | Set-Content "D:\Games\Crysis-RE\logs\spot\${Tag}_probe_response.txt"
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

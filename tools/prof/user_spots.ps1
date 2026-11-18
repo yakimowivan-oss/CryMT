@@ -47,3 +47,4 @@ foreach ($name in $Spots) {
         "$name $v done"
     }
 }
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

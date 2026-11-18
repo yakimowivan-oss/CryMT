@@ -37,3 +37,4 @@ Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
 Start-Sleep 3
 $new = Get-ChildItem "$dir\*.rdc" | Where-Object { $before -notcontains $_.FullName } | Sort-Object LastWriteTime
 "$Mode : " + (($new | ForEach-Object { "$($_.Name) $([math]::Round($_.Length/1MB))MB $($_.LastWriteTime.ToString('HH:mm:ss'))" }) -join ', ')
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

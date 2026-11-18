@@ -21,3 +21,4 @@ foreach ($v in $Variants) {
     "$v (crash=" + (Select-String -Path D:\Games\Crysis\Game.log -SimpleMatch 'CRASH DETECTED' -Quiet) + ", frames $($files.Count))"
     if ($files.Count -ge 2) { python D:\Games\Crysis-RE\tools\prof\popframes.py "D:\Games\Crysis-RE\logs\play\vp_$v.png" @files }
 }
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

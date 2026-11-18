@@ -24,3 +24,4 @@ foreach ($v in $Variants) {
     "$v (crash=$crash): " + (Get-ChildItem "D:\Games\Crysis-RE\logs\play\${tag}_*.ppm" -ErrorAction SilentlyContinue).Count + " frames; $fps"
     Select-String -Path D:\Games\Crysis-RE\logs\mt\d3d10_census.txt -Pattern "GPU busy" -ErrorAction SilentlyContinue | Select-Object -Last 1 | ForEach-Object { "    " + $_.Line.Trim() }
 }
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)

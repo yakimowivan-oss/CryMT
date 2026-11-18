@@ -23,3 +23,4 @@ foreach ($v in $Variants.Split(';')) {
     Add-Content "$out\$tag.txt" ("captures: " + ($new | ForEach-Object { $_.Name }) -join ' ')
 }
 'done'
+& "$PSScriptRoot\logs_trim.ps1" -Keep 2 # raw dumps of older runs go (the last 2 runs and RenderDoc captures kept)
