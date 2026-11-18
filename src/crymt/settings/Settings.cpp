@@ -2005,11 +2005,17 @@ bool WriteStoredZip(const std::wstring& path, const std::vector<std::pair<std::s
     return WriteAll(path, out);
 }
 
+// Crysis Wars (2026-11-18): its dedicated server sits in Bin64; its user folder is My Games\Crysis Wars.
+bool GameIsWars()
+{
+    return GetFileAttributesW((g_game + L"Bin64\\CrysisWarsDedicatedServer.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
 std::wstring UserShaders()
 {
     wchar_t docs[MAX_PATH] = {};
     SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs);
-    return std::wstring(docs) + L"\\My Games\\Crysis\\Shaders";
+    return std::wstring(docs) + (GameIsWars() ? L"\\My Games\\Crysis Wars\\Shaders" : L"\\My Games\\Crysis\\Shaders");
 }
 
 void CopyTree(const std::wstring& from, const std::wstring& to)

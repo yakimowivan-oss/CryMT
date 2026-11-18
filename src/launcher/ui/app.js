@@ -277,7 +277,7 @@
         wv.addEventListener('message', e => onHost(typeof e.data === 'string' ? JSON.parse(e.data) : e.data));
         send('load');
     }
-    let firstState = true;
+    let firstState = true, shownWars = false;
     function onHost(m) {
         if (m.type === 'state') {
             S.iniText = m.ini || '';
@@ -290,6 +290,11 @@
                 firstState = false;
                 if (autoAction === 'rollback') host.rollback();
                 else checkUpdates();
+            }
+            if (isWars() !== shownWars) { // the page was drawn before the window said which game this is
+                shownWars = isWars();
+                applyLangChrome();
+                buildHome();
             }
             buildNews();
             sync();
@@ -551,7 +556,7 @@
     function applyLangChrome() {
         document.documentElement.lang = lang;
         $$('#langSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === lang));
-        $('.brand-sub').textContent = tt('MT · DirectX 12 · DLAA · GI для Crysis 1.2.1', 'MT · DirectX 12 · DLAA · GI for Crysis 1.2.1');
+        $('.brand-sub').textContent = tt('MT · DirectX 12 · DLAA · GI для ', 'MT · DirectX 12 · DLAA · GI for ') + gameName();
         $('#winMin').title = tt('Свернуть', 'Minimize');
         $('#winMax').title = document.documentElement.classList.contains('maxed') ? tt('Восстановить', 'Restore') : tt('Развернуть', 'Maximize');
         $('#winClose').title = tt('Закрыть', 'Close');
@@ -566,15 +571,19 @@
     }
 
     // ---------------------------------------------------------------- home (presets)
-    // The author's FPS for a preset on each test (BENCH in options.js): average, + the change against vanilla.
+    // The game this CryMT folder serves (STATUS.wars: Crysis Wars 6729, CryMT_Wars.dll) and its own numbers.
+    function isWars() { return !!(C.STATUS && C.STATUS.wars); }
+    function gameName() { return isWars() ? 'Crysis Wars 1.5' : 'Crysis 1.2.1'; }
+    function bench() { return isWars() && C.BENCH_WARS ? C.BENCH_WARS : C.BENCH; }
+    // The author's FPS for a preset on each test (BENCH / BENCH_WARS in options.js): average, + the change against vanilla.
     function benchBlock(p) {
-        const mine = C.BENCH.fps[p.id], base = C.BENCH.fps.vanilla;
+        const B = bench(), mine = B.fps[p.id], base = B.fps.vanilla;
         if (!mine) return '';
-        return '<div class="bench">' + C.BENCH.tests.map(t => {
+        return '<div class="bench">' + B.tests.map(t => {
             const v = mine[t.id], b = base && base[t.id];
             if (!v) return '<div title="' + esc(t.hint) + '"><span>' + esc(t.label) + '</span><b>—</b></div>';
             const gain = b && p.id !== 'vanilla' ? Math.round((v[0] / b[0] - 1) * 100) : null;
-            return '<div title="' + esc(t.hint + ' · ' + tt('мин.', 'min') + ' ' + fmt(v[1])) + '"><span>' + esc(t.label) + '</span><b>' + Math.round(v[0]) +
+            return '<div title="' + esc(t.hint + (v[1] ? ' · ' + tt('мин.', 'min') + ' ' + fmt(v[1]) : '')) + '"><span>' + esc(t.label) + '</span><b>' + Math.round(v[0]) +
                 (gain === null ? '' : '<i class="' + (gain >= 0 ? 'up' : 'down') + '">' + (gain >= 0 ? '+' : '') + gain + '%</i>') + '</b></div>';
         }).join('') + '</div>';
     }
@@ -624,7 +633,7 @@
             grid.append(card);
         });
         v.append(grid);
-        v.append(el('div', 'bench-note', esc(tt('FPS — замер автора, второй из двух проходов: ', 'FPS: the author\'s measurement, second of two passes: ') + C.BENCH.system +
+        v.append(el('div', 'bench-note', esc(tt('FPS — замер автора, второй из двух проходов: ', 'FPS: the author\'s measurement, second of two passes: ') + bench().system +
             tt('. У вас будет по-другому.', '. Yours will differ.'))));
         const low = el('div', 'home-low');
         low.append(el('div', 'panel cut detail'));
@@ -1030,7 +1039,9 @@
         const dot = cls => '<i class="dot ' + cls + '"></i>';
         const shd = shadersNeeded(vals) ? dot('acc') + tt('Шейдеры GI ставятся при запуске', 'GI shaders are installed at start') : dot('dim') + tt('Шейдеры не нужны', 'No shaders needed');
         $('#status').innerHTML =
-            '<span title="' + esc(st.game) + '">' + dot(st.buildOk ? 'ok' : 'bad') + tt('Crysis · сборка ', 'Crysis · build ') + esc(st.build) + (st.buildOk ? '' : tt(' — нужна 6156 (патч 1.2.1)', ' — needs 6156 (patch 1.2.1)')) + '</span>' +
+            '<span title="' + esc(st.game) + '">' + dot(st.buildOk ? 'ok' : 'bad') + (isWars() ? 'Crysis Wars' : 'Crysis') + tt(' · сборка ', ' · build ') + esc(st.build) +
+                (st.buildOk ? '' : isWars() ? tt(' — нужна 6729 (патч 1.5)', ' — needs 6729 (patch 1.5)') : tt(' — нужна 6156 (патч 1.2.1)', ' — needs 6156 (patch 1.2.1)')) +
+                (isWars() && st.warsDll === false ? tt(' · нет CryMT_Wars.dll', ' · no CryMT_Wars.dll') : '') + '</span>' +
             '<span' + (st.launcherWarn ? ' title="' + esc(tt('c1-launcher v8 исправляет больше ошибок игры: https://github.com/ccomrade/c1-launcher/releases', 'c1-launcher v8 fixes more of the game\'s bugs: https://github.com/ccomrade/c1-launcher/releases')) + '"' : '') + '>' +
                 dot(st.launcherOk ? (st.launcherWarn ? 'warn' : 'ok') : 'bad') + esc(st.launcher) + '</span>' +
             (st.proxy === false ? '<span>' + dot('bad') + tt('Нет Bin64\\dbghelp.dll</span>', 'No Bin64\\dbghelp.dll</span>') : '') +

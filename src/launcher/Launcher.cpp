@@ -185,14 +185,20 @@ std::wstring IniPath() { return g_dir + L"CryMT.ini"; }
 
 bool InstalledInfo(std::string& version, std::string& date); // CryMT\version.txt (below, with the updates)
 
+// Crysis Wars 6729 (2026-11-18): its dedicated server sits in Bin64; CryMT runs it with CryMT_Wars.dll (the loader).
+bool GameIsWars()
+{
+    return Exists(g_game + L"Bin64\\CrysisWarsDedicatedServer.exe");
+}
+
 // The game's MSAA setting (Options > Graphics > Anti-aliasing quality) as the profiles keep it: Documents\My Games\
-// Crysis\Profiles\<profile>\attributes.xml, <Attr name="Option.fsaa_mode" value="..."/>; empty: off.
+// Crysis (Crysis Wars)\Profiles\<profile>\attributes.xml, <Attr name="Option.fsaa_mode" value="..."/>; empty: off.
 std::wstring GameMsaa()
 {
     PWSTR docs = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs)))
         return {};
-    const std::wstring profiles = std::wstring(docs) + L"\\My Games\\Crysis\\Profiles\\";
+    const std::wstring profiles = std::wstring(docs) + (GameIsWars() ? L"\\My Games\\Crysis Wars\\Profiles\\" : L"\\My Games\\Crysis\\Profiles\\");
     CoTaskMemFree(docs);
     WIN32_FIND_DATAW f;
     const HANDLE h = FindFirstFileW((profiles + L"*").c_str(), &f);
@@ -366,7 +372,7 @@ std::wstring Status()
         if (GetFileVersionInfoW(sys.c_str(), 0, size, info.data()) && VerQueryValueW(info.data(), L"\\", reinterpret_cast<void**>(&fixed), &len) && fixed)
         {
             build = std::to_wstring(LOWORD(fixed->dwFileVersionLS)); // 6156 = patch 1.2.1 (the files say 1.1.1.6156)
-            buildOk = LOWORD(fixed->dwFileVersionLS) == 6156;
+            buildOk = LOWORD(fixed->dwFileVersionLS) == (GameIsWars() ? 6729 : 6156); // Wars: 1.5 (6729)
         }
     }
     const std::wstring exe = g_game + L"Bin64\\Crysis.exe";
@@ -400,7 +406,7 @@ std::wstring Status()
     std::string version, date;
     InstalledInfo(version, date);
     const bool editor = Exists(g_game + L"Bin64\\Editor.exe");
-    return L"{\"msaa\":" + Json(GameMsaa()) + L",\"mods\":" + ModsJson() + L"," + GpuJson() + L",\"editor\":" + Bool(editor) + L",\"max\":" + Bool(g_wnd && IsZoomed(g_wnd)) + L",\"installed\":" + Json(Utf16(version)) + L",\"installedDate\":" + Json(Utf16(date)) +
+    return std::wstring(L"{\"wars\":") + Bool(GameIsWars()) + L",\"warsDll\":" + Bool(Exists(g_dir + L"CryMT_Wars.dll")) + L",\"msaa\":" + Json(GameMsaa()) + L",\"mods\":" + ModsJson() + L"," + GpuJson() + L",\"editor\":" + Bool(editor) + L",\"max\":" + Bool(g_wnd && IsZoomed(g_wnd)) + L",\"installed\":" + Json(Utf16(version)) + L",\"installedDate\":" + Json(Utf16(date)) +
            L",\"game\":" + Json(g_game) + L",\"build\":" + Json(build) + L",\"buildOk\":" + Bool(buildOk) + L",\"launcher\":" + Json(launcher) +
            L",\"launcherOk\":" + Bool(launcherOk) + L",\"launcherWarn\":" + Bool(launcherWarn) + L",\"proxy\":" + Bool(Exists(g_game + L"Bin64\\dbghelp.dll")) + L",\"lastOff\":" + Json(Utf16(off)) + L"}";
 }

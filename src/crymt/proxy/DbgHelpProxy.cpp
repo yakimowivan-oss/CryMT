@@ -259,7 +259,10 @@ void LoadCryMT(HMODULE self)
             SetEnvironmentVariableW(p, eq + 1);
             *eq = L'=';
         }
-    LoadLibraryW((dir + L"CryMT.dll").c_str());
+    // Crysis Wars 6729 (2026-11-18; its dedicated server sits in Bin64) takes CryMT_Wars.dll, the same source built for its
+    // addresses; one install folder holds both, so a release and its updates serve either game.
+    const bool wars = FileExists(bin + L"CrysisWarsDedicatedServer.exe");
+    LoadLibraryW((dir + (wars && FileExists(dir + L"CryMT_Wars.dll") ? L"CryMT_Wars.dll" : L"CryMT.dll")).c_str());
 }
 } // namespace
 

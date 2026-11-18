@@ -280,6 +280,16 @@ window.CRYMT = (function () {
                 {id: 'harbor', label: 'Harbor', hint: L('harbor: много объектов и ИИ', 'harbor: many objects and AI')}],
         fps: {"vanilla": {"cpu2": [69.1, 17.5], "gpu": [133.6, 71.8], "village": [93.4, 45.9], "harbor": [87.8, 47.9]}, "mt": {"cpu2": [134.8, 61.4], "gpu": [189.7, 87.7], "village": [123.1, 74.8], "harbor": [124.1, 75.8]}, "dx12": {"cpu2": [125.0, 62.3], "gpu": [179.5, 66.0], "village": [122.7, 56.4], "harbor": [122.4, 75.7]}, "dlaa": {"cpu2": [128.0, 74.2], "gpu": [157.8, 119.3], "village": [113.2, 52.4], "harbor": [110.0, 75.4]}, "full": {"cpu2": [69.2, 52.5], "gpu": [99.5, 80.2], "village": [80.9, 34.8], "harbor": [82.7, 38.6]}}, // BENCH-DATA
     };
+    // Crysis Wars 6729 (2026-11-18, tools\prof\wars_bench.ps1: the maps' autotest demos, second of two passes; no
+    // minimum recorded, no Full: the GI is not checked on Wars yet).
+    const BENCH_WARS = {
+        system: L('Ryzen 7 5800X · RTX 4070 SUPER · 32 ГБ · 2560×1440 в окне · Very High', 'Ryzen 7 5800X · RTX 4070 SUPER · 32 GB · 2560×1440 window · Very High'),
+        tests: [{id: 'Mesa', label: 'Mesa', hint: L('Power Struggle: Mesa, демо autotest', 'Power Struggle: Mesa, autotest demo')},
+                {id: 'Shore', label: 'Shore', hint: L('Power Struggle: Shore, демо autotest', 'Power Struggle: Shore, autotest demo')},
+                {id: 'Tarmac', label: 'Tarmac', hint: L('Power Struggle: Tarmac, демо autotest', 'Power Struggle: Tarmac, autotest demo')},
+                {id: 'Steelmill', label: 'Steelmill', hint: L('Instant Action: Steelmill, демо autotest', 'Instant Action: Steelmill, autotest demo')}],
+        fps: {"vanilla": {"Mesa": [173.5, 0], "Shore": [193.1, 0], "Tarmac": [200.3, 0], "Steelmill": [249.5, 0]}, "mt": {"Mesa": [238.2, 0], "Shore": [254.3, 0], "Tarmac": [282.1, 0], "Steelmill": [265.1, 0]}, "dx12": {"Mesa": [237.1, 0], "Shore": [240.7, 0], "Tarmac": [276.8, 0], "Steelmill": [246.6, 0]}, "dlaa": {"Mesa": [218.6, 0], "Shore": [192.8, 0], "Tarmac": [241.1, 0], "Steelmill": [216.1, 0]}},
+    };
 
     // In-game keys (CryMT's panel; changes last until the game exits, the launcher keeps the lasting ones).
     // [key, what it does, option id it toggles live (optional)]
@@ -323,5 +333,5 @@ window.CRYMT = (function () {
         mods: [], gpu: '', dlss: true, editor: false, // <game>\Mods: [{name, dll, dll32, shaders, gi}]; the graphics card
     };
 
-    return {SECTIONS, OPTIONS, PRESETS, HOTKEYS, ALWAYS, NEWS, STATUS, UPDATE, BENCH};
+    return {SECTIONS, OPTIONS, PRESETS, HOTKEYS, ALWAYS, NEWS, STATUS, UPDATE, BENCH, BENCH_WARS};
 })();
