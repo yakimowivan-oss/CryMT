@@ -1,0 +1,3 @@
+CryRenderD3D10.dll	382D84E0	382DB4E0	manual: kCbBound, its neighbour arrays kCbObjects / kCbMapped moved by +0x3000
+CryRenderD3D10.dll	381BE740	381BFB40	manual: the call at the mapped site 380E698C (6156 380E68BC)
+CryRenderD3D10.dll	381BE590	381BF990	manual: the calls at the mapped sites 380E69CC, 380E6AD3 (6156 380E68FC, 380E6A03)

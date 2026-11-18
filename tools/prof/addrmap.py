@@ -108,6 +108,59 @@ def addresses():
     return found
 
 
+def vtables(pe):
+    """{vtable VA: (RTTI name, COL offset)} from the MSVC x64 RTTI: type descriptor (name at +16) <- complete object
+    locator (signature 0 or 1, offset, cdOffset, type descriptor RVA) <- the qword before the vtable."""
+    d, base = pe.d, pe.base
+    tds = {}
+    for m in re.finditer(rb'\.\?AV[\x21-\x7e]+?@@\x00', d):
+        o = m.start() - 16
+        for name, va, vsz, rp, rs in pe.secs:
+            if rp <= o < rp + rs:
+                tds[o - rp + va] = m.group(0)[:-1].decode()
+    cols = {}
+    for name, va, vsz, rp, rs in pe.secs:
+        if name not in ('.rdata', '.data'):
+            continue
+        for o in range(rp, rp + rs - 24, 4):
+            sig, off, cd, ptd = struct.unpack_from('<IIII', d, o)
+            if sig in (0, 1) and ptd in tds:
+                cols[base + o - rp + va] = (tds[ptd], off)
+    out = {}
+    for name, va, vsz, rp, rs in pe.secs:
+        if name != '.rdata':
+            continue
+        for o in range(rp, rp + rs - 16, 8):
+            q = struct.unpack_from('<Q', d, o)[0]
+            if q in cols:
+                out[base + o - rp + va + 8] = cols[q]
+    return out
+
+
+def signature(pe_a, pe_b, x, count=12):
+    """The other build's address of the code at x, by its next `count` instructions with branch targets and
+    RIP-relative displacements masked; None unless exactly one match in the other build's executable sections."""
+    o = pe_a.off(x - pe_a.base)
+    if o is None:
+        return None
+    pat = b''
+    for ad, n, mn, ops in list(md.disasm_lite(pe_a.d[o:o + 16 * count], x))[:count]:
+        raw = pe_a.d[o + (ad - x):o + (ad - x) + n]
+        if 'rip' in ops or (mn.startswith(('j', 'call')) and n >= 5):
+            pat += re.escape(raw[:-4]) + b'.{4}'
+        else:
+            pat += re.escape(raw)
+    hits = []
+    for name, va, vsz, rp, rs in pe_b.secs:
+        if name != '.text':
+            continue
+        for m in re.finditer(pat, pe_b.d[rp:rp + rs], re.S):
+            hits.append(pe_b.base + va + m.start())
+            if len(hits) > 1:
+                return None
+    return hits[0] if hits else None
+
+
 wanted = addresses()
 results = []
 for mod in MODULES:
@@ -164,6 +217,18 @@ for mod in MODULES:
             if i in idx and idx[i] in rb:
                 votes[x][rb[idx[i]]] += 1
     vkeys = sorted(votes)
+    vt_a, vt_b = vtables(a), vtables(b)
+    entries_a = collections.defaultdict(list)  # function -> [(vtable, slot)]
+    text_a = [(va, va + vsz) for name, va, vsz, rp, rs in a.secs if name == '.text']
+    for v in vt_a:
+        for slot in range(400):
+            o = a.off(v - a.base + 8 * slot)
+            if o is None:
+                break
+            q = struct.unpack_from('<Q', a.d, o)[0]
+            if not any(lo <= q - a.base < hi for lo, hi in text_a):
+                break
+            entries_a[q].append((v, slot))
     n_code = n_data = 0
     for x in sorted(mine):
         rva = x - a.base
@@ -188,7 +253,35 @@ for mod in MODULES:
                     break
         elif f:
             how = 'code: function changed, no counterpart'
-        if new is None and not f:
+        if new is None and sec == '.rdata' and x not in vt_a:
+            # inside a vtable: the same slot of the same class's vtable
+            starts = [v for v in vt_a if v < x <= v + 8 * 400]
+            if starts:
+                v = max(starts)
+                cands = [w for w, k in vt_b.items() if k == vt_a[v]]
+                if len(cands) == 1 and (x - v) % 8 == 0:
+                    new, how = cands[0] + (x - v), 'data rtti slot %d of %s' % ((x - v) // 8, vt_a[v][0])
+        if new is None and sec == '.text' and x in entries_a:
+            # a function some vtable holds: the same slot of the same class's vtable in the other build
+            got = collections.Counter()
+            for v, slot in entries_a[x]:
+                cands = [w for w, k in vt_b.items() if k == vt_a[v]]
+                if len(cands) == 1:
+                    got[struct.unpack_from('<Q', b.d, b.off(cands[0] - b.base + 8 * slot))[0]] += 1
+            if len(got) == 1:
+                new, how = next(iter(got)), 'code vtable entry (%d vtables)' % len(entries_a[x])
+        if new is None and sec == '.rdata' and x in vt_a:
+            key = vt_a[x]
+            cands = [v for v, k in vt_b.items() if k == key]
+            if len(cands) == 1:
+                new, how = cands[0], 'data rtti %s' % key[0]
+            else:
+                how = 'data: vtable %s, %d in the other build' % (key[0], len(cands))
+        if new is None and sec == '.text':
+            s = signature(a, b, x)
+            if s is not None:
+                new, how = s, 'code signature'
+        if new is None and not f and not how.startswith('data: vtable'):
             if x in votes:
                 top_, cnt_ = votes[x].most_common(1)[0]
                 new, how = top_, 'data %d of %d votes' % (cnt_, sum(votes[x].values()))
@@ -205,6 +298,11 @@ for mod in MODULES:
         results.append((mod, x, new, how, sec, sorted(wanted[x])[:3] if isinstance(wanted, dict) else []))
     print('%-20s %4d addresses: %3d code mapped, %3d data mapped, %3d not; matched functions %d of %d' % (
         mod, len(mine), n_code, n_data, len(mine) - n_code - n_data, len(pairs), len(a.funcs)))
+# manual=<tsv>: module, 6156 address, other address, why - for what the matching cannot find (checked by hand).
+if opts.get('manual'):
+    manual = {int(p[1], 16): (int(p[2], 16), p[3]) for p in (l.rstrip('\n').split('\t') for l in open(opts['manual'])) if len(p) >= 4}
+    results = [(m, x, manual[x][0], manual[x][1], s, w) if new is None and x in manual else (m, x, new, how, s, w)
+               for m, x, new, how, s, w in results]
 out = opts.get('out')
 if out:
     with open(out, 'w') as f:
