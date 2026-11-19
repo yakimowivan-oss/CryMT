@@ -698,6 +698,7 @@ bool InitCore(IDXGIAdapter* engineAdapter)
         Log("DLSS off: RenderDoc is in the process");
     else if (GetEnvironmentVariableW(L"CRYMT_DLSS", dlssVar, 8) != 0 && wcscmp(dlssVar, L"0") != 0) // 0: off
         dlss::Init(g.dev, g.dev->GetAdapterLuid(), [](const char* text) { Log("%s", text); });
+    fsr::Init([](const char* text) { Log("%s", text); }); // its DLLs load when the FSR mode is first chosen
     D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
     if (FAILED(dlss::CreateQueue(g.dev, &qd, &g.queue)) ||
         FAILED(g.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&g.fence))))

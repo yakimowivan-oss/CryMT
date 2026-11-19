@@ -23,12 +23,13 @@ struct DlssSceneInfo;
 void Dx12SceneDone(const DlssSceneInfo* info);
 // Context thread: the main camera of the frame being drawn (view and projection for GI).
 void Dx12Camera(const DlssSceneInfo* info);
-// DLSS is running (CRYMT_DLSS and Streamline started); the back buffer size, for the camera jitter.
+// A temporal anti-aliasing mode runs (DLAA where DLSS started, FSR where its DLLs load), for the camera jitter.
 bool Dx12DlssActive();
 // The anti-aliasing mode now (GiControl.h kAa*): the panel's choice (DLAA only where DLSS started), else the default -
 // DLAA where DLSS started, else SMAA 1x (CRYMT_SMAA=0: the game's edge blur). Dx12DlssActive is true only in DLAA's mode.
 int Dx12AaMode();
 int Dx12AaDefault();
+bool Dx12AaAvailable(int mode); // DLAA: DLSS started; FSR: its DLLs load (tried at the first ask)
 bool Dx12ScreenSize(uint32_t* width, uint32_t* height);
 // Any thread: write that many frames from the next present to logs\play\key_<time>_w1_c<n>.ppm (the capture key).
 void Dx12CaptureNow(int frames, int flags); // flags for the name: 1 GI, 2 DLAA jitter, 4 object velocities

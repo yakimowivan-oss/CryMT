@@ -34,6 +34,7 @@
 
 #include "D3D12Backend.h"
 #include "Dlss.h"
+#include "Fsr.h"
 #include "Paths.h"
 #include "DrawPacket.h"
 #include "Window.h"
@@ -250,6 +251,11 @@ const char* const kSmaaShader =
 #include "shaders/smaa_lib.hlsl"
 #include "shaders/smaa.hlsl"
     ;
+
+// FSR's depth input copied into R32F (Device::RunFsr, d3d12/fsr.inc).
+const char* const kFsrDepthShader =
+#include "shaders/fsr.hlsl"
+    ;
 // ... its lookup textures (SMAA's own headers, MIT).
 #include "third_party/smaa/AreaTex.h"
 #include "third_party/smaa/SearchTex.h"
@@ -423,6 +429,7 @@ public:
 #include "d3d12/hiz.inc"
 #include "d3d12/matssr.inc"
 #include "d3d12/smaa.inc"
+#include "d3d12/fsr.inc"
 #include "d3d12/fog.inc"
 #include "d3d12/cube.inc"
 #include "d3d12/gi.inc"
@@ -544,17 +551,26 @@ public:
             return wcsncmp(text, L"after:", 6) == 0 ? GetTickCount() + static_cast<DWORD>(_wtoi(text + 6)) * 1000 : DWORD(1);
         }();
         const bool noEval = noEvalTick && GetTickCount() >= noEvalTick;
-        // DLAA only in its anti-aliasing mode (the panel switches it live); back on, it starts without the old history.
-        static bool dlaaPaused;
-        const bool dlaa = Dx12AaMode() == kAaDlaa;
-        if (dlss::Active() && !dlaa)
+        // DLAA and FSR only in their anti-aliasing modes (the panel switches them live); back on, each starts a new history.
+        static bool dlaaPaused, fsrPaused;
+        const int aaMode = Dx12AaMode();
+        const bool dlaa = aaMode == kAaDlaa && dlss::Active();
+        const bool useFsr = aaMode == kAaFsr && fsr::Available();
+        if (!dlaa)
             dlaaPaused = true;
-        else if (dlaa && dlaaPaused)
+        else if (dlaaPaused)
         {
             dlaaPaused = false;
             dlss::ForgetHistory();
         }
-        if (!dlss::Active() || !dlaa || !info || !info->valid || noEval)
+        if (!useFsr)
+            fsrPaused = true;
+        else if (fsrPaused)
+        {
+            fsrPaused = false;
+            fsr::ForgetHistory();
+        }
+        if (!(dlaa || useFsr) || !info || !info->valid || noEval)
             return;
         if (!m_rtv[0] || !m_dsv)
         {
@@ -676,7 +692,7 @@ public:
         }
         // The model comparison (panel: Engine > Compare DLAA models): a second DLSS with the other model into m_dlssOut2,
         // its right half put over the main output below.
-        const bool compare = g_giControl.dlssCompare >= 0;
+        const bool compare = dlaa && g_giControl.dlssCompare >= 0;
         if (compare && !m_dlssOut2)
         {
             D3D12_RESOURCE_DESC d = m_dlssOut->GetDesc();
@@ -695,10 +711,23 @@ public:
                                   m_dlssOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, color->width, color->height, motion,
                                   exposure ? m_dlssExposure : nullptr, kSrvState, bias ? bias->info->res : nullptr, kSrvState,
                                   compare ? m_dlssOut2 : nullptr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-        PassName("CryMT DLAA");
-        const bool done = dlss::Evaluate(m_list, images, *info);
-        PassNameEnd();
-        RestoreListState();
+        bool done;
+        if (useFsr)
+        {
+            if (!sanitized)
+            {
+                Require(color, kSrvState);
+                FlushBarriers();
+            }
+            done = RunFsr(sanitized ? m_dlssIn : color->res, depth, exposure, bias, *info);
+        }
+        else
+        {
+            PassName("CryMT DLAA");
+            done = dlss::Evaluate(m_list, images, *info);
+            PassNameEnd();
+            RestoreListState();
+        }
         if (exposure)
             m_barriers.push_back(Transition(m_dlssExposure, kSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         if (sanitized)
@@ -1629,7 +1658,7 @@ void Dx12EngineEnvCube(ID3D10Resource* cube)
 
 bool Dx12DlssActive()
 {
-    return dx12::g_device && dlss::Active() && dx12::g_screenWidth.load() != 0 && Dx12AaMode() == kAaDlaa;
+    return dx12::g_device && dx12::g_screenWidth.load() != 0 && AaTemporal(Dx12AaMode());
 }
 
 int Dx12AaDefault()
@@ -1641,12 +1670,21 @@ int Dx12AaDefault()
     return dlss::Active() ? kAaDlaa : smaa ? kAaSmaa : kAaEdge;
 }
 
+bool Dx12AaAvailable(int mode)
+{
+    if (mode == kAaDlaa)
+        return dlss::Active();
+    if (mode == kAaFsr) // the scene is handed over (DLSS or GI on); loads its DLLs the first time it is asked for
+        return dx12::g_device && dx12::g_device->m_stats.scenes > 0 && fsr::Available();
+    return mode >= 0 && mode < kAaModes;
+}
+
 int Dx12AaMode()
 {
     const int live = g_giControl.aa;
     if (live < 0 || live >= kAaModes)
         return Dx12AaDefault();
-    return live == kAaDlaa && !dlss::Active() ? kAaSmaa : live; // DLSS did not start: no DLAA to switch to
+    return Dx12AaAvailable(live) ? live : kAaSmaa; // DLSS did not start, FSR's DLLs missing: SMAA instead
 }
 
 bool Dx12ScreenSize(uint32_t* width, uint32_t* height)
@@ -1776,12 +1814,13 @@ void Dx12WriteStats(FILE* f, double frames)
         fprintf(f, "  CryMT's shaders: %u from the disk cache, %u compiled\n", g_shaderCacheHits.load(), g_shaderCacheMisses.load());
     }
     dlss::WriteStats(f);
+    fsr::WriteStats(f);
     fprintf(f, "  object motion: the motion blur target copied after its pass %llu times; bent vegetation's motion in %llu motion passes\n",
             static_cast<unsigned long long>(s.objectMotionCopies), static_cast<unsigned long long>(s.bendMotionPasses));
     fprintf(f, "  DLSS bias mask (water, particles): frames %llu, draws %llu, given to DLSS %llu\n", static_cast<unsigned long long>(s.biasFrames),
             static_cast<unsigned long long>(s.biasDraws), static_cast<unsigned long long>(s.biasGiven));
-    fprintf(f, "  anti-aliasing: mode %d at the end; SMAA 1x frames %llu, before the HUD %llu\n", Dx12AaMode(), static_cast<unsigned long long>(s.smaaRuns),
-            static_cast<unsigned long long>(s.smaaAtHud));
+    fprintf(f, "  anti-aliasing: mode %d at the end; SMAA 1x frames %llu, before the HUD %llu; FSR frames %llu\n", Dx12AaMode(),
+            static_cast<unsigned long long>(s.smaaRuns), static_cast<unsigned long long>(s.smaaAtHud), static_cast<unsigned long long>(s.fsrFrames));
     fprintf(f, "  exact object motion (the patched motion blur pass): frames %llu, draws %llu, read by the motion pass %llu\n",
             static_cast<unsigned long long>(s.objectMotionExactFrames), static_cast<unsigned long long>(s.objectMotionExactDraws),
             static_cast<unsigned long long>(s.objectMotionExactPasses));

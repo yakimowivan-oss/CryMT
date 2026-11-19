@@ -16,12 +16,12 @@ $launcher = "$root\src\launcher"
 $parts = [ordered]@{
     CryMT    = @{Out = 'CryMT.dll'; Args = @('-shared', '-Wno-unused-but-set-global', '-Wno-unused-function', "-I$root\sdk\streamline-v2.14.16\include",
                                               "-I$root\sdk\renderdoc") + @('CryMT.cpp', 'D3DLayer.cpp', 'D3D12Backend.cpp', 'Dlss.cpp', 'ZPass.cpp',
-                                              'Paths.cpp', 'Window.cpp', 'RenderDocCapture.cpp', 'MemoryFix.cpp', 'Pbr.cpp' | ForEach-Object { "$crymt\$_" }) +
+                                              'Paths.cpp', 'Window.cpp', 'RenderDocCapture.cpp', 'MemoryFix.cpp', 'Pbr.cpp', 'Fsr.cpp' | ForEach-Object { "$crymt\$_" }) +
                                             @('-luser32', '-luuid', '-ldxgi', '-lgdi32')}
     # Crysis Wars 6729: the same source with the Wars addresses (tools\build_wars.py makes src\crymt_wars first).
     CryMTWars = @{Out = 'CryMT_Wars.dll'; Args = @('-shared', '-Wno-unused-but-set-global', '-Wno-unused-function', "-I$root\sdk\streamline-v2.14.16\include",
                                                    "-I$root\sdk\renderdoc") + @('CryMT.cpp', 'D3DLayer.cpp', 'D3D12Backend.cpp', 'Dlss.cpp', 'ZPass.cpp',
-                                                   'Paths.cpp', 'Window.cpp', 'RenderDocCapture.cpp', 'MemoryFix.cpp', 'Pbr.cpp' | ForEach-Object { "$root\src\crymt_wars\$_" }) +
+                                                   'Paths.cpp', 'Window.cpp', 'RenderDocCapture.cpp', 'MemoryFix.cpp', 'Pbr.cpp', 'Fsr.cpp' | ForEach-Object { "$root\src\crymt_wars\$_" }) +
                                                  @('-luser32', '-luuid', '-ldxgi', '-lgdi32')}
     Loader   = @{Out = 'dbghelp.dll'; Args = @('-shared', "$crymt\proxy\DbgHelpProxy.cpp", "$crymt\proxy\DbgHelpStubs.S", "$crymt\proxy\DbgHelp.def")}
     Settings = @{Out = 'CryMTSettings.exe'; Args = @('-municode', '-mwindows', "$crymt\settings\Settings.cpp", '-luser32', '-lgdi32', '-lshell32',

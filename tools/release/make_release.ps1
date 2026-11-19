@@ -36,6 +36,8 @@ $files = [ordered]@{
     'CryMT/streamline/sl.common.dll'          = "$root\streamline\sl.common.dll"
     'CryMT/streamline/sl.dlss.dll'            = "$root\streamline\sl.dlss.dll"
     'CryMT/streamline/nvngx_dlss.dll'         = "$root\streamline\nvngx_dlss.dll"
+    'CryMT/fidelityfx/amd_fidelityfx_loader_dx12.dll'   = "$root\sdk\fidelityfx-v2.4.0-download\Kits\FidelityFX\signedbin\amd_fidelityfx_loader_dx12.dll"
+    'CryMT/fidelityfx/amd_fidelityfx_upscaler_dx12.dll' = "$root\sdk\fidelityfx-v2.4.0-download\Kits\FidelityFX\signedbin\amd_fidelityfx_upscaler_dx12.dll"
     'CryMT/README_RU.txt'                     = "$PSScriptRoot\package\README_RU.txt"
     'CryMT/README_EN.txt'                     = "$PSScriptRoot\package\README_EN.txt"
     'CryMT/licenses/CryMT-GPL-3.0.txt'        = "$root\LICENSE"
@@ -46,6 +48,7 @@ $files = [ordered]@{
     'CryMT/licenses/bend_sss.license.txt'     = "$root\src\crymt\BendSss.LICENSE.txt"
     'CryMT/licenses/fidelityfx.license.txt'   = "$root\src\crymt\FidelityFX.LICENSE.txt"
     'CryMT/licenses/smaa.license.txt'         = "$root\src\crymt\SMAA.LICENSE.txt"
+    'CryMT/licenses/fidelityfx_sdk.license.txt' = "$root\sdk\fidelityfx-v2.4.0-download\Kits\FidelityFX\docs\license.md"
     'CryMT/licenses/tonemapping.license.txt'  = "$root\src\crymt\ToneMapping.LICENSE.txt"
 }
 foreach ($ui in Get-ChildItem "$root\src\launcher\ui" -File) { $files["CryMT/ui/$($ui.Name)"] = $ui.FullName }

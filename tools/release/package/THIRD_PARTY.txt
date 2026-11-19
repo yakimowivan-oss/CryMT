@@ -15,6 +15,14 @@ NVIDIA DLSS (nvngx_dlss.dll)
   License: NVIDIA DLSS license (nvngx_dlss.license.txt)
   Note:    NVIDIA, DLSS and RTX are trademarks of NVIDIA Corporation.
 
+AMD FidelityFX SDK 2.4.0: upscaler through the FidelityFX API
+  Files:   fidelityfx\amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll (signed by AMD,
+           unmodified); CryMT.dll loads them when the FSR anti-aliasing mode is chosen. The API headers
+           (ffx_api*.h, ffx_upscale.h) are compiled into CryMT.dll.
+  Source:  https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+  License: AMD FidelityFX SDK license, binary redistribution (fidelityfx_sdk.license.txt); the headers MIT.
+  Note:    AMD, FidelityFX and FSR are trademarks of Advanced Micro Devices, Inc.
+
 Microsoft Edge WebView2 SDK 1.0.2903.40
   Files:   WebView2Loader.dll
   License: BSD-style (webview2.license.txt)

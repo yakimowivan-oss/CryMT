@@ -144,7 +144,7 @@
         static const int tonemapExposures[5] = {60, 80, 100, 125, 160};
         static const char* const dlssModel[] = {"K (ТРАНСФОРМЕР)|K (TRANSFORMER)", "J", "L (DLSS 4.5)|L (DLSS 4.5)", "M (DLSS 4.5)|M (DLSS 4.5)",
                                                 "F (CNN)|F (CNN)", "E (CNN)|E (CNN)"};
-        static const char* const aaModes[] = {"ВЫКЛ|OFF", "SMAA 1X", "EDGEAA ИГРЫ|GAME'S EDGEAA", "SMAA 1X + EDGEAA", "DLAA",
+        static const char* const aaModes[] = {"ВЫКЛ|OFF", "SMAA 1X", "EDGEAA ИГРЫ|GAME'S EDGEAA", "SMAA 1X + EDGEAA", "DLAA", "FSR NATIVE AA",
                                               "SMAA: КРАЯ (ОТЛАДКА)|SMAA: EDGES (DEBUG)", "SMAA СЛЕВА, ВЫКЛ СПРАВА|SMAA LEFT, OFF RIGHT"};
         static const char* const dlssCompare[] = {"ВЫКЛ|OFF", "СПРАВА K|RIGHT: K", "СПРАВА J|RIGHT: J", "СПРАВА L|RIGHT: L", "СПРАВА M|RIGHT: M",
                                                   "СПРАВА F|RIGHT: F", "СПРАВА E|RIGHT: E"};
@@ -423,16 +423,25 @@
              [] { return GiBase().envSun ? 1 : 0; }, [](int v) { g_giControl.envSun = v; }, true, nullptr},
             // Engine
             // The anti-aliasing mode (GiControl.h kAa*): SMAA 1x (d3d12/smaa.inc), the game's edge blur (r_UseEdgeAA), DLAA
-            // where DLSS started (its jitter and DLSS stop in the other modes), SMAA's debug views. Live only: the next
-            // start has the default again.
+            // where DLSS started, FSR where its DLLs load (the jitter, DLSS and FSR stop in the other modes), SMAA's debug
+            // views. Live only: the next start has the default again. FSR shows the upscaler the API chose (3.1.5 / 4).
             {4, "Сглаживание|Anti-aliasing", 0, kAaModes - 1, 1, true, aaModes, 0, nullptr, [] { return Dx12AaMode(); },
              [] { return Dx12AaDefault(); },
              [](int v) {
-                 if (v == kAaDlaa && !dlss::Active()) // no DLSS: past DLAA in the step's direction
-                     v = Dx12AaMode() > kAaDlaa ? kAaDlaa - 1 : kAaDlaa + 1;
+                 // An unavailable mode is passed over in the step's direction (wrapping round the list).
+                 const int cur = Dx12AaMode();
+                 const int dir = v == (cur + 1) % kAaModes ? 1 : -1;
+                 for (int i = 0; i < kAaModes && !Dx12AaAvailable(v); i++)
+                     v = (v + dir + kAaModes) % kAaModes;
                  CryMTSetAaMode(v);
              },
-             true, nullptr},
+             true, [](bool ru) {
+                 const int m = Dx12AaMode();
+                 std::string t = PanelLang(aaModes[m], ru);
+                 if (m == kAaFsr && fsr::ProviderName()[0])
+                     t += std::string(" (") + fsr::ProviderName() + ")";
+                 return t;
+             }},
             // The last tone curve: the engine's, Khronos PBR Neutral, AgX, AgX punchy (kTonemapDecl), to compare; the
             // exposure against each one's own, matched to the engine's mid tones.
             {4, "Тонмаппинг|Tone mapping", 0, 3, 1, true, tonemap, 0, nullptr, [] { return TonemapMode(); },
