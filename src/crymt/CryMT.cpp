@@ -8526,6 +8526,56 @@ void EnsureUnhandledExceptionFilter()
         g_foreignFilterCount.store(count + 1, std::memory_order_release);
 }
 
+// Where the vectored handler looks at an exception at all: the engine's code (the game's Cry*.dll and their CRT
+// MSVCR80 / MSVCP80), CryMT and the executable, recorded as they load (OnDll, CryMT's start) - never by asking the loader
+// inside the handler. A first-chance exception anywhere else (ntdll, system DLLs, a shell extension in a file dialog, an
+// overlay) is usually handled where it happens and may come while its thread holds the loader's lock: Sandbox X's
+// Save As froze for good (2026-11-19) when OldNewExplorer64 faulted inside LoadResource and the handler wrote a minidump
+// there (dbgcore suspended the other threads, then waited for the loader lock this thread held).
+struct CodeRange
+{
+    std::atomic<uintptr_t> begin{0}, end{0};
+};
+CodeRange g_codeRanges[64];
+std::atomic<int> g_codeRangeCount{0};
+std::mutex g_codeRangeLock;
+
+void AddCodeRange(uintptr_t base, size_t size)
+{
+    if (!base || !size)
+        return;
+    std::lock_guard<std::mutex> guard(g_codeRangeLock);
+    const int n = g_codeRangeCount.load(std::memory_order_relaxed);
+    for (int i = 0; i < n; i++)
+        if (g_codeRanges[i].begin.load(std::memory_order_relaxed) == base)
+            return;
+    if (n >= 64)
+        return;
+    g_codeRanges[n].begin.store(base, std::memory_order_relaxed);
+    g_codeRanges[n].end.store(base + size, std::memory_order_relaxed);
+    g_codeRangeCount.store(n + 1, std::memory_order_release);
+}
+
+// A module's image size from its header (CryMT's start: the modules loaded before it).
+void AddModuleCodeRange(HMODULE module)
+{
+    if (!module)
+        return;
+    const auto base = reinterpret_cast<uintptr_t>(module);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    AddCodeRange(base, nt->OptionalHeader.SizeOfImage);
+}
+
+bool InEngineCode(const void* address)
+{
+    const auto a = reinterpret_cast<uintptr_t>(address);
+    const int n = g_codeRangeCount.load(std::memory_order_acquire);
+    for (int i = 0; i < n; i++)
+        if (a >= g_codeRanges[i].begin.load(std::memory_order_relaxed) && a < g_codeRanges[i].end.load(std::memory_order_relaxed))
+            return true;
+    return false;
+}
+
 // Logs the thread and unwound stack of the first faults, then lets the normal handlers run.
 LONG CALLBACK OnException(EXCEPTION_POINTERS* info)
 {
@@ -8534,6 +8584,9 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* info)
     // message in ExceptionInformation[0]); the engine often ends before Game.log has it, so it is kept here.
     const bool launcher = (code & 0xFFFFFFFC) == 0xE0C1C100;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_ILLEGAL_INSTRUCTION && !launcher)
+        return EXCEPTION_CONTINUE_SEARCH;
+    // Not the engine's code (the launcher's codes come through KERNELBASE's RaiseException): left alone, first chance.
+    if (!launcher && !InEngineCode(info->ExceptionRecord->ExceptionAddress))
         return EXCEPTION_CONTINUE_SEARCH;
     if (InterlockedIncrement(&g_faults) > 3)
         return EXCEPTION_CONTINUE_SEARCH;
@@ -11117,6 +11170,9 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
     if (reason != 1 || g_off)
         return;
     const UNICODE_STRING* n = data->baseName;
+    // The engine's code for the vectored handler (InEngineCode): the game's Cry*.dll, their CRT, the stock editor.
+    if ((n->Length >= 6 && _wcsnicmp(n->Buffer, L"Cry", 3) == 0) || NameIs(n, L"MSVCR80.dll") || NameIs(n, L"MSVCP80.dll") || NameIs(n, L"Editor.exe"))
+        AddCodeRange(reinterpret_cast<uintptr_t>(data->base), data->size);
     if (NameIs(n, L"CryNetwork.dll"))
     {
         const int hooked = HookGameSpyLookups(reinterpret_cast<uintptr_t>(data->base));
@@ -11488,6 +11544,21 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         if (GetEnvironmentVariableW(L"CRYMT_WARMUP", level, 8))
             g_warmupFrames = _wtoi(level);
         EnsureUnhandledExceptionFilter();
+        // The engine's code the vectored handler looks at (InEngineCode): the executable, CryMT and its loader, and the
+        // engine's modules already loaded; the rest are added as they load (OnDll).
+        {
+            AddModuleCodeRange(GetModuleHandleW(nullptr));
+            HMODULE self = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&OnException), &self);
+            AddModuleCodeRange(self);
+            static const wchar_t* const kEngine[] = {L"dbghelp.dll", L"CrySystem.dll", L"CryRenderD3D10.dll", L"Cry3DEngine.dll", L"CryAction.dll",
+                                                     L"CryGame.dll", L"CryAnimation.dll", L"CryPhysics.dll", L"CryNetwork.dll", L"CryEntitySystem.dll",
+                                                     L"CryScriptSystem.dll", L"CryInput.dll", L"CrySoundSystem.dll", L"CryFont.dll", L"CryAISystem.dll",
+                                                     L"CryMovie.dll", L"MSVCR80.dll", L"MSVCP80.dll", L"Editor.exe"};
+            for (const wchar_t* name : kEngine)
+                AddModuleCodeRange(GetModuleHandleW(name));
+        }
         AddVectoredExceptionHandler(1, OnException);
         if (g_mode == 2)
             CreateThread(nullptr, 0, WatchdogMain, nullptr, 0, nullptr);
