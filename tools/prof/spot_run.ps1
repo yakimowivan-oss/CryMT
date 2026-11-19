@@ -5,7 +5,8 @@ param([string[]]$Variants = 'full,nogi,geomcache,nogeom,nozown', [string]$Pre = 
       [string]$Mode = 'dlaa', # -Mode mt: the "MT only" preset (the stock D3D10 renderer), dx12, dlaa
       [string]$Exec = 'girecord', # -Exec giplay_rooms: the user's girooms demo (VisArea rooms, lamps; quits at its end)
       [string]$Map = 'village', # -Map mine: the level loaded
-      [string]$StartTime = '7') # hour of the day (mine: 12, its sun is ~13 degrees at 7)
+      [string]$StartTime = '7', # hour of the day (mine: 12, its sun is ~13 degrees at 7)
+      [string]$ExtraArgs = '') # more of the game's command line, e.g. '-mod SandboxX' (test assets in a mod folder)
 # Frame times at one place on village (default: the user's spot of 2026-11-12, CamPos 1103 1390 139, Angl -5 0 -64 at
 # 7:00, flying: the ground there is under water at ~98), about 50 s a run. CryMT's test commands (crymt_wait/
 # crymt_waitlevel pace them): once the level runs, the player's physics off (holds it in the air; SimulateOnAction
@@ -172,7 +173,7 @@ foreach ($v in ($Variants | ForEach-Object { $_ -split ',' })) {
     foreach ($e in $d.Env.GetEnumerator()) { $vars[$e.Key] = $e.Value }
     foreach ($e in $vars.GetEnumerator()) { Set-Item "Env:$($e.Key)" $e.Value }
     $focusLines = if (Test-Path $focus) { (Get-Content $focus).Count } else { 0 }
-    $gameArgs = "-dx10 -DEVMODE -crymt=$Mode -crymt-gi=$($d.Gi) +r_Width $Width +r_Height $Height +r_Fullscreen 0 +map $Map +exec $Exec"
+    $gameArgs = "-dx10 -DEVMODE -crymt=$Mode -crymt-gi=$($d.Gi) +r_Width $Width +r_Height $Height +r_Fullscreen 0 +map $Map +exec $Exec $ExtraArgs"
     foreach ($f in 'crymt_vis.txt', 'crymt_lightlog.txt') { Remove-Item "$g\CryMT\logs\mt\$f" -ErrorAction SilentlyContinue } # no stale copies
     $p = Start-Process "$g\Bin64\Crysis.exe" -ArgumentList $gameArgs -WorkingDirectory "$g\Bin64" -PassThru
     if ($Sample) {
