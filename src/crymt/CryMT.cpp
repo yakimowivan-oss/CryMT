@@ -119,7 +119,13 @@ std::string g_faultPath, g_hangPath;
 // A minidump of an unhandled crash (a contributor's patch, GetMainViewport.patch, 2026-11-14): logs\mt\crymt_crash.dmp and
 // how its writing went (crymt_dump.txt); the filter is set again every second, as the engine sets its own.
 std::wstring g_dumpPath, g_dumpStatusPath;
-std::atomic<LPTOP_LEVEL_EXCEPTION_FILTER> g_previousUnhandledFilter{};
+// The filters that took the top from CryMT's, newest first (the one found at the first install stays last). A filter that
+// displaces CryMT's usually chains back to it (a C runtime's remembers the one it replaced): remembering only the newest
+// made a loop (Sandbox X, 2026-11-19: XINPUT1_3's CRT filter and CryMT's called each other forever, 100 % CPU). Each entry
+// into CryMT's filter on a thread passes the crash to the next one in this list, so every filter runs once.
+constexpr int kMaxForeignFilters = 8;
+std::atomic<LPTOP_LEVEL_EXCEPTION_FILTER> g_foreignFilters[kMaxForeignFilters];
+std::atomic<int> g_foreignFilterCount{0};
 volatile LONG g_dumpWriting;
 void EnsureUnhandledExceptionFilter();
 // The Sandbox Editor (Editor.exe / EditorLauncher.exe, or CRYMT_EDITOR=1): its previews and wireframe views share the
@@ -8380,15 +8386,42 @@ LONG WINAPI OnUnhandledException(EXCEPTION_POINTERS* info)
 {
     if (InterlockedCompareExchange(&g_dumpWriting, 1, 0) == 0)
         WriteCrashDump(info);
-    const LPTOP_LEVEL_EXCEPTION_FILTER previous = g_previousUnhandledFilter.load(std::memory_order_acquire);
-    return previous && previous != OnUnhandledException ? previous(info) : EXCEPTION_CONTINUE_SEARCH;
+    // How many times this thread is inside CryMT's filter now: the n-th entry calls the n-th foreign filter.
+    static thread_local int depth = 0;
+    const int index = depth;
+    if (index >= g_foreignFilterCount.load(std::memory_order_acquire))
+        return EXCEPTION_CONTINUE_SEARCH;
+    const LPTOP_LEVEL_EXCEPTION_FILTER next = g_foreignFilters[index].load(std::memory_order_acquire);
+    if (!next || next == OnUnhandledException)
+        return EXCEPTION_CONTINUE_SEARCH;
+    depth = index + 1;
+    const LONG result = next(info);
+    depth = index;
+    return result;
 }
 
 void EnsureUnhandledExceptionFilter()
 {
+    static std::mutex lock;
+    std::lock_guard<std::mutex> guard(lock);
     const LPTOP_LEVEL_EXCEPTION_FILTER previous = SetUnhandledExceptionFilter(OnUnhandledException);
-    if (previous && previous != OnUnhandledException)
-        g_previousUnhandledFilter.store(previous, std::memory_order_release);
+    if (!previous || previous == OnUnhandledException)
+        return;
+    // Newest first: a filter already known moves to the front; a new one goes in front (when full, the one before the last
+    // drops out, the first-install one stays).
+    int count = g_foreignFilterCount.load(std::memory_order_relaxed);
+    int at = 0;
+    while (at < count && g_foreignFilters[at].load(std::memory_order_relaxed) != previous)
+        at++;
+    const bool known = at < count;
+    if (known && at == 0)
+        return;
+    const int last = known ? at : (count < kMaxForeignFilters ? count : kMaxForeignFilters - 2);
+    for (int i = last; i > 0; i--)
+        g_foreignFilters[i].store(g_foreignFilters[i - 1].load(std::memory_order_relaxed), std::memory_order_release);
+    g_foreignFilters[0].store(previous, std::memory_order_release);
+    if (!known && count < kMaxForeignFilters)
+        g_foreignFilterCount.store(count + 1, std::memory_order_release);
 }
 
 // Logs the thread and unwound stack of the first faults, then lets the normal handlers run.
