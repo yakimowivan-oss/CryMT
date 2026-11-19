@@ -52,6 +52,7 @@ uint64_t CryMTWorldFrame(); // CryMT.cpp: world frames since start
 void CryMTConsoleCommand(const char* command); // CryMT.cpp, main thread: the panel's engine settings
 void CryMTSetTimeOfDay(float hours);           // CryMT.cpp, main thread: the panel's time of day
 void CryMTSetAaMode(int mode);                  // CryMT.cpp, main thread: the panel's anti-aliasing mode
+bool CryMTIsEditor();                           // CryMT.cpp: an editor hosts the engine (Editor.exe, CRYMT_EDITOR=1)
 GiControl g_giControl;
 
 namespace dx12
@@ -1676,7 +1677,9 @@ int Dx12AaDefault()
         wchar_t v[8] = {};
         return !(GetEnvironmentVariableW(L"CRYMT_SMAA", v, 8) && wcscmp(v, L"0") == 0);
     }();
-    return dlss::Active() ? kAaDlaa : smaa ? kAaSmaa : kAaEdge;
+    // SMAA T2x where DLSS did not start (the user, 2026-11-20: 1x alone is too weak); it is 1x in frames without motion
+    // vectors (menus, a preset without the scene's hand-over). The editor keeps 1x: the jitter shook its viewports.
+    return dlss::Active() ? kAaDlaa : !smaa ? kAaEdge : CryMTIsEditor() ? kAaSmaa : kAaSmaaT2x;
 }
 
 bool Dx12AaAvailable(int mode)
@@ -1695,7 +1698,7 @@ int Dx12AaMode()
     const int live = g_giControl.aa;
     if (live < 0 || live >= kAaModes)
         return Dx12AaDefault();
-    return Dx12AaAvailable(live) ? live : kAaSmaa; // DLSS did not start, FSR's DLLs missing: SMAA instead
+    return Dx12AaAvailable(live) ? live : Dx12AaDefault(); // DLSS did not start, FSR's DLLs missing: the default
 }
 
 bool Dx12ScreenSize(uint32_t* width, uint32_t* height)

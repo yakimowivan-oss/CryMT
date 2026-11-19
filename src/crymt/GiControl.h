@@ -78,7 +78,7 @@ struct GiControl
                                                              // environment's sun hidden in shadow 1 / 0; -1 as CRYMT_*
     std::atomic<int> pbrFiles{-1}; // the .pbr companions' maps (Illum) 1 / 0; -1 as CRYMT_PBR_FILES
     std::atomic<int> aa{-1}; // the anti-aliasing mode (kAa* below, panel: Engine > Anti-aliasing); -1: DLAA where DLSS
-                             // started, else SMAA 1x (CRYMT_SMAA=0: the game's edge blur)
+                             // started, else SMAA T2x (Dx12AaDefault)
     std::atomic<int> pbrEnergy{-1}, pbrSmith{-1}, pbrLightFresnel{-1}; // ... Illum's lights: energy conservation, Smith G
                                                                        // and N.L, the Fresnel per light 1 / 0; -1 as CRYMT_PBR_*
     std::atomic<int> resetSerial{0}; // crymt_gictl: the GI's history (probes, accumulation) starts over at each change

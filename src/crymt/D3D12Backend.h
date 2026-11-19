@@ -25,8 +25,8 @@ void Dx12SceneDone(const DlssSceneInfo* info);
 void Dx12Camera(const DlssSceneInfo* info);
 // A temporal anti-aliasing mode runs (DLAA where DLSS started, FSR where its DLLs load), for the camera jitter.
 bool Dx12DlssActive();
-// The anti-aliasing mode now (GiControl.h kAa*): the panel's choice (DLAA only where DLSS started), else the default -
-// DLAA where DLSS started, else SMAA 1x (CRYMT_SMAA=0: the game's edge blur). Dx12DlssActive is true only in DLAA's mode.
+// The anti-aliasing mode now (GiControl.h kAa*): the panel's choice where it can run, else the default - DLAA where DLSS
+// started, else SMAA T2x (1x in the editor; CRYMT_SMAA=0: the game's edge blur). Dx12DlssActive: a temporal mode runs.
 int Dx12AaMode();
 int Dx12AaDefault();
 bool Dx12AaAvailable(int mode); // DLAA: DLSS started; FSR: its DLLs load (tried at the first ask)

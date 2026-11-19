@@ -10618,6 +10618,7 @@ void InstallDeferredFree()
 void CryMTConsoleCommand(const char* command) { ConsoleCommand(command); }
 void CryMTSetTimeOfDay(float hours) { SetTimeOfDay(hours, true); }
 void CryMTSetAaMode(int mode) { SetAaMode(mode); }
+bool CryMTIsEditor() { return g_editor; }
 
 extern "C" void __cdecl FenceHook(int reason)
 {
