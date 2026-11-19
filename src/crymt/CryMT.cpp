@@ -253,10 +253,6 @@ std::atomic<uint64_t> g_rtEndEfTicks{0};
 uint64_t g_commands;
 uint64_t g_ringFullWaits;
 uint64_t g_arenaFullWaits;
-using CreateDeviceFn = HRESULT(WINAPI*)(void*, int, HMODULE, UINT, UINT, void**);
-CreateDeviceFn g_realCreateDevice;
-using GetProcFn = FARPROC(WINAPI*)(HMODULE, LPCSTR);
-GetProcFn g_realGetProcAddress;
 int g_level = 2;
 
 // ID3D10Device calls made by the main thread while the render thread may be running.
@@ -8219,76 +8215,10 @@ void PatchDeviceVtable(void* device)
     SetupLog(line);
 }
 
-HRESULT WINAPI HookCreateDevice(void* adapter, int type, HMODULE sw, UINT flags, UINT sdk, void** device)
-{
-    char line[160];
-    const UINT newFlags = g_mode == 2 ? (flags & ~1u) : flags;
-    const HRESULT hr = g_realCreateDevice(adapter, type, sw, newFlags, sdk, device);
-    sprintf_s(line, "D3D10CreateDevice flags=0x%x -> 0x%x hr=0x%lx", flags, newFlags, static_cast<unsigned long>(hr));
-    SetupLog(line);
-    if (SUCCEEDED(hr) && device && *device)
-    {
-        static const GUID kMultithread = {0x9B7E4E00, 0x342C, 0x4106, {0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0}};
-        auto* unk = static_cast<IUnknown*>(*device);
-        void* mt = nullptr;
-        if (SUCCEEDED(unk->QueryInterface(kMultithread, &mt)) && mt)
-        {
-            using SetFn = BOOL(STDMETHODCALLTYPE*)(void*, BOOL);
-            using GetFn = BOOL(STDMETHODCALLTYPE*)(void*);
-            auto** vt = *reinterpret_cast<void***>(mt);
-            const BOOL was = reinterpret_cast<GetFn>(vt[6])(mt);
-            if (g_mode == 2)
-                reinterpret_cast<SetFn>(vt[5])(mt, TRUE);
-            sprintf_s(line, "multithread protected was=%d now=%d", was, reinterpret_cast<GetFn>(vt[6])(mt));
-            SetupLog(line);
-            static_cast<IUnknown*>(mt)->Release();
-        }
-        if (g_mode == 2)
-            PatchDeviceVtable(*device);
-    }
-    WriteStats();
-    return hr;
-}
-
-FARPROC WINAPI HookGetProcAddress(HMODULE module, LPCSTR name)
-{
-    FARPROC p = g_realGetProcAddress(module, name);
-    if (p && HIWORD(reinterpret_cast<uintptr_t>(name)) && strcmp(name, "D3D10CreateDevice") == 0)
-    {
-        g_realCreateDevice = reinterpret_cast<CreateDeviceFn>(p);
-        return reinterpret_cast<FARPROC>(&HookCreateDevice);
-    }
-    return p;
-}
-
-void PatchGetProcAddress(uintptr_t base)
-{
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + reinterpret_cast<IMAGE_DOS_HEADER*>(base)->e_lfanew);
-    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    for (auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; imp++)
-    {
-        if (_stricmp(reinterpret_cast<const char*>(base + imp->Name), "kernel32.dll") != 0)
-            continue;
-        auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->OriginalFirstThunk);
-        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
-        for (; names->u1.AddressOfData; names++, iat++)
-        {
-            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal))
-                continue;
-            auto* byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
-            if (strcmp(reinterpret_cast<const char*>(byName->Name), "GetProcAddress") != 0)
-                continue;
-            DWORD old;
-            VirtualProtect(&iat->u1.Function, sizeof(void*), PAGE_READWRITE, &old);
-            g_realGetProcAddress = reinterpret_cast<GetProcFn>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetProcAddress"));
-            iat->u1.Function = reinterpret_cast<ULONGLONG>(&HookGetProcAddress);
-            VirtualProtect(&iat->u1.Function, sizeof(void*), old, &old);
-            SetupLog("GetProcAddress import patched");
-            return;
-        }
-    }
-    SetupLog("GetProcAddress import not found");
-}
+// The renderer's D3D10CreateDevice is intercepted only through d3d10.dll's export table (D3DLayer.cpp). An older hook on
+// the renderer's GetProcAddress import (strip SINGLETHREADED, multithread protection, device vtable gate) was set in the
+// DLL notification, before the loader writes the import table, so it never ran in the game or Editor.exe; under Sandbox X
+// (2026-11-19) it survived, took the flag off the final device and kept D3D12 off. Removed.
 
 void TryPatchRenderer(uintptr_t base)
 {
@@ -8297,7 +8227,6 @@ void TryPatchRenderer(uintptr_t base)
         SetupLog("renderer not at preferred base, hooks disabled");
         return;
     }
-    PatchGetProcAddress(base);
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     auto* sec = IMAGE_FIRST_SECTION(nt);

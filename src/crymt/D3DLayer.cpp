@@ -2432,19 +2432,11 @@ HRESULT WINAPI HookD3D10CreateDevice(IDXGIAdapter* adapter, D3D10_DRIVER_TYPE ty
     snprintf(line, sizeof(line), "D3D10CreateDevice called: type=%d flags=0x%x sdk=%u original=%p", type, flags, sdk,
              reinterpret_cast<void*>(g_createDevice));
     Trace(line);
-    // The renderer's final device: the game and Editor.exe ask it single-threaded; an editor host (CRYMT_HOST, the user's
-    // Sandbox X, 2026-11-19) got it without that flag, which kept D3D12 off. It is the one the renderer's device setup
-    // creates through its wrapper 0x381C9CF0 from 0x381C4629 (the adapter probes come from 0x381C7E26): in a host that
-    // call counts as the final device whatever its flags.
-    constexpr uintptr_t kFinalDeviceCall = 0x381C4629;
+    // The renderer asks its final device single-threaded (flags 0x1) in the game, Editor.exe and Sandbox X alike; the
+    // adapter probes come from 0x381C7E26, the final device from 0x381C4629 (through the wrapper 0x381C9CF0). Under
+    // Sandbox X (2026-11-19) an old GetProcAddress hook of CryMT's had taken the flag off before this point (removed).
     void* frames[8] = {};
     const USHORT got = RtlCaptureStackBackTrace(1, 8, frames, nullptr);
-    static const bool host = GetEnvironmentVariableW(L"CRYMT_HOST", nullptr, 0) != 0;
-    if (host && got >= 2 && reinterpret_cast<uintptr_t>(frames[1]) == kFinalDeviceCall && !(flags & D3D10_CREATE_DEVICE_SINGLETHREADED))
-    {
-        flags |= D3D10_CREATE_DEVICE_SINGLETHREADED;
-        Trace("editor host: the renderer's final device (0x381C4629) asked thread-safe, taken as the final one");
-    }
     {
         // Who asks: the callers as module+offset.
         std::string callers = "  callers:";
