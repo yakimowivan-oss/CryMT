@@ -6,8 +6,19 @@
     // blur instead; the panel's Engine > Anti-aliasing, crymt_gictl aa N). The frame is copied (SMAA reads it while the
     // result is written), edges (RG8) and blending weights (RGBA8) are full size, the result is copied back.
     // The back buffer must be R8G8B8A8_UNORM (the game's); gamma-encoded, as SMAA's luma edges want.
+    // SMAA T2x (kAaSmaaT2x): the camera jitters between SMAA's two subsamples (CryMT.cpp NextJitter), the scene's hand-over
+    // makes the motion vectors (SceneDone: RunMotion only, m_smaaMotionFrame), the weights take the frame's subsample
+    // index, the blending goes into a history texture (two, in turn) with the motion's length in alpha, and a resolve mixes
+    // it with the previous frame's along the motion vectors. Without this frame's motion vectors (menus, the editor's
+    // other windows) it is SMAA 1x.
     ID3D12RootSignature* m_smaaRoot = nullptr;
-    ID3D12PipelineState* m_smaaPso[3] = {};
+    ID3D12PipelineState* m_smaaPso[5] = {}; // edges, weights, blend (1x), blendT2x, resolve
+    TextureCore m_smaaHist[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_smaaHistSrv[2]{}, m_smaaHistUav[2]{};
+    int m_smaaHistCur = 0;
+    uint64_t m_smaaHistFrame = ~0ull;   // the frame the other history texture was written in
+    uint64_t m_smaaMotionFrame = ~0ull; // the frame SceneDone made the motion vectors for T2x in
+    float m_smaaJitterX = 0.0f;         // that scene's jitter (pixels): its sign picks the subsample
     bool m_smaaFailed = false;
     TextureCore m_smaaColor{}, m_smaaEdges{}, m_smaaBlend{}, m_smaaOut{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_smaaColorSrv{}, m_smaaEdgesSrv{}, m_smaaEdgesUav{}, m_smaaBlendSrv{}, m_smaaBlendUav{}, m_smaaOutUav{}, m_smaaNullUav{};
@@ -19,20 +30,22 @@
 
     bool EnsureSmaaPipelines()
     {
-        if (m_smaaPso[2] || m_smaaFailed)
-            return m_smaaPso[2] != nullptr;
+        if (m_smaaPso[4] || m_smaaFailed)
+            return m_smaaPso[4] != nullptr;
         m_smaaFailed = true;
         using CompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*, UINT, UINT, ID3DBlob**, ID3DBlob**);
         HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
         auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
         if (!compile || !g_serializeRoot)
             return false;
-        ID3DBlob* code[3] = {};
-        const char* entries[3] = {"edges", "weights", "blend"};
-        for (int i = 0; i < 3; i++)
+        ID3DBlob* code[5] = {};
+        const char* entries[5] = {"edges", "weights", "blend", "blendT2x", "resolve"};
+        const D3D_SHADER_MACRO reprojection[] = {{"SMAA_REPROJECTION", "1"}, {nullptr, nullptr}}; // T2x's two passes
+        for (int i = 0; i < 5; i++)
         {
             ID3DBlob* errors = nullptr;
-            if (FAILED(compile(kSmaaShader, strlen(kSmaaShader), "CryMT_SMAA", nullptr, nullptr, entries[i], "cs_5_0", 1 << 15, 0, &code[i], &errors)))
+            if (FAILED(compile(kSmaaShader, strlen(kSmaaShader), "CryMT_SMAA", i >= 3 ? reprojection : nullptr, nullptr, entries[i], "cs_5_0", 1 << 15, 0,
+                               &code[i], &errors)))
             {
                 Log("SMAA shader %s: %s", entries[i], errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
                 if (errors)
@@ -44,7 +57,7 @@
             if (errors)
                 errors->Release();
         }
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 5}};
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kSmaaSrvs, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, kSmaaSrvs}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.Num32BitValues = 8;
@@ -73,7 +86,7 @@
             blob->Release();
         if (rootErrors)
             rootErrors->Release();
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 5; i++)
         {
             if (SUCCEEDED(hr))
             {
@@ -120,7 +133,7 @@
             g.dev->CreateUnorderedAccessView(nullptr, nullptr, &ud, m_smaaNullUav);
         }
         m_smaaFailed = FAILED(hr);
-        Log("SMAA 1x pipelines: %s", SUCCEEDED(hr) ? "ready" : "failed");
+        Log("SMAA 1x / T2x pipelines: %s", SUCCEEDED(hr) ? "ready" : "failed");
         return SUCCEEDED(hr);
     }
 
@@ -191,17 +204,22 @@
             !EnsureSmaaTexture(m_smaaBlend, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, true, &m_smaaBlendSrv, &m_smaaBlendUav) ||
             !EnsureSmaaTexture(m_smaaOut, w, h, bb->format, true, nullptr, &m_smaaOutUav))
             return;
+        // T2x where this frame's scene made the motion vectors at the back buffer's size; 1x otherwise.
+        const bool t2x = mode == kAaSmaaT2x && m_smaaMotionFrame == m_frame && m_dlssMvec && m_dlssWidth == w && m_dlssHeight == h &&
+                         EnsureSmaaTexture(m_smaaHist[0], w, h, DXGI_FORMAT_R8G8B8A8_UNORM, true, &m_smaaHistSrv[0], &m_smaaHistUav[0]) &&
+                         EnsureSmaaTexture(m_smaaHist[1], w, h, DXGI_FORMAT_R8G8B8A8_UNORM, true, &m_smaaHistSrv[1], &m_smaaHistUav[1]);
         m_smaaFrame = m_frame;
+        const int passes = t2x ? 4 : 3;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu0;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu0;
-        while (!m_srvRing.TryAlloc(24, cpu0, gpu0))
+        while (!m_srvRing.TryAlloc(passes * kSmaaTable, cpu0, gpu0))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
             PollFence();
             m_srvRing.Reclaim();
         }
-        PassName("CryMT SMAA");
+        PassName(t2x ? "CryMT SMAA T2x" : "CryMT SMAA");
         // The frame into the copy SMAA reads.
         const D3D12_RESOURCE_STATES before = bb->state;
         Require(bb, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -214,35 +232,66 @@
         Require(&m_smaaOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Require(m_smaaArea->info, kSrvState);
         Require(m_smaaSearch->info, kSrvState);
+        // T2x: this frame's blending into one history texture, the other one is the previous frame's (when it was the
+        // frame just before; else the resolve reads this frame's twice: no history after a gap).
+        TextureCore* cur = t2x ? &m_smaaHist[m_smaaHistCur] : nullptr;
+        TextureCore* prev = t2x ? &m_smaaHist[m_smaaHistCur ^ 1] : nullptr;
+        const bool history = t2x && m_smaaHistFrame + 1 == m_frame;
+        if (t2x)
+        {
+            Require(cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Require(prev, kSrvState);
+        }
         FlushBarriers();
         m_smaaArea->Refresh();
         m_smaaSearch->Refresh();
-        // Three tables of 5 views (t0 colour, t1 edges, t2 area, t3 search, t4 weights) and 3 UAVs (edges, weights, result):
-        // each pass gets only what it reads and writes, the rest null.
-        const D3D12_CPU_DESCRIPTOR_HANDLE srvs[3][5] = {{m_smaaColorSrv, g_nullSrv, g_nullSrv, g_nullSrv, g_nullSrv},
-                                                        {g_nullSrv, m_smaaEdgesSrv, m_smaaArea->cpu, m_smaaSearch->cpu, g_nullSrv},
-                                                        {m_smaaColorSrv, m_smaaEdgesSrv, g_nullSrv, g_nullSrv, m_smaaBlendSrv}};
-        const D3D12_CPU_DESCRIPTOR_HANDLE uavs[3][3] = {{m_smaaEdgesUav, m_smaaNullUav, m_smaaNullUav},
-                                                        {m_smaaNullUav, m_smaaBlendUav, m_smaaNullUav},
-                                                        {m_smaaNullUav, m_smaaNullUav, m_smaaOutUav}};
-        for (int p = 0; p < 3; p++)
-            for (int k = 0; k < 8; k++)
-                g.dev->CopyDescriptorsSimple(1, {cpu0.ptr + (p * 8 + k) * g.srvInc}, k < 5 ? srvs[p][k] : uavs[p][k - 5], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        // Tables of kSmaaSrvs views (t0 colour, t1 edges, t2 area, t3 search, t4 weights, t5 motion, t6 previous, t7 the
+        // frame) and 3 UAVs (edges, weights, result): each pass gets only what it reads and writes, the rest null.
+        const D3D12_CPU_DESCRIPTOR_HANDLE n = g_nullSrv, nu = m_smaaNullUav;
+        const D3D12_CPU_DESCRIPTOR_HANDLE prevSrv = !t2x ? n : history ? m_smaaHistSrv[m_smaaHistCur ^ 1] : m_smaaHistSrv[m_smaaHistCur];
+        const D3D12_CPU_DESCRIPTOR_HANDLE tables[4][kSmaaTable] = {
+            {m_smaaColorSrv, n, n, n, n, n, n, n, m_smaaEdgesUav, nu, nu},
+            {n, m_smaaEdgesSrv, m_smaaArea->cpu, m_smaaSearch->cpu, n, n, n, n, nu, m_smaaBlendUav, nu},
+            {m_smaaColorSrv, m_smaaEdgesSrv, n, n, m_smaaBlendSrv, n, n, n, nu, nu, t2x ? m_smaaHistUav[m_smaaHistCur] : m_smaaOutUav},
+            {t2x ? m_smaaHistSrv[m_smaaHistCur] : n, n, n, n, n, n, prevSrv, m_smaaColorSrv, nu, nu, m_smaaOutUav}};
+        for (int p = 0; p < passes; p++)
+            for (int k = 0; k < kSmaaTable; k++)
+            {
+                const D3D12_CPU_DESCRIPTOR_HANDLE dst{cpu0.ptr + (p * kSmaaTable + k) * g.srvInc};
+                if (t2x && k == 5 && p >= 2) // the motion vectors (CryMT's, shader-resource state since SceneDone)
+                    g.dev->CreateShaderResourceView(m_dlssMvec, nullptr, dst);
+                else
+                    g.dev->CopyDescriptorsSimple(1, dst, tables[p][k], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
         const uint32_t view = mode == kAaSmaaEdgesView ? 1 : mode == kAaSmaaSplit ? 2 : 0; // the debug views (smaa.hlsl blend)
+        // T2x's subsample (SMAA.hlsl @SUBSAMPLE_INDICES: jitter (0.25, -0.25) y up -> 1, (-0.25, 0.25) -> 2; CryMT's jitter
+        // is +y down, so +x is the first).
+        const uint32_t subsample = t2x ? (m_smaaJitterX > 0.0f ? 1u : 2u) : 0u;
         float constants[8] = {1.0f / w, 1.0f / h, static_cast<float>(w), static_cast<float>(h)};
         memcpy(&constants[4], &view, 4);
+        memcpy(&constants[5], &subsample, 4);
         m_list->SetComputeRootSignature(m_smaaRoot);
-        for (int p = 0; p < 3; p++)
+        for (int p = 0; p < passes; p++)
         {
             if (p == 1)
                 Require(&m_smaaEdges, kSrvState);
             if (p == 2)
                 Require(&m_smaaBlend, kSrvState);
+            if (p == 3)
+                Require(cur, kSrvState);
             FlushBarriers();
-            m_list->SetPipelineState(m_smaaPso[p]);
+            m_list->SetPipelineState(m_smaaPso[p < 2 ? p : t2x ? p + 1 : 2]);
             m_list->SetComputeRoot32BitConstants(0, 8, constants, 0);
-            m_list->SetComputeRootDescriptorTable(1, {gpu0.ptr + p * 8 * g.srvInc});
+            m_list->SetComputeRootDescriptorTable(1, {gpu0.ptr + p * kSmaaTable * g.srvInc});
             m_list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        }
+        if (t2x)
+        {
+            m_smaaHistFrame = m_frame;
+            m_smaaHistCur ^= 1;
+            m_stats.smaaT2x++;
+            if (history)
+                m_stats.smaaT2xResolved++;
         }
         // The result back into the frame.
         Require(&m_smaaOut, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -258,4 +307,6 @@
             m_stats.smaaAtHud++;
         if (m_stats.smaaRuns == 1)
             Log("SMAA 1x: first run, %ux%u, %s", w, h, atHud ? "before the HUD" : "at the present");
+        if (t2x && m_stats.smaaT2x == 1)
+            Log("SMAA T2x: first run, %ux%u, %s", w, h, atHud ? "before the HUD" : "at the present");
     }

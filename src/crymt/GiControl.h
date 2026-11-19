@@ -7,9 +7,9 @@
 // ini / environment says" until the panel or the back end sets it.
 
 // Anti-aliasing modes (GiControl::aa; D3D12 back end): none, SMAA 1x, the game's edge blur (r_UseEdgeAA 1), both, DLAA
-// (only where DLSS started), FSR native AA (Fsr.cpp, where its DLLs load; FSR 4 on AMD cards the API runs it on), and
-// SMAA's debug views: its edges over a darkened frame, SMAA on the left half only. The camera jitter runs only in the
-// temporal modes (DLAA, FSR).
+// (only where DLSS started), FSR native AA (Fsr.cpp, where its DLLs load; FSR 4 on AMD cards the API runs it on), SMAA
+// T2x (two jittered subsamples, d3d12/smaa.inc), and SMAA's debug views: its edges over a darkened frame, SMAA on the
+// left half only. The camera jitter runs only in the temporal modes (DLAA, FSR, SMAA T2x).
 enum AaMode
 {
     kAaOff,
@@ -18,17 +18,18 @@ enum AaMode
     kAaSmaaEdge,
     kAaDlaa,
     kAaFsr,
+    kAaSmaaT2x,
     kAaSmaaEdgesView,
     kAaSmaaSplit,
     kAaModes
 };
 inline bool AaSmaa(int mode)
 {
-    return mode == kAaSmaa || mode == kAaSmaaEdge || mode == kAaSmaaEdgesView || mode == kAaSmaaSplit;
+    return mode == kAaSmaa || mode == kAaSmaaEdge || mode == kAaSmaaT2x || mode == kAaSmaaEdgesView || mode == kAaSmaaSplit;
 }
 inline bool AaTemporal(int mode)
 {
-    return mode == kAaDlaa || mode == kAaFsr;
+    return mode == kAaDlaa || mode == kAaFsr || mode == kAaSmaaT2x;
 }
 inline bool AaEdge(int mode)
 {

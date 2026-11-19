@@ -213,6 +213,7 @@ struct Stats
     uint64_t dlssCompares; // frames the DLAA model comparison put its right half over the output
     uint64_t smaaRuns, smaaAtHud; // SMAA 1x frames (d3d12/smaa.inc), of them at the "CryMT HUD" mark (before the HUD)
     uint64_t fsrFrames;           // FSR native AA frames (d3d12/fsr.inc)
+    uint64_t smaaT2x, smaaT2xResolved; // SMAA T2x frames, of them mixed with the frame before
     uint64_t voxGeomDraws, voxGeomNoCamera, voxGeomSkipped, voxGeomNoPso, voxGeomPsos, voxGeomFoliage; // RunVoxelGeometry
     uint64_t voxGeomSolid; // of voxGeomDraws: not foliage
     uint64_t voxGeomStale; // replays skipped: the draw's list was done, its ring data possibly reused (VoxDraw::serial)

@@ -144,7 +144,7 @@
         static const int tonemapExposures[5] = {60, 80, 100, 125, 160};
         static const char* const dlssModel[] = {"K (ТРАНСФОРМЕР)|K (TRANSFORMER)", "J", "L (DLSS 4.5)|L (DLSS 4.5)", "M (DLSS 4.5)|M (DLSS 4.5)",
                                                 "F (CNN)|F (CNN)", "E (CNN)|E (CNN)"};
-        static const char* const aaModes[] = {"ВЫКЛ|OFF", "SMAA 1X", "EDGEAA ИГРЫ|GAME'S EDGEAA", "SMAA 1X + EDGEAA", "DLAA", "FSR NATIVE AA",
+        static const char* const aaModes[] = {"ВЫКЛ|OFF", "SMAA 1X", "EDGEAA ИГРЫ|GAME'S EDGEAA", "SMAA 1X + EDGEAA", "DLAA", "FSR NATIVE AA", "SMAA T2X",
                                               "SMAA: КРАЯ (ОТЛАДКА)|SMAA: EDGES (DEBUG)", "SMAA СЛЕВА, ВЫКЛ СПРАВА|SMAA LEFT, OFF RIGHT"};
         static const char* const dlssCompare[] = {"ВЫКЛ|OFF", "СПРАВА K|RIGHT: K", "СПРАВА J|RIGHT: J", "СПРАВА L|RIGHT: L", "СПРАВА M|RIGHT: M",
                                                   "СПРАВА F|RIGHT: F", "СПРАВА E|RIGHT: E"};

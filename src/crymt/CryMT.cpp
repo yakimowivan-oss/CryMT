@@ -2760,6 +2760,13 @@ bool g_jitterOff; // CRYMT_DLSS_JITTER=0 (tests): DLSS without the camera jitter
 
 void NextJitter()
 {
+    // SMAA T2x: its two subsamples in turn, (0.25, -0.25) and (-0.25, 0.25) with y up (SMAA.hlsl), so +-(0.25, 0.25) here.
+    if (Dx12AaMode() == kAaSmaaT2x)
+    {
+        const float s = g_jitterOff ? 0.0f : (g_dlssFrame & 1) ? -0.25f : 0.25f;
+        g_jitterX = g_jitterY = s;
+        return;
+    }
     const uint32_t phase = g_dlssFrame % 16 + 1;
     g_jitterX = g_jitterOff ? 0.0f : Halton(phase, 2) - 0.5f;
     g_jitterY = g_jitterOff ? 0.0f : Halton(phase, 3) - 0.5f;
