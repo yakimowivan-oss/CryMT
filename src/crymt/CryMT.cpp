@@ -9383,8 +9383,16 @@ uint64_t g_focusPauses;
 
 void FocusLog(const char* format, ...)
 {
+    // Appended across sessions; it had grown to 7 MB (2026-11-19): a session's first line starts it over past 1 MB.
+    static std::once_flag once;
+    const std::string path = CryMTLog("crymt_focus.txt");
+    std::call_once(once, [&path] {
+        WIN32_FILE_ATTRIBUTE_DATA a{};
+        if (GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &a) && (a.nFileSizeHigh || a.nFileSizeLow > (1u << 20)))
+            DeleteFileA(path.c_str());
+    });
     FILE* f = nullptr;
-    if (fopen_s(&f, CryMTLog("crymt_focus.txt").c_str(), "a") != 0 || !f)
+    if (fopen_s(&f, path.c_str(), "a") != 0 || !f)
         return;
     va_list args;
     va_start(args, format);

@@ -17,6 +17,8 @@ DST = os.path.join(ROOT, 'src', 'crymt_wars')
 WARS = r'D:\Games\Crysis Wars'
 PY = os.path.join(ROOT, 'tools', 'venv', 'Scripts', 'python.exe')
 MAP = os.path.join(ROOT, 'logs', 'addrmap_wars.tsv')
+# Literals in a module's range that are not module addresses (the same in every build).
+NOT_MODULE = {0x34000000}  # CryMT's stub cave for the per-thread render level (CryMT.cpp InstallThreadLevel)
 
 # (file, old, new, expected count): exact text edits; the build stops when a count differs (the source moved on).
 EDITS = [
@@ -43,6 +45,30 @@ def main():
         p = line.rstrip('\n').split('\t')
         if len(p) >= 3 and p[2] != '-':
             amap[int(p[1], 16)] = int(p[2], 16)
+    # Every 6156 address in the code must be in the map, else it would stay a 6156 address in the Wars build (2026-11-19).
+    # Only addresses inside the game modules' images count (0x34000000, CryMT's own stub cave, is the same in both).
+    ranges = []
+    for fn in os.listdir(r'D:\Games\Crysis\Bin64'):
+        if fn.lower().endswith('.dll'):
+            with open(os.path.join(r'D:\Games\Crysis\Bin64', fn), 'rb') as f:
+                h = f.read(4096)
+            if h[:2] == b'MZ':
+                pe = int.from_bytes(h[0x3C:0x40], 'little')
+                if h[pe:pe + 4] == b'PE\0\0' and int.from_bytes(h[pe + 24:pe + 26], 'little') == 0x20B:
+                    b = int.from_bytes(h[pe + 48:pe + 56], 'little')
+                    ranges.append((b, b + int.from_bytes(h[pe + 80:pe + 84], 'little')))
+    unmapped = set()
+    for dirpath, dirs, files in os.walk(SRC):
+        dirs[:] = [x for x in dirs if not (dirpath == SRC and x == 'build')]
+        for fn in files:
+            if fn.endswith(('.cpp', '.h', '.inc')):
+                for line in open(os.path.join(dirpath, fn), encoding='utf-8', errors='replace'):
+                    for m in re.finditer(r'0x(3[0-9A-Fa-f]{7})\b', line.split('//')[0]):
+                        v = int(m.group(1), 16)
+                        if v not in amap and v not in NOT_MODULE and any(lo <= v < hi for lo, hi in ranges):
+                            unmapped.add('%s:%s' % (fn, m.group(1).upper()))
+    if unmapped:
+        sys.exit('addresses not in %s (run tools\\prof\\addrmap.py again): %s' % (MAP, ' '.join(sorted(unmapped)[:12])))
     if os.path.exists(DST):
         shutil.rmtree(DST)
     # Source files only: src\crymt\build holds junctions to cache, logs (tens of GB) and streamline (2026-11-18: the
