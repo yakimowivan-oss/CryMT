@@ -2318,9 +2318,13 @@ CreateDeviceFn g_createDevice;
 // The engine modules load at their preferred bases and CryMT patches them at fixed addresses. The D3D12 device and its
 // first resources are created before Cry3DEngine and others load, and the driver's address space reservations took
 // Cry3DEngine's range (it was relocated and the patches faulted). So the ranges of the game's modules not loaded yet
-// are reserved before the device is created, and each is released when CrySystem loads that module.
+// are reserved before the device is created, and each is released when CrySystem loads that module - or the host
+// executable, or any module loaded through these hooks (HookModuleLoads): in an editor host the editor loads CryGame
+// after the renderer and CryGame loads CryAction, both were relocated (Sandbox X, 2026-11-19: CryAction at 0x309A0000,
+// CryMT's console commands read its gEnv at the fixed address and crashed at Ctrl+G).
 std::mutex g_reservedLock;
 std::vector<std::pair<void*, std::wstring>> g_reserved;
+void HookModuleLoads(HMODULE module);
 
 void ReleaseReservedRange(const wchar_t* path)
 {
@@ -2352,28 +2356,68 @@ void ReleaseReservedRangeA(const char* path)
         ReleaseReservedRange(wide);
 }
 
+// A module loaded through these hooks gets them too (its own LoadLibrary calls release the ranges): CryGame loads CryAction.
+bool ReservationsLeft()
+{
+    std::lock_guard<std::mutex> guard(g_reservedLock);
+    return !g_reserved.empty();
+}
+
 HMODULE WINAPI ReserveLoadLibraryA(LPCSTR name)
 {
     ReleaseReservedRangeA(name);
-    return LoadLibraryA(name);
+    HMODULE m = LoadLibraryA(name);
+    if (m && ReservationsLeft())
+        HookModuleLoads(m);
+    return m;
 }
 
 HMODULE WINAPI ReserveLoadLibraryW(LPCWSTR name)
 {
     ReleaseReservedRange(name);
-    return LoadLibraryW(name);
+    HMODULE m = LoadLibraryW(name);
+    if (m && ReservationsLeft())
+        HookModuleLoads(m);
+    return m;
 }
 
 HMODULE WINAPI ReserveLoadLibraryExA(LPCSTR name, HANDLE file, DWORD flags)
 {
     ReleaseReservedRangeA(name);
-    return LoadLibraryExA(name, file, flags);
+    HMODULE m = LoadLibraryExA(name, file, flags);
+    if (m && ReservationsLeft() && !(flags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)))
+        HookModuleLoads(m);
+    return m;
 }
 
 HMODULE WINAPI ReserveLoadLibraryExW(LPCWSTR name, HANDLE file, DWORD flags)
 {
     ReleaseReservedRange(name);
-    return LoadLibraryExW(name, file, flags);
+    HMODULE m = LoadLibraryExW(name, file, flags);
+    if (m && ReservationsLeft() && !(flags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)))
+        HookModuleLoads(m);
+    return m;
+}
+
+// The four LoadLibrary imports of a module (from KERNEL32) through the hooks above; the number patched.
+int HookModuleLoads(HMODULE module, bool)
+{
+    static const char* const kLoads[] = {"LoadLibraryA", "LoadLibraryW", "LoadLibraryExA", "LoadLibraryExW"};
+    static const void* const kHooks[] = {reinterpret_cast<const void*>(&ReserveLoadLibraryA), reinterpret_cast<const void*>(&ReserveLoadLibraryW),
+                                         reinterpret_cast<const void*>(&ReserveLoadLibraryExA), reinterpret_cast<const void*>(&ReserveLoadLibraryExW)};
+    return module ? CryMTPatchImports(reinterpret_cast<uintptr_t>(module), "KERNEL32.dll", kLoads, kHooks, 4) : 0;
+}
+
+void HookModuleLoads(HMODULE module)
+{
+    HookModuleLoads(module, true);
+}
+
+// Where the engine's modules are loaded from besides CrySystem: the executable (the game's launcher; an editor host's own
+// code, Sandbox X) and the stock editor's Editor.exe module. The number of imports patched.
+int HookHostLoads()
+{
+    return HookModuleLoads(GetModuleHandleW(nullptr), true) + HookModuleLoads(GetModuleHandleW(L"Editor.exe"), true);
 }
 
 // The preferred ranges of the Bin64 DLLs not loaded yet (or only those named in `only`), held until CrySystem loads them.
@@ -2465,21 +2509,20 @@ HRESULT WINAPI HookD3D10CreateDevice(IDXGIAdapter* adapter, D3D10_DRIVER_TYPE ty
             auto more = ReserveModuleRanges();
             g_reserved.insert(g_reserved.end(), more.begin(), more.end());
         }
-        static const char* const kLoads[] = {"LoadLibraryA", "LoadLibraryW", "LoadLibraryExA", "LoadLibraryExW"};
-        static const void* const kHooks[] = {reinterpret_cast<const void*>(&ReserveLoadLibraryA), reinterpret_cast<const void*>(&ReserveLoadLibraryW),
-                                             reinterpret_cast<const void*>(&ReserveLoadLibraryExA), reinterpret_cast<const void*>(&ReserveLoadLibraryExW)};
-        const int hooked = CryMTPatchImports(reinterpret_cast<uintptr_t>(GetModuleHandleW(L"CrySystem.dll")), "KERNEL32.dll", kLoads, kHooks, 4);
+        const int hooked = HookModuleLoads(GetModuleHandleW(L"CrySystem.dll"), true);
+        const int hostHooked = HookHostLoads();
         ID3D10Device* device = Dx12CreateDevice(adapter, flags);
         // RenderDoc (CRYMT_RENDERDOC), loaded by the back end before its device, rewrote CrySystem's LoadLibrary imports to
         // its own hooks, so the reserved ranges were not released and Cry3DEngine was relocated. Ours go back on top; they
         // call LoadLibrary through CryMT's imports, which RenderDoc hooks too, so it still sees every load.
         if (GetModuleHandleW(L"renderdoc.dll"))
         {
-            const int again = CryMTPatchImports(reinterpret_cast<uintptr_t>(GetModuleHandleW(L"CrySystem.dll")), "KERNEL32.dll", kLoads, kHooks, 4);
+            const int again = HookModuleLoads(GetModuleHandleW(L"CrySystem.dll"), true) + HookHostLoads();
             snprintf(line, sizeof(line), "d3d12: RenderDoc loaded, CrySystem's LoadLibrary imports hooked again (%d)", again);
             Trace(line);
         }
-        snprintf(line, sizeof(line), "d3d12: %zu module ranges reserved until their modules load (%d CrySystem imports)", g_reserved.size(), hooked);
+        snprintf(line, sizeof(line), "d3d12: %zu module ranges reserved until their modules load (%d CrySystem imports, %d host imports)",
+                 g_reserved.size(), hooked, hostHooked);
         Trace(line);
         if (device)
         {
@@ -2545,12 +2588,11 @@ void D3DLayerOnDll(const wchar_t* name, size_t chars, uintptr_t base)
         std::lock_guard<std::mutex> guard(g_reservedLock);
         auto held = ReserveModuleRanges(kLater, 2);
         g_reserved.insert(g_reserved.end(), held.begin(), held.end());
-        static const char* const kLoads[] = {"LoadLibraryA", "LoadLibraryW", "LoadLibraryExA", "LoadLibraryExW"};
-        static const void* const kHooks[] = {reinterpret_cast<const void*>(&ReserveLoadLibraryA), reinterpret_cast<const void*>(&ReserveLoadLibraryW),
-                                             reinterpret_cast<const void*>(&ReserveLoadLibraryExA), reinterpret_cast<const void*>(&ReserveLoadLibraryExW)};
-        const int hooked = held.empty() ? 0 : CryMTPatchImports(reinterpret_cast<uintptr_t>(GetModuleHandleW(L"CrySystem.dll")), "KERNEL32.dll", kLoads, kHooks, 4);
-        char line[96];
-        snprintf(line, sizeof(line), "engine ranges held before the renderer's imports: %d (CrySystem imports hooked %d)", static_cast<int>(held.size()), hooked);
+        const int hooked = held.empty() ? 0 : HookModuleLoads(GetModuleHandleW(L"CrySystem.dll"), true);
+        const int hostHooked = held.empty() ? 0 : HookHostLoads();
+        char line[128];
+        snprintf(line, sizeof(line), "engine ranges held before the renderer's imports: %d (CrySystem imports hooked %d, host %d)", static_cast<int>(held.size()),
+                 hooked, hostHooked);
         SetupLog(line);
     }
     g_censusOn = GetEnvironmentVariableW(L"CRYMT_D3DCENSUS", nullptr, 0) != 0;

@@ -9395,6 +9395,31 @@ bool GameHasFocus()
 // IConsole::ExecuteString is slot 31 (Mod SDK order); the console is gEnv->pConsole (+0x30) of CryAction's gEnv
 // (0x30964AE0, read by IsGamePaused).
 constexpr uintptr_t kCryActionEnv = 0x30964AE0;
+// Whether a module is loaded at the base its own header asks for (CryMT's fixed addresses in it hold).
+bool ModuleAtOwnBase(const wchar_t* name)
+{
+    const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(name));
+    if (!base)
+        return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    return nt->OptionalHeader.ImageBase == base;
+}
+
+// The engine's gEnv: the renderer's copy (0x382E74D0) where the renderer is at its own base, else CryAction's while CryAction
+// is at its own. A module at another base has nothing at these addresses: in an editor host CryAction was relocated (Sandbox
+// X, 2026-11-19) and the console commands read unmapped memory at Ctrl+G. Null before either loads.
+const uint8_t* EngineEnv()
+{
+    static std::atomic<bool> renderAtBase{false};
+    if (!renderAtBase.load(std::memory_order_relaxed) && ModuleAtOwnBase(L"CryRenderD3D10.dll"))
+        renderAtBase.store(true, std::memory_order_relaxed);
+    if (renderAtBase.load(std::memory_order_relaxed))
+        if (const auto* env = *reinterpret_cast<const uint8_t* const*>(0x382E74D0))
+            return env;
+    if (ModuleAtOwnBase(L"CryAction.dll"))
+        return *reinterpret_cast<const uint8_t* const*>(kCryActionEnv);
+    return nullptr;
+}
 // Waits inside a queue (fast tests): "crymt_wait <seconds>" before the next command instead of the interval;
 // "crymt_waitlevel" until 100 3D scenes were handed over (a level is running; at most 2 minutes).
 struct CommandQueue
@@ -9410,7 +9435,7 @@ CommandQueue g_startCommands, g_testCommands;
 
 void ConsoleCommand(const char* command)
 {
-    const auto* env = *reinterpret_cast<uint8_t* const*>(kCryActionEnv);
+    const auto* env = EngineEnv();
     void* console = env ? *reinterpret_cast<void* const*>(env + 0x30) : nullptr;
     FocusLog("frame %llu: console command '%s' (console %p)", static_cast<unsigned long long>(g_frame), command, console);
     if (console)
@@ -9785,7 +9810,7 @@ LARGE_INTEGER g_giLastTick;
 
 void* TimeOfDayObject()
 {
-    const auto* env = *reinterpret_cast<uint8_t* const*>(kCryActionEnv);
+    const auto* env = EngineEnv();
     void* engine = env ? *reinterpret_cast<void* const*>(env + 0x40) : nullptr;
     return engine ? reinterpret_cast<void* (*)(void*)>((*reinterpret_cast<void* const* const*>(engine))[161])(engine) : nullptr;
 }
@@ -10027,7 +10052,7 @@ void Capture10Install()
             strcpy_s(g_cap10.tag, text);
         state = 1;
     }
-    const auto* env = *reinterpret_cast<uint8_t* const*>(kCryActionEnv);
+    const auto* env = EngineEnv();
     const uintptr_t renderer = env ? *reinterpret_cast<const uintptr_t*>(env + 0x18) : 0; // gEnv->pRenderer
     auto* unk = renderer ? *reinterpret_cast<IUnknown**>(renderer + kSwapChainOffset) : nullptr;
     IDXGISwapChain* sc = nullptr;
@@ -10743,7 +10768,7 @@ int PatchImports(uintptr_t base, const char* dll, const char* const* names, cons
     int patched = 0;
     for (auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); dir.VirtualAddress && imp->Name; imp++)
     {
-        if (_stricmp(reinterpret_cast<const char*>(base + imp->Name), dll) != 0)
+        if (_stricmp(reinterpret_cast<const char*>(base + imp->Name), dll) != 0 || !imp->OriginalFirstThunk) // no name table: the names are gone
             continue;
         auto* names_ = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->OriginalFirstThunk);
         auto* iat = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
