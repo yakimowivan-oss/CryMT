@@ -585,6 +585,11 @@ uint64_t g_phaseTicks[3], g_phaseFrames;
 uint64_t g_shadowDrawTicks, g_shadowDraws; // nested flushes of PrepareDepthMap (the shadow map draws)
 uint64_t g_preSignals;
 uint64_t g_envCubeFaces, g_envCubeFull, g_envCubeTicks, g_envCubeSkips, g_envCubeSwaps, g_envDepthFreed; // EnvCubeUpdate
+// Main inside its top-level C3DEngine::RenderWorld (WorldPush / WorldPop): the flush is the scene's. The editor's previews
+// (Material Editor, the asset browser's previews and thumbnails: Sandbox X, 2026-11-19) flush objects of their own outside
+// it; the engine cube must not follow their cameras (EnvCubeUpdate, editor only). Flushes passed over: g_envCubeOffScene.
+std::atomic<bool> g_mainInWorld{false};
+uint64_t g_envCubeOffScene;
 uint64_t g_envCubeLightLists[4]; // EnvCubeUpdate: renders that changed the renderer's level 0..3 light list
 uint64_t g_cubePlayerHidden[4], g_cubePlayerMissed; // EnvCubeHidePlayer: faces by render nodes hidden (body, item, vehicle); no player found
 // Diagnosis (the editor crash, reproduced by tools\prof\editor_toggle.ps1: fleet, game mode toggled, ~80 s; none with the
@@ -1308,13 +1313,13 @@ void WriteStats()
                 g_preWaitTicks * g_qpcToMs / frames, static_cast<unsigned long long>(g_preSignals),
                 static_cast<unsigned long long>(g_preFallbacks), static_cast<unsigned long long>(g_lateCallbacks),
                 static_cast<unsigned long long>(g_gcDeferred));
-        if (g_envCubeFaces || g_envCubeSkips)
+        if (g_envCubeFaces || g_envCubeSkips || g_envCubeOffScene)
             fprintf(f, "engine env cube: %llu renders (%llu with all faces), %.3f ms a render, %.3f ms/frame; %llu flushes without the pool; "
-                       "its texture changed %llu times; depth surfaces freed %llu\n",
+                       "its texture changed %llu times; depth surfaces freed %llu; editor flushes outside the scene passed over %llu\n",
                     static_cast<unsigned long long>(g_envCubeFaces), static_cast<unsigned long long>(g_envCubeFull),
                     g_envCubeFaces ? g_envCubeTicks * g_qpcToMs / g_envCubeFaces : 0.0, g_envCubeTicks * g_qpcToMs / frames,
                     static_cast<unsigned long long>(g_envCubeSkips), static_cast<unsigned long long>(g_envCubeSwaps),
-                    static_cast<unsigned long long>(g_envDepthFreed));
+                    static_cast<unsigned long long>(g_envDepthFreed), static_cast<unsigned long long>(g_envCubeOffScene));
         if (g_envCubeFaces)
             fprintf(f, "engine env cube: renders that changed the renderer's light list, level 0 %llu, 1 %llu, 2 %llu, 3 %llu\n",
                     static_cast<unsigned long long>(g_envCubeLightLists[0]), static_cast<unsigned long long>(g_envCubeLightLists[1]),
@@ -6095,6 +6100,14 @@ void EnvCubeUpdate()
         }
         return;
     }
+    // The editor: only the scene's flush (main inside RenderWorld) moves and draws the cube; a preview's camera would have
+    // carried it off (and its jump redrawn all faces) while a Material Editor or asset browser preview was showing.
+    if (g_editor && !g_mainInWorld.load(std::memory_order_acquire))
+    {
+        if (g_envCubeOffScene++ == 0)
+            FocusLog("frame %llu: engine env cube: an editor flush outside the scene passed over (a preview)", static_cast<unsigned long long>(g_frame));
+        return;
+    }
     if (flushes++ % rate != 0)
         return;
     const float cam[3] = {*reinterpret_cast<const float*>(renderer + kRdCameraX), *reinterpret_cast<const float*>(renderer + kRdCameraX + 0x10),
@@ -7898,6 +7911,7 @@ extern "C" void WorldPush(uintptr_t ret)
     }
     if (s->depth == 0 && GetCurrentThreadId() == g_mainThread)
     {
+        g_mainInWorld.store(true, std::memory_order_release);
         if (g_levelWatch && !g_threadLevel)
             LevelWatchArm(false);
         WaitShadowPrep();
@@ -7918,6 +7932,8 @@ extern "C" uintptr_t WorldPop()
 {
     auto* s = static_cast<PreStack*>(TlsGetValue(g_worldTls));
     const uintptr_t ret = s->ret[--s->depth];
+    if (s->depth == 0 && GetCurrentThreadId() == g_mainThread)
+        g_mainInWorld.store(false, std::memory_order_release);
     if (g_worldSync && GetCurrentThreadId() == g_mainThread)
         WaitIdlePublic(298);
     return ret;

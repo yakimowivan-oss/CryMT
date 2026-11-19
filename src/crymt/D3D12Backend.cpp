@@ -502,6 +502,7 @@ public:
     {
         m_stats.scenes++;
         m_pastScene = true;
+        m_sceneForPresent = true;
         m_doneColour = m_rtv[0] ? m_rtv[0]->info : nullptr;
         if (CopyLog())
             m_handOverPass = CurrentPass();
@@ -881,6 +882,11 @@ private:
     FrameNote m_notes[16]{};
     const ResourceInfo* m_doneColour = nullptr;
     bool m_pastScene = false;
+    // The swap chain that presents the scene (the first present after a scene's hand-over, SceneDone): the panel and the
+    // voxel view are drawn on its presents only. The editor's other windows present through the same device (Sandbox X's
+    // asset browser preview showed the panel, the user 2026-11-19); without hand-overs (no GI, no DLAA) on every present.
+    bool m_sceneForPresent = false;
+    const void* m_panelChain = nullptr;
     Srv12* m_foliageSrv = nullptr;
     UINT m_foliageW = 0, m_foliageH = 0;
     uint64_t m_foliageFrame = ~0ull;

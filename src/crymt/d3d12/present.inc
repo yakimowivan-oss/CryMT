@@ -187,7 +187,11 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
     m_note = FrameNote{};
     m_preCopyCount = 0;
     GiApplyControl();
-    RunVoxelView(backbuffer);
+    if (m_sceneForPresent)
+        m_panelChain = chain;
+    m_sceneForPresent = false;
+    if (!m_panelChain || m_panelChain == chain) // the scene's window only (m_panelChain)
+        RunVoxelView(backbuffer);
     if (g_stream.scale)
     {
         // This slot's last frame is done (the wait at the end of the present kFramesInFlight - 1 frames ago).
