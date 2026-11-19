@@ -185,6 +185,7 @@ const ResourceInfo* g_pbrPlaceholder;
 const void* g_texture2DVtable; // our ID3D10Texture2D's vtable (the placeholder's): what Dx12PbrRegister checks a pointer by
 std::mutex g_pbrLock;
 std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> g_pbrViews;
+ID3D10ShaderResourceView* g_pbrDebugView; // 4x4 RGBA8 (R 10 = roughness 0.04, G 0 = AO 0, A 255): pbrfiles 2
 std::atomic<int> g_pbrCount{0};
 uint64_t g_pbrBinds = 0; // draws that took a material's _ra.dds (stream thread)
 const ResourceInfo* g_giPlaceholder; // Textures/CryMT/gi.dds, see IsGiPlaceholder
@@ -1468,6 +1469,20 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view)
     const ResourceInfo* key = Info(diffuse);
     if (!key)
         return false;
+    if (!g_pbrDebugView && g_device)
+    {
+        uint32_t texels[16];
+        for (uint32_t& t : texels)
+            t = 0xFF00000Au; // R 10, G 0, B 0, A 255 (R8G8B8A8)
+        D3D10_TEXTURE2D_DESC d{4, 4, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D10_USAGE_IMMUTABLE, D3D10_BIND_SHADER_RESOURCE, 0, 0};
+        D3D10_SUBRESOURCE_DATA init{texels, 16, 0};
+        ID3D10Texture2D* tex = nullptr;
+        if (SUCCEEDED(g_device->CreateTexture2D(&d, &init, &tex)) && tex)
+        {
+            g_device->CreateShaderResourceView(tex, nullptr, &g_pbrDebugView);
+            tex->Release();
+        }
+    }
     std::lock_guard<std::mutex> guard(g_pbrLock);
     auto& slot = g_pbrViews[key];
     if (slot != view)

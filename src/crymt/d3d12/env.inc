@@ -45,14 +45,17 @@
     static bool EnvEngineOn() { return EnvMode() == 2; } // the engine's cube
     // The .pbr companions' maps on the materials (Illum: roughness at full precision, AO): CRYMT_PBR_FILES=0 or the panel's
     // "PBR from .pbr" off keeps the .mtl's alone.
-    static bool PbrFilesOn()
+    static bool PbrFilesOn() { return PbrFilesMode() != 0; }
+    // 0 off, 1 on, 2 debug (crymt_gictl pbrfiles 2: every registered material gets roughness 0.04 and AO 0 - mirror-like,
+    // no indirect light - to see the path work end to end).
+    static int PbrFilesMode()
     {
-        static const bool base = [] {
+        static const int base = [] {
             wchar_t v[8] = {};
-            return !(GetEnvironmentVariableW(L"CRYMT_PBR_FILES", v, 8) && wcscmp(v, L"0") == 0);
+            return GetEnvironmentVariableW(L"CRYMT_PBR_FILES", v, 8) && wcscmp(v, L"0") == 0 ? 0 : 1;
         }();
         const int live = g_giControl.pbrFiles;
-        return live >= 0 ? live != 0 : base;
+        return live >= 0 ? std::min(live, 2) : base;
     }
 
     // The ocean's reflection (reflections phases 0 and 1): 0 planar, 1 the environment cube, 2 SSR + the cube;

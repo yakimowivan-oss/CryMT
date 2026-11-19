@@ -298,6 +298,7 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
         PbrMaterial e;
         e.file = file;
         e.mtl = root.Str("mtl");
+        e.albedo = albedo;
         e.material = m.Str("name");
         e.stockBrightness = static_cast<float>(stockBrightness);
         if (const Json* rough = m.Get("roughness"))

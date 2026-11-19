@@ -879,7 +879,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         std::lock_guard<std::mutex> guard(g_pbrLock);
         const auto it = g_pbrViews.find(st.srv[m_ps->diffuseSlot]->info);
         if (it != g_pbrViews.end())
-            pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(it->second));
+            pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : it->second));
     }
     if (pbrView)
     {
