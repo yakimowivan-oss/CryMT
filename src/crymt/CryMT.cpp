@@ -5156,6 +5156,8 @@ extern "C" uintptr_t GateC(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
 
 namespace
 {
+int HookGameSpyLookups(uintptr_t cryNetwork); // below, with OnDll
+int g_gameSpySlotWrites; // its writes of the hook into CryNetwork's slot (2 = the load-time one was bound over)
 using EndEfFn = void*(__fastcall*)(void*, void*, void*, void*);
 
 struct RenderWorker
@@ -5718,7 +5720,13 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
     CensusEnd();
     g_fillWindow = false;
     if (!g_mainThread)
+    {
         g_mainThread = GetCurrentThreadId();
+        // CryNetwork's GameSpy lookups: its import slot again, should the load-time patch have been bound over.
+        if (const int hooked = HookGameSpyLookups(reinterpret_cast<uintptr_t>(GetModuleHandleW(L"CryNetwork.dll"))))
+            FocusLog("frame %llu: GameSpy name lookups: %d slot hooked, %d writes so far (2: the load-time patch was bound over)",
+                     static_cast<unsigned long long>(g_frame), hooked, g_gameSpySlotWrites);
+    }
     g_renderer = reinterpret_cast<uintptr_t>(self);
     if (g_editor) // the main viewport for DlssCamera (GetMainViewport.patch)
     {
@@ -10835,11 +10843,200 @@ extern "C" void __fastcall RenderInnerHook(void* self, uint32_t a, void* camera,
     reinterpret_cast<RenderInnerFn>(kRenderInnerFn)(self, a, camera, d, flags, f);
 }
 
+// GameSpy (the service ended in 2014): CryNetwork looks its names up (crysis.available.gamespy.com,
+// crysis.master.gamespy.com, ...) with gethostbyname on the main thread while the engine starts; where the resolver lets
+// such names time out each lookup took 10.2-10.4 s (measured here 2026-11-19; Sandbox X found it in its editor). A GameSpy
+// name now gets the system's answer only if it comes within 1 s - a hosts-file or DNS redirect to a revival such as
+// OpenSpy answers at once and is kept - else "no such host", and the name answers so at once for the rest of the run.
+// Through WS2_32's export table (CryNetwork imports WSOCK32's ordinal 52, a forwarder to it). CRYMT_GAMESPY_DNS=0: off.
+struct HostEntry // hostent (winsock.h), x64 layout
+{
+    char* name;
+    char** aliases;
+    short addrType, length;
+    char** addrs;
+};
+using GetHostByNameFn = HostEntry*(WINAPI*)(const char*);
+GetHostByNameFn g_realGetHostByName;
+std::mutex g_gameSpyLock;
+std::vector<std::string> g_gameSpyDead;
+
+struct HostCopy
+{
+    std::string name;
+    std::vector<std::string> aliases, addrs;
+    short addrType = 0, length = 0;
+    HostEntry entry{};
+    std::vector<char*> aliasPtrs, addrPtrs;
+    void From(const HostEntry* h)
+    {
+        name = h->name ? h->name : "";
+        aliases.clear();
+        addrs.clear();
+        for (char** a = h->aliases; a && *a; a++)
+            aliases.emplace_back(*a);
+        for (char** a = h->addrs; a && *a; a++)
+            addrs.emplace_back(*a, *a + h->length);
+        addrType = h->addrType;
+        length = h->length;
+    }
+    HostEntry* Build()
+    {
+        aliasPtrs.clear();
+        addrPtrs.clear();
+        for (auto& a : aliases)
+            aliasPtrs.push_back(&a[0]);
+        aliasPtrs.push_back(nullptr);
+        for (auto& a : addrs)
+            addrPtrs.push_back(&a[0]);
+        addrPtrs.push_back(nullptr);
+        entry = {&name[0], aliasPtrs.data(), addrType, length, addrPtrs.data()};
+        return &entry;
+    }
+};
+
+struct GameSpyLookup
+{
+    std::string name;
+    HostCopy result;
+    bool found = false;
+    HANDLE done = nullptr;
+    std::atomic<int> refs{2}; // the caller and the worker
+    void Release()
+    {
+        if (refs.fetch_sub(1) == 1)
+        {
+            CloseHandle(done);
+            delete this;
+        }
+    }
+};
+
+bool IsGameSpyName(const char* name)
+{
+    const size_t n = strlen(name);
+    for (const char* domain : {"gamespy.com", "gamespy.net", "gamespyid.com"})
+    {
+        const size_t d = strlen(domain);
+        if (n >= d && _stricmp(name + n - d, domain) == 0 && (n == d || name[n - d - 1] == '.'))
+            return true;
+    }
+    return false;
+}
+
+DWORD WINAPI GameSpyLookupMain(void* param)
+{
+    auto* job = static_cast<GameSpyLookup*>(param);
+    if (const HostEntry* h = g_realGetHostByName(job->name.c_str()))
+    {
+        job->result.From(h);
+        job->found = true;
+    }
+    SetEvent(job->done);
+    job->Release();
+    return 0;
+}
+
+HostEntry* WINAPI HookGetHostByName(const char* name)
+{
+    if (!name || !IsGameSpyName(name))
+        return g_realGetHostByName(name);
+    {
+        std::lock_guard<std::mutex> guard(g_gameSpyLock);
+        for (const auto& dead : g_gameSpyDead)
+            if (_stricmp(dead.c_str(), name) == 0)
+            {
+                SetLastError(11001); // WSAHOST_NOT_FOUND
+                return nullptr;
+            }
+    }
+    auto* job = new GameSpyLookup;
+    job->name = name;
+    job->done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE worker = job->done ? CreateThread(nullptr, 0, GameSpyLookupMain, job, 0, nullptr) : nullptr;
+    if (!worker)
+    {
+        if (job->done)
+            CloseHandle(job->done);
+        delete job;
+        return g_realGetHostByName(name);
+    }
+    CloseHandle(worker);
+    const ULONGLONG start = GetTickCount64();
+    const bool answered = WaitForSingleObject(job->done, 1000) == WAIT_OBJECT_0;
+    HostEntry* result = nullptr;
+    if (answered && job->found)
+    {
+        static thread_local HostCopy* mine = nullptr; // gethostbyname's result lives until the thread's next call
+        if (!mine)
+            mine = new HostCopy;
+        *mine = job->result;
+        result = mine->Build();
+    }
+    else
+    {
+        std::lock_guard<std::mutex> guard(g_gameSpyLock);
+        g_gameSpyDead.emplace_back(name);
+    }
+    FocusLog("frame %llu: GameSpy name %s: %s after %llu ms", static_cast<unsigned long long>(g_frame), name,
+             result ? "the system's answer" : answered ? "no such host" : "no answer within 1 s, taken as no such host",
+             static_cast<unsigned long long>(GetTickCount64() - start));
+    job->Release();
+    if (!result)
+        SetLastError(11001); // WSAHOST_NOT_FOUND
+    return result;
+}
+
+// CryNetwork's import of WSOCK32's ordinal 52 (gethostbyname) through HookGetHostByName: at its load and again at the first
+// frame where the slot does not hold the hook (a patch of WS2_32's export table at its load came too late: CryNetwork's
+// imports were bound already, the connect test still waited 10 s). The number of slots now hooked.
+int HookGameSpyLookups(uintptr_t cryNetwork)
+{
+    wchar_t v[8] = {};
+    if (!cryNetwork || (GetEnvironmentVariableW(L"CRYMT_GAMESPY_DNS", v, 8) && wcscmp(v, L"0") == 0))
+        return 0;
+    if (!g_realGetHostByName)
+        if (HMODULE ws2 = GetModuleHandleW(L"ws2_32.dll"))
+            g_realGetHostByName = reinterpret_cast<GetHostByNameFn>(GetProcAddress(ws2, "gethostbyname"));
+    if (!g_realGetHostByName)
+        return 0;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(cryNetwork + reinterpret_cast<IMAGE_DOS_HEADER*>(cryNetwork)->e_lfanew);
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    int hooked = 0;
+    for (auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(cryNetwork + dir.VirtualAddress); dir.VirtualAddress && imp->Name; imp++)
+    {
+        if (_stricmp(reinterpret_cast<const char*>(cryNetwork + imp->Name), "WSOCK32.dll") != 0 || !imp->OriginalFirstThunk)
+            continue;
+        auto* names = reinterpret_cast<IMAGE_THUNK_DATA64*>(cryNetwork + imp->OriginalFirstThunk);
+        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA64*>(cryNetwork + imp->FirstThunk);
+        for (; names->u1.AddressOfData; names++, iat++)
+        {
+            if (!IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal) || IMAGE_ORDINAL64(names->u1.Ordinal) != 52)
+                continue;
+            if (iat->u1.Function != reinterpret_cast<ULONGLONG>(&HookGetHostByName))
+            {
+                g_gameSpySlotWrites++;
+                DWORD old;
+                VirtualProtect(&iat->u1.Function, 8, PAGE_READWRITE, &old);
+                iat->u1.Function = reinterpret_cast<ULONGLONG>(&HookGetHostByName);
+                VirtualProtect(&iat->u1.Function, 8, old, &old);
+            }
+            hooked++;
+        }
+    }
+    return hooked;
+}
+
 VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
 {
     if (reason != 1 || g_off)
         return;
     const UNICODE_STRING* n = data->baseName;
+    if (NameIs(n, L"CryNetwork.dll"))
+    {
+        const int hooked = HookGameSpyLookups(reinterpret_cast<uintptr_t>(data->base));
+        SetupLog(hooked ? "GameSpy name lookups: at most 1 s each (CryNetwork's gethostbyname)" : "GameSpy name lookups: CryNetwork's gethostbyname not hooked");
+    }
     if (NameIs(n, L"CryRenderD3D9.dll"))
     {
         TurnOff("CryMT off: the game runs the DX9 renderer (start it with -dx10)");
