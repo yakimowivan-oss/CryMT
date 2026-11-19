@@ -52,6 +52,7 @@ bool D3DLayerDlssScreen(uint32_t* width, uint32_t* height);
 void Dx12CaptureNow(int frames, int flags); // D3D12Backend.cpp: the capture key
 void Dx12SetObjectMotion(bool on);           // D3D12Backend.cpp: object velocities in DLSS's motion vectors
 bool Dx12DlssActive();                       // D3D12Backend.cpp: DLSS runs (Streamline started on an RTX card)
+int Dx12AaMode();                            // D3D12Backend.cpp: the anti-aliasing mode now (GiControl.h kAa*)
 bool D3DLayerScreen(uint32_t* width, uint32_t* height);
 extern uint64_t g_gcDeferred;
 extern uint64_t g_releaseDeferred;
@@ -3227,7 +3228,7 @@ void DlssBeforeList(uintptr_t renderer)
     // Post-processing and the HUD see the camera without jitter: undo it on the current projection.
     // With the size the jitter was made for (the editor's viewport is not the screen's: GetMainViewport.patch).
     uint32_t width, height;
-    if (g_topJittered && D3DLayerDlssScreen(&width, &height) && g_topJitterWidth && g_topJitterHeight)
+    if (g_topJittered && D3DLayerScreen(&width, &height) && g_topJitterWidth && g_topJitterHeight)
     {
         width = g_topJitterWidth;
         height = g_topJitterHeight;
@@ -3488,6 +3489,14 @@ void ExecuteCommand(Command& c)
         _mm_setcsr(c.mxcsr);
     const int64_t start = Now();
     const uint8_t* renderer = reinterpret_cast<const uint8_t*>(c.regs.rcx);
+    // The HUD (queued Scaleform draws) starts: the D3D12 back end's SMAA runs on the frame before it (once a frame there).
+    {
+        static bool lastWasSf;
+        const bool sf = c.slot == kSfDrawTriList || c.slot == kSfDrawLineStrip || c.slot == kSfDrawGlyphClear;
+        if (sf && !lastWasSf)
+            D3DLayerPassName("CryMT HUD");
+        lastWasSf = sf;
+    }
     if (c.slot == kEndEf3DSlot)
     {
         if (g_levelWatch)
@@ -9581,6 +9590,15 @@ void ConsoleCommand(const char* command)
         reinterpret_cast<void (*)(void*, const char*)>((*reinterpret_cast<void* const* const*>(console))[31])(console, command);
 }
 
+// The anti-aliasing mode (GiControl.h kAa*; the panel's Engine > Anti-aliasing, crymt_gictl aa N), main thread: the back
+// end reads GiControl::aa for SMAA and DLAA, the game's edge blur follows here (r_UseEdgeAA 1 only in its two modes).
+void SetAaMode(int mode)
+{
+    g_giControl.aa = mode;
+    ConsoleCommand(AaEdge(Dx12AaMode()) ? "r_UseEdgeAA 1" : "r_UseEdgeAA 0");
+    FocusLog("frame %llu: anti-aliasing mode %d", static_cast<unsigned long long>(g_frame), Dx12AaMode());
+}
+
 // Timedemo recording keys, a beep each (high: started, low: stopped). CRYMT_RECORDKEYS=<demo name>
 // (Bin64\CryMT_GI_Record_Rooms.bat): Num1 "record <name>", Num2 "stoprecording", the GI keys off. CRYMT_RECORDKEYS=auto
 // (Bin64\CryMT_GI_Test*.bat): Insert and Delete (free in the game's and DevMode's key maps), the GI keys stay; every
@@ -9686,8 +9704,9 @@ void RunTestCommands()
         q.waitLevel = true;
         return;
     }
-    // The loader turns the game's edge anti-aliasing off in DLAA mode; that is right only when DLAA runs. Without an RTX
-    // card (AMD, Intel, older NVIDIA) Streamline reports no DLSS, and the game keeps its own anti-aliasing.
+    // The game's edge blur goes off ("r_UseEdgeAA 0": the loader's in DLAA mode, CryMT's own at the start with the D3D12
+    // back end) only where CryMT's anti-aliasing replaces it: the back end runs and its mode has no edge blur (DLAA where
+    // DLSS started, else SMAA 1x). On D3D10, or with CRYMT_SMAA=0 and no DLSS, the game keeps its own anti-aliasing.
     // CryMT's own test commands: crymt_statsreset counts the census from here on (a test's place, not the session). Before a
     // test's quit the logs are written: the frame log otherwise keeps only whole blocks of 3000 frames (the DLL's detach
     // does not run its writes at the game's quit).
@@ -9857,6 +9876,10 @@ void RunTestCommands()
                 g_giControl.pbrLightFresnel = v, keepGi = true;
             else if (_stricmp(name, "pbrfiles") == 0) // the .pbr companions' roughness and AO on Illum 1 / 0
                 g_giControl.pbrFiles = v, keepGi = true;
+            else if (_stricmp(name, "aa") == 0) // the anti-aliasing mode, GiControl.h kAa*: 0 none, 1 SMAA 1x, 2 the game's
+                SetAaMode(v), keepGi = true;      // edge blur, 3 both, 4 DLAA, 5 SMAA's edges, 6 SMAA on the left half
+            else if (_stricmp(name, "smaa") == 0) // SMAA 1x 1 / no anti-aliasing 0
+                SetAaMode(v ? kAaSmaa : kAaOff), keepGi = true;
             else if (_stricmp(name, "suitenv") == 0) // the nanosuit's reflection: x4 x8 x16 x32
                 g_giControl.suitEnv = v >= 32 ? 3 : v >= 16 ? 2 : v >= 8 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "envshape") == 0) // ... the environment BRDF's strength, percent (0 25 50 75 100)
@@ -9932,9 +9955,10 @@ void RunTestCommands()
                 WriteDetailLog();
         }
     }
-    if (_stricmp(command, "r_UseEdgeAA 0") == 0 && !Dx12DlssActive())
+    if (_stricmp(command, "r_UseEdgeAA 0") == 0 && (!D3DLayerPacketsAvailable() || AaEdge(Dx12AaMode())))
     {
-        SetupLog("DLAA is not running: r_UseEdgeAA 0 skipped, the game's own anti-aliasing stays");
+        SetupLog(D3DLayerPacketsAvailable() ? "r_UseEdgeAA 0 skipped: the anti-aliasing mode keeps the game's edge blur"
+                                            : "r_UseEdgeAA 0 skipped: no D3D12 back end, the game's own anti-aliasing stays");
         return;
     }
     ConsoleCommand(command);
@@ -10586,6 +10610,7 @@ void InstallDeferredFree()
 // For the panel's item table (D3D12Backend.cpp), on main.
 void CryMTConsoleCommand(const char* command) { ConsoleCommand(command); }
 void CryMTSetTimeOfDay(float hours) { SetTimeOfDay(hours, true); }
+void CryMTSetAaMode(int mode) { SetAaMode(mode); }
 
 extern "C" void __cdecl FenceHook(int reason)
 {
@@ -11525,6 +11550,13 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         if (GetEnvironmentVariableW(L"CRYMT_GI_TIMESPEED", level, 8))
             g_giTimeSpeed = static_cast<float>(_wtof(level));
         GetEnvironmentVariableA("CRYMT_STARTCMD", g_startCommands.text, sizeof(g_startCommands.text));
+        // CryMT's anti-aliasing (SMAA 1x or DLAA) replaces the game's edge blur: off from the start with the D3D12 back end
+        // (where it runs, the check above keeps the blur in the modes that want it), unless the loader or the ini set it.
+        bool edgeSet = false;
+        for (const char* c = g_startCommands.text; *c && !edgeSet; c++)
+            edgeSet = _strnicmp(c, "r_UseEdgeAA", 11) == 0;
+        if (GetEnvironmentVariableW(L"CRYMT_D3D12", level, 8) && wcscmp(level, L"0") != 0 && !edgeSet)
+            strcat_s(g_startCommands.text, g_startCommands.text[0] ? ";r_UseEdgeAA 0" : "r_UseEdgeAA 0");
         g_bfIdentity = !(GetEnvironmentVariableW(L"CRYMT_BFIDENTITY", level, 8) && wcscmp(level, L"0") == 0);
         g_fillLightQueue = !(GetEnvironmentVariableW(L"CRYMT_FILLLIGHTQ", level, 8) && wcscmp(level, L"0") == 0);
         g_query17 = !(GetEnvironmentVariableW(L"CRYMT_Q17", level, 8) && wcscmp(level, L"0") == 0);

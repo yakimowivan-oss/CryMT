@@ -191,7 +191,11 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         m_panelChain = chain;
     m_sceneForPresent = false;
     if (!m_panelChain || m_panelChain == chain) // the scene's window only (m_panelChain)
+    {
+        m_sceneBackbuffer = backbuffer;
+        RunSmaa(backbuffer, false); // where no "CryMT HUD" mark ran it this frame (the editor, menus); before the panel
         RunVoxelView(backbuffer);
+    }
     if (g_stream.scale)
     {
         // This slot's last frame is done (the wait at the end of the present kFramesInFlight - 1 frames ago).

@@ -50,6 +50,7 @@
 uint64_t CryMTWorldFrame(); // CryMT.cpp: world frames since start
 void CryMTConsoleCommand(const char* command); // CryMT.cpp, main thread: the panel's engine settings
 void CryMTSetTimeOfDay(float hours);           // CryMT.cpp, main thread: the panel's time of day
+void CryMTSetAaMode(int mode);                  // CryMT.cpp, main thread: the panel's anti-aliasing mode
 GiControl g_giControl;
 
 namespace dx12
@@ -243,6 +244,16 @@ const char* const kSsrBlurShader =
 #include "shaders/ssrblur.hlsl"
     ;
 
+// SMAA 1x on the finished frame (Device::RunSmaa, d3d12/smaa.inc): CryMT's settings, SMAA itself (MIT), CryMT's passes.
+const char* const kSmaaShader =
+#include "shaders/smaa_pre.hlsl"
+#include "shaders/smaa_lib.hlsl"
+#include "shaders/smaa.hlsl"
+    ;
+// ... its lookup textures (SMAA's own headers, MIT).
+#include "third_party/smaa/AreaTex.h"
+#include "third_party/smaa/SearchTex.h"
+
 // The engine's environment cube as the back end keeps it (Device::RunCubeUpdate): HDR, in D3D's cube layout, with all its
 // mip levels. cubeDecode: one face from the engine's RGBK cube (rgb a 16), flipped vertically (the engine's face images
 // are), mixed into the old content by `blend` (1 replaces); cubeDown: the next level of all six faces, each texel the
@@ -411,6 +422,7 @@ public:
 #include "d3d12/sss.inc"
 #include "d3d12/hiz.inc"
 #include "d3d12/matssr.inc"
+#include "d3d12/smaa.inc"
 #include "d3d12/fog.inc"
 #include "d3d12/cube.inc"
 #include "d3d12/gi.inc"
@@ -532,7 +544,17 @@ public:
             return wcsncmp(text, L"after:", 6) == 0 ? GetTickCount() + static_cast<DWORD>(_wtoi(text + 6)) * 1000 : DWORD(1);
         }();
         const bool noEval = noEvalTick && GetTickCount() >= noEvalTick;
-        if (!dlss::Active() || !info || !info->valid || noEval)
+        // DLAA only in its anti-aliasing mode (the panel switches it live); back on, it starts without the old history.
+        static bool dlaaPaused;
+        const bool dlaa = Dx12AaMode() == kAaDlaa;
+        if (dlss::Active() && !dlaa)
+            dlaaPaused = true;
+        else if (dlaa && dlaaPaused)
+        {
+            dlaaPaused = false;
+            dlss::ForgetHistory();
+        }
+        if (!dlss::Active() || !dlaa || !info || !info->valid || noEval)
             return;
         if (!m_rtv[0] || !m_dsv)
         {
@@ -1607,7 +1629,24 @@ void Dx12EngineEnvCube(ID3D10Resource* cube)
 
 bool Dx12DlssActive()
 {
-    return dx12::g_device && dlss::Active() && dx12::g_screenWidth.load() != 0;
+    return dx12::g_device && dlss::Active() && dx12::g_screenWidth.load() != 0 && Dx12AaMode() == kAaDlaa;
+}
+
+int Dx12AaDefault()
+{
+    static const bool smaa = [] {
+        wchar_t v[8] = {};
+        return !(GetEnvironmentVariableW(L"CRYMT_SMAA", v, 8) && wcscmp(v, L"0") == 0);
+    }();
+    return dlss::Active() ? kAaDlaa : smaa ? kAaSmaa : kAaEdge;
+}
+
+int Dx12AaMode()
+{
+    const int live = g_giControl.aa;
+    if (live < 0 || live >= kAaModes)
+        return Dx12AaDefault();
+    return live == kAaDlaa && !dlss::Active() ? kAaSmaa : live; // DLSS did not start: no DLAA to switch to
 }
 
 bool Dx12ScreenSize(uint32_t* width, uint32_t* height)
@@ -1741,6 +1780,8 @@ void Dx12WriteStats(FILE* f, double frames)
             static_cast<unsigned long long>(s.objectMotionCopies), static_cast<unsigned long long>(s.bendMotionPasses));
     fprintf(f, "  DLSS bias mask (water, particles): frames %llu, draws %llu, given to DLSS %llu\n", static_cast<unsigned long long>(s.biasFrames),
             static_cast<unsigned long long>(s.biasDraws), static_cast<unsigned long long>(s.biasGiven));
+    fprintf(f, "  anti-aliasing: mode %d at the end; SMAA 1x frames %llu, before the HUD %llu\n", Dx12AaMode(), static_cast<unsigned long long>(s.smaaRuns),
+            static_cast<unsigned long long>(s.smaaAtHud));
     fprintf(f, "  exact object motion (the patched motion blur pass): frames %llu, draws %llu, read by the motion pass %llu\n",
             static_cast<unsigned long long>(s.objectMotionExactFrames), static_cast<unsigned long long>(s.objectMotionExactDraws),
             static_cast<unsigned long long>(s.objectMotionExactPasses));

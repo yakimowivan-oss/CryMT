@@ -235,6 +235,11 @@ bool Active()
     return g_active;
 }
 
+void ForgetHistory()
+{
+    g_havePrev = false; // the next evaluation resets DLSS's history
+}
+
 HRESULT CreateQueue(ID3D12Device* device, const D3D12_COMMAND_QUEUE_DESC* desc, ID3D12CommandQueue** queue)
 {
     if (!g_active)

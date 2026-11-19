@@ -5,6 +5,30 @@
 // main and passes it to the panel (D3D12Backend.cpp, Device::PanelKey and its item table), which writes these; the
 // D3D12 back end applies them at present (scales on top of the ini values) and draws the panel. A -1 below means "as the
 // ini / environment says" until the panel or the back end sets it.
+
+// Anti-aliasing modes (GiControl::aa; D3D12 back end): none, SMAA 1x, the game's edge blur (r_UseEdgeAA 1), both, DLAA
+// (only where DLSS started: the camera jitter and DLSS run only in this mode), and SMAA's debug views: its edges over a
+// darkened frame, SMAA on the left half only.
+enum AaMode
+{
+    kAaOff,
+    kAaSmaa,
+    kAaEdge,
+    kAaSmaaEdge,
+    kAaDlaa,
+    kAaSmaaEdgesView,
+    kAaSmaaSplit,
+    kAaModes
+};
+inline bool AaSmaa(int mode)
+{
+    return mode == kAaSmaa || mode == kAaSmaaEdge || mode == kAaSmaaEdgesView || mode == kAaSmaaSplit;
+}
+inline bool AaEdge(int mode)
+{
+    return mode == kAaEdge || mode == kAaSmaaEdge;
+}
+
 struct GiControl
 {
     std::atomic<bool> active{false};
@@ -46,6 +70,8 @@ struct GiControl
     std::atomic<int> pbrEnv{-1}, specShadow{-1}, envSun{-1}; // ... its environment shape, no highlight in shadow, the
                                                              // environment's sun hidden in shadow 1 / 0; -1 as CRYMT_*
     std::atomic<int> pbrFiles{-1}; // the .pbr companions' maps (Illum) 1 / 0; -1 as CRYMT_PBR_FILES
+    std::atomic<int> aa{-1}; // the anti-aliasing mode (kAa* below, panel: Engine > Anti-aliasing); -1: DLAA where DLSS
+                             // started, else SMAA 1x (CRYMT_SMAA=0: the game's edge blur)
     std::atomic<int> pbrEnergy{-1}, pbrSmith{-1}, pbrLightFresnel{-1}; // ... Illum's lights: energy conservation, Smith G
                                                                        // and N.L, the Fresnel per light 1 / 0; -1 as CRYMT_PBR_*
     std::atomic<int> resetSerial{0}; // crymt_gictl: the GI's history (probes, accumulation) starts over at each change

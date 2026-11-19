@@ -141,6 +141,12 @@ void Device::RestoreListState()
 
 void Device::PassName(const char* text)
 {
+    // CryMT.cpp before the frame's first Scaleform draw (the HUD): SMAA 1x on the scene's frame now (no debugger mark).
+    if (!strcmp(text, "CryMT HUD"))
+    {
+        RunSmaa(m_sceneBackbuffer, true);
+        return;
+    }
     // CryMT.cpp EnvCubeUpdate marks the engine's cube render in stream order (with or without pass names).
     // "CryMT engine cube" (a face mixed in), "... fresh" (it replaces the old one), "... end" (the HDR copy takes it).
     // A start mark may end in " f<n>": the engine's face this render draws (the culling per face).
