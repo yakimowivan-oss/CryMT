@@ -368,6 +368,16 @@
             {3, "PBR-lite (блик, Френель, отражение)|PBR-lite (highlight, Fresnel, reflection)", 0, 1, 1, true, onOff, 0, nullptr,
              [] { const int v = g_giControl.pbrLite; return v < 0 ? (GiBase().pbrLite ? 1 : 0) : v; },
              [] { return GiBase().pbrLite ? 1 : 0; }, [](int v) { g_giControl.pbrLite = v; }, true, nullptr},
+            // PBR-lite's parts for Illum's lights (2026-11-19, the PBR agreement; on by default, the user compares).
+            {3, "Сохранение энергии (диффуз)|Energy conservation (diffuse)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.pbrEnergy; return v < 0 ? (GiBase().pbrEnergy ? 1 : 0) : v; },
+             [] { return GiBase().pbrEnergy ? 1 : 0; }, [](int v) { g_giControl.pbrEnergy = v; }, true, nullptr},
+            {3, "Smith G и N.L в блике|Smith G and N.L in highlight", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.pbrSmith; return v < 0 ? (GiBase().pbrSmith ? 1 : 0) : v; },
+             [] { return GiBase().pbrSmith ? 1 : 0; }, [](int v) { g_giControl.pbrSmith = v; }, true, nullptr},
+            {3, "Френель для каждого света|Fresnel per light", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.pbrLightFresnel; return v < 0 ? (GiBase().pbrLightFresnel ? 1 : 0) : v; },
+             [] { return GiBase().pbrLightFresnel ? 1 : 0; }, [](int v) { g_giControl.pbrLightFresnel = v; }, true, nullptr},
             {3, "Форма отражения (EnvBRDF)|Reflection shape (EnvBRDF)", 0, 4, 1, false, pct5, 0, nullptr,
              [] {
                  const int on = g_giControl.pbrEnv < 0 ? (GiBase().pbrEnv ? 1 : 0) : g_giControl.pbrEnv.load();

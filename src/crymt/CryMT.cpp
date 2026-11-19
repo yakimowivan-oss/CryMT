@@ -9664,6 +9664,12 @@ void RunTestCommands()
                 g_giControl.specShadow = v, keepGi = true;
             else if (_stricmp(name, "envsun") == 0) // ... the environment's sun hidden in the sun's shadow 1 / 0
                 g_giControl.envSun = v, keepGi = true;
+            else if (_stricmp(name, "pbrenergy") == 0) // ... Illum's energy conservation of the diffuse 1 / 0
+                g_giControl.pbrEnergy = v, keepGi = true;
+            else if (_stricmp(name, "pbrsmith") == 0) // ... Illum's lights: Smith G and N.L on the highlight 1 / 0
+                g_giControl.pbrSmith = v, keepGi = true;
+            else if (_stricmp(name, "pbrfresnel") == 0) // ... Illum's lights: the Fresnel per light 1 / 0
+                g_giControl.pbrLightFresnel = v, keepGi = true;
             else if (_stricmp(name, "suitenv") == 0) // the nanosuit's reflection: x4 x8 x16 x32
                 g_giControl.suitEnv = v >= 32 ? 3 : v >= 16 ? 2 : v >= 8 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "envshape") == 0) // ... the environment BRDF's strength, percent (0 25 50 75 100)

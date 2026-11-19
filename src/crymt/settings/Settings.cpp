@@ -1157,7 +1157,10 @@ const char* const kPbrLite = R"(// CryMT PBR-lite for the game's own materials, 
 // Live switches: the GI texture's top-left texel's blue holds the back end's flags (whole numbers): 1 PBR-lite on
 // (crymt_gictl pbrlite 1, CRYMT_PBRLITE=1; off by default, and without the GI's texture), 2 the environment's shape off
 // (pbrenv, CRYMT_PBR_ENV), 4 the lights' specular in shadow off (specshadow, CRYMT_SPECSHADOW), 8 the sun in the
-// environment in shadow off (envsun, CRYMT_ENVSUN), 16 2D environment maps take the engine's cube (its mode).
+// environment in shadow off (envsun, CRYMT_ENVSUN), 16 2D environment maps take the engine's cube (its mode); Illum's
+// lights (2026-11-19, the PBR agreement with Sandbox X's importer; on by default, the user compares by the switches):
+// 32 energy conservation off (pbrenergy, CRYMT_PBR_ENERGY), 64 Smith G and N.L off (pbrsmith, CRYMT_PBR_SMITH), 128 the
+// Fresnel per light off (pbrfresnel, CRYMT_PBR_LIGHTFRESNEL).
 #if D3D10
 float CryMT_PBRFlags()
 {
@@ -1176,14 +1179,14 @@ bool CryMT_EnvCubeFor2D()
   return fmod(floor(CryMT_PBRFlags() / 16), 2) > 0.5;
 }
 
-// Whether a part is off: 2 (the environment's shape) also with all of PBR-lite off; 4 and 8 (the specular in shadow, the
-// sun in shade: fixes of the game's look, not PBR) ON only by their own flag (2026-11-18, the user: the MT presets keep
-// the game's look; without the GI's texture every flag reads 0 = the game's).
+// Whether a part is off: 2 (the environment's shape) and 32, 64, 128 (Illum's lights) also with all of PBR-lite off; 4
+// and 8 (the specular in shadow, the sun in shade: fixes of the game's look, not PBR) ON only by their own flag
+// (2026-11-18, the user: the MT presets keep the game's look; without the GI's texture every flag reads 0 = the game's).
 bool CryMT_PBROff(float part)
 {
   float f = CryMT_PBRFlags();
   bool bit = fmod(floor(f / part), 2) > 0.5;
-  return part < 3 ? (fmod(f, 2) < 0.5 || bit) : !bit;
+  return (part < 3 || part > 31) ? (fmod(f, 2) < 0.5 || bit) : !bit;
 }
 
 // The control texel's red: the environment BRDF's share taken back (0 .. 1: the panel's "Форма отражения" 100 .. 0 %)
@@ -1236,13 +1239,29 @@ float CryMT_SpecAA(float specPow, float3 N)
   return max(2 / (a2 + v) - 2, 1);
 }
 
-half3 CryMT_SpecFresnel(half3 spec, half3 acc, half NdotE, half specPow)
+// Schlick's Fresnel on the specular colour by the view (spec = acc x the gloss map). With the Fresnel per light (Illum,
+// perLight 1) the lights took theirs by their half vectors: lightsAcc is their part of acc without its Fresnel share,
+// lightsW that share (towards white); the view's Fresnel then applies to the rest of acc (the environment) only.
+half3 CryMT_SpecFresnel(half3 spec, half3 acc, half NdotE, half specPow, half3 lightsAcc, half3 lightsW, half3 gloss, half perLight)
 {
   if (CryMT_PBRLiteOff())
     return spec;
   half f = 1 - saturate(NdotE);
   half f2 = f * f;
-  return lerp(spec, acc, f2 * f2 * f * saturate((specPow - 4) / 60));
+  half w = f2 * f2 * f * saturate((specPow - 4) / 60);
+  if (perLight < 0.5)
+    return lerp(spec, acc, w);
+  half3 env = acc - lightsAcc;
+  return spec + (env - env * gloss) * w + lightsW;
+}
+
+// Illum's lights' parts on (1) or off (0) for this pixel: x Smith G and N.L, y the Fresnel per light, z energy
+// conservation; only where Illum marked the pass (w 1, its frag_custom_begin).
+half3 CryMT_LightPbrFlags(half mark)
+{
+  if (mark < 0.5)
+    return 0;
+  return half3(CryMT_PBROff(64) ? 0 : 1, CryMT_PBROff(128) ? 0 : 1, CryMT_PBROff(32) ? 0 : 1);
 }
 
 // Karis' analytic environment BRDF (UE4 on mobile, 2014): the split sum's scale and bias for F0 at a roughness.
@@ -1254,6 +1273,19 @@ float CryMT_EnvBRDF(float f0, float rough, float NoV)
   float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
   float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
   return f0 * ab.x + ab.y;
+}
+
+// Energy conservation (Illum, the PBR agreement 2026-11-19): the diffuse gives up what the specular reflects more than
+// head-on: (1 - E(NoV)) / (1 - E(1)), E the split sum's specular albedo (CryMT_EnvBRDF) for F0 the specular colour's
+// luminance and the material's roughness. Head-on nothing changes (the materials' diffuse was made for it); towards
+// grazing views a glossy surface's diffuse fades as its reflection grows, a rough one's hardly.
+half CryMT_DiffuseKeep(half3 specCol, half NdotE, half specPow)
+{
+  float rough = sqrt(sqrt(2 / (max(specPow, 0) + 2)));
+  float f0 = clamp(dot(specCol, float3(0.2126, 0.7152, 0.0722)), 0.02, 0.9);
+  float e1 = saturate(CryMT_EnvBRDF(f0, rough, 1));
+  float ev = saturate(CryMT_EnvBRDF(f0, rough, saturate(NdotE)));
+  return saturate((1 - ev) / max(1 - e1, 0.05));
 }
 
 // The environment's reflection shaped as the split sum's environment BRDF says against a mirror's of the same F0 (the
@@ -1367,6 +1399,30 @@ half Phong(half3 N, half3 V, half3 L, half Exp)
 half Phong(half3 R, half3 L, half Exp)
 {
   return CryMT_Lobe(sqrt(saturate(0.5 + 0.5 * dot(L, R))), 4 * Exp, Exp);
+}
+
+)";
+// Illum's lights (2026-11-19, the PBR agreement): plain maths in shadeLib, which Illum includes before its own functions
+// (fragLib's CryMT functions and samplers come after them); fragLib sets the switches into pPass.crymtLightPbr.
+const char* const kLightPbr = R"(
+// CryMT PBR-lite: GGX's height-correlated Smith visibility with N.L (Heitz 2014; as Filament: 4 N.L V), relative to a
+// head-on light and view so the lobe's calibrated peak stays; at most 4, as the lobe's own peak is held within 0.5 .. 4
+// (the materials were made for unnormalized lobes). a2 = alpha^2 of the lobe.
+half CryMT_SmithNL(half NoL, half NoV, half a2)
+{
+  float l = saturate(NoL);
+  float v = max(saturate(NoV), 1e-3);
+  float gv = l * sqrt(v * v * (1 - a2) + a2);
+  float gl = v * sqrt(l * l * (1 - a2) + a2);
+  return min(2 * l / max(gv + gl, 1e-4), 4);
+}
+
+// Schlick's Fresnel weight towards white for one light, by its half vector: (1 - V.H)^5.
+half CryMT_FresnelW(half3 V, half3 L)
+{
+  half c = 1 - saturate(dot(normalize(V + L), V));
+  half c2 = c * c;
+  return c2 * c2 * c;
 }
 
 )";
@@ -2102,6 +2158,8 @@ std::wstring InstallGi()
     const bool pbrAA = !pbrSet || _wcsicmp(pbrv, L"all") == 0 || _wcsicmp(pbrv, L"aa") == 0;
     const bool pbrFresnel = !pbrSet || _wcsicmp(pbrv, L"all") == 0 || _wcsicmp(pbrv, L"fresnel") == 0;
     const bool pbrEnv = !pbrSet || _wcsicmp(pbrv, L"all") == 0 || _wcsicmp(pbrv, L"env") == 0;
+    // Illum's lights (kLightPbr: Smith G and N.L, the Fresnel per light, energy conservation); "light" alone for tests.
+    const bool pbrLight = !pbrSet || _wcsicmp(pbrv, L"all") == 0 || _wcsicmp(pbrv, L"light") == 0;
     const std::string dbLoop = "#if %DYN_BRANCHING\n  float2 tcLI = LightInfoTC_DB.xy;\n  float tcIter = LightInfoTC_DB.z;\n"
                                "  float tcIterParam = LightInfoTC_DB.w;\n  for (int i=0; i<LightsNum_DB; i++, tcLI.x+=tcIter)\n#else\n";
     const bool ok = // The ocean's reflection from CryMT's cube when it is bound (kWaterEnvDecl).
@@ -2152,8 +2210,10 @@ std::wstring InstallGi()
                     // shape and the specular in shadow).
                     (!pbrAA || Replace(frag, "  // do custom pass setup\n  frag_custom_begin(pPass);", std::string("  // do custom pass setup\n  frag_custom_begin(pPass);") + kPbrLiteAA)) &&
                     (!pbrFresnel || Replace(frag, "  half3 cSpecular = pPass.cSpecularAcc.xyz * pPass.cGlossMap.xyz;                    // 2 alu\n",
-                                            "  half3 cSpecular = pPass.cSpecularAcc.xyz * pPass.cGlossMap.xyz;                    // 2 alu\n"
-                                            "  cSpecular = CryMT_SpecFresnel(cSpecular, pPass.cSpecularAcc.xyz, pPass.fNdotE, pPass.fSpecPow); // CryMT PBR-lite\n")) &&
+                                            std::string("  half3 cSpecular = pPass.cSpecularAcc.xyz * pPass.cGlossMap.xyz;                    // 2 alu\n"
+                                                        "  cSpecular = CryMT_SpecFresnel(cSpecular, pPass.cSpecularAcc.xyz, pPass.fNdotE, pPass.fSpecPow, ") +
+                                                (pbrLight ? "pPass.crymtSpecL, pPass.crymtSpecW, pPass.cGlossMap.xyz, pPass.crymtLightPbr.y" : "0, 0, 0, 0") +
+                                                "); // CryMT PBR-lite\n")) &&
                     // The materials' SSR: its fields in the real struct fragPass (shadeLib.cfi's), always (kEnvAll fills one).
                     Replace(shadeLib, "  half3 cEnvironment;    // environment map\n",
                             "  half3 cEnvironment;    // environment map\n"
@@ -2215,6 +2275,38 @@ std::wstring InstallGi()
                               "    pPass.cEnvironment.xyz *= (1 - pPass.crymtSunEnv) * CryMT_EnvShape(pPass.cGlossMap.xyz * MatSpecColor.xyz, pPass.fNdotE,\n"
                               "                                                                     CryMT_EnvPow(pPass.fSpecPow, pPass.crymtEnvCube), pPass.vReflVec,\n"
                               "                                                                     pPass.mTangentToWS[2], pPass.vNormal); // CryMT PBR-lite\n"))) &&
+                    // Illum's lights (kLightPbr; 2026-11-19, the PBR agreement): their switches in fragPass (shadeLib's real
+                    // struct), set by fragLib after frag_custom_begin where Illum marked the pass; Smith G and N.L on Illum's
+                    // lobe; the Fresnel per light by its half vector (its white share kept apart for the composition's
+                    // CryMT_SpecFresnel; only with the composition's Fresnel patch); energy conservation of the diffuse.
+                    (!pbrLight ||
+                     (Replace(shadeLib, "  half3 cEnvironment;    // environment map\n",
+                              "  half3 cEnvironment;    // environment map\n"
+                              "  half4 crymtLightPbr;   // CryMT PBR-lite, Illum's lights: x Smith G and N.L, y the Fresnel per light, z energy conservation (1 on); w Illum's mark\n"
+                              "  half3 crymtSpecL;      // ... the lights' specular without its Fresnel share\n"
+                              "  half3 crymtSpecW;      // ... that share (towards white)\n") &&
+                      Replace(shadeLib, "//////////////////////////////// Cook-Torrance model ////////////////////////",
+                              std::string(kLightPbr) + "//////////////////////////////// Cook-Torrance model ////////////////////////") &&
+                      Replace(illum, "void frag_custom_begin( inout fragPass pPass )\n{\n",
+                              "void frag_custom_begin( inout fragPass pPass )\n{\n  pPass.crymtLightPbr.w = 1; // CryMT PBR-lite: Illum's lights (fragLib sets their switches)\n") &&
+                      Replace(illum, "  half fSpec = Phong(pPass.vReflVec, pLight.vLight,  pPass.fSpecPow); // 4 alu",
+                              "  half fSpec = Phong(pPass.vReflVec, pLight.vLight,  pPass.fSpecPow); // 4 alu\n"
+                              "  if (pPass.crymtLightPbr.x > 0.5) // CryMT PBR-lite: Smith G and N.L on the lobe (Phong's: alpha^2 = 2 / (4 n + 2))\n"
+                              "    fSpec *= CryMT_SmithNL(dot(pPass.vNormal.xyz, pLight.vLight.xyz), pPass.fNdotE, 2 / (4 * max(pPass.fSpecPow, 0) + 2));") &&
+                      (!pbrFresnel ||
+                       Replace(illum, "  pPass.cSpecularAcc.xyz += cSpecular.xyz * cK.xyz;",
+                               "  // CryMT PBR-lite: the Fresnel per light (V.H): its white share apart, the rest times the specular colour later\n"
+                               "  half crymtW = pPass.crymtLightPbr.y > 0.5 ? CryMT_FresnelW(pPass.vView.xyz, pLight.vLight.xyz) : 0;\n"
+                               "  pPass.crymtSpecL += cSpecular.xyz * cK.xyz * (1 - crymtW);\n"
+                               "  pPass.crymtSpecW += cSpecular.xyz * cK.xyz * crymtW;\n"
+                               "  pPass.cSpecularAcc.xyz += cSpecular.xyz * cK.xyz * (1 - crymtW);")) &&
+                      Replace(frag, "  // do custom pass setup\n  frag_custom_begin(pPass);",
+                              "  // do custom pass setup\n  frag_custom_begin(pPass);\n"
+                              "  pPass.crymtLightPbr.xyz = CryMT_LightPbrFlags(pPass.crymtLightPbr.w); // CryMT PBR-lite: Illum's lights") &&
+                      Replace(frag, "  half3 cDiffuse = ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) * pPass.cDiffuseMap.xyz;  // 3 alu",
+                              "  half3 cDiffuse = ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) * pPass.cDiffuseMap.xyz;  // 3 alu\n"
+                              "  if (pPass.crymtLightPbr.z > 0.5) // CryMT PBR-lite: energy conservation\n"
+                              "    cDiffuse *= CryMT_DiffuseKeep(pPass.cGlossMap.xyz * MatSpecColor.xyz, pPass.fNdotE, pPass.fSpecPow);"))) &&
                     // The terrain's and decals' parallax occlusion mapping (kPom).
                     Replace(frag, "half4 frag_shared_output(inout fragPass pPass)\n{", std::string(kPom) + "half4 frag_shared_output(inout fragPass pPass)\n{") &&
                     Replace(frag, "   \tfloat2 offsetBest = ParallaxOcclusionMap(bumpTC.xy, lodBump, viewDir, 15, dispAmount);\n",

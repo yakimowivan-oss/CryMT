@@ -76,6 +76,9 @@
         bool pbrEnv = true;                // CRYMT_PBR_ENV=0: ... no environment BRDF and horizon on the reflection
         bool specShadow = true;            // CRYMT_SPECSHADOW=0: ... the lights' highlights keep the engine's 5 % in shadow
         bool envSun = true;                // CRYMT_ENVSUN=0: ... the environment's sun not hidden in the sun's shadow
+        bool pbrEnergy = true;             // CRYMT_PBR_ENERGY=0: ... Illum's diffuse without energy conservation (2026-11-19)
+        bool pbrSmith = true;              // CRYMT_PBR_SMITH=0: ... Illum's lights' highlight without Smith G and N.L
+        bool pbrLightFresnel = true;       // CRYMT_PBR_LIGHTFRESNEL=0: ... the view's Fresnel on Illum's lights (not per light)
         int envShape = 100;                // CRYMT_PBR_ENV_STRENGTH: ... the environment BRDF's strength, percent (0 25 50 75 100)
         int suitEnv = 1;                   // CRYMT_SUIT_ENV (4 8 16 32): the nanosuit's reflection strength, as a level 0..3 (x4 .. x32);
                                            // default x8 (the user, 2026-11-18)
@@ -236,6 +239,9 @@
             v.pbrEnv = !(GetEnvironmentVariableW(L"CRYMT_PBR_ENV", text, 32) && wcscmp(text, L"0") == 0);
             v.specShadow = !(GetEnvironmentVariableW(L"CRYMT_SPECSHADOW", text, 32) && wcscmp(text, L"0") == 0);
             v.envSun = !(GetEnvironmentVariableW(L"CRYMT_ENVSUN", text, 32) && wcscmp(text, L"0") == 0);
+            v.pbrEnergy = !(GetEnvironmentVariableW(L"CRYMT_PBR_ENERGY", text, 32) && wcscmp(text, L"0") == 0);
+            v.pbrSmith = !(GetEnvironmentVariableW(L"CRYMT_PBR_SMITH", text, 32) && wcscmp(text, L"0") == 0);
+            v.pbrLightFresnel = !(GetEnvironmentVariableW(L"CRYMT_PBR_LIGHTFRESNEL", text, 32) && wcscmp(text, L"0") == 0);
             if (GetEnvironmentVariableW(L"CRYMT_PBR_ENV_STRENGTH", text, 32))
                 v.envShape = std::min(std::max(_wtoi(text), 0), 100);
             if (GetEnvironmentVariableW(L"CRYMT_SUIT_ENV", text, 32))
@@ -402,6 +408,9 @@
         g.pbrEnv = g_giControl.pbrEnv >= 0 ? g_giControl.pbrEnv != 0 : b.pbrEnv;
         g.specShadow = g_giControl.specShadow >= 0 ? g_giControl.specShadow != 0 : b.specShadow;
         g.envSun = g_giControl.envSun >= 0 ? g_giControl.envSun != 0 : b.envSun;
+        g.pbrEnergy = g_giControl.pbrEnergy >= 0 ? g_giControl.pbrEnergy != 0 : b.pbrEnergy;
+        g.pbrSmith = g_giControl.pbrSmith >= 0 ? g_giControl.pbrSmith != 0 : b.pbrSmith;
+        g.pbrLightFresnel = g_giControl.pbrLightFresnel >= 0 ? g_giControl.pbrLightFresnel != 0 : b.pbrLightFresnel;
         g.envShape = g_giControl.envShape >= 0 ? g_giControl.envShape.load() : b.envShape;
         g.suitEnv = g_giControl.suitEnv >= 0 ? std::min(g_giControl.suitEnv.load(), 3) : b.suitEnv;
         if (g_giControl.gtaoHistory >= 0) // the AO page's "Накопление GTAO": off, 0.5, 0.7, 0.9
