@@ -29,6 +29,7 @@
 #include "GiControl.h"
 #include "MemoryFix.h"
 #include "Paths.h"
+#include "Pbr.h"
 #include "RenderDocCapture.h"
 #include "RenderLevelSites.h"
 #include "RendererClasses6156.h"
@@ -7744,6 +7745,7 @@ bool __fastcall HookLoadLevel(void* engine, const char* folder, const char* miss
 {
     BeginLevelChange();
     Dx12PipelinesForLevel(folder);
+    PbrScan(); // the .pbr companions (Pbr.cpp): new imports since the last level
     return g_origLoadLevel(engine, folder, mission);
 }
 
@@ -9581,6 +9583,11 @@ void RunTestCommands()
         g_giControl.waterCube = atoi(command + 16);
         g_giControl.active = true;
         FocusLog("frame %llu: water cube %d", static_cast<unsigned long long>(g_frame), g_giControl.waterCube.load());
+        return;
+    }
+    if (_stricmp(command, "crymt_pbrscan") == 0) // the .pbr companions again (an editor import while it runs)
+    {
+        PbrScan();
         return;
     }
     if (_strnicmp(command, "crymt_envmode ", 14) == 0) // the materials' reflection: 0 the game's maps, 1 the voxel cube, 2 the engine's

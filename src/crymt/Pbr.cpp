@@ -1,0 +1,380 @@
+// PBR companions (<name>.pbr next to a .mtl, written by Sandbox X's importer since its dcf7c08; the format agreed
+// 2026-11-19, "sbx-pbr" version 1): what CryMT's Full preset takes from them that the stock .mtl cannot carry - roughness at
+// full precision (the gloss alpha x Shininess stops at r ~0.21), ambient occlusion for the indirect light, emissive in
+// nits. Values are physical; the .mtl's albedo and F0 maps stay the ones the engine draws with (the .pbr's albedo / f0
+// entries are informational), so a material is found by its diffuse texture: the .pbr's albedo map is the same file.
+//   {"format": "sbx-pbr", "version": 1, "mtl": "Objects/.../x.mtl", "stockBrightness": 0.5,
+//    "materials": [{"name": "...", "albedo": {"map": "..."}, "roughness": {"map": "..._ra.dds", "channel": "r"} | {"value": r},
+//                   "ao": {"map": "..._ra.dds", "channel": "g"}, "emissive": {"map": "..._emis.dds"} | {"value": [r,g,b]},
+//                   "intensity": nits}]}
+// Unknown fields are skipped. Paths are relative to Game\ (the game's or the active mod's, -mod <name>).
+#include "Pbr.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "Paths.h"
+
+void CryMTSetupLog(const char* text); // CryMT.cpp
+
+namespace
+{
+// A small JSON reader: objects, arrays, strings (\uXXXX kept as '?'), numbers, true / false / null.
+struct Json
+{
+    enum Kind { kNull, kBool, kNumber, kString, kArray, kObject } kind = kNull;
+    double number = 0;
+    bool flag = false;
+    std::string text;
+    std::vector<Json> items;
+    std::vector<std::pair<std::string, Json>> fields;
+
+    const Json* Get(const char* key) const
+    {
+        for (const auto& f : fields)
+            if (f.first == key)
+                return &f.second;
+        return nullptr;
+    }
+    std::string Str(const char* key) const
+    {
+        const Json* j = Get(key);
+        return j && j->kind == kString ? j->text : std::string();
+    }
+    double Num(const char* key, double fallback) const
+    {
+        const Json* j = Get(key);
+        return j && j->kind == kNumber ? j->number : fallback;
+    }
+};
+
+struct JsonReader
+{
+    const char* p;
+    const char* end;
+    bool ok = true;
+
+    void Skip()
+    {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+            p++;
+    }
+    bool Eat(char c)
+    {
+        Skip();
+        if (p < end && *p == c)
+        {
+            p++;
+            return true;
+        }
+        return false;
+    }
+    std::string String()
+    {
+        std::string s;
+        if (!Eat('"'))
+        {
+            ok = false;
+            return s;
+        }
+        while (p < end && *p != '"')
+        {
+            char c = *p++;
+            if (c == '\\' && p < end)
+            {
+                const char e = *p++;
+                c = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == 'b' ? '\b' : e == 'f' ? '\f' : e;
+                if (e == 'u')
+                {
+                    p = std::min(p + 4, end);
+                    c = '?';
+                }
+            }
+            s += c;
+        }
+        if (p < end)
+            p++;
+        else
+            ok = false;
+        return s;
+    }
+    Json Value(int depth = 0)
+    {
+        Json j;
+        Skip();
+        if (p >= end || depth > 32)
+        {
+            ok = false;
+            return j;
+        }
+        if (*p == '{')
+        {
+            p++;
+            j.kind = Json::kObject;
+            if (Eat('}'))
+                return j;
+            do
+            {
+                std::string key = String();
+                if (!Eat(':'))
+                {
+                    ok = false;
+                    return j;
+                }
+                j.fields.emplace_back(std::move(key), Value(depth + 1));
+            } while (ok && Eat(','));
+            if (!Eat('}'))
+                ok = false;
+        }
+        else if (*p == '[')
+        {
+            p++;
+            j.kind = Json::kArray;
+            if (Eat(']'))
+                return j;
+            do
+                j.items.push_back(Value(depth + 1));
+            while (ok && Eat(','));
+            if (!Eat(']'))
+                ok = false;
+        }
+        else if (*p == '"')
+        {
+            j.kind = Json::kString;
+            j.text = String();
+        }
+        else if (end - p >= 4 && strncmp(p, "true", 4) == 0)
+        {
+            j.kind = Json::kBool;
+            j.flag = true;
+            p += 4;
+        }
+        else if (end - p >= 5 && strncmp(p, "false", 5) == 0)
+        {
+            j.kind = Json::kBool;
+            p += 5;
+        }
+        else if (end - p >= 4 && strncmp(p, "null", 4) == 0)
+            p += 4;
+        else
+        {
+            char* stop = nullptr;
+            const std::string tail(p, std::min<size_t>(end - p, 64));
+            j.number = strtod(tail.c_str(), &stop);
+            if (stop == tail.c_str())
+                ok = false;
+            j.kind = Json::kNumber;
+            p += stop - tail.c_str();
+        }
+        return j;
+    }
+};
+
+// A game path as a key: lower case, '/' separators, no leading "./" or '/', no extension.
+std::string PathKey(const char* path)
+{
+    std::string k;
+    for (const char* c = path; *c; c++)
+        k += *c == '\\' ? '/' : static_cast<char>(tolower(static_cast<unsigned char>(*c)));
+    while (k.size() > 1 && (k[0] == '/' || (k[0] == '.' && k[1] == '/')))
+        k.erase(0, k[0] == '/' ? 1 : 2);
+    const size_t slash = k.find_last_of('/');
+    const size_t dot = k.find_last_of('.');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+        k.resize(dot);
+    return k;
+}
+
+using PbrTable = std::map<std::string, PbrMaterial>;
+std::shared_ptr<const PbrTable> g_table;
+std::vector<std::shared_ptr<const PbrTable>> g_oldTables; // kept: PbrForTexture's pointers outlive a rescan
+std::mutex g_tableLock;
+std::atomic<bool> g_scanned{false};
+
+void FindPbrFiles(const std::wstring& dir, std::vector<std::wstring>& out, int depth = 0)
+{
+    if (depth > 24)
+        return;
+    WIN32_FIND_DATAW f;
+    HANDLE h = FindFirstFileW((dir + L"*").c_str(), &f);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do
+    {
+        const std::wstring name = f.cFileName;
+        if (name == L"." || name == L"..")
+            continue;
+        if (f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            if (!(f.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                FindPbrFiles(dir + name + L"\\", out, depth + 1);
+        }
+        else if (name.size() > 4 && _wcsicmp(name.c_str() + name.size() - 4, L".pbr") == 0)
+            out.push_back(dir + name);
+    } while (FindNextFileW(h, &f));
+    FindClose(h);
+}
+
+// The active mod's Game folder (-mod <name> on the command line, the name possibly quoted), or empty.
+std::wstring ModGameDir(const std::wstring& gameRoot)
+{
+    const std::wstring line = GetCommandLineW();
+    std::vector<std::wstring> args;
+    for (size_t i = 0; i < line.size();)
+    {
+        while (i < line.size() && line[i] == L' ')
+            i++;
+        std::wstring a;
+        bool quoted = false;
+        while (i < line.size() && (quoted || line[i] != L' '))
+        {
+            if (line[i] == L'"')
+                quoted = !quoted;
+            else
+                a += line[i];
+            i++;
+        }
+        if (!a.empty())
+            args.push_back(a);
+    }
+    for (size_t i = 1; i + 1 < args.size(); i++)
+        if (_wcsicmp(args[i].c_str(), L"-mod") == 0)
+            return gameRoot + L"Mods\\" + args[i + 1] + L"\\Game\\";
+    return std::wstring();
+}
+
+// A map entry's game path ("map": "..."), or the value as a number / colour.
+std::string MapOf(const Json* j)
+{
+    return j && j->kind == Json::kObject ? j->Str("map") : std::string();
+}
+
+void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& materials, int& skipped, std::string& firstError)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    std::string text;
+    DWORD size = GetFileSize(h, nullptr), got = 0;
+    if (size > 0 && size < (4u << 20))
+    {
+        text.resize(size);
+        if (!ReadFile(h, &text[0], size, &got, nullptr) || got != size)
+            text.clear();
+    }
+    CloseHandle(h);
+    char file[MAX_PATH] = {};
+    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, file, MAX_PATH, nullptr, nullptr);
+    JsonReader r{text.data(), text.data() + text.size()};
+    const Json root = r.Value();
+    if (!r.ok || root.kind != Json::kObject || root.Str("format") != "sbx-pbr" || root.Num("version", 0) < 1)
+    {
+        if (firstError.empty())
+            firstError = std::string(file) + (r.ok ? ": not an sbx-pbr file" : ": JSON error");
+        return;
+    }
+    files++;
+    const double stockBrightness = root.Num("stockBrightness", 0.5);
+    const Json* list = root.Get("materials");
+    for (size_t i = 0; list && list->kind == Json::kArray && i < list->items.size(); i++)
+    {
+        const Json& m = list->items[i];
+        const std::string albedo = MapOf(m.Get("albedo"));
+        if (albedo.empty())
+        {
+            skipped++; // found by its diffuse texture: a material without one is not found (yet)
+            continue;
+        }
+        PbrMaterial e;
+        e.file = file;
+        e.material = m.Str("name");
+        e.stockBrightness = static_cast<float>(stockBrightness);
+        if (const Json* rough = m.Get("roughness"))
+        {
+            e.roughnessMap = rough->Str("map");
+            e.roughness = static_cast<float>(rough->Num("value", -1));
+        }
+        if (const Json* ao = m.Get("ao"))
+            e.aoMap = ao->Str("map");
+        if (const Json* em = m.Get("emissive"))
+        {
+            e.emissiveMap = em->Str("map");
+            if (const Json* v = em->Get("value"); v && v->kind == Json::kArray && v->items.size() >= 3)
+                for (int k = 0; k < 3; k++)
+                    e.emissive[k] = static_cast<float>(v->items[k].number);
+            e.intensity = static_cast<float>(em->Num("intensity", m.Num("intensity", 0)));
+        }
+        table[PathKey(albedo.c_str())] = std::move(e);
+        materials++;
+    }
+}
+} // namespace
+
+void PbrScan()
+{
+    std::wstring root = CryMTDirW(); // <game>\CryMT\ -> <game>\ .
+    const size_t up = root.size() > 1 ? root.find_last_of(L'\\', root.size() - 2) : std::wstring::npos;
+    if (up == std::wstring::npos)
+        return;
+    root.resize(up + 1);
+    std::vector<std::wstring> paths;
+    const std::wstring mod = ModGameDir(root);
+    for (const std::wstring& dir : {root + L"Game\\Objects\\", mod.empty() ? std::wstring() : mod + L"Objects\\"})
+        if (!dir.empty())
+            FindPbrFiles(dir, paths);
+    auto table = std::make_shared<PbrTable>();
+    int files = 0, materials = 0, skipped = 0;
+    std::string firstError;
+    for (const auto& p : paths)
+        ReadPbrFile(p, *table, files, materials, skipped, firstError);
+    int roughMaps = 0, aoMaps = 0, emissive = 0;
+    for (const auto& kv : *table)
+    {
+        roughMaps += !kv.second.roughnessMap.empty();
+        aoMaps += !kv.second.aoMap.empty();
+        emissive += !kv.second.emissiveMap.empty() || kv.second.intensity > 0;
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_tableLock);
+        if (g_table)
+            g_oldTables.push_back(g_table);
+        g_table = std::move(table);
+    }
+    g_scanned = true;
+    char line[512];
+    snprintf(line, sizeof(line), "pbr: %d of %zu .pbr files read (%s), %d materials (roughness maps %d, AO %d, emissive %d), %d without a diffuse map%s%s",
+             files, paths.size(), mod.empty() ? "game" : "game + mod", materials, roughMaps, aoMaps, emissive, skipped,
+             firstError.empty() ? "" : "; first unread: ", firstError.c_str());
+    CryMTSetupLog(line);
+}
+
+const PbrMaterial* PbrForTexture(const char* name)
+{
+    if (!name || !*name)
+        return nullptr;
+    if (!g_scanned.load())
+        PbrScan();
+    std::shared_ptr<const PbrTable> table;
+    {
+        std::lock_guard<std::mutex> guard(g_tableLock);
+        table = g_table;
+    }
+    if (!table || table->empty())
+        return nullptr;
+    const auto it = table->find(PathKey(name));
+    return it == table->end() ? nullptr : &it->second; // the table is never freed (g_oldTables)
+}
+
+size_t PbrMaterialCount()
+{
+    std::lock_guard<std::mutex> guard(g_tableLock);
+    return g_table ? g_table->size() : 0;
+}
