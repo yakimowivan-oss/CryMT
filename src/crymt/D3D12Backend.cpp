@@ -178,6 +178,15 @@ bool IsRefractiveResource(const char* name)
             return true;
     return false;
 }
+// The .pbr companions (Pbr.cpp, CryMT.cpp's PbrRegisterMaterials): Textures/CryMT/pbr.dds (see IsPbrPlaceholder) stands for
+// a material's _ra.dds; the draws whose diffuse texture is registered here get that view in its place (Illum's
+// CryMT_PbrSampler). The views are ID3D10ShaderResourceView* made by Dx12PbrLoadDds (Srv12 underneath).
+const ResourceInfo* g_pbrPlaceholder;
+const void* g_texture2DVtable; // our ID3D10Texture2D's vtable (the placeholder's): what Dx12PbrRegister checks a pointer by
+std::mutex g_pbrLock;
+std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> g_pbrViews;
+std::atomic<int> g_pbrCount{0};
+uint64_t g_pbrBinds = 0; // draws that took a material's _ra.dds (stream thread)
 const ResourceInfo* g_giPlaceholder; // Textures/CryMT/gi.dds, see IsGiPlaceholder
 const ResourceInfo* g_jitterPlaceholder; // Textures/CryMT/jitter.dds, see IsJitterPlaceholder
 const ResourceInfo* g_foliagePlaceholder; // Textures/CryMT/foliage.dds, see IsFoliagePlaceholder
@@ -1383,6 +1392,101 @@ ID3D10Device* Dx12CreateDevice(IDXGIAdapter* adapter, UINT flags)
         return nullptr;
     }
     return device;
+}
+
+// A DDS file as a shader resource view of this device (the .pbr companions' _ra.dds / _emis.dds): BC1 (DXT1, sRGB when
+// asked), BC3 (DXT5), BC5 (ATI2 / BC5U), a DX10 header's format, or 32-bit BGRA; all mips. Null when it cannot.
+ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb)
+{
+    using namespace dx12;
+    if (!g_device || !path)
+        return nullptr;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return nullptr;
+    std::vector<uint8_t> file(GetFileSize(h, nullptr));
+    DWORD got = 0;
+    const bool read = !file.empty() && file.size() < (256u << 20) && ReadFile(h, file.data(), static_cast<DWORD>(file.size()), &got, nullptr) && got == file.size();
+    CloseHandle(h);
+    if (!read || file.size() < 128 || memcmp(file.data(), "DDS ", 4) != 0)
+        return nullptr;
+    const auto u32 = [&file](size_t at) { uint32_t v; memcpy(&v, &file[at], 4); return v; };
+    const UINT height = u32(12), width = u32(16), mips = std::max(u32(28), 1u);
+    const uint32_t pfFlags = u32(80), fourCC = u32(84), bits = u32(88);
+    size_t data = 128;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    const auto cc = [](const char* s) { return static_cast<uint32_t>(s[0]) | (static_cast<uint32_t>(s[1]) << 8) | (static_cast<uint32_t>(s[2]) << 16) | (static_cast<uint32_t>(s[3]) << 24); };
+    if (pfFlags & 4) // DDPF_FOURCC
+    {
+        if (fourCC == cc("DXT1"))
+            format = srgb ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM;
+        else if (fourCC == cc("DXT5"))
+            format = srgb ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM;
+        else if (fourCC == cc("ATI2") || fourCC == cc("BC5U"))
+            format = DXGI_FORMAT_BC5_UNORM;
+        else if (fourCC == cc("DX10") && file.size() >= 148)
+        {
+            format = static_cast<DXGI_FORMAT>(u32(128));
+            data = 148;
+        }
+    }
+    else if (bits == 32)
+        format = srgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
+    const bool bc1 = format == DXGI_FORMAT_BC1_UNORM || format == DXGI_FORMAT_BC1_UNORM_SRGB || format == DXGI_FORMAT_BC4_UNORM;
+    const bool bc = bc1 || (format >= DXGI_FORMAT_BC2_TYPELESS && format <= DXGI_FORMAT_BC5_SNORM) || (format >= DXGI_FORMAT_BC6H_TYPELESS && format <= DXGI_FORMAT_BC7_UNORM_SRGB);
+    if (format == DXGI_FORMAT_UNKNOWN || !width || !height || width > 16384 || height > 16384)
+        return nullptr;
+    std::vector<D3D10_SUBRESOURCE_DATA> init(mips);
+    size_t at = data;
+    for (UINT m = 0; m < mips; m++)
+    {
+        const UINT w = std::max(width >> m, 1u), hgt = std::max(height >> m, 1u);
+        const UINT pitch = bc ? std::max((w + 3) / 4, 1u) * (bc1 ? 8 : 16) : w * 4;
+        const UINT rows = bc ? std::max((hgt + 3) / 4, 1u) : hgt;
+        if (at + static_cast<size_t>(pitch) * rows > file.size())
+            return nullptr;
+        init[m] = {&file[at], pitch, 0};
+        at += static_cast<size_t>(pitch) * rows;
+    }
+    D3D10_TEXTURE2D_DESC d{width, height, mips, 1, format, {1, 0}, D3D10_USAGE_IMMUTABLE, D3D10_BIND_SHADER_RESOURCE, 0, 0};
+    ID3D10Texture2D* tex = nullptr;
+    ID3D10ShaderResourceView* view = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&d, init.data(), &tex)) || !tex)
+        return nullptr;
+    g_device->CreateShaderResourceView(tex, nullptr, &view);
+    tex->Release(); // the view keeps it
+    return view;
+}
+
+// The engine's texture (a material's diffuse: its CTexture's device texture) draws with this .pbr view from now on. False
+// when the pointer is not one of this device's 2D textures (or before the placeholder came).
+bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view)
+{
+    using namespace dx12;
+    if (!diffuse || !view || !g_texture2DVtable || *reinterpret_cast<void* const*>(diffuse) != g_texture2DVtable)
+        return false;
+    const ResourceInfo* key = Info(diffuse);
+    if (!key)
+        return false;
+    std::lock_guard<std::mutex> guard(g_pbrLock);
+    auto& slot = g_pbrViews[key];
+    if (slot != view)
+    {
+        if (view)
+            view->AddRef();
+        if (slot)
+            slot->Release();
+        slot = view;
+    }
+    g_pbrCount.store(static_cast<int>(g_pbrViews.size()));
+    return true;
+}
+
+// How many draws took a .pbr view, and how many materials are registered (crymt_stats).
+void Dx12PbrStats(uint64_t* binds, int* materials)
+{
+    *binds = dx12::g_pbrBinds;
+    *materials = dx12::g_pbrCount.load();
 }
 
 void Dx12SceneDone(const DlssSceneInfo* info)

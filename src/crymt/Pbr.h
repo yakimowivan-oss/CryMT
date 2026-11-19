@@ -1,10 +1,12 @@
 // PBR companions (.pbr, Sandbox X's importer): see Pbr.cpp.
 #pragma once
 #include <string>
+#include <vector>
 
 struct PbrMaterial
 {
     std::string file, material;          // the .pbr file and the sub-material's name
+    std::string mtl;                     // the .mtl's game path (the .pbr's "mtl")
     std::string roughnessMap, aoMap;     // game paths (the _ra.dds: R = roughness r, G = AO), empty when none
     float roughness = -1;                // a constant r when there is no map, else -1
     std::string emissiveMap;             // _emis.dds (sRGB), empty when none
@@ -20,3 +22,7 @@ void PbrScan();
 // pointer stays valid for the run (replaced tables are kept).
 const PbrMaterial* PbrForTexture(const char* name);
 size_t PbrMaterialCount();
+// Every material of the current table (pointers valid for the run), and a serial that changes at each scan.
+std::vector<const PbrMaterial*> PbrMaterialList(int* serial);
+// A game path of a .pbr (its maps) as a file: the active mod's Game folder first, then the game's; empty when neither has it.
+std::wstring PbrFilePath(const std::string& gamePath);

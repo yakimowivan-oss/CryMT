@@ -378,6 +378,14 @@
             {3, "Френель для каждого света|Fresnel per light", 0, 1, 1, true, onOff, 0, nullptr,
              [] { const int v = g_giControl.pbrLightFresnel; return v < 0 ? (GiBase().pbrLightFresnel ? 1 : 0) : v; },
              [] { return GiBase().pbrLightFresnel ? 1 : 0; }, [](int v) { g_giControl.pbrLightFresnel = v; }, true, nullptr},
+            // The .pbr companions (Sandbox X's imports): their roughness at full precision and AO on Illum.
+            {3, "PBR из .pbr (шероховатость, AO)|PBR from .pbr (roughness, AO)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.pbrFiles; return v < 0 ? (PbrFilesOn() ? 1 : 0) : v; },
+             [] {
+                 wchar_t e[8] = {};
+                 return GetEnvironmentVariableW(L"CRYMT_PBR_FILES", e, 8) && wcscmp(e, L"0") == 0 ? 0 : 1;
+             },
+             [](int v) { g_giControl.pbrFiles = v; }, true, nullptr},
             {3, "Форма отражения (EnvBRDF)|Reflection shape (EnvBRDF)", 0, 4, 1, false, pct5, 0, nullptr,
              [] {
                  const int on = g_giControl.pbrEnv < 0 ? (GiBase().pbrEnv ? 1 : 0) : g_giControl.pbrEnv.load();

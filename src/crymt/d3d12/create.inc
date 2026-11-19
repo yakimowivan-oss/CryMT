@@ -539,6 +539,21 @@ bool IsSssPlaceholder(const D3D10_TEXTURE2D_DESC& d, const D3D10_SUBRESOURCE_DAT
     return true;
 }
 
+// Textures/CryMT/pbr.dds: CryMT's 2x1 placeholder for a material's .pbr _ra.dds (Illum's CryMT_PbrSampler): the first
+// texel zero (alpha 0: no companion), the second 53535353 (the mark).
+bool IsPbrPlaceholder(const D3D10_TEXTURE2D_DESC& d, const D3D10_SUBRESOURCE_DATA* init)
+{
+    if (!init || !init->pSysMem || d.Width != 2 || d.Height != 1 || d.ArraySize != 1 ||
+        (d.Format != DXGI_FORMAT_R8G8B8A8_UNORM && d.Format != DXGI_FORMAT_B8G8R8A8_UNORM && d.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+         d.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB))
+        return false;
+    const auto* p = static_cast<const uint8_t*>(init->pSysMem);
+    for (int i = 0; i < 8; i++)
+        if (p[i] != (i < 4 ? 0 : 0x53))
+            return false;
+    return true;
+}
+
 // Textures/CryMT/hiz.dds: CryMT's 2x1 placeholder for the water's depth pyramid (patched Water.cfx): red zero in both
 // texels (no surface), the second texel 007C007C (the mark).
 bool IsHizPlaceholder(const D3D10_TEXTURE2D_DESC& d, const D3D10_SUBRESOURCE_DATA* init)
@@ -634,6 +649,12 @@ HRESULT Device::CreateTexture2D(const D3D10_TEXTURE2D_DESC* desc, const D3D10_SU
     {
         g_sssPlaceholder = Info(t);
         Log("screen-space shadows placeholder texture recognized");
+    }
+    else if (IsPbrPlaceholder(*desc, init))
+    {
+        g_pbrPlaceholder = Info(t);
+        g_texture2DVtable = *reinterpret_cast<void* const*>(t);
+        Log("pbr companion placeholder texture recognized");
     }
     else if (IsHizPlaceholder(*desc, init))
     {

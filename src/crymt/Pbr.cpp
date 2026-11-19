@@ -198,6 +198,8 @@ std::shared_ptr<const PbrTable> g_table;
 std::vector<std::shared_ptr<const PbrTable>> g_oldTables; // kept: PbrForTexture's pointers outlive a rescan
 std::mutex g_tableLock;
 std::atomic<bool> g_scanned{false};
+std::atomic<int> g_scanSerial{0};
+std::wstring g_gameDir, g_modDir; // <game>\Game\ and the active mod's Game\ (empty without one), set by PbrScan
 
 void FindPbrFiles(const std::wstring& dir, std::vector<std::wstring>& out, int depth = 0)
 {
@@ -295,6 +297,7 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
         }
         PbrMaterial e;
         e.file = file;
+        e.mtl = root.Str("mtl");
         e.material = m.Str("name");
         e.stockBrightness = static_cast<float>(stockBrightness);
         if (const Json* rough = m.Get("roughness"))
@@ -327,6 +330,11 @@ void PbrScan()
     root.resize(up + 1);
     std::vector<std::wstring> paths;
     const std::wstring mod = ModGameDir(root);
+    {
+        std::lock_guard<std::mutex> guard(g_tableLock);
+        g_gameDir = root + L"Game\\";
+        g_modDir = mod;
+    }
     for (const std::wstring& dir : {root + L"Game\\Objects\\", mod.empty() ? std::wstring() : mod + L"Objects\\"})
         if (!dir.empty())
             FindPbrFiles(dir, paths);
@@ -349,6 +357,7 @@ void PbrScan()
         g_table = std::move(table);
     }
     g_scanned = true;
+    g_scanSerial++;
     char line[512];
     snprintf(line, sizeof(line), "pbr: %d of %zu .pbr files read (%s), %d materials (roughness maps %d, AO %d, emissive %d), %d without a diffuse map%s%s",
              files, paths.size(), mod.empty() ? "game" : "game + mod", materials, roughMaps, aoMaps, emissive, skipped,
@@ -377,4 +386,35 @@ size_t PbrMaterialCount()
 {
     std::lock_guard<std::mutex> guard(g_tableLock);
     return g_table ? g_table->size() : 0;
+}
+
+std::vector<const PbrMaterial*> PbrMaterialList(int* serial)
+{
+    if (!g_scanned.load())
+        PbrScan();
+    std::vector<const PbrMaterial*> list;
+    std::lock_guard<std::mutex> guard(g_tableLock);
+    if (serial)
+        *serial = g_scanSerial.load();
+    if (g_table)
+        for (const auto& kv : *g_table)
+            list.push_back(&kv.second);
+    return list;
+}
+
+std::wstring PbrFilePath(const std::string& gamePath)
+{
+    std::wstring rel;
+    for (char c : gamePath)
+        rel += c == '/' ? L'\\' : static_cast<wchar_t>(static_cast<unsigned char>(c));
+    std::wstring game, mod;
+    {
+        std::lock_guard<std::mutex> guard(g_tableLock);
+        game = g_gameDir;
+        mod = g_modDir;
+    }
+    for (const std::wstring& dir : {mod, game})
+        if (!dir.empty() && GetFileAttributesW((dir + rel).c_str()) != INVALID_FILE_ATTRIBUTES)
+            return dir + rel;
+    return std::wstring();
 }

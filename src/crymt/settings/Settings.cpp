@@ -1255,6 +1255,33 @@ half3 CryMT_SpecFresnel(half3 spec, half3 acc, half NdotE, half specPow, half3 l
   return spec + (env - env * gloss) * w + lightsW;
 }
 
+// The material's .pbr companion (Sandbox X's importer; CryMT's Pbr.cpp finds it, the back end binds its _ra.dds here in
+// place of Textures/CryMT/pbr.dds for the draws of a material that has one): x roughness r (perceptual), y AO (indirect
+// light only), z 1 when there is one (the placeholder's alpha is under 0.5, BC5 reads alpha 1). Only Illum reads it: a
+// constant 0 mark elsewhere drops the read and the sampler (D3D10's 16 samplers).
+#if D3D10
+sampler2D CryMT_PbrSampler = sampler_state
+{
+  Texture = Textures/CryMT/pbr.dds;
+  MinFilter = LINEAR;
+  MagFilter = LINEAR;
+  MipFilter = LINEAR;
+  AddressU = Wrap;
+  AddressV = Wrap;
+};
+
+half4 CryMT_PbrRA(float2 uv)
+{
+  half4 t = tex2D(CryMT_PbrSampler, uv);
+  return half4(t.r, t.g, t.a > 0.5 ? 1 : 0, 0);
+}
+#else
+half4 CryMT_PbrRA(float2 uv)
+{
+  return 0;
+}
+#endif
+
 // Illum's lights' parts on (1) or off (0) for this pixel: x Smith G and N.L, y the Fresnel per light, z energy
 // conservation; only where Illum marked the pass (w 1, its frag_custom_begin).
 half3 CryMT_LightPbrFlags(half mark)
@@ -1593,6 +1620,25 @@ const char* const kMetalEnvLevel = R"(
   #endif
   }
 )";
+// CryMT: Illum's roughness from its .pbr companion (CryMT_PbrRA) at full precision: the specular power as the importer
+// encodes it (Blinn: 2 / r^4 - 2; the gloss alpha x Shininess stops at r ~0.21), and the environment read again at it
+// (kEnvLevelAgain: crymtEnvCube.a = -1 - r^2 gives its level 6 r). r kept at 0.04 and up.
+const char* const kPbrRoughness = R"(
+#if D3D10
+  if (pPass.crymtLightPbr.w > 0.5)
+  {
+    pPass.crymtPbr = CryMT_PbrRA(pPass.IN.baseTC.xy);
+    if (pPass.crymtPbr.z > 0.5)
+    {
+      float crymtR = max(pPass.crymtPbr.x, 0.04);
+      float crymtR2 = crymtR * crymtR;
+      pPass.fSpecPow = 2 / (crymtR2 * crymtR2) - 2;
+      pPass.crymtEnvCube.a = -1 - crymtR2;
+    }
+  }
+#endif
+)";
+
 const char* const kEnvLevelAgain = R"(
 #if D3D10
 #if !%TEMP_VEGETATION
@@ -2284,7 +2330,8 @@ std::wstring InstallGi()
                               "  half3 cEnvironment;    // environment map\n"
                               "  half4 crymtLightPbr;   // CryMT PBR-lite, Illum's lights: x Smith G and N.L, y the Fresnel per light, z energy conservation (1 on); w Illum's mark\n"
                               "  half3 crymtSpecL;      // ... the lights' specular without its Fresnel share\n"
-                              "  half3 crymtSpecW;      // ... that share (towards white)\n") &&
+                              "  half3 crymtSpecW;      // ... that share (towards white)\n"
+                              "  half4 crymtPbr;        // CryMT: the .pbr companion (CryMT_PbrRA): x roughness, y AO, z 1 when there is one\n") &&
                       Replace(shadeLib, "//////////////////////////////// Cook-Torrance model ////////////////////////",
                               std::string(kLightPbr) + "//////////////////////////////// Cook-Torrance model ////////////////////////") &&
                       Replace(illum, "void frag_custom_begin( inout fragPass pPass )\n{\n",
@@ -2304,6 +2351,7 @@ std::wstring InstallGi()
                               "  // do custom pass setup\n  frag_custom_begin(pPass);\n"
                               "  pPass.crymtLightPbr.xyz = CryMT_LightPbrFlags(pPass.crymtLightPbr.w); // CryMT PBR-lite: Illum's lights") &&
                       Replace(frag, "  half3 cDiffuse = ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) * pPass.cDiffuseMap.xyz;  // 3 alu",
+                              "  pPass.cAmbientAcc.xyz *= lerp(1, pPass.crymtPbr.y, pPass.crymtPbr.z); // CryMT: the .pbr's AO on the indirect light\n"
                               "  half3 cDiffuse = ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) * pPass.cDiffuseMap.xyz;  // 3 alu\n"
                               "  if (pPass.crymtLightPbr.z > 0.5) // CryMT PBR-lite: energy conservation\n"
                               "    cDiffuse *= CryMT_DiffuseKeep(pPass.cGlossMap.xyz * MatSpecColor.xyz, pPass.fNdotE, pPass.fSpecPow);"))) &&
@@ -2315,6 +2363,10 @@ std::wstring InstallGi()
                     Replace(metal, "  pPass.pCustom.vSurfaceRoughness = pPass.IN.baseTC.wz;\n",
                             std::string("  pPass.pCustom.vSurfaceRoughness = pPass.IN.baseTC.wz;\n") + kMetalEnvLevel) &&
                     Replace(frag, "  // do custom pass setup\n  frag_custom_begin(pPass);", std::string("  // do custom pass setup\n  frag_custom_begin(pPass);") + kEnvLevelAgain) &&
+                    // The .pbr companion's roughness (Illum): inserted after kEnvLevelAgain's text so it runs before it (the
+                    // environment is read again at this roughness) and before PBR-lite's specular AA.
+                    (!pbrLight || Replace(frag, "  // do custom pass setup\n  frag_custom_begin(pPass);",
+                                          std::string("  // do custom pass setup\n  frag_custom_begin(pPass);") + kPbrRoughness)) &&
                     Replace(metal, "void frag_custom_begin(inout fragPass pPass)\n{\n",
                             "void frag_custom_begin(inout fragPass pPass)\n{\n  // CryMT: Metal's environment reflection at 1.0 (fragLib's is 0.35; no preprocessor: CryFX failed on it)\n"
                             "  if (pPass.nReflectionMapping == 3)\n    pPass.cEnvironment *= 2.85;\n") &&
@@ -2482,6 +2534,10 @@ std::wstring InstallGi()
     std::string sss = foliage;
     memset(&sss[132], 0, 4);
     sss[133] = sss[135] = 0x5C;
+    // The .pbr companion's placeholder (Illum, CryMT_PbrSampler): 2x1, the first texel zero (alpha 0: no companion), the
+    // second 53535353 (the mark); the back end binds a material's _ra.dds in its place.
+    std::string pbr = foliage;
+    memset(&pbr[132], 0x53, 4);
     // The environment reflection's placeholder: a 4x4 cube (A8R8G8B8, 6 faces), black; face 0's second texel E7000000.
     // The GI in the fog's placeholder: a 4x1x2 volume (A8R8G8B8), all zero (the engine's fog as it is).
     std::string vfog(128 + 32, '\0');
@@ -2531,7 +2587,8 @@ std::wstring InstallGi()
                               {"Textures/CryMT/foliage.dds", foliage},
                               {"Textures/CryMT/pvol.dds", pvol},
                               {"Textures/CryMT/fplus.dds", fplus},
-                              {"Textures/CryMT/sss.dds", sss}}))
+                              {"Textures/CryMT/sss.dds", sss},
+                              {"Textures/CryMT/pbr.dds", pbr}}))
         return T(L"не удалось записать Game\\zzCryMT.pak", L"could not write Game\\zzCryMT.pak");
     // The presets' paks (the user, 2026-11-18: the presets other than Full keep the game's own shaders); the loader
     // (DbgHelpProxy PlacePak) puts the right one in Game\ at each start: CryMT\paks\zzCryMT.pak = this whole one (the GI,

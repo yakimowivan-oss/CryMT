@@ -20,6 +20,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -38,6 +39,7 @@
 using namespace ce2;
 
 // D3DLayer.cpp: the D3D10 layer, the command stream and the D3D12 back end.
+void Dx12PbrStats(uint64_t* binds, int* materials); // D3D12Backend.cpp: the .pbr companions bound
 void D3DLayerOnDll(const wchar_t* name, size_t chars, uintptr_t base);
 void D3DLayerFrame(void* device);
 void D3DLayerWriteStats();
@@ -1314,6 +1316,14 @@ void WriteStats()
                 g_preWaitTicks * g_qpcToMs / frames, static_cast<unsigned long long>(g_preSignals),
                 static_cast<unsigned long long>(g_preFallbacks), static_cast<unsigned long long>(g_lateCallbacks),
                 static_cast<unsigned long long>(g_gcDeferred));
+        if (PbrMaterialCount())
+        {
+            uint64_t binds = 0;
+            int registered = 0;
+            Dx12PbrStats(&binds, &registered);
+            fprintf(f, "pbr companions: %zu materials in .pbr files, %d diffuse textures registered, %llu draws took a _ra.dds\n", PbrMaterialCount(),
+                    registered, static_cast<unsigned long long>(binds));
+        }
         if (g_envCubeFaces || g_envCubeSkips || g_envCubeOffScene)
             fprintf(f, "engine env cube: %llu renders (%llu with all faces), %.3f ms a render, %.3f ms/frame; %llu flushes without the pool; "
                        "its texture changed %llu times; depth surfaces freed %llu; editor flushes outside the scene passed over %llu\n",
@@ -7221,9 +7231,145 @@ void PaceFrame()
     next = next == 0 || now - next > interval ? now + interval : next + interval;
 }
 
+// The .pbr companions (Pbr.cpp): every 64 frames on main, each material that has one is looked for in the 3D engine's
+// material manager and, once loaded, its _ra.dds is registered with the D3D12 back end against the diffuse texture it draws
+// with (Illum then takes the companion's roughness and AO; Dx12PbrRegister). Again when a texture's device object changes
+// (streaming). CMatMan (vtable 0x301E01C8) sits at 0x3022B928 (C3DEngine::GetMaterialManager, its vtable slot 116, and
+// CMatInfo slot 4 return it); FindMaterial is its slot 2 (the Mod SDK's IMaterialManager order; checked: it normalises the
+// name, then looks it up; slot 3 loads files). CMatInfo (vtable 0x301DFAE8): name +0x10 (char*, GetName slot 6), SShaderItem
+// +0x30 (SRenderShaderResources* +0x38; GetShaderItem slot 16), sub-materials +0x60 (count at -4; slots 20/21), flags +0x28
+// (bit 8: several sub-materials). Resources: the diffuse slot +0x48 -> SEfResTexture, +0x120 its CTexture, +0x28 the device
+// texture.
+ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb);
+bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view);
+void Dx12PbrStats(uint64_t* binds, int* materials);
+namespace
+{
+constexpr uintptr_t kMatManGlobal = 0x3022B928;
+constexpr uintptr_t kMatManVtable = 0x301E01C8;
+constexpr uintptr_t kMatInfoVtable = 0x301DFAE8;
+struct PbrRegistration
+{
+    const void* deviceTexture = nullptr;
+    bool logged = false;
+};
+std::map<const PbrMaterial*, PbrRegistration> g_pbrRegs;
+std::map<std::wstring, ID3D10ShaderResourceView*> g_pbrViewByPath;
+
+void PbrRegisterTick()
+{
+    static uint64_t frames;
+    if (g_levelChange || (frames++ & 63) != 0)
+        return;
+    const auto list = PbrMaterialList(nullptr);
+    if (list.empty())
+        return;
+    static int heartbeats;
+    if (heartbeats++ < 8)
+        FocusLog("frame %llu (tick %llu): pbr: registering %zu .pbr materials (every 64 frames)", static_cast<unsigned long long>(g_frame),
+                 static_cast<unsigned long long>(frames), list.size());
+    const uintptr_t matMan = *reinterpret_cast<const uintptr_t*>(kMatManGlobal);
+    static int managerLogs;
+    if (!matMan || *reinterpret_cast<const uintptr_t*>(matMan) != kMatManVtable)
+    {
+        if (managerLogs++ < 3)
+            FocusLog("frame %llu: pbr: the material manager at 0x%llX is %p (vtable %p, expected 0x%llX)", static_cast<unsigned long long>(g_frame),
+                     static_cast<unsigned long long>(kMatManGlobal), reinterpret_cast<void*>(matMan),
+                     matMan ? *reinterpret_cast<void* const*>(matMan) : nullptr, static_cast<unsigned long long>(kMatManVtable));
+        return;
+    }
+    using FindFn = uintptr_t(__fastcall*)(uintptr_t, const char*);
+    const auto find = reinterpret_cast<FindFn>(reinterpret_cast<const uintptr_t*>(kMatManVtable)[2]);
+    for (const PbrMaterial* m : list)
+    {
+        if ((m->roughnessMap.empty() && m->aoMap.empty()) || m->mtl.empty())
+            continue;
+        std::string name = m->mtl;
+        if (name.size() > 4 && _stricmp(name.c_str() + name.size() - 4, ".mtl") == 0)
+            name.resize(name.size() - 4);
+        const uintptr_t mtl = find(matMan, name.c_str());
+        if (!mtl || *reinterpret_cast<const uintptr_t*>(mtl) != kMatInfoVtable)
+        {
+            // Diagnostics while it is missing: the names the manager holds that contain this one's file name (its map: root
+            // +0x18, children +0x10 / +0x18, key char* +0x20), logged again whenever the number of names changes (20 times).
+            static int lastNodes = -1, dumps;
+            if (dumps < 20)
+            {
+                std::string tail = name.substr(name.find_last_of("/\\") + 1);
+                for (char& c : tail)
+                    c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+                std::string seen;
+                int nodes = 0;
+                std::vector<uintptr_t> stack{*reinterpret_cast<const uintptr_t*>(matMan + 0x18)};
+                while (!stack.empty() && nodes < 50000)
+                {
+                    const uintptr_t n = stack.back();
+                    stack.pop_back();
+                    if (!n || n == matMan + 0x10)
+                        continue;
+                    nodes++;
+                    const char* key = *reinterpret_cast<const char* const*>(n + 0x20);
+                    if (key && (strstr(key, tail.c_str()) || strstr(key, "crymttest") || nodes <= 6) && seen.size() < 900)
+                        seen += std::string(" '") + key + "'";
+                    stack.push_back(*reinterpret_cast<const uintptr_t*>(n + 0x10));
+                    stack.push_back(*reinterpret_cast<const uintptr_t*>(n + 0x18));
+                }
+                if (nodes != lastNodes)
+                {
+                    lastNodes = nodes;
+                    dumps++;
+                    FocusLog("frame %llu (tick %llu): pbr %s: FindMaterial gave %p; %d names held, containing its file name:%s", static_cast<unsigned long long>(g_frame),
+                             static_cast<unsigned long long>(frames), name.c_str(), reinterpret_cast<void*>(mtl), nodes, seen.empty() ? " none" : seen.c_str());
+                }
+            }
+            continue; // not loaded: nothing draws with it yet
+        }
+        uintptr_t target = mtl;
+        const uintptr_t subs = *reinterpret_cast<const uintptr_t*>(mtl + 0x60);
+        const int count = subs ? *reinterpret_cast<const int*>(subs - 4) : 0;
+        if (count > 0 && (*reinterpret_cast<const uint32_t*>(mtl + 0x28) & 0x100))
+        {
+            target = 0;
+            for (int i = 0; i < count && !target; i++)
+            {
+                const uintptr_t sub = reinterpret_cast<const uintptr_t*>(subs)[i];
+                const char* subName = sub && *reinterpret_cast<const uintptr_t*>(sub) == kMatInfoVtable ? *reinterpret_cast<const char* const*>(sub + 0x10) : nullptr;
+                if (subName && _stricmp(subName, m->material.c_str()) == 0)
+                    target = sub;
+            }
+        }
+        if (!target)
+            continue;
+        const uintptr_t res = *reinterpret_cast<const uintptr_t*>(target + 0x38);
+        const uintptr_t slot = res ? *reinterpret_cast<const uintptr_t*>(res + 0x48) : 0;
+        const uintptr_t tex = slot ? *reinterpret_cast<const uintptr_t*>(slot + 0x120) : 0;
+        auto* device = tex ? *reinterpret_cast<ID3D10Resource* const*>(tex + 0x28) : nullptr;
+        PbrRegistration& reg = g_pbrRegs[m];
+        if (!device || device == reg.deviceTexture)
+            continue;
+        const std::wstring path = PbrFilePath(m->roughnessMap.empty() ? m->aoMap : m->roughnessMap);
+        ID3D10ShaderResourceView*& view = g_pbrViewByPath[path];
+        if (!view && !path.empty())
+            view = Dx12PbrLoadDds(path.c_str(), false);
+        const bool ok = view && Dx12PbrRegister(device, view);
+        if (ok)
+            reg.deviceTexture = device;
+        if (!reg.logged || ok)
+        {
+            reg.logged = true;
+            FocusLog("frame %llu: pbr %s / %s: %s (material %p, resources %p, texture %p, device %p, view %p)", static_cast<unsigned long long>(g_frame),
+                     m->mtl.c_str(), m->material.c_str(), ok ? "registered" : path.empty() ? "its _ra.dds not found" : view ? "the device texture is not the back end's" : "_ra.dds not loaded",
+                     reinterpret_cast<void*>(target), reinterpret_cast<void*>(res), reinterpret_cast<void*>(tex), static_cast<void*>(device), static_cast<void*>(view));
+        }
+    }
+}
+} // namespace
+
 extern "C" void __fastcall TimerUpdateOnFrameStart(void* t)
 {
     g_timer = t;
+    if (GetCurrentThreadId() == g_mainThread)
+        PbrRegisterTick();
     if ((g_fpsLimit > 0 || g_fpsLimitAuto) && GetCurrentThreadId() == g_mainThread)
         PaceFrame();
     reinterpret_cast<void(__fastcall*)(void*)>(g_timerOrig[1])(t);
@@ -9726,6 +9872,8 @@ void RunTestCommands()
                 g_giControl.pbrSmith = v, keepGi = true;
             else if (_stricmp(name, "pbrfresnel") == 0) // ... Illum's lights: the Fresnel per light 1 / 0
                 g_giControl.pbrLightFresnel = v, keepGi = true;
+            else if (_stricmp(name, "pbrfiles") == 0) // the .pbr companions' roughness and AO on Illum 1 / 0
+                g_giControl.pbrFiles = v, keepGi = true;
             else if (_stricmp(name, "suitenv") == 0) // the nanosuit's reflection: x4 x8 x16 x32
                 g_giControl.suitEnv = v >= 32 ? 3 : v >= 16 ? 2 : v >= 8 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "envshape") == 0) // ... the environment BRDF's strength, percent (0 25 50 75 100)

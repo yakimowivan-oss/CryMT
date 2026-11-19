@@ -870,6 +870,23 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     if (k == 1)
                         m_env2DBinds++;
                 }
+    // A material's .pbr _ra.dds in place of Textures/CryMT/pbr.dds (Illum's CryMT_PbrSampler), found by the diffuse texture
+    // it draws with (Dx12PbrRegister); the placeholder stays where there is none (its alpha 0: the shader keeps the .mtl's).
+    Srv12* pbrView = nullptr;
+    if (s == kPS && st.srvDirty && g_pbrPlaceholder && g_pbrCount.load(std::memory_order_relaxed) && m_ps && m_ps->diffuseSlot >= 0 &&
+        m_ps->diffuseSlot < static_cast<int>(kTableSrvs) && st.srv[m_ps->diffuseSlot] && PbrFilesOn())
+    {
+        std::lock_guard<std::mutex> guard(g_pbrLock);
+        const auto it = g_pbrViews.find(st.srv[m_ps->diffuseSlot]->info);
+        if (it != g_pbrViews.end())
+            pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(it->second));
+    }
+    if (pbrView)
+    {
+        pbrView->Refresh();
+        Require(pbrView->info, kSrvState);
+        g_pbrBinds++;
+    }
     // The table always holds all bound views (and the GI slot), so a later shader reading further slots finds them.
     if (srvEnd && st.srvDirty)
     {
@@ -903,6 +920,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 src[i] = waterEnv.cpu;
             if (v && envSub[1].info && static_cast<int>(i) == m_ps->env2DSlot)
                 src[i] = envSub[1].cpu;
+            if (v && pbrView && v->info == g_pbrPlaceholder)
+                src[i] = pbrView->cpu;
             if (v && s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder)
                 src[i] = m_foliageSrv->cpu;
             if (v && s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame)

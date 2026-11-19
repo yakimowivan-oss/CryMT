@@ -43,6 +43,17 @@
     }
     static bool EnvOn() { return EnvMode() == 1; }       // the voxel cube (made by the GI pass)
     static bool EnvEngineOn() { return EnvMode() == 2; } // the engine's cube
+    // The .pbr companions' maps on the materials (Illum: roughness at full precision, AO): CRYMT_PBR_FILES=0 or the panel's
+    // "PBR from .pbr" off keeps the .mtl's alone.
+    static bool PbrFilesOn()
+    {
+        static const bool base = [] {
+            wchar_t v[8] = {};
+            return !(GetEnvironmentVariableW(L"CRYMT_PBR_FILES", v, 8) && wcscmp(v, L"0") == 0);
+        }();
+        const int live = g_giControl.pbrFiles;
+        return live >= 0 ? live != 0 : base;
+    }
 
     // The ocean's reflection (reflections phases 0 and 1): 0 planar, 1 the environment cube, 2 SSR + the cube;
     // CRYMT_WATERCUBE=1/2 or the reflections page.

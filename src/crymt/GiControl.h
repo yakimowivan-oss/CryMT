@@ -45,6 +45,7 @@ struct GiControl
     std::atomic<int> suitEnv{-1};  // the nanosuit's reflection strength level 0..3 (x4 x8 x16 x32); -1 as CRYMT_SUIT_ENV
     std::atomic<int> pbrEnv{-1}, specShadow{-1}, envSun{-1}; // ... its environment shape, no highlight in shadow, the
                                                              // environment's sun hidden in shadow 1 / 0; -1 as CRYMT_*
+    std::atomic<int> pbrFiles{-1}; // the .pbr companions' maps (Illum) 1 / 0; -1 as CRYMT_PBR_FILES
     std::atomic<int> pbrEnergy{-1}, pbrSmith{-1}, pbrLightFresnel{-1}; // ... Illum's lights: energy conservation, Smith G
                                                                        // and N.L, the Fresnel per light 1 / 0; -1 as CRYMT_PBR_*
     std::atomic<int> resetSerial{0}; // crymt_gictl: the GI's history (probes, accumulation) starts over at each change
