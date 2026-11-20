@@ -590,6 +590,12 @@ public:
         }
         auto* color = static_cast<TextureCore*>(m_rtv[0]->info);
         auto* depth = static_cast<TextureCore*>(m_dsv->info);
+        // The editor draws a viewport's scene into a colour target smaller than its depth target (the window's): the
+        // viewport's depth cut out at the colour's size (SceneDepth, R32F, as the GI's) serves the motion vectors and the
+        // temporal anti-aliasing (2026-11-20; before, they were skipped there and the jitter alone shook the picture).
+        if (color->samples == 1 && (color->width != depth->width || color->height != depth->height))
+            if (TextureCore* aligned = SceneDepth(depth, color->width, color->height))
+                depth = aligned;
         if (color->width != depth->width || color->height != depth->height || color->samples != 1)
         {
             LogLimited("dlsssize", "scene: color %ux%u and depth %ux%u differ, DLSS skipped", color->width, color->height, depth->width, depth->height);
@@ -1711,17 +1717,13 @@ int Dx12AaDefault()
     }();
     if (chosen >= 0 && Dx12AaAvailable(chosen))
         return chosen;
-    // SMAA T2x where DLSS did not start (the user, 2026-11-20: 1x alone is too weak); it is 1x in frames without motion
-    // vectors (menus, a preset without the scene's hand-over). The editor keeps 1x: the jitter shook its viewports.
-    return dlss::Active() ? kAaDlaa : !smaa ? kAaEdge : CryMTIsEditor() ? kAaSmaa : kAaSmaaT2x;
+    // SMAA T2x where DLSS did not start (the user, 2026-11-20: 1x alone is too weak; DLSS never starts in an editor); it
+    // is 1x in frames without motion vectors (menus).
+    return dlss::Active() ? kAaDlaa : !smaa ? kAaEdge : kAaSmaaT2x;
 }
 
 bool Dx12AaAvailable(int mode)
 {
-    // The editor: no temporal mode (its viewports' colour is smaller than their depth, the hand-over skips them, and the
-    // jitter alone shook the picture); SMAA 1x, the game's edge blur or none.
-    if (AaTemporal(mode) && CryMTIsEditor())
-        return false;
     if (mode == kAaDlaa)
         return dlss::Active();
     if (mode == kAaFsr) // the scene is handed over (DLSS or GI on); loads its DLLs the first time it is asked for

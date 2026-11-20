@@ -202,10 +202,12 @@ void LoadCryMT(HMODULE self)
         GetPrivateProfileStringW(L"CryMT", L"GI", L"0", gi, 8, ini.c_str());
     if (mode != L"mt" && gi[0] && wcscmp(gi, L"0") != 0)
         SetEnvironmentVariableW(L"CRYMT_GI", gi); // GI, D3D12 modes; needs the patched shaders
-    // In an editor host there is no DLAA: the whole pak with the GI, none without.
-    const PakWant pakWant = GetEnvironmentVariableW(L"CRYMT_GI", nullptr, 0) ? kPakFull : aaTemporal && !hostEditor ? kPakDlaa : kPakNone;
+    // The whole pak with the GI; the small one (jitter and motion patches) for a temporal anti-aliasing, the editors' too
+    // (their viewports run it since 2026-11-20; no DLSS there, the other modes); none else.
+    const PakWant pakWant = GetEnvironmentVariableW(L"CRYMT_GI", nullptr, 0) ? kPakFull : aaTemporal ? kPakDlaa : kPakNone;
     const bool pakWanted = pakWant != kPakNone;
-    const bool placePak = !editor || hostEditor; // Editor.exe: CryMT's launcher sets its pak
+    // Editor.exe: CryMT's launcher sets the GI pak (--gi-install / --gi-remove before the start); the small one is put here.
+    const bool placePak = !editor || hostEditor || pakWant == kPakDlaa;
     if (placePak)
         PlacePak(root, pakWant);
     // GI and DLAA need CryMT's shader pak (Game\zzCryMT.pak). The launcher removes it for a run without CryMT (the

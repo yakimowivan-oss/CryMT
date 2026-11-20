@@ -11554,10 +11554,10 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         g_gpuProf = g_mode == 2 && GetEnvironmentVariableW(L"CRYMT_GPUPROF", level, 8) != 0;
         g_passNames = g_mode == 2 && (rdoc::Requested() || GetEnvironmentVariableW(L"CRYMT_MARKERS", level, 8) != 0);
         // The scene hand-over (DLSS, GI, and since 2026-11-20 the anti-aliasing modes SMAA T2x, TAA and FSR, which need its
-        // camera jitter and motion vectors): with DLSS or GI asked for, or the D3D12 back end in the game (the DX12 preset;
-        // the editor keeps it for GI only: the jitter shook its viewports).
+        // camera jitter and motion vectors): with DLSS or GI asked for, or the D3D12 back end (the DX12 preset; the editors
+        // too since their viewports' depth is cut out at the colour's size, D3D12Backend SceneDone).
         g_dlssOn = g_mode == 2 && (GetEnvironmentVariableW(L"CRYMT_DLSS", level, 8) != 0 || GetEnvironmentVariableW(L"CRYMT_GI", level, 8) != 0 ||
-                                   (!g_editor && GetEnvironmentVariableW(L"CRYMT_D3D12", level, 8) != 0 && wcscmp(level, L"0") != 0));
+                                   (GetEnvironmentVariableW(L"CRYMT_D3D12", level, 8) != 0 && wcscmp(level, L"0") != 0));
         g_pauseOnFocus = g_mode == 2 && GetEnvironmentVariableW(L"CRYMT_PAUSEONFOCUS", level, 8) != 0 && wcscmp(level, L"0") != 0;
         g_giKeys = GetEnvironmentVariableW(L"CRYMT_GI_KEYS", level, 8) != 0 && wcscmp(level, L"0") != 0;
         if (GetEnvironmentVariableA("CRYMT_RECORDKEYS", g_recordName, sizeof(g_recordName)) && g_recordName[0])
