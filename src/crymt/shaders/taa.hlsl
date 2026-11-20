@@ -41,13 +41,19 @@ float Luma(float3 c)
 {
     return dot(c, float3(0.299, 0.587, 0.114));
 }
+// Karis's tonemap by the largest channel, not the luma: every channel stays under 1, so the sharpening's saturate cuts
+// nothing (by the luma a bright saturated sky's blue went over 1 and was cut: the sky's tint changed with TAA on).
+float MaxChannel(float3 c)
+{
+    return max(c.r, max(c.g, c.b));
+}
 float3 Tonemap(float3 c)
 {
-    return c * rcp(1.0 + Luma(c));
+    return c * rcp(1.0 + MaxChannel(c));
 }
 float3 InvTonemap(float3 c)
 {
-    return c * rcp(max(1.0 - Luma(c), 1.0e-4));
+    return c * rcp(max(1.0 - MaxChannel(c), 1.0e-4));
 }
 float3 RgbToYCoCg(float3 c)
 {

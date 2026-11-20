@@ -2724,6 +2724,9 @@ void SnapshotLamps()
 float g_jitterX, g_jitterY;
 float g_jitterSign = 1.0f;
 uint64_t g_jitteredCameras[2], g_suspendedCameras; // main / weapon cameras given the jitter; cameras skipped while suspended
+float g_mainProjPlain[16], g_mainProjJittered[16]; // the main camera's projection this frame without / with the jitter
+uint32_t g_mainProjFrame = ~0u;                      // ... the scene (g_dlssFrame) they belong to
+uint64_t g_rejitteredLists;                          // batch lists whose projection lost the jitter, given it back
 bool g_jitterSuspended; // after the scene is handed over, until the next frame's first camera
 bool g_topJittered;     // the projection on top of the stack carries this frame's jitter
 uint32_t g_topJitterWidth, g_topJitterHeight; // the size that jitter was made for (undone with the same)
@@ -2846,6 +2849,32 @@ void FillFPlusLamps(uintptr_t renderer, uint32_t width, uint32_t height)
     }
 }
 
+// Editor diagnosis (2026-11-20: grey terrain flickering in Sandbox X's game mode whenever the camera jitter runs): from
+// 3 s after the first HUD draw (game mode), a few hundred lines of cameras, batch lists and hand-overs with the
+// projection's jitter terms (proj[8], proj[9]) into crymt_focus.txt: which passes draw with another jitter than the
+// z-prepass. CRYMT_CAMTRACE=0: not.
+std::atomic<DWORD> g_camTraceAt{0};
+std::atomic<int> g_camTraceLines{600};
+bool CamTraceOn()
+{
+    const DWORD at = g_camTraceAt.load(std::memory_order_relaxed);
+    return at && static_cast<int>(GetTickCount() - at) >= 0 && g_camTraceLines.load(std::memory_order_relaxed) > 0;
+}
+void CamTraceArm()
+{
+    static const bool off = [] {
+        wchar_t v[8] = {};
+        return GetEnvironmentVariableW(L"CRYMT_CAMTRACE", v, 8) && wcscmp(v, L"0") == 0;
+    }();
+    DWORD expected = 0;
+    if (g_editor && !off)
+        g_camTraceAt.compare_exchange_strong(expected, GetTickCount() + 3000);
+}
+const float* CamTraceProj(uintptr_t renderer)
+{
+    return **reinterpret_cast<float* const* const*>(renderer + kProjStackOffset);
+}
+
 void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
 {
     uint32_t width, height;
@@ -2911,11 +2940,37 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
     }
     if (!dlss)
         return;
+    const bool mainCamera = nearZ >= 0.1f;
+    if (mainCamera)
+        memcpy(g_mainProjPlain, proj, sizeof(g_mainProjPlain));
     ApplyJitter(proj, width, height, 1.0f);
+    if (mainCamera)
+    {
+        memcpy(g_mainProjJittered, proj, sizeof(g_mainProjJittered));
+        g_mainProjFrame = g_dlssFrame;
+    }
     g_topJittered = true;
     g_topJitterWidth = width;
     g_topJitterHeight = height;
-    g_jitteredCameras[nearZ >= 0.1f ? 0 : 1]++;
+    g_jitteredCameras[mainCamera ? 0 : 1]++;
+}
+
+// A batch list of the top scene (level 1) drawn with the main camera's projection WITHOUT this frame's jitter: the engine
+// set it again past SetCamera (Sandbox X's game mode on island, 2026-11-20: after the shadow maps the first ~170 z-prepass
+// lists, the terrain's among them, had proj[8] = proj[9] = 0 while DETAIL / GENERAL drew jittered; their depth-equal
+// tests failed and the terrain went grey, flickering with the jitter). The jitter is put back on that exact matrix.
+void RejitterList(uintptr_t renderer)
+{
+    if (g_jitterSuspended || g_mainProjFrame != g_dlssFrame || (g_jitterX == 0.0f && g_jitterY == 0.0f) ||
+        *reinterpret_cast<const int*>(kRecurseLevel) != 1)
+        return;
+    float* p = **reinterpret_cast<float***>(renderer + kProjStackOffset);
+    if (memcmp(p, g_mainProjPlain, sizeof(g_mainProjPlain)) != 0)
+        return;
+    p[8] = g_mainProjJittered[8];
+    p[9] = g_mainProjJittered[9];
+    reinterpret_cast<void (*)(uintptr_t)>(kViewProjUpdateFn)(renderer);
+    g_rejitteredLists++;
 }
 
 // Replaces SetCamera's call of the view-projection update (thunk: rdx = the CCamera from rdi, r8 = SetCamera's caller).
@@ -2925,8 +2980,19 @@ extern "C" void CameraMatricesHook(uintptr_t renderer, const uint8_t* camera, ui
     // The editor: the renderer is gRenDev as the root EndEf3D found it (GetMainViewport.patch).
     const bool mainRenderer = renderer == (g_editor ? g_mainRenderer.load(std::memory_order_acquire) : g_renderer);
     NoteCamera(caller, level, mainRenderer, camera);
-    if (mainRenderer && GetCurrentThreadId() == g_rtTid)
+    const bool onRt = GetCurrentThreadId() == g_rtTid;
+    if (mainRenderer && onRt)
         DlssCamera(renderer, camera, level);
+    if (CamTraceOn())
+    {
+        g_camTraceLines--;
+        const int* vp = reinterpret_cast<const int*>(renderer + kViewportOffset);
+        const float* p = CamTraceProj(renderer);
+        FocusLog("camtrace cam L%d %s rt %d caller %llx vp %d,%d %dx%d fov %.4f aspect %.4f near %.3f proj8 %.6f proj9 %.6f jit %.3f %.3f susp %d top %d",
+                 level, mainRenderer ? "main" : "other", onRt ? 1 : 0, static_cast<unsigned long long>(caller), vp[0], vp[1], vp[2], vp[3],
+                 *reinterpret_cast<const float*>(camera + kCamFov), *reinterpret_cast<const float*>(camera + kCamAspect),
+                 *reinterpret_cast<const float*>(camera + kCamNear), p[8], p[9], g_jitterX, g_jitterY, g_jitterSuspended ? 1 : 0, g_topJittered ? 1 : 0);
+    }
     reinterpret_cast<void (*)(uintptr_t)>(kViewProjUpdateFn)(renderer);
 }
 
@@ -3237,6 +3303,12 @@ void DlssBeforeList(uintptr_t renderer)
         for (uint32_t i = 0; i < g_dlssScene.lampCount; i++)
             memcpy(g_dlssScene.lamps[i], found[i].data, sizeof(found[i].data));
     }
+    if (CamTraceOn())
+    {
+        g_camTraceLines--;
+        FocusLog("camtrace scene done: jitter %.3f %.3f, top jittered %d (%ux%u)", g_jitterX, g_jitterY, g_topJittered ? 1 : 0, g_topJitterWidth,
+                 g_topJitterHeight);
+    }
     D3DLayerSceneDone(&g_dlssScene);
     g_dlssScene.valid = 0;
     // Post-processing and the HUD see the camera without jitter: undo it on the current projection.
@@ -3266,6 +3338,7 @@ void DlssWriteStats(FILE* f)
                 static_cast<unsigned long long>(g_renderer), static_cast<int16_t>(viewport), static_cast<int16_t>(viewport >> 16),
                 static_cast<uint16_t>(viewport >> 32), static_cast<uint16_t>(viewport >> 48));
     }
+    fprintf(f, "dlss: batch lists given the jitter back (their projection had lost it) %llu\n", static_cast<unsigned long long>(g_rejitteredLists));
     fprintf(f, "dlss: scenes handed over %llu, jittered cameras: main %llu, weapon %llu, skipped while suspended %llu\n"
                "SetCamera calls (caller, level, real renderer, viewport, fov, aspect, near, far, count):\n",
             static_cast<unsigned long long>(g_dlssScenes), static_cast<unsigned long long>(g_jitteredCameras[0]),
@@ -3335,6 +3408,20 @@ void PassNameEnd()
 
 extern "C" void __fastcall GpuBatchList(uintptr_t renderer, int first, int last, uint32_t filter)
 {
+    if (g_dlssOn && first != last && GetCurrentThreadId() == g_rtTid &&
+        renderer == (g_editor ? g_mainRenderer.load(std::memory_order_acquire) : g_renderer))
+        RejitterList(renderer);
+    if (first != last && CamTraceOn())
+    {
+        g_camTraceLines--;
+        const float* p = CamTraceProj(renderer);
+        const int* vp = reinterpret_cast<const int*>(renderer + kViewportOffset);
+        FocusLog("camtrace list %d..%d filter %x L%d rt %d %s vp %d,%d %dx%d proj8 %.6f proj9 %.6f m %.6g %.6g %.6g %.6g %.6g %.6g | plain %.6g %.6g %.6g %.6g %.6g %.6g",
+                 first, last, filter, *reinterpret_cast<const int*>(kRecurseLevel), GetCurrentThreadId() == g_rtTid ? 1 : 0,
+                 renderer == (g_editor ? g_mainRenderer.load(std::memory_order_acquire) : g_renderer) ? "main" : "other", vp[0], vp[1], vp[2], vp[3], p[8], p[9],
+                 p[0], p[5], p[10], p[11], p[14], p[15], g_mainProjPlain[0], g_mainProjPlain[5], g_mainProjPlain[10], g_mainProjPlain[11],
+                 g_mainProjPlain[14], g_mainProjPlain[15]);
+    }
     if (g_dlssOn && first != last && GetCurrentThreadId() == g_rtTid)
         DlssBeforeList(renderer);
     const bool named = g_passNames && first != last;
@@ -3508,7 +3595,10 @@ void ExecuteCommand(Command& c)
         static bool lastWasSf;
         const bool sf = c.slot == kSfDrawTriList || c.slot == kSfDrawLineStrip || c.slot == kSfDrawGlyphClear;
         if (sf && !lastWasSf)
+        {
             D3DLayerPassName("CryMT HUD");
+            CamTraceArm(); // the editor's game mode: the camera trace 3 s later
+        }
         lastWasSf = sf;
     }
     if (c.slot == kEndEf3DSlot)
@@ -10285,6 +10375,14 @@ bool PreUpdateTurn(void* framework, bool engineFocus, unsigned int flags)
 bool HookPreUpdate(void* framework, bool engineFocus, unsigned int flags)
 {
     CryMTForceNoMsaa();
+    {
+        static const bool camTraceGame = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_CAMTRACE", v, 8) && wcscmp(v, L"1") == 0;
+        }();
+        if (camTraceGame && g_frame == 600)
+            g_camTraceAt = GetTickCount(); // the game (tests): the camera trace from here
+    }
     RunTestCommands();
     RecordHotkeys();
     GiHotkeys();
