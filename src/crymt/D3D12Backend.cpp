@@ -581,7 +581,8 @@ public:
             fsrPaused = false;
             fsr::ForgetHistory();
         }
-        if (!(dlaa || useFsr || smaaT2x || taa) || !info || !info->valid || noEval)
+        const int aaDebug = g_giControl.aaDebug; // the panel's temporal AA debug (GiControl.h)
+        if (!(dlaa || useFsr || smaaT2x || taa) || !info || !info->valid || noEval || aaDebug == 4)
             return;
         if (!m_rtv[0] || !m_dsv)
         {
@@ -593,7 +594,7 @@ public:
         // The editor draws a viewport's scene into a colour target smaller than its depth target (the window's): the
         // viewport's depth cut out at the colour's size (SceneDepth, R32F, as the GI's) serves the motion vectors and the
         // temporal anti-aliasing (2026-11-20; before, they were skipped there and the jitter alone shook the picture).
-        if (color->samples == 1 && (color->width != depth->width || color->height != depth->height))
+        if (aaDebug != 3 && color->samples == 1 && (color->width != depth->width || color->height != depth->height))
             if (TextureCore* aligned = SceneDepth(depth, color->width, color->height))
                 depth = aligned;
         if (color->width != depth->width || color->height != depth->height || color->samples != 1)
@@ -603,7 +604,7 @@ public:
         }
         if (!EnsureDlssTargets(color->width, color->height, color->format))
             return;
-        const bool motion = RunMotion(*info, color, depth);
+        const bool motion = aaDebug != 2 && RunMotion(*info, color, depth);
         if (smaaT2x)
         {
             m_smaaMotionFrame = motion ? m_frame : ~0ull;

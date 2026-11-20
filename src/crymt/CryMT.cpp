@@ -2769,13 +2769,14 @@ void NextJitter()
     // SMAA T2x: its two subsamples in turn, (0.25, -0.25) and (-0.25, 0.25) with y up (SMAA.hlsl), so +-(0.25, 0.25) here.
     if (Dx12AaMode() == kAaSmaaT2x)
     {
-        const float s = g_jitterOff ? 0.0f : (g_dlssFrame & 1) ? -0.25f : 0.25f;
+        const float s = g_jitterOff || g_giControl.aaDebug == 1 ? 0.0f : (g_dlssFrame & 1) ? -0.25f : 0.25f;
         g_jitterX = g_jitterY = s;
         return;
     }
     const uint32_t phase = g_dlssFrame % 16 + 1;
-    g_jitterX = g_jitterOff ? 0.0f : Halton(phase, 2) - 0.5f;
-    g_jitterY = g_jitterOff ? 0.0f : Halton(phase, 3) - 0.5f;
+    const bool noJitter = g_jitterOff || g_giControl.aaDebug == 1; // the panel's temporal AA debug: no jitter
+    g_jitterX = noJitter ? 0.0f : Halton(phase, 2) - 0.5f;
+    g_jitterY = noJitter ? 0.0f : Halton(phase, 3) - 0.5f;
 }
 
 void ApplyJitter(float* proj, uint32_t width, uint32_t height, float scale)
@@ -9900,6 +9901,8 @@ void RunTestCommands()
                 g_giControl.taaFeedback = v, keepGi = true;
             else if (_stricmp(name, "taagamma") == 0) // TAA: the variance box's half width, percent of sigma (100)
                 g_giControl.taaGamma = v, keepGi = true;
+            else if (_stricmp(name, "aadebug") == 0) // the temporal AA's parts off: 1 jitter, 2 motion vectors, 3 depth cut-out, 4 all
+                g_giControl.aaDebug = v, keepGi = true;
             else if (_stricmp(name, "taasharpen") == 0) // TAA: the output's sharpening 0..100 (50)
                 g_giControl.taaSharpen = v, keepGi = true;
             else if (_stricmp(name, "smaa") == 0) // SMAA 1x 1 / no anti-aliasing 0
