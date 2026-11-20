@@ -193,7 +193,10 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
     if (!m_panelChain || m_panelChain == chain) // the scene's window only (m_panelChain)
     {
         m_sceneBackbuffer = backbuffer;
-        RunSmaa(backbuffer, false); // where no "CryMT HUD" mark ran it this frame (the editor, menus); before the panel
+        // Where no "CryMT HUD" mark ran it this frame (the editor, menus), before the panel; only on the scene's own window
+        // (m_panelChain: none before the first scene, so no other window of the editor gets it).
+        if (m_panelChain == chain)
+            RunSmaa(backbuffer, false);
         RunVoxelView(backbuffer);
     }
     if (g_stream.scale)
