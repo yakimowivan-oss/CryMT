@@ -22,6 +22,7 @@ $out = "D:\Games\Crysis-RE\logs\spot"
 New-Item -ItemType Directory -Force $out | Out-Null
 $defs = [ordered]@{
     full = @{Gi = '1'; Env = @{}}
+    fullq = @{Gi = '1'; Env = @{CRYMT_GI_PROBES = '2'}} # the launcher's GI quality high (probes), as the user plays
     nogi = @{Gi = '0'; Env = @{}}
     nogi_nobf = @{Gi = '0'; Env = @{CRYMT_BFIDENTITY = '0'}}
     nogi_nosf = @{Gi = '0'; Env = @{CRYMT_SFQUEUE = '0'}}

@@ -145,7 +145,8 @@
         static const char* const dlssModel[] = {"K (ТРАНСФОРМЕР)|K (TRANSFORMER)", "J", "L (DLSS 4.5)|L (DLSS 4.5)", "M (DLSS 4.5)|M (DLSS 4.5)",
                                                 "F (CNN)|F (CNN)", "E (CNN)|E (CNN)"};
         static const char* const aaDebugNames[] = {"ВСЁ ВКЛ|ALL ON", "БЕЗ СДВИГА КАМЕРЫ|NO JITTER", "БЕЗ ВЕКТОРОВ ДВИЖЕНИЯ|NO MOTION VECTORS",
-                                                   "БЕЗ ГЛУБИНЫ ВЬЮПОРТА|NO VIEWPORT DEPTH", "ТОЛЬКО СДВИГ|JITTER ONLY"};
+                                                   "БЕЗ ГЛУБИНЫ ВЬЮПОРТА|NO VIEWPORT DEPTH", "ТОЛЬКО СДВИГ|JITTER ONLY",
+                                                   "БЕЗ ВОЗВРАТА СДВИГА|NO JITTER GIVEN BACK"};
         static const char* const aaModes[] = {"ВЫКЛ|OFF", "SMAA 1X", "EDGEAA ИГРЫ|GAME'S EDGEAA", "SMAA 1X + EDGEAA", "DLAA", "FSR NATIVE AA", "SMAA T2X", "TAA",
                                               "SMAA: КРАЯ (ОТЛАДКА)|SMAA: EDGES (DEBUG)", "SMAA СЛЕВА, ВЫКЛ СПРАВА|SMAA LEFT, OFF RIGHT",
                                               "TAA: ИСТОРИЯ (ОТЛАДКА)|TAA: HISTORY (DEBUG)"};
@@ -447,7 +448,7 @@
              }},
             // The temporal modes' parts off one at a time (GiControl::aaDebug), to find what the grey flicker in Sandbox X's
             // game mode comes from (2026-11-20).
-            {4, "Временной AA: отладка|Temporal AA: debug", 0, 4, 1, true, aaDebugNames, 0, nullptr, [] { return g_giControl.aaDebug.load(); },
+            {4, "Временной AA: отладка|Temporal AA: debug", 0, 5, 1, true, aaDebugNames, 0, nullptr, [] { return g_giControl.aaDebug.load(); },
              [] { return 0; }, [](int v) { g_giControl.aaDebug = v; }, true, nullptr},
             // The last tone curve: the engine's, Khronos PBR Neutral, AgX, AgX punchy (kTonemapDecl), to compare; the
             // exposure against each one's own, matched to the engine's mid tones.

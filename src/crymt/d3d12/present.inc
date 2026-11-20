@@ -240,17 +240,27 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         SYSTEMTIME t;
         GetLocalTime(&t);
         const int flags = g_captureKeyFlags.load();
-        snprintf(g_capture.tag, sizeof(g_capture.tag), "key_%02u%02u_%02u%02u%02u_gi%d_gtao%d_cs%d_bk%d", t.wMonth, t.wDay, t.wHour, t.wMinute,
-                 t.wSecond, flags & 1, (flags >> 1) & 1, (flags >> 2) & 1, (flags >> 3) & 15);
+        // CRYMT_CAPTURE_PLAIN=1 (long series, 2026-11-20): the frames alone, no GI / cube / scene dumps, and the
+        // milliseconds in the name (captures under a second apart overwrote each other).
+        static const bool plain = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_CAPTURE_PLAIN", v, 8) && wcscmp(v, L"1") == 0;
+        }();
+        if (plain)
+            snprintf(g_capture.tag, sizeof(g_capture.tag), "key_%02u%02u_%02u%02u%02u%03u_gi%d_gtao%d_cs%d_bk%d", t.wMonth, t.wDay, t.wHour,
+                     t.wMinute, t.wSecond, t.wMilliseconds, flags & 1, (flags >> 1) & 1, (flags >> 2) & 1, (flags >> 3) & 15);
+        else
+            snprintf(g_capture.tag, sizeof(g_capture.tag), "key_%02u%02u_%02u%02u%02u_gi%d_gtao%d_cs%d_bk%d", t.wMonth, t.wDay, t.wHour, t.wMinute,
+                     t.wSecond, flags & 1, (flags >> 1) & 1, (flags >> 2) & 1, (flags >> 3) & 15);
         g_capture.byFrame = true;
         g_capture.count = keyFrames;
         g_capture.starts.assign(1, 0);
         g_capture.window = 0;
         m_dumpTag = g_capture.tag;
-        m_giDumpWanted = true;
-        m_engineCubeDumpWanted = true;
+        m_giDumpWanted = !plain;
+        m_engineCubeDumpWanted = !plain;
         m_sceneDumpIndex = 0;
-        g_sceneDumpFrames = MvSequence() ? std::max(keyFrames - 1, 1) : 1; // the scenes before the capture's last present
+        g_sceneDumpFrames = plain ? 0 : MvSequence() ? std::max(keyFrames - 1, 1) : 1; // the scenes before the capture's last present
     }
     if (g_capture.window < g_capture.starts.size() &&
         (g_capture.byFrame ? ::CryMTWorldFrame() : ProcessMilliseconds()) >= g_capture.starts[g_capture.window])

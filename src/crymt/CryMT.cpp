@@ -2961,7 +2961,7 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
 // tests failed and the terrain went grey, flickering with the jitter). The jitter is put back on that exact matrix.
 void RejitterList(uintptr_t renderer)
 {
-    if (g_jitterSuspended || g_mainProjFrame != g_dlssFrame || (g_jitterX == 0.0f && g_jitterY == 0.0f) ||
+    if (g_giControl.aaDebug == 5 || g_jitterSuspended || g_mainProjFrame != g_dlssFrame || (g_jitterX == 0.0f && g_jitterY == 0.0f) ||
         *reinterpret_cast<const int*>(kRecurseLevel) != 1)
         return;
     float* p = **reinterpret_cast<float***>(renderer + kProjStackOffset);

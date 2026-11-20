@@ -82,7 +82,8 @@ struct GiControl
     std::atomic<int> taaFeedback{-1}, taaGamma{-1}, taaSharpen{-1}; // TAA tuning, percent; -1 as CRYMT_TAA_*
     // The temporal anti-aliasing's parts off one at a time (panel: Engine > "Temporal AA: debug"; 2026-11-20, the grey
     // flicker in Sandbox X's game mode with T2x / FSR / TAA): 0 all on, 1 no camera jitter, 2 no motion vectors, 3 no
-    // viewport depth cut-out (the editors), 4 no hand-over work at all (the jitter alone).
+    // viewport depth cut-out (the editors), 4 no hand-over work at all (the jitter alone), 5 no jitter given back to
+    // batch lists that lost it (CryMT.cpp RejitterList).
     std::atomic<int> aaDebug{0};
     std::atomic<int> aa{-1}; // the anti-aliasing mode (kAa* below, panel: Engine > Anti-aliasing); -1: DLAA where DLSS
                              // started, else SMAA T2x (Dx12AaDefault)
