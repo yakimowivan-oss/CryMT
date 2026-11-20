@@ -1718,6 +1718,10 @@ int Dx12AaDefault()
 
 bool Dx12AaAvailable(int mode)
 {
+    // The editor: no temporal mode (its viewports' colour is smaller than their depth, the hand-over skips them, and the
+    // jitter alone shook the picture); SMAA 1x, the game's edge blur or none.
+    if (AaTemporal(mode) && CryMTIsEditor())
+        return false;
     if (mode == kAaDlaa)
         return dlss::Active();
     if (mode == kAaFsr) // the scene is handed over (DLSS or GI on); loads its DLLs the first time it is asked for
