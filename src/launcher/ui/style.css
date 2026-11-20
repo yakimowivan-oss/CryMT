@@ -270,7 +270,7 @@ kbd {
 .home-head { display: flex; align-items: baseline; gap: 18px; margin: 4px 2px 12px; flex-wrap: wrap; }
 .home-head h2 { font-size: calc(22px * var(--head-size)); }
 .home-head p { margin: 0; color: var(--muted); }
-.presets { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--gap); }
+.presets { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--gap); } /* 4 cards since 2026-11-20 (no MT + DLAA) */
 .card {
     padding: 14px 15px 12px;
     display: flex;
@@ -300,6 +300,43 @@ kbd {
 .card-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
 .card-meta b { color: var(--text); font-weight: 600; }
 .card .meter { margin: -2px 0 4px; }
+/* The anti-aliasing at the foot of every card: a grid of cut-corner chips on the DirectX 12 cards (the active one in
+   the accent, each with its cost or what Auto turns into), the game's own named on the others. */
+.card-aa { display: grid; gap: 7px; padding-top: 10px; margin-top: 2px; border-top: 1px solid var(--line); }
+.card-aa-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; color: var(--muted); }
+.card-aa-head span { font: 500 11px var(--font-head); text-transform: var(--caps); letter-spacing: 0.1em; color: var(--dim); }
+.card-aa-head b { font: 600 12px var(--mono); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card.on .card-aa-head b { color: var(--accent); }
+.aa-chips { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; }
+.aa-chip { grid-column: span 4; }          /* the second row: three chips across */
+.aa-chip:nth-child(-n+4) { grid-column: span 3; } /* the first: four */
+.aa-chip {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    padding: 6px 2px 5px;
+    border: 1px solid var(--line);
+    background: rgba(3, 7, 6, 0.38);
+    color: var(--muted);
+    font: 500 12.5px/1.1 var(--font-head);
+    text-transform: var(--caps);
+    letter-spacing: 0.05em;
+    cursor: pointer;
+    clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 7px 100%, 0 calc(100% - 7px));
+    transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.aa-chip span { white-space: nowrap; }
+.aa-chip i { font: 500 9.5px/1.1 var(--mono); font-style: normal; color: var(--dim); letter-spacing: 0; text-transform: none; white-space: nowrap; }
+.aa-chip:hover:not(.on) { color: var(--text); border-color: var(--line-strong); background: var(--accent-soft); }
+.aa-chip:hover:not(.on) i { color: var(--muted); }
+.aa-chip.on { background: linear-gradient(180deg, #ffd85a, var(--accent)); border-color: var(--accent); color: var(--accent-ink); }
+.aa-chip.on i { color: var(--accent-ink); opacity: 0.72; }
+.aa-chip.na:not(.on) { opacity: 0.42; }
+.aa-chip:focus-visible { outline: 1px solid var(--accent); outline-offset: -3px; }
+.card-aa-desc { font-size: 11.5px; line-height: 1.35; color: var(--dim); min-height: 1.35em; }
+.card.on .card-aa-desc, .card:hover .card-aa-desc { color: var(--muted); }
 /* The Full preset's quality switches on its card (GI, reflections). */
 .card-q { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
 .card-q-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--muted); }

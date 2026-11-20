@@ -85,9 +85,10 @@
     const MODES = {
         mtMode: v => v.mode !== 'off',
         dx12Mode: v => v.mode === 'dx12' || v.mode === 'dlaa',
-        dlaaMode: v => v.mode === 'dlaa',
+        // DLAA can run: DirectX 12 with the anti-aliasing at Auto or DLAA (the old 'dlaa' mode too).
+        dlaaMode: v => v.mode === 'dlaa' || (v.mode === 'dx12' && (v.aaMode === 'auto' || v.aaMode === 'dlaa')),
     };
-    const MODE_NEED = () => ({mtMode: tt('режим с CryMT', 'a CryMT mode'), dx12Mode: tt('режим DirectX 12 или DLAA', 'DirectX 12 or DLAA mode'), dlaaMode: tt('режим DLAA', 'DLAA mode')});
+    const MODE_NEED = () => ({mtMode: tt('режим с CryMT', 'a CryMT mode'), dx12Mode: tt('режим DirectX 12 или DLAA', 'DirectX 12 or DLAA mode'), dlaaMode: tt('DirectX 12 со сглаживанием «Авто» или DLAA', 'DirectX 12 with the anti-aliasing at Auto or DLAA')});
     function isOn(o, v) {
         if (o.type === 'toggle') return !!v;
         if (o.type === 'select') return v !== 'off' && v !== o.offValue;
@@ -127,9 +128,6 @@
         const m = modOf(vals);
         return (m ? '-mod ' + (/\s/.test(m.name) ? '"' + m.name + '"' : m.name) : '') + (modGiOff(vals) && editorCryMT(vals) ? ' -crymt-gi=0' : '');
     };
-    // DLAA on the home page: mode dx12 <-> dlaa, when the mode has DirectX 12 and the card can (NVIDIA RTX).
-    const dlaaWhyNot = vals => (!MODES.dx12Mode(vals) ? tt('нужен режим с DirectX 12', 'needs a DirectX 12 mode') :
-        C.STATUS.gpu && !C.STATUS.dlss ? tt('нужна NVIDIA RTX, у вас ', 'needs an NVIDIA RTX card, yours: ') + C.STATUS.gpu : null);
     // The game's MSAA (Options, anti-aliasing quality) is turned off by CryMT in the DirectX 12 modes (not supported yet:
     // with it DLAA and GI did not start and shadows were missing). Vanilla and Multithreading keep it (2026-11-20).
     const msaaOff = vals => !!C.STATUS.msaa && MODES.dx12Mode(vals);
@@ -168,7 +166,7 @@
     const FEATURES = () => [
         [tt('Многопоточность', 'Multithreading'), v => v.mode !== 'off'],
         ['DirectX 12', v => MODES.dx12Mode(v)],
-        ['DLAA', v => MODES.dlaaMode(v)],
+        [tt('Сглаживание CryMT', 'CryMT anti-aliasing'), v => MODES.dx12Mode(v) && v.aaMode !== 'off' && v.aaMode !== 'edge'],
         [tt('Глобальное освещение', 'Global illumination'), v => featureOn('gi', v)],
         ['GTAO', v => featureOn('gtao', v)],
         [tt('Контактные тени', 'Contact shadows'), v => featureOn('contact', v)],
@@ -577,7 +575,10 @@
     function bench() { return isWars() && C.BENCH_WARS ? C.BENCH_WARS : C.BENCH; }
     // The author's FPS for a preset on each test (BENCH / BENCH_WARS in options.js): average, + the change against vanilla.
     function benchBlock(p) {
-        const B = bench(), mine = B.fps[p.id], base = B.fps.vanilla;
+        const B = bench(), base = B.fps.vanilla;
+        // The DX12 card measures what it runs: DLAA's figures where Auto or DLAA gives DLAA (an RTX card).
+        const key = p.id === 'dx12' && C.STATUS.dlss && MODES.dlaaMode(presetValues(p)) && B.fps.dlaa ? 'dlaa' : p.id;
+        const mine = B.fps[key];
         if (!mine) return '';
         return '<div class="bench">' + B.tests.map(t => {
             const v = mine[t.id], b = base && base[t.id];
@@ -586,6 +587,63 @@
             return '<div title="' + esc(t.hint + (v[1] ? ' · ' + tt('мин.', 'min') + ' ' + fmt(v[1]) : '')) + '"><span>' + esc(t.label) + '</span><b>' + Math.round(v[0]) +
                 (gain === null ? '' : '<i class="' + (gain >= 0 ? 'up' : 'down') + '">' + (gain >= 0 ? '+' : '') + gain + '%</i>') + '</b></div>';
         }).join('') + '</div>';
+    }
+
+    // The anti-aliasing at the foot of a preset card (2026-11-20, the user: on the card itself, and good-looking): the
+    // DirectX 12 cards pick it from a grid of chips (aaMode, a personal option: it stays with whichever card is picked),
+    // with what Auto turns into on this card and the cost; Vanilla and MT name the game's own (MSAA, edge blur).
+    const AA_CHIP = () => ({auto: tt('Авто', 'Auto'), dlaa: 'DLAA', fsr: 'FSR', taa: 'TAA', smaat2x: 'T2x', edge: 'EdgeAA', off: tt('Выкл', 'Off')});
+    const AA_LINE = () => ({
+        auto: C.STATUS.dlss ? tt('DLAA на этой видеокарте RTX', 'DLAA on this RTX card') : tt('SMAA T2x: для DLAA нужна NVIDIA RTX', 'SMAA T2x: DLAA needs an NVIDIA RTX'),
+        dlaa: C.STATUS.dlss ? tt('NVIDIA DLAA — лучшее качество', 'NVIDIA DLAA: the best quality') : tt('Нужна NVIDIA RTX — без неё «Авто»', 'Needs an NVIDIA RTX, else Auto'),
+        fsr: tt('AMD FSR 3.1, на Radeon RX 6000+ сам станет FSR 4', 'AMD FSR 3.1; FSR 4 by itself on Radeon RX 6000+'),
+        taa: tt('TAA CryMT: почти как DLAA, чуть мягче', 'CryMT\'s TAA: nearly DLAA, a little softer'),
+        smaat2x: tt('Ровные края за два кадра, листва мерцает', 'Clean edges over two frames, foliage flickers'),
+        edge: tt('Размытие краёв самой игры', 'The game\'s own edge blur'),
+        off: tt('Без сглаживания', 'No anti-aliasing'),
+    });
+    const aaAutoTo = () => (C.STATUS.dlss ? 'DLAA' : 'SMAA T2x');
+    function aaBlock(p) {
+        const box = el('div', 'card-aa');
+        box.dataset.p = p.id;
+        box.append(el('div', 'card-aa-head', '<span>' + esc(tt('Сглаживание', 'Anti-aliasing')) + '</span><b></b>'));
+        if (MODES.dx12Mode(p.values) && byId.aaMode) {
+            const chips = el('div', 'aa-chips');
+            byId.aaMode.choices.forEach(c => {
+                const b = el('button', 'aa-chip', '<span>' + esc(AA_CHIP()[c.v] || c.label) + '</span><i></i>');
+                b.type = 'button';
+                b.dataset.v = c.v;
+                b.title = c.desc || '';
+                b.addEventListener('click', () => set('aaMode', c.v));
+                chips.append(b);
+            });
+            ['click', 'keydown'].forEach(ev => chips.addEventListener(ev, e => e.stopPropagation()));
+            box.append(chips);
+        }
+        box.append(el('div', 'card-aa-desc'));
+        return box;
+    }
+    function syncAa() {
+        const o = byId.aaMode;
+        if (!o) return;
+        const v = S.values.aaMode, line = AA_LINE(), chip = AA_CHIP();
+        const cost = x => { const ms = o.ms(x); return ms ? '≈ ' + fmt(ms) + tt(' мс', ' ms') : '—'; };
+        $$('#view-home .card-aa').forEach(box => {
+            const p = C.PRESETS.find(x => x.id === box.dataset.p);
+            const dx12 = p && MODES.dx12Mode(p.values);
+            $('.card-aa-head b', box).textContent = !dx12 ? (p && p.id === 'mt' ? tt('MSAA игры', 'the game\'s MSAA') : tt('игры', 'the game\'s'))
+                : (v === 'auto' ? aaAutoTo() : (o.choices.find(c => c.v === v) || {label: v}).label) + (v === 'off' || v === 'edge' ? '' : ' · ' + cost(v));
+            $$('.aa-chip', box).forEach(b => {
+                const x = b.dataset.v;
+                b.classList.toggle('on', x === v);
+                b.classList.toggle('na', x === 'dlaa' && !!C.STATUS.gpu && !C.STATUS.dlss);
+                $('i', b).textContent = x === 'auto' ? '→ ' + (C.STATUS.dlss ? 'DLAA' : 'T2x') : x === 'edge' ? tt('игры', 'game') : x === 'off' ? '—' : fmt(o.ms(x)) + tt(' мс', ' ms');
+                b.setAttribute('aria-pressed', x === v ? 'true' : 'false');
+            });
+            $('.card-aa-desc', box).textContent = dx12 ? line[v] || '' : p && p.id === 'mt'
+                ? tt('Из настроек игры: MSAA и размытие краёв', 'From the game\'s options: MSAA and the edge blur')
+                : tt('Как в настройках игры', 'As in the game\'s options');
+        });
     }
 
     function buildHome() {
@@ -617,8 +675,9 @@
             };
             card.addEventListener('click', pick);
             card.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
-            // The Full preset's quality switches (GI, reflections): on the card itself; a click on them does not pick the
-            // card (they apply to it whenever it is picked: personal options).
+            // Every card ends with its anti-aliasing (aaBlock); the Full preset's quality switches (GI, reflections) follow.
+            // A click on them does not pick the card (they apply to it whenever it is picked: personal options).
+            card.insertBefore(aaBlock(p), $('.card-badge', card));
             if (p.id === 'full') {
                 const q = el('div', 'card-q');
                 [byId.giQuality, byId.reflQuality].filter(Boolean).forEach(o => {
@@ -639,12 +698,6 @@
         low.append(el('div', 'panel cut detail'));
         const quick = el('div', 'panel cut quick');
         quick.append(el('h3', null, tt('Игра и окно', 'Game and window')));
-        const dlaa = el('div', 'opt compact lead dlaa-row');
-        dlaa.innerHTML = tt('<div class="opt-main"><div class="opt-label">Сглаживание DLAA</div><div class="opt-why"></div></div>',
-                            '<div class="opt-main"><div class="opt-label">DLAA anti-aliasing</div><div class="opt-why"></div></div>');
-        const dlaaCtl = el('div', 'ctl');
-        dlaaCtl.append(toggleButton(false, () => { if (!dlaaWhyNot(S.values)) set('mode', S.values.mode === 'dlaa' ? 'dx12' : 'dlaa'); }));
-        dlaa.append(dlaaCtl);
         // The personal switches in groups, two columns (the user, 2026-11-15: one long column pushed the page down and left
         // the panel beside it half empty). GI quality and reflections are on the Full card, not here again; a personal
         // option no group names goes under "Launch".
@@ -653,15 +706,13 @@
             [tt('Окно и управление', 'Window and controls'), ['borderless', 'pause', 'keys', 'overlay']],
             [tt('Запуск', 'Launch'), ['mod', 'modShaders', 'editorCryMT', 'afterStart']],
         ];
-        const placed = new Set(['giQuality', 'reflQuality'].concat(...groups.map(g => g[1])));
+        const placed = new Set(['aaMode', 'giQuality', 'reflQuality'].concat(...groups.map(g => g[1])));
         PERSONAL.filter(id => !placed.has(id)).forEach(id => groups[2][1].push(id));
         const cols = el('div', 'quick-cols');
         const colA = el('div', 'quick-col'), colB = el('div', 'quick-col');
         groups.forEach(([title, ids], gi) => {
             const box = el('div', 'quick-group');
             box.append(el('div', 'quick-sub', esc(title)));
-            if (gi === 0)
-                box.append(dlaa);
             ids.filter(id => byId[id] && !byId[id].expert).forEach(id => box.append(optRow(byId[id], true)));
             (gi < 2 ? colA : colB).append(box);
         });
@@ -697,16 +748,15 @@
             }
         });
         $$('#view-home .card-q-row').forEach(r => syncControl($('.ctl', r), byId[r.dataset.o]));
+        syncAa();
         const vals = S.values;
         const rows = C.OPTIONS.filter(o => o.ms && !blocker(o, vals) && o.ms(vals[o.id]) > 0);
         const ms = loadMs(vals);
         const notes = [];
         if (vals.mode === 'off') notes.push(tt('CryMT не загружается: игра запускается как есть, со своими настройками.', 'CryMT is not loaded: the game starts as it is, with its own settings.'));
         if (MODES.mtMode(vals)) notes.push(tt('Многопоточность ускоряет процессорную часть кадра; на видеокарту не влияет.', 'Multithreading speeds up the CPU part of the frame; it does not change the GPU load.'));
-        if (MODES.dlaaMode(vals))
-            notes.push(C.STATUS.gpu && !C.STATUS.dlss
-                ? tt('Видеокарта ', 'The graphics card ') + C.STATUS.gpu + tt(' не поддерживает DLAA (нужна NVIDIA RTX): игра сохранит своё сглаживание, остальное работает.', ' has no DLAA (it needs an NVIDIA RTX): the game keeps its own anti-aliasing, the rest works.')
-                : tt('DLAA работает только на видеокартах NVIDIA RTX.', 'DLAA works only on NVIDIA RTX cards.'));
+        if (MODES.dlaaMode(vals) && C.STATUS.gpu && !C.STATUS.dlss)
+            notes.push(tt('Видеокарта ', 'The graphics card ') + C.STATUS.gpu + tt(' не поддерживает DLAA (нужна NVIDIA RTX): сглаживает SMAA T2x, остальное работает. FSR или TAA — в «Сглаживании».', ' has no DLAA (it needs an NVIDIA RTX): SMAA T2x smooths instead, the rest works. FSR or TAA: in "Anti-aliasing".'));
         const mod = modOf(vals);
         if (mod) {
             notes.push(tt('Мод «', 'Mod «') + mod.name + tt('»: игра запускается с -mod ', '»: the game starts with -mod ') + mod.name +
@@ -735,14 +785,9 @@
         const edBtn = $('#view-home .quick .editor');
         edBtn.hidden = !C.STATUS.editor;
         edBtn.title = editorCryMT(vals)
-            ? tt('Sandbox Editor из Mod SDK с выбранным модом и CryMT (DirectX 12, GI; без DLAA). Без CryMT: выключите «Редактор с CryMT».',
-                 'The Mod SDK\'s Sandbox Editor with the chosen mod and CryMT (DirectX 12, GI; no DLAA). Without CryMT: turn off "Editor with CryMT".')
+            ? tt('Sandbox Editor из Mod SDK с выбранным модом и CryMT (DirectX 12, GI). Без CryMT: выключите «Редактор с CryMT».',
+                 'The Mod SDK\'s Sandbox Editor with the chosen mod and CryMT (DirectX 12, GI). Without CryMT: turn off "Editor with CryMT".')
             : tt('Sandbox Editor из Mod SDK с выбранным модом, без CryMT', 'The Mod SDK\'s Sandbox Editor with the chosen mod, without CryMT');
-        const dlaa = $('#view-home .dlaa-row');
-        const why = dlaaWhyNot(vals);
-        dlaa.classList.toggle('off', !!why);
-        $('.opt-why', dlaa).textContent = why || '';
-        $('.tg', dlaa).setAttribute('aria-pressed', !why && vals.mode === 'dlaa' ? 'true' : 'false');
     }
 
     // ---------------------------------------------------------------- advanced

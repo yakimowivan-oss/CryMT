@@ -57,7 +57,8 @@ std::wstring ChosenMode(const std::wstring& ini)
 
 // CryMT's shader pak by preset (the user, 2026-11-18: the presets other than Full keep the game's own shaders):
 // Game\zzCryMT.pak is a copy of CryMT\paks\zzCryMT.pak (the whole one) with the GI (Full), of zzCryMT_dlaa.pak (the
-// game's shaders + the bias mask, jitter and motion patches) for MT + DLAA, and absent for vanilla, MT and MT + DX12.
+// game's shaders + the bias mask, jitter and motion patches) for MT + DX12 with a temporal anti-aliasing (DLAA, FSR,
+// TAA, SMAA T2x), and absent for vanilla, MT and MT + DX12 with none.
 // CryMTSettings.exe --gi-install writes both. Not in the editor (the launcher sets its pak). CRYMT_PAK_KEEP=1 (tests):
 // left as it is.
 enum PakWant
@@ -152,9 +153,18 @@ void LoadCryMT(HMODULE self)
         SetEnvironmentVariableW(L"CRYMT_D3D12", L"1");
         SetEnvironmentVariableW(L"CRYMT_D3DSTREAM", L"1");
     }
-    // Not in the editor: its viewports are not the swap chain's size, DLSS was skipped there and the camera jitter alone
-    // shook the picture (the user, 2026-11-11).
-    if (mode == L"dlaa" && !editor)
+    // The anti-aliasing (the launcher's CRYMT_AA in [Env], or the environment; 2026-11-20): DLSS starts for auto and dlaa
+    // in the DX12 mode (the old "dlaa" mode is DX12 with DLAA); every temporal mode (auto, dlaa, fsr, taa, smaat2x) wants
+    // the small shader pak's jitter and motion patches. Not in the editor: its viewports are not the swap chain's size,
+    // DLSS was skipped there and the camera jitter alone shook the picture (the user, 2026-11-11).
+    wchar_t aa[16] = {};
+    if (!GetEnvironmentVariableW(L"CRYMT_AA", aa, 16))
+        GetPrivateProfileStringW(L"Env", L"CRYMT_AA", L"", aa, 16, ini.c_str());
+    const bool aaAuto = !aa[0] || _wcsicmp(aa, L"auto") == 0;
+    const bool wantDlss = mode == L"dlaa" || (mode == L"dx12" && (aaAuto || _wcsicmp(aa, L"dlaa") == 0));
+    const bool aaTemporal = wantDlss || (mode == L"dx12" && (_wcsicmp(aa, L"fsr") == 0 || _wcsicmp(aa, L"taa") == 0 ||
+                                                             _wcsicmp(aa, L"smaat2x") == 0 || _wcsicmp(aa, L"t2x") == 0));
+    if (wantDlss && !editor)
         SetEnvironmentVariableW(L"CRYMT_DLSS", L"1");
     wchar_t borderless[8] = {};
     GetPrivateProfileStringW(L"CryMT", L"Borderless", L"1", borderless, 8, ini.c_str());
@@ -170,7 +180,7 @@ void LoadCryMT(HMODULE self)
     // e_gsm_cache 1: far shadow cascades cached (on in the game's High spec, off in Very High; -25% shadow prep on harbor,
     // the user saw no difference). The launcher's option writes "e_gsm_cache=0" into [CVars] to turn it off (applied after).
     std::wstring commands = L"r_DynTexMaxSize 256;e_gsm_cache 1";
-    if (mode == L"dlaa" && !editor)
+    if (wantDlss && !editor)
         commands += L";r_UseEdgeAA 0";
     wchar_t cvars[2048] = {};
     GetPrivateProfileSectionW(L"CVars", cvars, 2048, ini.c_str());
@@ -193,7 +203,7 @@ void LoadCryMT(HMODULE self)
     if (mode != L"mt" && gi[0] && wcscmp(gi, L"0") != 0)
         SetEnvironmentVariableW(L"CRYMT_GI", gi); // GI, D3D12 modes; needs the patched shaders
     // In an editor host there is no DLAA: the whole pak with the GI, none without.
-    const PakWant pakWant = GetEnvironmentVariableW(L"CRYMT_GI", nullptr, 0) ? kPakFull : mode == L"dlaa" && !hostEditor ? kPakDlaa : kPakNone;
+    const PakWant pakWant = GetEnvironmentVariableW(L"CRYMT_GI", nullptr, 0) ? kPakFull : aaTemporal && !hostEditor ? kPakDlaa : kPakNone;
     const bool pakWanted = pakWant != kPakNone;
     const bool placePak = !editor || hostEditor; // Editor.exe: CryMT's launcher sets its pak
     if (placePak)

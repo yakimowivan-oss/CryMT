@@ -50,11 +50,13 @@ window.CRYMT = (function () {
 
     const OPTIONS = [
         // ---- mode
-        {id: 'mode', section: 'mode', label: L('Режим работы', 'Mode'), type: 'select', def: 'dlaa',
-         choices: [{v: 'off', label: L('Ваниль', 'Vanilla')}, {v: 'mt', label: L('Многопоточность', 'Multithreading')}, {v: 'dx12', label: 'MT + DirectX 12'}, {v: 'dlaa', label: 'MT + DX12 + DLAA'}],
-         ini: ['CryMT', 'Mode'], codec: {write: v => v, read: s => (t(s) || 'mt').toLowerCase()},
-         hint: L('Многопоточность переносит отрисовку в свой поток: игра упирается в процессор меньше. DirectX 12 заменяет рендер игры на наш. DLAA — сглаживание NVIDIA (нужна видеокарта RTX).', 'Multithreading moves drawing to its own thread, so the game is less CPU bound. DirectX 12 replaces the game\'s renderer with ours. DLAA is NVIDIA\'s anti-aliasing (needs an RTX card).'),
-         affects: L('FPS, плавность, сглаживание', 'FPS, smoothness, anti-aliasing'), cost: L('MT: +FPS · DLAA ≈ 1.1 мс', 'MT: +FPS · DLAA ≈ 1.1 ms'), ms: v => (v === 'dlaa' ? 1.1 : 0)},
+        // 'dlaa' (MT + DX12 + DLAA) is gone from the list since 2026-11-20: DX12 with the anti-aliasing choice (aaMode) on the
+        // preset card; an ini that still says dlaa reads as dx12 (the proxy keeps DLSS for it).
+        {id: 'mode', section: 'mode', label: L('Режим работы', 'Mode'), type: 'select', def: 'dx12',
+         choices: [{v: 'off', label: L('Ваниль', 'Vanilla')}, {v: 'mt', label: L('Многопоточность', 'Multithreading')}, {v: 'dx12', label: 'MT + DirectX 12'}],
+         ini: ['CryMT', 'Mode'], codec: {write: v => v, read: s => { const m = (t(s) || 'mt').toLowerCase(); return m === 'dlaa' ? 'dx12' : m; }},
+         hint: L('Многопоточность переносит отрисовку в свой поток: игра упирается в процессор меньше. DirectX 12 заменяет рендер игры на наш, со сглаживанием CryMT на выбор (DLAA, FSR, TAA, SMAA T2x).', 'Multithreading moves drawing to its own thread, so the game is less CPU bound. DirectX 12 replaces the game\'s renderer with ours, with CryMT\'s anti-aliasing of your choice (DLAA, FSR, TAA, SMAA T2x).'),
+         affects: L('FPS, плавность', 'FPS, smoothness'), cost: L('MT: +FPS', 'MT: +FPS')},
         {id: 'borderless', section: 'mode', label: L('Окно без рамки', 'Borderless window'), type: 'toggle', def: true, ini: ['CryMT', 'Borderless'], codec: flag(true), personal: true,
          hint: L('Полноэкранное окно без рамки: быстрое переключение Alt+Tab, без смены видеорежима.', 'Fullscreen as a borderless window: instant Alt+Tab, no display mode change.'), affects: L('окно игры', 'game window')},
         {id: 'pause', section: 'mode', label: L('Пауза при сворачивании', 'Pause on focus loss'), type: 'toggle', def: true, ini: ['CryMT', 'PauseOnFocusLoss'], codec: flag(true), personal: true,
@@ -88,20 +90,23 @@ window.CRYMT = (function () {
          hint: L('Что делает лаунчер, когда игра запущена.', 'What the launcher does once the game is running.'), affects: L('окно лаунчера', 'launcher window')},
 
         // ---- anti-aliasing
-        // The mode at start (CryMT's panel switches it live: Num/ > Engine > Anti-aliasing). CryMT.dll: Dx12AaDefault.
-        {id: 'aaMode', section: 'aa', label: L('Сглаживание', 'Anti-aliasing'), type: 'select', def: 'auto', personal: true, needs: 'dx12Mode', hotkey: L('Num/ ▸ Движок', 'Num/ ▸ Engine'),
-         choices: [{v: 'auto', label: L('Авто', 'Auto'), desc: L('DLAA, если он запустился (режим MT + DX12 + DLAA и видеокарта RTX), иначе SMAA T2x.', 'DLAA where it started (the MT + DX12 + DLAA mode and an RTX card), else SMAA T2x.')},
-                   {v: 'dlaa', label: 'DLAA', desc: L('Сглаживание NVIDIA: лучшее качество. Только в режиме MT + DX12 + DLAA на видеокарте RTX; иначе — как «Авто». ≈ 1,1 мс при 2560×1440.', 'NVIDIA\'s anti-aliasing: the best quality. Only in the MT + DX12 + DLAA mode on an RTX card; else as Auto. ≈ 1.1 ms at 2560×1440.')},
+        // The mode at start (CryMT's panel switches it live: Num/ > Engine > Anti-aliasing; SMAA 1x stays there, debug
+        // only: too weak for the launcher, the user 2026-11-20). Also on the DX12 and Full cards. CryMT.dll: Dx12AaDefault;
+        // the proxy starts DLSS for auto / dlaa and puts the small shader pak (jitter and motion patches) for every
+        // temporal mode.
+        {id: 'aaMode', section: 'aa', label: L('Сглаживание', 'Anti-aliasing'), type: 'select', dropdown: true, def: 'auto', personal: true, needs: 'dx12Mode', hotkey: L('Num/ ▸ Движок', 'Num/ ▸ Engine'),
+         choices: [{v: 'auto', label: L('Авто', 'Auto'), desc: L('DLAA на видеокартах NVIDIA RTX, на остальных — SMAA T2x.', 'DLAA on NVIDIA RTX cards, SMAA T2x on the others.')},
+                   {v: 'dlaa', label: 'DLAA', desc: L('Сглаживание NVIDIA: лучшее качество. Нужна видеокарта RTX; без неё — как «Авто». ≈ 1,1 мс при 2560×1440.', 'NVIDIA\'s anti-aliasing: the best quality. Needs an RTX card; without one, as Auto. ≈ 1.1 ms at 2560×1440.')},
                    {v: 'fsr', label: 'FSR', desc: L('AMD FSR в режиме Native AA, на любой видеокарте. На картах AMD Radeon RX 6000–9000 само включается FSR 4, на остальных — FSR 3.1. Почти как DLAA; ≈ 1 мс.', 'AMD FSR in Native AA mode, on any card. On AMD Radeon RX 6000-9000 cards FSR 4 turns on by itself, FSR 3.1 on others. Close to DLAA; ≈ 1 ms.')},
                    {v: 'taa', label: 'TAA', desc: L('Временное сглаживание CryMT: копит кадры со сдвигом камеры. Убирает мерцание листвы и лесенки почти как DLAA, чуть мягче; ≈ 0,4 мс.', 'CryMT\'s temporal anti-aliasing: gathers frames with a jittered camera. Removes foliage flicker and jaggies nearly as DLAA, a little softer; ≈ 0.4 ms.')},
                    {v: 'smaat2x', label: 'SMAA T2x', desc: L('SMAA по двум кадрам со сдвигом: ровные края, лёгкое, но мерцание листвы остаётся; ≈ 0,3 мс.', 'SMAA over two jittered frames: clean edges, light, but foliage still flickers; ≈ 0.3 ms.')},
-                   {v: 'smaa', label: 'SMAA 1x', desc: L('Только по одному кадру: сглаживает края, мерцание не убирает; ≈ 0,25 мс.', 'One frame only: smooths edges, does not remove flicker; ≈ 0.25 ms.')},
                    {v: 'edge', label: L('EdgeAA игры', 'Game\'s EdgeAA'), desc: L('Размытие краёв самой игры (r_UseEdgeAA).', 'The game\'s own edge blur (r_UseEdgeAA).')},
                    {v: 'off', label: L('Выкл', 'Off'), desc: L('Без сглаживания.', 'No anti-aliasing.')}],
-         ini: ['Env', 'CRYMT_AA'], codec: pick({auto: null, dlaa: 'dlaa', fsr: 'fsr', taa: 'taa', smaat2x: 'smaat2x', smaa: 'smaa', edge: 'edge', off: 'off'}),
+         ini: ['Env', 'CRYMT_AA'], codec: pick({auto: null, dlaa: 'dlaa', fsr: 'fsr', taa: 'taa', smaat2x: 'smaat2x', edge: 'edge', off: 'off'}),
          hint: L('Чем сглаживать в режимах с DirectX 12. В игре можно переключать на лету и сравнивать: Num/ ▸ Движок ▸ «Сглаживание». В режиме «Многопоточность» работает сглаживание самой игры (MSAA из её настроек).',
                  'What smooths the picture in the DirectX 12 modes. In game you can switch and compare on the fly: Num/ ▸ Engine ▸ "Anti-aliasing". In the Multithreading mode the game\'s own anti-aliasing works (the MSAA of its options).'),
-         affects: L('лесенки, мерцание листвы', 'jaggies, foliage flicker'), ms: v => ({fsr: 1.0, taa: 0.4, smaat2x: 0.3, smaa: 0.25})[v] || 0},
+         affects: L('лесенки, мерцание листвы', 'jaggies, foliage flicker'),
+         ms: v => (v === 'auto' ? (STATUS.dlss ? 1.1 : 0.3) : ({dlaa: 1.1, fsr: 1.0, taa: 0.4, smaat2x: 0.3})[v] || 0)},
         {id: 'fixCopies', section: 'aa', label: L('Стабилизация DLAA на месте', 'DLAA stable on a still camera'), type: 'toggle', def: true, ini: ['Env', 'CRYMT_DLSS_FIXCOPIES'], codec: defOn, hotkey: L('Num/ ▸ Движок', 'Num/ ▸ Engine'),
          hint: L('Пост-обработка игры читает копии сцены, сделанные до DLAA (с джиттером камеры). Без этого картинка на стоящей камере дрожала по листве и мелким деталям.', 'The game\'s post-processing reads copies of the scene made before DLAA (with the camera jitter). Without this, foliage and fine detail shimmered on a still camera.'),
          affects: L('дрожание на стоящей камере', 'shimmer on a still camera'), cost: L('≈ 0.03 мс', '≈ 0.03 ms'), needs: 'dlaaMode', ms: v => (v ? 0.03 : 0)},
@@ -276,12 +281,10 @@ window.CRYMT = (function () {
          text: L('Игра как есть. CryMT не загружается.', 'The game as it is. CryMT is not loaded.'), values: {mode: 'off', gi: false}},
         {id: 'mt', label: L('Только MT', 'MT only'), tag: L('Производительность', 'Performance'), shaders: L('нет', 'none'), cost: '+FPS',
          text: L('Многопоточность на стоковом рендере. Ничего в картинке не меняется — подходит для своих шейдеров и модов.', 'Multithreading on the stock renderer. Nothing in the image changes — fine for your own shaders and mods.'), values: {mode: 'mt', gi: false}},
-        {id: 'dx12', label: 'MT + DX12', tag: L('Производительность', 'Performance'), shaders: L('нет', 'none'), cost: '+FPS',
-         text: L('Наш рендер DirectX 12 поверх многопоточности. Картинка как в оригинале.', 'Our DirectX 12 renderer on top of multithreading. The image as in the original.'), values: {mode: 'dx12', gi: false}},
-        {id: 'dlaa', label: 'MT + DLAA', tag: L('Чистая картинка', 'Clean image'), shaders: L('нет', 'none'), cost: L('≈ 2 мс', '≈ 2 ms'),
-         text: L('Сглаживание NVIDIA DLAA без ступенек и мерцания листвы. Нужна RTX.', 'NVIDIA DLAA anti-aliasing without jaggies or foliage shimmer. Needs an RTX card.'), values: {mode: 'dlaa', gi: false}},
+        {id: 'dx12', label: 'MT + DX12', tag: L('Чистая картинка', 'Clean image'), shaders: L('малый пак', 'small pak'), cost: '+FPS',
+         text: L('Наш рендер DirectX 12 поверх многопоточности, картинка как в оригинале. Сглаживание на выбор: DLAA на RTX, FSR, TAA, SMAA T2x.', 'Our DirectX 12 renderer on top of multithreading, the image as in the original. Anti-aliasing of your choice: DLAA on RTX, FSR, TAA, SMAA T2x.'), values: {mode: 'dx12', gi: false}},
         {id: 'full', label: L('Полный', 'Full'), tag: L('Всё включено', 'Everything on'), shaders: L('5 файлов', '5 files'), cost: L('≈ 5–6 мс', '≈ 5–6 ms'),
-         text: L('DLAA, глобальное освещение, GTAO, контактные тени, освещение дыма.', 'DLAA, global illumination, GTAO, contact shadows, lit smoke.'), values: {mode: 'dlaa', gi: true}},
+         text: L('Сглаживание, глобальное освещение, GTAO, контактные тени, освещение дыма.', 'Anti-aliasing, global illumination, GTAO, contact shadows, lit smoke.'), values: {mode: 'dx12', gi: true}},
     ];
 
     // The author's measurements shown on the preset cards (tools\prof\preset_bench.ps1, second of two passes; filled
