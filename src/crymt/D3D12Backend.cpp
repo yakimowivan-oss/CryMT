@@ -255,6 +255,11 @@ const char* const kSmaaShader =
 constexpr UINT kSmaaSrvs = 8;              // t0..t7 (shaders/smaa.hlsl)
 constexpr UINT kSmaaTable = kSmaaSrvs + 3; // plus u0..u2
 
+// CryMT's TAA (Device::RunTaa, d3d12/taa.inc).
+const char* const kTaaShader =
+#include "shaders/taa.hlsl"
+    ;
+
 // FSR's depth input copied into R32F (Device::RunFsr, d3d12/fsr.inc).
 const char* const kFsrDepthShader =
 #include "shaders/fsr.hlsl"
@@ -433,6 +438,7 @@ public:
 #include "d3d12/matssr.inc"
 #include "d3d12/smaa.inc"
 #include "d3d12/fsr.inc"
+#include "d3d12/taa.inc"
 #include "d3d12/fog.inc"
 #include "d3d12/cube.inc"
 #include "d3d12/gi.inc"
@@ -560,6 +566,7 @@ public:
         const bool dlaa = aaMode == kAaDlaa && dlss::Active();
         const bool useFsr = aaMode == kAaFsr && fsr::Available();
         const bool smaaT2x = aaMode == kAaSmaaT2x; // only the motion vectors here (RunSmaa uses them at the HUD / present)
+        const bool taa = aaMode == kAaTaa || aaMode == kAaTaaDebug;
         if (!dlaa)
             dlaaPaused = true;
         else if (dlaaPaused)
@@ -574,7 +581,7 @@ public:
             fsrPaused = false;
             fsr::ForgetHistory();
         }
-        if (!(dlaa || useFsr || smaaT2x) || !info || !info->valid || noEval)
+        if (!(dlaa || useFsr || smaaT2x || taa) || !info || !info->valid || noEval)
             return;
         if (!m_rtv[0] || !m_dsv)
         {
@@ -722,7 +729,16 @@ public:
                                   exposure ? m_dlssExposure : nullptr, kSrvState, bias ? bias->info->res : nullptr, kSrvState,
                                   compare ? m_dlssOut2 : nullptr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
         bool done;
-        if (useFsr)
+        if (taa)
+        {
+            if (!sanitized)
+            {
+                Require(color, kSrvState);
+                FlushBarriers();
+            }
+            done = RunTaa(sanitized ? m_dlssIn : color->res, color->format, depth, bias, *info);
+        }
+        else if (useFsr)
         {
             if (!sanitized)
             {
@@ -1688,7 +1704,7 @@ bool Dx12AaAvailable(int mode)
         return dlss::Active();
     if (mode == kAaFsr) // the scene is handed over (DLSS or GI on); loads its DLLs the first time it is asked for
         return dx12::g_device && dx12::g_device->m_stats.scenes > 0 && fsr::Available();
-    if (mode == kAaSmaaT2x) // the scene's hand-over makes its motion vectors
+    if (mode == kAaSmaaT2x || mode == kAaTaa || mode == kAaTaaDebug) // the scene's hand-over makes their motion vectors
         return dx12::g_device && dx12::g_device->m_stats.scenes > 0;
     return mode >= 0 && mode < kAaModes;
 }
@@ -1833,9 +1849,11 @@ void Dx12WriteStats(FILE* f, double frames)
             static_cast<unsigned long long>(s.objectMotionCopies), static_cast<unsigned long long>(s.bendMotionPasses));
     fprintf(f, "  DLSS bias mask (water, particles): frames %llu, draws %llu, given to DLSS %llu\n", static_cast<unsigned long long>(s.biasFrames),
             static_cast<unsigned long long>(s.biasDraws), static_cast<unsigned long long>(s.biasGiven));
-    fprintf(f, "  anti-aliasing: mode %d at the end; SMAA frames %llu, before the HUD %llu, T2x %llu (mixed with the frame before %llu); FSR frames %llu\n",
+    fprintf(f, "  anti-aliasing: mode %d at the end; SMAA frames %llu, before the HUD %llu, T2x %llu (mixed with the frame before %llu); FSR frames %llu; "
+               "TAA frames %llu (without history %llu)\n",
             Dx12AaMode(), static_cast<unsigned long long>(s.smaaRuns), static_cast<unsigned long long>(s.smaaAtHud), static_cast<unsigned long long>(s.smaaT2x),
-            static_cast<unsigned long long>(s.smaaT2xResolved), static_cast<unsigned long long>(s.fsrFrames));
+            static_cast<unsigned long long>(s.smaaT2xResolved), static_cast<unsigned long long>(s.fsrFrames), static_cast<unsigned long long>(s.taaFrames),
+            static_cast<unsigned long long>(s.taaResets));
     fprintf(f, "  exact object motion (the patched motion blur pass): frames %llu, draws %llu, read by the motion pass %llu\n",
             static_cast<unsigned long long>(s.objectMotionExactFrames), static_cast<unsigned long long>(s.objectMotionExactDraws),
             static_cast<unsigned long long>(s.objectMotionExactPasses));

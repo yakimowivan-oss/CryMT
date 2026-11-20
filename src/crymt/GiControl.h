@@ -8,8 +8,8 @@
 
 // Anti-aliasing modes (GiControl::aa; D3D12 back end): none, SMAA 1x, the game's edge blur (r_UseEdgeAA 1), both, DLAA
 // (only where DLSS started), FSR native AA (Fsr.cpp, where its DLLs load; FSR 4 on AMD cards the API runs it on), SMAA
-// T2x (two jittered subsamples, d3d12/smaa.inc), and SMAA's debug views: its edges over a darkened frame, SMAA on the
-// left half only. The camera jitter runs only in the temporal modes (DLAA, FSR, SMAA T2x).
+// T2x (two jittered subsamples, d3d12/smaa.inc), CryMT's TAA (d3d12/taa.inc), and the debug views: SMAA's edges over a
+// darkened frame, SMAA on the left half only, TAA's history use. The camera jitter runs only in the temporal modes.
 enum AaMode
 {
     kAaOff,
@@ -19,8 +19,10 @@ enum AaMode
     kAaDlaa,
     kAaFsr,
     kAaSmaaT2x,
+    kAaTaa,
     kAaSmaaEdgesView,
     kAaSmaaSplit,
+    kAaTaaDebug,
     kAaModes
 };
 inline bool AaSmaa(int mode)
@@ -29,7 +31,7 @@ inline bool AaSmaa(int mode)
 }
 inline bool AaTemporal(int mode)
 {
-    return mode == kAaDlaa || mode == kAaFsr || mode == kAaSmaaT2x;
+    return mode == kAaDlaa || mode == kAaFsr || mode == kAaSmaaT2x || mode == kAaTaa || mode == kAaTaaDebug;
 }
 inline bool AaEdge(int mode)
 {
@@ -77,6 +79,7 @@ struct GiControl
     std::atomic<int> pbrEnv{-1}, specShadow{-1}, envSun{-1}; // ... its environment shape, no highlight in shadow, the
                                                              // environment's sun hidden in shadow 1 / 0; -1 as CRYMT_*
     std::atomic<int> pbrFiles{-1}; // the .pbr companions' maps (Illum) 1 / 0; -1 as CRYMT_PBR_FILES
+    std::atomic<int> taaFeedback{-1}, taaGamma{-1}, taaSharpen{-1}; // TAA tuning, percent; -1 as CRYMT_TAA_*
     std::atomic<int> aa{-1}; // the anti-aliasing mode (kAa* below, panel: Engine > Anti-aliasing); -1: DLAA where DLSS
                              // started, else SMAA T2x (Dx12AaDefault)
     std::atomic<int> pbrEnergy{-1}, pbrSmith{-1}, pbrLightFresnel{-1}; // ... Illum's lights: energy conservation, Smith G

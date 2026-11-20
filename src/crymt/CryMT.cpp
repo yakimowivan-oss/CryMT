@@ -9885,6 +9885,12 @@ void RunTestCommands()
                 g_giControl.pbrFiles = v, keepGi = true;
             else if (_stricmp(name, "aa") == 0) // the anti-aliasing mode, GiControl.h kAa*: 0 none, 1 SMAA 1x, 2 the game's
                 SetAaMode(v), keepGi = true;      // edge blur, 3 both, 4 DLAA, 5 SMAA's edges, 6 SMAA on the left half
+            else if (_stricmp(name, "taafeedback") == 0) // TAA: the history's share, percent (90)
+                g_giControl.taaFeedback = v, keepGi = true;
+            else if (_stricmp(name, "taagamma") == 0) // TAA: the variance box's half width, percent of sigma (100)
+                g_giControl.taaGamma = v, keepGi = true;
+            else if (_stricmp(name, "taasharpen") == 0) // TAA: the output's sharpening 0..100 (50)
+                g_giControl.taaSharpen = v, keepGi = true;
             else if (_stricmp(name, "smaa") == 0) // SMAA 1x 1 / no anti-aliasing 0
                 SetAaMode(v ? kAaSmaa : kAaOff), keepGi = true;
             else if (_stricmp(name, "suitenv") == 0) // the nanosuit's reflection: x4 x8 x16 x32
