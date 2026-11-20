@@ -254,5 +254,7 @@
         m_stats.taaFrames++;
         if (reset)
             m_stats.taaResets++;
+        if (m_stats.taaFrames == 1) // as SMAA's and FSR's lines: TAA ran (the Sandbox X chat had only the pipeline line to go by)
+            Log("TAA: first run, %ux%u, sharpening %.2f, feedback %.2f, gamma %.2f", w, h, sharpen ? sharpness : 0.0f, feedback, gamma);
         return true;
     }

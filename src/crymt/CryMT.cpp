@@ -9608,7 +9608,12 @@ void ConsoleCommand(const char* command)
 void SetAaMode(int mode)
 {
     g_giControl.aa = mode;
-    ConsoleCommand(AaEdge(Dx12AaMode()) ? "r_UseEdgeAA 1" : "r_UseEdgeAA 0");
+    // The editors keep their edge blur: with r_UseEdgeAA 0 objects flickered as grey triangles in Sandbox X's game mode
+    // (the user, 2026-11-20: every mode but SMAA 1x + EdgeAA), so it is only ever turned on there.
+    if (AaEdge(Dx12AaMode()))
+        ConsoleCommand("r_UseEdgeAA 1");
+    else if (!g_editor)
+        ConsoleCommand("r_UseEdgeAA 0");
     FocusLog("frame %llu: anti-aliasing mode %d", static_cast<unsigned long long>(g_frame), Dx12AaMode());
 }
 
@@ -9974,10 +9979,11 @@ void RunTestCommands()
                 WriteDetailLog();
         }
     }
-    if (_stricmp(command, "r_UseEdgeAA 0") == 0 && (!D3DLayerPacketsAvailable() || AaEdge(Dx12AaMode())))
+    if (_stricmp(command, "r_UseEdgeAA 0") == 0 && (!D3DLayerPacketsAvailable() || AaEdge(Dx12AaMode()) || g_editor))
     {
-        SetupLog(D3DLayerPacketsAvailable() ? "r_UseEdgeAA 0 skipped: the anti-aliasing mode keeps the game's edge blur"
-                                            : "r_UseEdgeAA 0 skipped: no D3D12 back end, the game's own anti-aliasing stays");
+        SetupLog(g_editor                    ? "r_UseEdgeAA 0 skipped: the editors keep their edge blur (grey flicker in game mode without it)"
+                 : D3DLayerPacketsAvailable() ? "r_UseEdgeAA 0 skipped: the anti-aliasing mode keeps the game's edge blur"
+                                              : "r_UseEdgeAA 0 skipped: no D3D12 back end, the game's own anti-aliasing stays");
         return;
     }
     ConsoleCommand(command);
@@ -11583,7 +11589,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         char aa[16] = {};
         GetEnvironmentVariableA("CRYMT_AA", aa, sizeof(aa));
         const bool edgeWanted = _stricmp(aa, "edge") == 0 || _stricmp(aa, "smaaedge") == 0;
-        if (GetEnvironmentVariableW(L"CRYMT_D3D12", level, 8) && wcscmp(level, L"0") != 0 && !edgeSet)
+        if (GetEnvironmentVariableW(L"CRYMT_D3D12", level, 8) && wcscmp(level, L"0") != 0 && !edgeSet && !g_editor) // editors: see SetAaMode
             strcat_s(g_startCommands.text, g_startCommands.text[0] ? (edgeWanted ? ";r_UseEdgeAA 1" : ";r_UseEdgeAA 0")
                                                                   : (edgeWanted ? "r_UseEdgeAA 1" : "r_UseEdgeAA 0"));
         g_bfIdentity = !(GetEnvironmentVariableW(L"CRYMT_BFIDENTITY", level, 8) && wcscmp(level, L"0") == 0);
