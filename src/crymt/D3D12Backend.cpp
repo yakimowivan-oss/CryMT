@@ -1693,6 +1693,24 @@ int Dx12AaDefault()
         wchar_t v[8] = {};
         return !(GetEnvironmentVariableW(L"CRYMT_SMAA", v, 8) && wcscmp(v, L"0") == 0);
     }();
+    // The launcher's choice (Anti-aliasing: CRYMT_AA in CryMT.ini [Env]) where it can run; "auto" or none: as below.
+    static const int chosen = [] {
+        char v[16] = {};
+        if (!GetEnvironmentVariableA("CRYMT_AA", v, sizeof(v)))
+            return -1;
+        static const struct
+        {
+            const char* name;
+            int mode;
+        } names[] = {{"off", kAaOff}, {"smaa", kAaSmaa}, {"edge", kAaEdge}, {"smaaedge", kAaSmaaEdge}, {"dlaa", kAaDlaa},
+                     {"fsr", kAaFsr}, {"smaat2x", kAaSmaaT2x}, {"t2x", kAaSmaaT2x}, {"taa", kAaTaa}};
+        for (const auto& n : names)
+            if (_stricmp(v, n.name) == 0)
+                return n.mode;
+        return -1;
+    }();
+    if (chosen >= 0 && Dx12AaAvailable(chosen))
+        return chosen;
     // SMAA T2x where DLSS did not start (the user, 2026-11-20: 1x alone is too weak); it is 1x in frames without motion
     // vectors (menus, a preset without the scene's hand-over). The editor keeps 1x: the jitter shook its viewports.
     return dlss::Active() ? kAaDlaa : !smaa ? kAaEdge : CryMTIsEditor() ? kAaSmaa : kAaSmaaT2x;

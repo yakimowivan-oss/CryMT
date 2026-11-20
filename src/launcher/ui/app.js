@@ -130,9 +130,9 @@
     // DLAA on the home page: mode dx12 <-> dlaa, when the mode has DirectX 12 and the card can (NVIDIA RTX).
     const dlaaWhyNot = vals => (!MODES.dx12Mode(vals) ? tt('нужен режим с DirectX 12', 'needs a DirectX 12 mode') :
         C.STATUS.gpu && !C.STATUS.dlss ? tt('нужна NVIDIA RTX, у вас ', 'needs an NVIDIA RTX card, yours: ') + C.STATUS.gpu : null);
-    // The game's MSAA (Options, anti-aliasing quality) is turned off by CryMT in every CryMT mode (not supported yet:
-    // with it DLAA and GI did not start and shadows were missing). Vanilla keeps it.
-    const msaaOff = vals => !!C.STATUS.msaa && MODES.mtMode(vals);
+    // The game's MSAA (Options, anti-aliasing quality) is turned off by CryMT in the DirectX 12 modes (not supported yet:
+    // with it DLAA and GI did not start and shadows were missing). Vanilla and Multithreading keep it (2026-11-20).
+    const msaaOff = vals => !!C.STATUS.msaa && MODES.dx12Mode(vals);
     function valueLabel(o, v) {
         if (o.type === 'toggle') return v ? tt('вкл', 'on') : tt('выкл', 'off');
         if (o.type === 'select') return (o.choices.find(c => c.v === v) || {label: o.custom && o.custom.unit ? v + ' ' + o.custom.unit : v}).label;
@@ -721,8 +721,8 @@
         } else if (vals.mod) notes.push(tt('Мода «', 'The mod «') + vals.mod + tt('» нет в папке Mods — запуск без мода.', '» is not in the Mods folder: starting without a mod.'));
         if (msaaOff(vals))
             notes.push(tt('В настройках игры включено сглаживание MSAA', 'The game\'s MSAA anti-aliasing is on') + ' (' + C.STATUS.msaa + '). ' +
-                       tt('С CryMT оно пока не поддерживается и выключается при запуске. В режиме «Ваниль» работает как обычно.',
-                          'CryMT does not support it yet and turns it off at start. In Vanilla mode it works as usual.'));
+                       tt('В режимах с DirectX 12 оно пока не поддерживается и выключается при запуске — там сглаживает CryMT («Сглаживание»). В режимах «Ваниль» и «Многопоточность» работает как обычно.',
+                          'The DirectX 12 modes do not support it yet and turn it off at start: CryMT\'s anti-aliasing works there ("Anti-aliasing"). In the Vanilla and Multithreading modes it works as usual.'));
         if (shadersNeeded(vals)) notes.push(tt('GI ставит 5 файлов шейдеров (Game\\zzCryMT.pak). Со сторонними шейдерами GI не совместим — для них «Только MT» или «MT + DLAA».', 'GI installs 5 shader files (Game\\zzCryMT.pak). It does not work with third-party shaders — use «MT only» or «MT + DLAA» with them.'));
         $('#view-home .detail').innerHTML =
             tt('<h3>Сейчас: ', '<h3>Now: ') + esc(cur.preset ? cur.preset.label : tt('свои настройки', 'own settings')) + (cur.diff ? tt(' <span class="chip">изменено: ', ' <span class="chip">changed: ') + cur.diff + '</span>' : '') + '</h3>' +
@@ -1048,7 +1048,7 @@
             '<span>' + shd + '</span>' +
             (modOf(vals) ? '<span' + (modOf(vals).gi && MODES.dx12Mode(vals) && vals.gi ? ' class="warn"' : '') + '>' + dot(modOf(vals).gi && MODES.dx12Mode(vals) && vals.gi ? 'warn' : 'acc') +
                 tt('Мод: ', 'Mod: ') + esc(modOf(vals).name) + (modOf(vals).gi && MODES.dx12Mode(vals) && vals.gi ? (modGiRisk(vals) ? tt(' · GI на свой риск', ' · GI at own risk') : tt(' · GI выкл', ' · GI off')) : '') + '</span>' : '') +
-            (msaaOff(vals) ? '<span class="warn" title="' + esc(tt('MSAA из настроек игры с CryMT выключается (пока не поддерживается)', 'The game\'s MSAA is turned off with CryMT (not supported yet)')) + '">' +
+            (msaaOff(vals) ? '<span class="warn" title="' + esc(tt('MSAA из настроек игры в режимах с DirectX 12 выключается (пока не поддерживается)', 'The game\'s MSAA is turned off in the DirectX 12 modes (not supported yet)')) + '">' +
                 dot('warn') + tt('MSAA выключен', 'MSAA off') + '</span>' : '') +
             (st.lastOff ? '<span class="warn" title="' + esc(st.lastOff) + '">' + dot('warn') + tt('Прошлый запуск: CryMT был выключен</span>', 'Last start: CryMT was off</span>') : '') +
             (S.upd.state === 'available' ? '<button class="linkish" type="button" id="updLink">' + dot('acc') + tt('Есть обновление v', 'Update available: v') +

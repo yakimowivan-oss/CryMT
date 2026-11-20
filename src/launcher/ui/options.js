@@ -88,6 +88,20 @@ window.CRYMT = (function () {
          hint: L('Что делает лаунчер, когда игра запущена.', 'What the launcher does once the game is running.'), affects: L('окно лаунчера', 'launcher window')},
 
         // ---- anti-aliasing
+        // The mode at start (CryMT's panel switches it live: Num/ > Engine > Anti-aliasing). CryMT.dll: Dx12AaDefault.
+        {id: 'aaMode', section: 'aa', label: L('Сглаживание', 'Anti-aliasing'), type: 'select', def: 'auto', personal: true, needs: 'dx12Mode', hotkey: L('Num/ ▸ Движок', 'Num/ ▸ Engine'),
+         choices: [{v: 'auto', label: L('Авто', 'Auto'), desc: L('DLAA, если он запустился (режим MT + DX12 + DLAA и видеокарта RTX), иначе SMAA T2x.', 'DLAA where it started (the MT + DX12 + DLAA mode and an RTX card), else SMAA T2x.')},
+                   {v: 'dlaa', label: 'DLAA', desc: L('Сглаживание NVIDIA: лучшее качество. Только в режиме MT + DX12 + DLAA на видеокарте RTX; иначе — как «Авто». ≈ 1,1 мс при 2560×1440.', 'NVIDIA\'s anti-aliasing: the best quality. Only in the MT + DX12 + DLAA mode on an RTX card; else as Auto. ≈ 1.1 ms at 2560×1440.')},
+                   {v: 'fsr', label: 'FSR', desc: L('AMD FSR в режиме Native AA, на любой видеокарте. На картах AMD Radeon RX 6000–9000 само включается FSR 4, на остальных — FSR 3.1. Почти как DLAA; ≈ 1 мс.', 'AMD FSR in Native AA mode, on any card. On AMD Radeon RX 6000-9000 cards FSR 4 turns on by itself, FSR 3.1 on others. Close to DLAA; ≈ 1 ms.')},
+                   {v: 'taa', label: 'TAA', desc: L('Временное сглаживание CryMT: копит кадры со сдвигом камеры. Убирает мерцание листвы и лесенки почти как DLAA, чуть мягче; ≈ 0,4 мс.', 'CryMT\'s temporal anti-aliasing: gathers frames with a jittered camera. Removes foliage flicker and jaggies nearly as DLAA, a little softer; ≈ 0.4 ms.')},
+                   {v: 'smaat2x', label: 'SMAA T2x', desc: L('SMAA по двум кадрам со сдвигом: ровные края, лёгкое, но мерцание листвы остаётся; ≈ 0,3 мс.', 'SMAA over two jittered frames: clean edges, light, but foliage still flickers; ≈ 0.3 ms.')},
+                   {v: 'smaa', label: 'SMAA 1x', desc: L('Только по одному кадру: сглаживает края, мерцание не убирает; ≈ 0,25 мс.', 'One frame only: smooths edges, does not remove flicker; ≈ 0.25 ms.')},
+                   {v: 'edge', label: L('EdgeAA игры', 'Game\'s EdgeAA'), desc: L('Размытие краёв самой игры (r_UseEdgeAA).', 'The game\'s own edge blur (r_UseEdgeAA).')},
+                   {v: 'off', label: L('Выкл', 'Off'), desc: L('Без сглаживания.', 'No anti-aliasing.')}],
+         ini: ['Env', 'CRYMT_AA'], codec: pick({auto: null, dlaa: 'dlaa', fsr: 'fsr', taa: 'taa', smaat2x: 'smaat2x', smaa: 'smaa', edge: 'edge', off: 'off'}),
+         hint: L('Чем сглаживать в режимах с DirectX 12. В игре можно переключать на лету и сравнивать: Num/ ▸ Движок ▸ «Сглаживание». В режиме «Многопоточность» работает сглаживание самой игры (MSAA из её настроек).',
+                 'What smooths the picture in the DirectX 12 modes. In game you can switch and compare on the fly: Num/ ▸ Engine ▸ "Anti-aliasing". In the Multithreading mode the game\'s own anti-aliasing works (the MSAA of its options).'),
+         affects: L('лесенки, мерцание листвы', 'jaggies, foliage flicker'), ms: v => ({fsr: 1.0, taa: 0.4, smaat2x: 0.3, smaa: 0.25})[v] || 0},
         {id: 'fixCopies', section: 'aa', label: L('Стабилизация DLAA на месте', 'DLAA stable on a still camera'), type: 'toggle', def: true, ini: ['Env', 'CRYMT_DLSS_FIXCOPIES'], codec: defOn, hotkey: L('Num/ ▸ Движок', 'Num/ ▸ Engine'),
          hint: L('Пост-обработка игры читает копии сцены, сделанные до DLAA (с джиттером камеры). Без этого картинка на стоящей камере дрожала по листве и мелким деталям.', 'The game\'s post-processing reads copies of the scene made before DLAA (with the camera jitter). Without this, foliage and fine detail shimmered on a still camera.'),
          affects: L('дрожание на стоящей камере', 'shimmer on a still camera'), cost: L('≈ 0.03 мс', '≈ 0.03 ms'), needs: 'dlaaMode', ms: v => (v ? 0.03 : 0)},

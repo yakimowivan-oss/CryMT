@@ -1730,8 +1730,10 @@ FILE* PakOpenPathHook(void* pak, const char* name, const char* mode, char* path,
 }
 } // namespace
 
-// MSAA (the game's anti-aliasing quality, r_FSAA) is not supported with CryMT yet: with multisampled targets DLAA and
-// GI do not start and shadows went missing and flickered (island GPU demo, MSAA 4x, 2026-11-07). The renderer's cvars
+// MSAA (the game's anti-aliasing quality, r_FSAA) is not supported by the D3D12 back end yet: with multisampled targets
+// DLAA and GI do not start and shadows went missing and flickered (island GPU demo, MSAA 4x, 2026-11-07). The MT mode
+// (the game's own D3D10 renderer, no CRYMT_D3D12) keeps it since 2026-11-20: the game's anti-aliasing is all it has
+// there (the user). The renderer's cvars
 // (registered at CryRenderD3D10 0x3810DE81: r_FSAA -> 0x382E9B40, r_FSAA_samples -> 0x382E9B3C, build 6156) are put
 // to 0 when the renderer creates its device (the configs are read by then, its targets not made yet) and every frame
 // (the options menu may set them again; a resolution change re-creates the targets).
@@ -1740,13 +1742,17 @@ constexpr uintptr_t kCvFsaaSamples = 0x382E9B3C;
 
 void CryMTForceNoMsaa()
 {
-    if (g_off || !GetModuleHandleW(L"CryRenderD3D10.dll"))
+    static const bool d3d12 = [] {
+        wchar_t v[8] = {};
+        return GetEnvironmentVariableW(L"CRYMT_D3D12", v, 8) && wcscmp(v, L"0") != 0;
+    }();
+    if (g_off || !d3d12 || !GetModuleHandleW(L"CryRenderD3D10.dll"))
         return;
     auto* fsaa = reinterpret_cast<volatile int*>(kCvFsaa);
     if (*fsaa == 0)
         return;
     char line[112];
-    sprintf_s(line, "MSAA forced off: r_FSAA %d, samples %d (not supported with CryMT yet)", *fsaa,
+    sprintf_s(line, "MSAA forced off: r_FSAA %d, samples %d (not supported by the D3D12 back end yet)", *fsaa,
               *reinterpret_cast<volatile int*>(kCvFsaaSamples));
     SetupLog(line);
     *fsaa = 0;
@@ -11547,7 +11553,11 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         g_worldSync = GetEnvironmentVariableW(L"CRYMT_WORLDSYNC", level, 8) != 0;
         g_gpuProf = g_mode == 2 && GetEnvironmentVariableW(L"CRYMT_GPUPROF", level, 8) != 0;
         g_passNames = g_mode == 2 && (rdoc::Requested() || GetEnvironmentVariableW(L"CRYMT_MARKERS", level, 8) != 0);
-        g_dlssOn = g_mode == 2 && (GetEnvironmentVariableW(L"CRYMT_DLSS", level, 8) != 0 || GetEnvironmentVariableW(L"CRYMT_GI", level, 8) != 0); // scene hand-over (DLSS, GI)
+        // The scene hand-over (DLSS, GI, and since 2026-11-20 the anti-aliasing modes SMAA T2x, TAA and FSR, which need its
+        // camera jitter and motion vectors): with DLSS or GI asked for, or the D3D12 back end in the game (the DX12 preset;
+        // the editor keeps it for GI only: the jitter shook its viewports).
+        g_dlssOn = g_mode == 2 && (GetEnvironmentVariableW(L"CRYMT_DLSS", level, 8) != 0 || GetEnvironmentVariableW(L"CRYMT_GI", level, 8) != 0 ||
+                                   (!g_editor && GetEnvironmentVariableW(L"CRYMT_D3D12", level, 8) != 0 && wcscmp(level, L"0") != 0));
         g_pauseOnFocus = g_mode == 2 && GetEnvironmentVariableW(L"CRYMT_PAUSEONFOCUS", level, 8) != 0 && wcscmp(level, L"0") != 0;
         g_giKeys = GetEnvironmentVariableW(L"CRYMT_GI_KEYS", level, 8) != 0 && wcscmp(level, L"0") != 0;
         if (GetEnvironmentVariableA("CRYMT_RECORDKEYS", g_recordName, sizeof(g_recordName)) && g_recordName[0])
@@ -11569,8 +11579,13 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         bool edgeSet = false;
         for (const char* c = g_startCommands.text; *c && !edgeSet; c++)
             edgeSet = _strnicmp(c, "r_UseEdgeAA", 11) == 0;
+        // The launcher's "game's EdgeAA" (CRYMT_AA edge / smaaedge) turns it on instead.
+        char aa[16] = {};
+        GetEnvironmentVariableA("CRYMT_AA", aa, sizeof(aa));
+        const bool edgeWanted = _stricmp(aa, "edge") == 0 || _stricmp(aa, "smaaedge") == 0;
         if (GetEnvironmentVariableW(L"CRYMT_D3D12", level, 8) && wcscmp(level, L"0") != 0 && !edgeSet)
-            strcat_s(g_startCommands.text, g_startCommands.text[0] ? ";r_UseEdgeAA 0" : "r_UseEdgeAA 0");
+            strcat_s(g_startCommands.text, g_startCommands.text[0] ? (edgeWanted ? ";r_UseEdgeAA 1" : ";r_UseEdgeAA 0")
+                                                                  : (edgeWanted ? "r_UseEdgeAA 1" : "r_UseEdgeAA 0"));
         g_bfIdentity = !(GetEnvironmentVariableW(L"CRYMT_BFIDENTITY", level, 8) && wcscmp(level, L"0") == 0);
         g_fillLightQueue = !(GetEnvironmentVariableW(L"CRYMT_FILLLIGHTQ", level, 8) && wcscmp(level, L"0") == 0);
         g_query17 = !(GetEnvironmentVariableW(L"CRYMT_Q17", level, 8) && wcscmp(level, L"0") == 0);
