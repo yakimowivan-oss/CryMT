@@ -177,9 +177,11 @@ void LoadCryMT(HMODULE self)
     // Console commands CryMT runs from the first frame (CRYMT_STARTCMD, one per frame): what the .cmd launchers pass on
     // the command line, plus the [CVars] lines of the ini ("r_Something=value"), so a plain start of Crysis.exe is the
     // same. A test script's own CRYMT_TESTCMD stays as it is and runs after these (it was overwritten here before).
-    // e_gsm_cache 1: far shadow cascades cached (on in the game's High spec, off in Very High; -25% shadow prep on harbor,
-    // the user saw no difference). The launcher's option writes "e_gsm_cache=0" into [CVars] to turn it off (applied after).
-    std::wstring commands = L"r_DynTexMaxSize 256;e_gsm_cache 1";
+    // e_gsm_cache (far shadow cascades cached; on in the game's High spec, off in Very High; -25% shadow prep on harbor)
+    // was set to 1 here from v17 to 2026-11-21. With CryMT's fill window it drops the far sun shadow for single frames
+    // (Beach facade, every frame streamed: 3 pops in 12 s with it, none without), so the game's value stays. The
+    // launcher's option writes "e_gsm_cache=1" into [CVars] to turn it on (applied after).
+    std::wstring commands = L"r_DynTexMaxSize 256";
     if (wantDlss && !editor)
         commands += L";r_UseEdgeAA 0";
     wchar_t cvars[2048] = {};

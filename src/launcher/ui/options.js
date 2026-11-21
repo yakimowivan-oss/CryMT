@@ -249,9 +249,10 @@ window.CRYMT = (function () {
          ini: ['Launcher', 'DevMode'], codec: defOff,
          hint: L('Запуск с -DEVMODE: консоль (~) и отладочные F-клавиши (F2 — следующая точка, F3 — полёт). GI и клавиши CryMT работают и без него. Движок в этом режиме пишет XML-копию каждого сохранения — CryMT её выключает.', 'Starts with -DEVMODE: the console (~) and the debug F-keys (F2 next checkpoint, F3 fly). GI and the CryMT keys work without it. In this mode the engine writes an XML copy of every save; CryMT turns that off.'),
          affects: L('консоль, отладка', 'console, debugging')},
-        {id: 'gsmCache', section: 'engine', label: L('Кэш дальних теней', 'Far shadow cache'), type: 'toggle', def: true,
-         ini: ['CVars', 'e_gsm_cache'], codec: defOn, hotkey: L('Num/ ▸ Движок', 'Num/ ▸ Engine'),
-         hint: L('Дальние каскады теней перерисовываются реже (e_gsm_cache: в пресете High движка включён, в Very High — нет). Подготовка теней на 25% дешевле, ≈ +3–5% FPS. Если дальние тени запаздывают при резких поворотах — выключите.', 'Far shadow cascades are redrawn less often (e_gsm_cache: on in the engine\'s High spec, off in Very High). Shadow prep 25% cheaper, ≈ +3-5% FPS. If far shadows lag on fast turns, turn it off.'),
+        // Off by default since 2026-11-21 (on since v17): with CryMT's parallel frame it dropped far sun shadows for single frames.
+        {id: 'gsmCache', section: 'engine', label: L('Кэш дальних теней', 'Far shadow cache'), type: 'toggle', def: false,
+         ini: ['CVars', 'e_gsm_cache'], codec: defOff, hotkey: L('Num/ ▸ Движок', 'Num/ ▸ Engine'),
+         hint: L('Дальние каскады теней перерисовываются реже (e_gsm_cache: в пресете High движка включён, в Very High — нет). Подготовка теней на 25% дешевле, ≈ +3–5% FPS. Но с многопоточностью CryMT дальние тени иногда пропадают на один кадр (стены вспыхивают на солнце), поэтому по умолчанию выключен.', 'Far shadow cascades are redrawn less often (e_gsm_cache: on in the engine\'s High spec, off in Very High). Shadow prep 25% cheaper, ≈ +3-5% FPS. But with CryMT\'s multithreading far shadows sometimes drop out for one frame (walls flash in the sun), so it is off by default.'),
          affects: L('FPS, дальние тени', 'FPS, far shadows')},
         // A list of the usual caps plus "Custom…" with a number box (custom: the range a typed value may take).
         {id: 'fpsLimit', section: 'engine', label: L('Ограничение FPS', 'FPS limit'), type: 'select', dropdown: true, def: 'off', personal: true,

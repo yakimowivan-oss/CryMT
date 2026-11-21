@@ -317,7 +317,7 @@ std::atomic<uint64_t> g_preDoneSeq{0};
 // engine's pass state: camera, recursion level, terrain LOD) waits for this sequence (WaitShadowPrep).
 std::atomic<uint64_t> g_shadowDoneSeq{0};
 uint64_t g_shadowFenceWaits[4], g_shadowFenceTicks[4], g_shadowFenceChecks[4]; // RenderWorld, entity update, terrain, AI update
-bool g_shadowBarrier = true; // main waits until shadow prep is done unless CRYMT_EARLYBARRIER is set
+bool g_shadowBarrier = true; // main waits until shadow prep is done unless CRYMT_EARLYBARRIER=1 (single-frame shadow dropouts)
 // The early release for the flush the render thread runs (set when it starts): not in the warm-up frames, where main
 // does not take the frame's poses in advance (PrepareSkinning), so the barrier holds main while shadow prep skins.
 bool g_rtEarly;
@@ -11461,10 +11461,12 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         }
         wchar_t mask[16] = {};
         int fences = GetEnvironmentVariableW(L"CRYMT_FENCE", mask, 16) ? _wtoi(mask) : 0;
-        // The early release (main let go when preprocess is done, before shadow prep; per-thread render levels and the
-        // casters' poses taken on main make it safe): on by default since 2026-11-18 (the user; 18 bench runs clean, MT
-        // +4..+12 %, the barrier's wait 1.1-1.8 -> 0.3-1.0 ms). CRYMT_EARLYBARRIER=0 keeps the barrier. Not in the editor.
-        g_shadowBarrier = g_editor || (GetEnvironmentVariableW(L"CRYMT_EARLYBARRIER", mask, 16) && wcscmp(mask, L"0") == 0);
+        // The early release (main let go when preprocess is done, before shadow prep): on by default 2026-11-18..21 (18
+        // bench runs clean, MT +4..+12 %), OFF again since 2026-11-21. Main's next frame races with shadow prep: the sun's
+        // shadow drops out for single frames (Beach, every frame streamed, 12 s each: spawn room 12 pops -> 0, facade
+        // 54 -> 3 with the barrier; the clean game and CRYMT_FILL=0 / CRYMT_MODE=0 have none). CRYMT_EARLYBARRIER=1 turns it
+        // on (tests). Never in the editor.
+        g_shadowBarrier = g_editor || !(GetEnvironmentVariableW(L"CRYMT_EARLYBARRIER", mask, 16) && wcscmp(mask, L"0") != 0);
         g_casterCensus = GetEnvironmentVariableW(L"CRYMT_CASTERCENSUS", nullptr, 0) != 0;
         if (GetEnvironmentVariableW(L"CRYMT_PAK_RESTORED", mask, 16))
             SetupLog(wcscmp(mask, L"1") == 0 ? "GI: Game\\zzCryMT.pak was missing, the loader put it back (CryMTSettings.exe --gi-install)"
