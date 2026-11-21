@@ -146,7 +146,11 @@ void LoadCryMT(HMODULE self)
     }
     SetEnvironmentVariableW(L"CRYMT_MODE", L"2");
     SetEnvironmentVariableW(L"CRYMT_LEVEL", L"2");
-    SetEnvironmentVariableW(L"CRYMT_FILL", L"1");
+    // The fill window (main builds the next frame while the render thread draws) is OFF since 2026-11-21: it races with
+    // the render thread's shadow work and the sun's shadow dropped out for single frames (Beach facade, 50 s with every
+    // frame streamed: 66 pops in 5885 frames with it, none in 4994 without; -15 % frames). The user: no artifacts for
+    // speed. "CRYMT_FILL=1" in [Env] turns it on for tests (applied after).
+    SetEnvironmentVariableW(L"CRYMT_FILL", L"0");
     SetEnvironmentVariableW(L"CRYMT_TERRAINOWN", L"1");
     if (mode != L"mt")
     {
