@@ -144,6 +144,7 @@ void Device::PassName(const char* text)
     // CryMT.cpp before the frame's first Scaleform draw (the HUD): SMAA 1x on the scene's frame now (no debugger mark).
     if (!strcmp(text, "CryMT HUD"))
     {
+        m_hudMarkFrame = m_frame; // a frame with the HUD (the editor: game mode), for CRYMT_CAPTURE_STREAM_HUD
         RunSmaa(m_sceneBackbuffer, true);
         return;
     }

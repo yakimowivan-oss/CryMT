@@ -25,6 +25,7 @@
     Srv12* m_smaaArea = nullptr;
     Srv12* m_smaaSearch = nullptr;
     uint64_t m_smaaFrame = ~0ull;             // the frame (m_frame) it last ran in
+    uint64_t m_hudMarkFrame = ~0ull;          // the frame the "CryMT HUD" mark last came in (the editor: game mode)
     TextureCore* m_sceneBackbuffer = nullptr; // the back buffer of the scene's swap chain (its last present)
     bool m_smaaFormatLogged = false;
 

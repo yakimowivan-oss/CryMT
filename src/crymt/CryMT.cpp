@@ -2732,7 +2732,8 @@ uint64_t g_jitteredCameras[2], g_suspendedCameras; // main / weapon cameras give
 float g_mainProjPlain[16], g_mainProjJittered[16]; // the main camera's projection this frame without / with the jitter
 uint32_t g_mainProjFrame = ~0u;                      // ... the scene (g_dlssFrame) they belong to
 uint64_t g_rejitteredLists;                          // batch lists whose projection lost the jitter, given it back
-bool g_jitterSuspended; // after the scene is handed over, until the next frame's first camera
+bool g_jitterSuspended; // after the scene is handed over, until the next frame's first camera (or top-level flush)
+uint64_t g_flushUnsuspends; // flushes that ended the suspension themselves (the frame's level-0 camera not seen)
 bool g_topJittered;     // the projection on top of the stack carries this frame's jitter
 uint32_t g_topJitterWidth, g_topJitterHeight; // the size that jitter was made for (undone with the same)
 bool g_dlssReset = true;
@@ -2978,6 +2979,91 @@ void RejitterList(uintptr_t renderer)
     g_rejitteredLists++;
 }
 
+// CRYMT_JITTERCHECK=1 (diagnosis 2026-11-21, Sandbox X's game mode: in ~3 % of frames most of the scene went pale for one
+// frame with a temporal anti-aliasing): every top-scene batch list of the main renderer, after RejitterList, against this
+// frame's jitter; a frame with lists off it gets one focus line at its scene hand-over (g_frame matches the frame stream's
+// ids): per batch filter, lists without jitter / with another one.
+bool g_jitterCheck;
+uint32_t g_jcLists, g_jcNone[13], g_jcOther[13];
+float g_jcOtherX, g_jcOtherY;
+uint64_t g_jcFrames, g_jcBadFrames;
+int g_jcLines;
+// ... and per top-level flush (2026-11-21: the pale frames were flushes without a scene hand-over): the main renderer's
+// top-scene lists, its top-level HDR post-processing lists, whether DlssBeforeList handed the scene over, else why not
+// (1 this scene already handed over, 2 another renderer, 3 no camera this frame, 4 no main viewport, 5 bad viewport,
+// 6 another viewport than the main one).
+uint32_t g_jcFlushLists;
+int g_jcHdr, g_jcRefuse;
+bool g_jcHanded;
+int g_jcVp[4];
+uint64_t g_jcMainVp, g_jcNoHandover;
+
+void JitterCheckFlushEnd()
+{
+    if (!g_jitterCheck)
+        return;
+    if (g_jcFlushLists && !g_jcHanded)
+    {
+        g_jcNoHandover++;
+        static const char* const kWhy[] = {"-", "this scene already handed over", "another renderer", "no camera this frame", "no main viewport",
+                                           "bad viewport", "another viewport"};
+        if (g_jcLines++ < 4000)
+            FocusLog("jittercheck frame %llu: flush without a hand-over: %u main top-scene lists, HDR post lists %d, refused: %s; viewport %d,%d %dx%d, main %d,%d %ux%u",
+                     static_cast<unsigned long long>(g_frame), g_jcFlushLists, g_jcHdr, kWhy[g_jcRefuse >= 0 && g_jcRefuse <= 6 ? g_jcRefuse : 0],
+                     g_jcVp[0], g_jcVp[1], g_jcVp[2], g_jcVp[3], static_cast<int16_t>(g_jcMainVp), static_cast<int16_t>(g_jcMainVp >> 16),
+                     static_cast<unsigned>(static_cast<uint16_t>(g_jcMainVp >> 32)), static_cast<unsigned>(static_cast<uint16_t>(g_jcMainVp >> 48)));
+    }
+    g_jcFlushLists = 0;
+    g_jcHdr = g_jcRefuse = 0;
+    g_jcHanded = false;
+    memset(g_jcVp, 0, sizeof(g_jcVp));
+}
+
+void JitterCheckList(uintptr_t renderer, uint32_t filter)
+{
+    if (!g_jitterCheck || g_jitterSuspended || (g_jitterX == 0.0f && g_jitterY == 0.0f) || *reinterpret_cast<const int*>(kRecurseLevel) != 1)
+        return;
+    const float* p = **reinterpret_cast<float* const* const*>(renderer + kProjStackOffset);
+    g_jcLists++;
+    const bool none = p[8] == 0.0f && p[9] == 0.0f;
+    const bool other = !none && g_mainProjFrame == g_dlssFrame && (p[8] != g_mainProjJittered[8] || p[9] != g_mainProjJittered[9]);
+    if (!none && !other)
+        return;
+    if (other)
+    {
+        g_jcOtherX = p[8];
+        g_jcOtherY = p[9];
+    }
+    for (int b = 0; b < 13; b++)
+        if (filter & (1u << b))
+            (none ? g_jcNone : g_jcOther)[b]++;
+}
+
+void JitterCheckScene()
+{
+    if (!g_jitterCheck || g_jcLists == 0)
+        return;
+    g_jcFrames++;
+    static const char* const kNames[] = {"GENERAL", "TRANSP", "DETAIL", "Z", "GLOW", "SCATTER", "PREPROC", "MOTIONBLUR", "REFRACT",
+                                         "MULTILAYERS", "CAUSTICS", "CUSTOM", "RAIN"};
+    char text[512];
+    int n = 0;
+    for (int b = 0; b < 13 && n < 440; b++)
+        if (g_jcNone[b] || g_jcOther[b])
+            n += snprintf(text + n, sizeof(text) - n, " %s %u/%u", kNames[b], g_jcNone[b], g_jcOther[b]);
+    if (n)
+    {
+        g_jcBadFrames++;
+        if (g_jcLines++ < 4000)
+            FocusLog("jittercheck frame %llu scene %u: %u lists, off this frame's jitter (none/other):%s; jitter %.6f %.6f, other %.6f %.6f%s",
+                     static_cast<unsigned long long>(g_frame), g_dlssFrame, g_jcLists, text, g_mainProjJittered[8], g_mainProjJittered[9],
+                     g_jcOtherX, g_jcOtherY, g_mainProjFrame == g_dlssFrame ? "" : " (main camera not set this scene)");
+    }
+    g_jcLists = 0;
+    memset(g_jcNone, 0, sizeof(g_jcNone));
+    memset(g_jcOther, 0, sizeof(g_jcOther));
+}
+
 // Replaces SetCamera's call of the view-projection update (thunk: rdx = the CCamera from rdi, r8 = SetCamera's caller).
 extern "C" void CameraMatricesHook(uintptr_t renderer, const uint8_t* camera, uintptr_t caller)
 {
@@ -3004,19 +3090,36 @@ extern "C" void CameraMatricesHook(uintptr_t renderer, const uint8_t* camera, ui
 // Before the first HDR post-processing batch list of the top level in a frame.
 void DlssBeforeList(uintptr_t renderer)
 {
-    if (*reinterpret_cast<const int*>(kRecurseLevel) != 1 || *reinterpret_cast<const int*>(renderer + kBatchListOffset) != kListHdrPostProcess ||
-        g_dlssSceneFrame == g_dlssFrame)
+    if (*reinterpret_cast<const int*>(kRecurseLevel) != 1 || *reinterpret_cast<const int*>(renderer + kBatchListOffset) != kListHdrPostProcess)
         return;
+    if (g_jitterCheck && GetCurrentThreadId() == g_rtTid)
+        g_jcHdr++;
+    if (g_dlssSceneFrame == g_dlssFrame)
+    {
+        g_jcRefuse = 1;
+        return;
+    }
     if (g_editor)
     {
         // The editor: only the main renderer's post-processing on the main viewport, with this frame's camera seen
         // (GetMainViewport.patch); a preview's does not hand its picture over as the scene.
         const uint64_t mainViewport = g_mainViewport.load(std::memory_order_acquire);
         const int* vp = reinterpret_cast<const int*>(renderer + kViewportOffset);
-        if (renderer != g_mainRenderer.load(std::memory_order_acquire) || !g_dlssScene.valid || !mainViewport || !ValidViewportRect(vp) ||
-            PackViewportRect(vp) != mainViewport)
+        const int refuse = renderer != g_mainRenderer.load(std::memory_order_acquire) ? 2
+                           : !g_dlssScene.valid                                     ? 3
+                           : !mainViewport                                          ? 4
+                           : !ValidViewportRect(vp)                                 ? 5
+                           : PackViewportRect(vp) != mainViewport                   ? 6
+                                                                                    : 0;
+        if (refuse)
+        {
+            g_jcRefuse = refuse;
+            memcpy(g_jcVp, vp, sizeof(g_jcVp));
+            g_jcMainVp = mainViewport;
             return;
+        }
     }
+    g_jcHanded = true;
     g_dlssSceneFrame = g_dlssFrame;
     g_dlssScenes++;
     // CRYMT_SUNDUMP=1 (diagnostics): the level-1 lights at this point, once at frame 600: id, origin, flags and the first
@@ -3314,6 +3417,7 @@ void DlssBeforeList(uintptr_t renderer)
         FocusLog("camtrace scene done: jitter %.3f %.3f, top jittered %d (%ux%u)", g_jitterX, g_jitterY, g_topJittered ? 1 : 0, g_topJitterWidth,
                  g_topJitterHeight);
     }
+    JitterCheckScene();
     D3DLayerSceneDone(&g_dlssScene);
     g_dlssScene.valid = 0;
     // Post-processing and the HUD see the camera without jitter: undo it on the current projection.
@@ -3344,6 +3448,12 @@ void DlssWriteStats(FILE* f)
                 static_cast<uint16_t>(viewport >> 32), static_cast<uint16_t>(viewport >> 48));
     }
     fprintf(f, "dlss: batch lists given the jitter back (their projection had lost it) %llu\n", static_cast<unsigned long long>(g_rejitteredLists));
+    fprintf(f, "dlss: top-level flushes that ended the jitter's suspension (the frame's level-0 camera unseen) %llu\n",
+            static_cast<unsigned long long>(g_flushUnsuspends));
+    if (g_jitterCheck)
+        fprintf(f, "jitter check: scenes checked %llu, with lists off the frame's jitter %llu; flushes with main lists but no hand-over %llu\n",
+                static_cast<unsigned long long>(g_jcFrames), static_cast<unsigned long long>(g_jcBadFrames),
+                static_cast<unsigned long long>(g_jcNoHandover));
     fprintf(f, "dlss: scenes handed over %llu, jittered cameras: main %llu, weapon %llu, skipped while suspended %llu\n"
                "SetCamera calls (caller, level, real renderer, viewport, fov, aspect, near, far, count):\n",
             static_cast<unsigned long long>(g_dlssScenes), static_cast<unsigned long long>(g_jitteredCameras[0]),
@@ -3415,7 +3525,12 @@ extern "C" void __fastcall GpuBatchList(uintptr_t renderer, int first, int last,
 {
     if (g_dlssOn && first != last && GetCurrentThreadId() == g_rtTid &&
         renderer == (g_editor ? g_mainRenderer.load(std::memory_order_acquire) : g_renderer))
+    {
         RejitterList(renderer);
+        JitterCheckList(renderer, filter);
+        if (g_jitterCheck && *reinterpret_cast<const int*>(kRecurseLevel) == 1)
+            g_jcFlushLists++;
+    }
     if (first != last && CamTraceOn())
     {
         g_camTraceLines--;
@@ -3652,6 +3767,16 @@ void ExecuteCommand(Command& c)
         if (g_threadLevel && GetCurrentThreadId() == g_rtTid)
             SetThreadRenderLevel(0); // the flush runs as if inside main's RenderScene
         GpuFrameBegin(c.regs.rcx, c.count);
+        // A new top-level flush: the jitter's suspension (since the last hand-over) ends here too, not only at the next
+        // frame's level-0 camera. That one can run on main (a sync point, the fill window off, the editor's own camera),
+        // where DlssCamera does not see it, and its frame then had no hand-over at all: drawn without CryMT's GI and
+        // anti-aliasing between frames with them (Sandbox X's game mode, 2026-11-21: ~3 % of frames, the user's flicker;
+        // with CRYMT_FILL=0 every frame). In the game with the fill window that camera has come before: nothing changes.
+        if (g_dlssOn && g_jitterSuspended)
+        {
+            g_jitterSuspended = false;
+            g_flushUnsuspends++;
+        }
         ProbeFlushStart();
         FlushLightsBegin();
         g_flushStartTick = Now();
@@ -3702,6 +3827,7 @@ void ExecuteCommand(Command& c)
             ProbeCompare();
         FrustumLogWrite(1);
         CarryBack(true);
+        JitterCheckFlushEnd();
     }
     else if (c.slot == kEndFrame)
         GpuFrameEnd();
@@ -11840,6 +11966,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         g_censusOn = g_mode == 0 && GetEnvironmentVariableW(L"CRYMT_CENSUS", level, 8) != 0;
         g_fillOn = g_mode == 2 && GetEnvironmentVariableW(L"CRYMT_FILL", level, 8) != 0 && wcscmp(level, L"0") != 0; // 0: off
         g_carryMainWins = !(GetEnvironmentVariableW(L"CRYMT_CARRYWIN", level, 8) && _wcsicmp(level, L"old") == 0);
+        g_jitterCheck = GetEnvironmentVariableW(L"CRYMT_JITTERCHECK", level, 8) != 0 && wcscmp(level, L"0") != 0;
         g_casterCopy = !(GetEnvironmentVariableW(L"CRYMT_CASTERCOPY", level, 8) && wcscmp(level, L"0") == 0);
         g_frustumLogOn = g_mode == 2 && GetEnvironmentVariableW(L"CRYMT_FRUSTUMLOG", level, 8) != 0 && wcscmp(level, L"0") != 0;
         g_frustumTest = g_mode == 2 && GetEnvironmentVariableW(L"CRYMT_FRUSTUMTEST", level, 8) != 0;

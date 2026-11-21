@@ -74,6 +74,7 @@ void CaptureInit()
 struct CaptureStream
 {
     int scale = 0;
+    bool hudOnly = false; // CRYMT_CAPTURE_STREAM_HUD=1: only frames with the HUD (the editor: game mode)
     FILE* file = nullptr;
     UINT width = 0, height = 0, written = 0;
     ID3D12Resource* buffers[kFramesInFlight] = {};
@@ -88,6 +89,7 @@ void CaptureStreamInit()
     wchar_t text[16];
     if (GetEnvironmentVariableW(L"CRYMT_CAPTURE_STREAM", text, 16))
         g_stream.scale = std::max(1, _wtoi(text));
+    g_stream.hudOnly = GetEnvironmentVariableW(L"CRYMT_CAPTURE_STREAM_HUD", text, 16) && wcscmp(text, L"0") != 0;
 }
 
 void CaptureStreamWrite(size_t slot)
@@ -199,7 +201,8 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
             RunSmaa(backbuffer, false);
         RunVoxelView(backbuffer);
     }
-    if (g_stream.scale)
+    // Only the scene's window (the editor presents several), and with CRYMT_CAPTURE_STREAM_HUD only frames with the HUD.
+    if (g_stream.scale && m_panelChain == chain && (!g_stream.hudOnly || m_hudMarkFrame == m_frame))
     {
         // This slot's last frame is done (the wait at the end of the present kFramesInFlight - 1 frames ago).
         const size_t slot = m_frame % kFramesInFlight;

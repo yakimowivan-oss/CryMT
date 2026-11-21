@@ -147,8 +147,10 @@ void LoadCryMT(HMODULE self)
     SetEnvironmentVariableW(L"CRYMT_MODE", L"2");
     SetEnvironmentVariableW(L"CRYMT_LEVEL", L"2");
     // The fill window (main builds the next frame while the render thread draws). Its single-frame sun shadow dropouts
-    // (shared caster lists) are fixed in CryMT.dll since 2026-11-21; "CRYMT_FILL=0" in [Env] turns it off (applied after).
-    SetEnvironmentVariableW(L"CRYMT_FILL", L"1");
+    // (shared caster lists) are fixed in CryMT.dll since 2026-11-21; "CRYMT_FILL=0" in [Env] turns it off (applied after),
+    // as does the variable set before the start (a test's .cmd, e.g. the Sandbox X capture).
+    if (!GetEnvironmentVariableW(L"CRYMT_FILL", nullptr, 0))
+        SetEnvironmentVariableW(L"CRYMT_FILL", L"1");
     SetEnvironmentVariableW(L"CRYMT_TERRAINOWN", L"1");
     if (mode != L"mt")
     {
