@@ -5990,7 +5990,12 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
         if (!mainRenderer)
             mainRenderer = reinterpret_cast<uintptr_t>(self);
         g_mainRenderer.store(mainRenderer, std::memory_order_release);
-        const int* vp = reinterpret_cast<const int*>(mainRenderer + kViewportOffset);
+        // In fill mode the render thread may still run the frame before here, setting its post-processing viewports
+        // (bloom 1136x612, luminance 64x64 .. 1x1 for a 2272x1228 viewport): the real renderer's viewport was read
+        // mid-flush now and then, and the next frame's camera and hand-over failed the main-viewport test (Sandbox X,
+        // 2026-11-21: frames drawn without CryMT's GI / anti-aliasing, the flicker). The fake holds main's own view.
+        const uint8_t* source = g_fakeOwned && mainRenderer == reinterpret_cast<uintptr_t>(self) ? g_fake : reinterpret_cast<const uint8_t*>(mainRenderer);
+        const int* vp = reinterpret_cast<const int*>(source + kViewportOffset);
         g_mainViewport.store(ValidViewportRect(vp) ? PackViewportRect(vp) : 0, std::memory_order_release);
     }
     const int64_t start = Now();
