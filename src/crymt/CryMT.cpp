@@ -89,6 +89,10 @@ void ProbeFlushStart();
 void WriteProbe(FILE* f);
 void FlushLightsBegin();
 void CarryBack(bool frustumsOnly);
+void WriteCarryStats(FILE* f);
+extern bool g_carryMainWins;
+void FrustumLogWrite(int phase);
+extern bool g_frustumLogOn;
 bool g_frustumTest; // CRYMT_FRUSTUMTEST, see ProbeSnapshot
 void (*g_translateProxies)(uint64_t* regs, int nregs, uint64_t* stack, int nstack); // set by InstallProxyHooks
 uint64_t g_flushLightsCopied; // fill mode light copies (FlushLightsBegin)
@@ -317,7 +321,7 @@ std::atomic<uint64_t> g_preDoneSeq{0};
 // engine's pass state: camera, recursion level, terrain LOD) waits for this sequence (WaitShadowPrep).
 std::atomic<uint64_t> g_shadowDoneSeq{0};
 uint64_t g_shadowFenceWaits[4], g_shadowFenceTicks[4], g_shadowFenceChecks[4]; // RenderWorld, entity update, terrain, AI update
-bool g_shadowBarrier = true; // main waits until shadow prep is done unless CRYMT_EARLYBARRIER=1 (single-frame shadow dropouts)
+bool g_shadowBarrier = true; // main waits until shadow prep is done unless CRYMT_EARLYBARRIER is set
 // The early release for the flush the render thread runs (set when it starts): not in the warm-up frames, where main
 // does not take the frame's poses in advance (PrepareSkinning), so the barrier holds main while shadow prep skins.
 bool g_rtEarly;
@@ -1447,6 +1451,7 @@ void WriteStats()
         fprintf(f, "fill lights: flushes with copies=%llu light ids checked=%llu mismatches=%llu\n",
                 static_cast<unsigned long long>(g_flushLightsCopied), static_cast<unsigned long long>(g_lightIdChecks),
                 static_cast<unsigned long long>(g_lightIdMismatch));
+        WriteCarryStats(f);
         fprintf(f, "fill proxies: created=%llu images applied=%llu translated at sync points=%llu objdata arrays not carried=%llu\n",
                 static_cast<unsigned long long>(g_proxyCount), static_cast<unsigned long long>(g_proxyApplied),
                 static_cast<unsigned long long>(g_proxyTranslated), static_cast<unsigned long long>(g_proxyDataArrays));
@@ -3695,6 +3700,7 @@ void ExecuteCommand(Command& c)
         GpuMark(kGpuAfterFlush << 28);
         if (g_frustumTest)
             ProbeCompare();
+        FrustumLogWrite(1);
         CarryBack(true);
     }
     else if (c.slot == kEndFrame)
@@ -6968,6 +6974,8 @@ struct FlushCopy
     size_t bytes;
 };
 std::vector<FlushCopy> g_flushCopies;
+bool g_casterCopy = true; // CRYMT_CASTERCOPY=0: the frustum copies share the engine's caster lists (as before)
+uint64_t g_castersCopied;
 uint8_t* g_flushMem;
 size_t g_flushUsed;
 constexpr size_t kFlushMemBytes = 4u << 20;
@@ -6996,9 +7004,62 @@ uint8_t* FlushCopyOf(uint8_t* orig, size_t bytes)
     return copy;
 }
 
+// CRYMT_FRUSTUMLOG=1 (diagnosis 2026-11-21, the single-frame sun shadow dropouts): the level-1 lights with shadow
+// frustums as the flush uses them (the copies in fill mode), at flush start (phase 0) and end (1), every flush, to
+// logs\mt\frustum_log.bin. Record: 'FRL1', g_frame, g_rtFrameSeq (uint32 each), phase, light index, frustum mask, 0,
+// the light (0x258 bytes), then each present frustum (0x388 bytes).
+bool g_frustumLogOn;
+FILE* g_frustumLog;
+
+void FrustumLogWrite(int phase)
+{
+    if (!g_frustumLogOn)
+        return;
+    if (!g_frustumLog)
+    {
+        if (fopen_s(&g_frustumLog, CryMTLog("frustum_log.bin").c_str(), "wb") != 0 || !g_frustumLog)
+        {
+            g_frustumLogOn = false;
+            return;
+        }
+        setvbuf(g_frustumLog, nullptr, _IOFBF, 1 << 20);
+    }
+    auto* list = reinterpret_cast<uint8_t*>(g_renderer) + (1 + 0xF4) * 16;
+    auto** lights = *reinterpret_cast<uint8_t***>(list);
+    const int count = *reinterpret_cast<const int*>(list + 8);
+    for (int i = 0; i < count && i < 16 && lights; i++)
+    {
+        uint8_t* light = lights[i];
+        auto** frustums = light ? *reinterpret_cast<uint8_t***>(light + 0x1F0) : nullptr;
+        if (!frustums)
+            continue;
+        uint8_t mask = 0;
+        for (int k = 0; k < 8; k++)
+            if (frustums[k])
+                mask |= static_cast<uint8_t>(1 << k);
+        if (!mask)
+            continue;
+        const uint32_t head[3] = {0x314C5246u, static_cast<uint32_t>(g_frame), static_cast<uint32_t>(g_rtFrameSeq)};
+        const uint8_t tag[4] = {static_cast<uint8_t>(phase), static_cast<uint8_t>(i), mask, 0};
+        fwrite(head, 4, 3, g_frustumLog);
+        fwrite(tag, 1, 4, g_frustumLog);
+        fwrite(light, 1, kLightBytes, g_frustumLog);
+        for (int k = 0; k < 8; k++)
+            if (frustums[k])
+                fwrite(frustums[k], 1, kFrustumBytes, g_frustumLog);
+    }
+    static uint32_t records;
+    if ((++records & 255) == 0)
+        fflush(g_frustumLog);
+}
+
 // Flush start, render thread, main held.
 void FlushLightsBegin()
 {
+    struct LogAtEnd
+    {
+        ~LogAtEnd() { FrustumLogWrite(0); }
+    } logAtEnd; // after the copies are in the list
     g_flushCopies.clear();
     g_flushUsed = 0;
     if (!g_fillOn)
@@ -7021,7 +7082,34 @@ void FlushLightsBegin()
             if (!array)
                 return;
             for (int k = 0; k < 8; k++)
+            {
                 array[k] = frustums[k] ? FlushCopyOf(frustums[k], kFrustumBytes) : nullptr;
+                // The frustum's casters (+0x110: a pointer to a PodArray the 3D engine owns, data / count / capacity) were
+                // shared with the original, which main's next UpdateLightSources (start of RenderScene) clears and refills
+                // in place while this flush still uses the list: walls and roofs fell out of the sun's shadow for single
+                // frames (2026-11-21, Beach with every frame streamed: 10-60 pops in 50 s with the fill window, ~12 in
+                // 12 s in a room with the early release; none with this copy). The copy gets its own list for the flush.
+                // CRYMT_CASTERCOPY=0: shared (A/B).
+                if (array[k] && g_casterCopy)
+                    if (const auto* casters = *reinterpret_cast<const uint8_t* const*>(array[k] + kFrustumCasters))
+                    {
+                        const auto* data = *reinterpret_cast<const uint64_t* const*>(casters);
+                        const int n = *reinterpret_cast<const int*>(casters + 8);
+                        if (n >= 0 && n <= 65536 && (data || n == 0))
+                            if (uint8_t* own = FlushAlloc(16 + static_cast<size_t>(n) * 8))
+                            {
+                                if (n)
+                                    memcpy(own + 16, data, static_cast<size_t>(n) * 8);
+                                *reinterpret_cast<uint8_t**>(own) = n ? own + 16 : nullptr;
+                                *reinterpret_cast<int*>(own + 8) = n;
+                                *reinterpret_cast<int*>(own + 12) = n;
+                                *reinterpret_cast<uint8_t**>(array[k] + kFrustumCasters) = own;
+                                // the base too, so CarryBack never takes this pointer to the original
+                                *reinterpret_cast<uint8_t**>(g_flushCopies.back().base + kFrustumCasters) = own;
+                                g_castersCopied++;
+                            }
+                    }
+            }
             *reinterpret_cast<uint8_t***>(lightCopy + 0x1F0) = array;
         }
         lights[i] = lightCopy;
@@ -7029,17 +7117,65 @@ void FlushLightsBegin()
     }
 }
 
+// A byte the flush changed is carried back only if main has not written it since the copy (orig still equals base):
+// in the original order the flush's write came first and main's write for the next frame after it, so main's value
+// wins. The end-of-flush carry-back runs while main may already build the next frame in the fill window (2026-11-21:
+// suspected of the single-frame sun shadow dropouts). CRYMT_CARRYWIN=old: the flush's value always (A/B).
+bool g_carryMainWins = true;
+uint64_t g_carryConflicts, g_carryConflictCalls, g_carryMainTouched, g_carryCalls;
+uint32_t g_carryConflictAt[kFrustumBytes];
+
 void CarryBack(bool frustumsOnly)
 {
+    bool conflict = false;
+    int firstAt = -1;
     for (FlushCopy& c : g_flushCopies)
     {
         if (frustumsOnly && c.bytes != kFrustumBytes)
             continue;
+        bool touched = false;
         for (size_t b = 0; b < c.bytes; b++)
-            if (c.copy[b] != c.base[b] && !(c.bytes == kLightBytes && b >= 0x1F0 && b < 0x1F8))
-                c.orig[b] = c.copy[b];
+        {
+            const bool mainWrote = c.orig[b] != c.base[b];
+            touched |= mainWrote;
+            if (c.copy[b] == c.base[b] || (c.bytes == kLightBytes && b >= 0x1F0 && b < 0x1F8))
+                continue;
+            if (mainWrote)
+            {
+                g_carryConflicts++;
+                if (c.bytes == kFrustumBytes)
+                    g_carryConflictAt[b]++;
+                if (!conflict)
+                    firstAt = static_cast<int>(c.bytes == kFrustumBytes ? b : 0x1000 + b);
+                conflict = true;
+                if (g_carryMainWins)
+                    continue;
+            }
+            c.orig[b] = c.copy[b];
+        }
+        if (touched && c.bytes == kFrustumBytes)
+            g_carryMainTouched++;
         memcpy(c.base, c.copy, c.bytes);
     }
+    g_carryCalls++;
+    if (conflict && ++g_carryConflictCalls <= 40)
+        FocusLog("frame %llu: carry-back (%s) met main's write for the next frame, first at %s +0x%X; %s",
+                 static_cast<unsigned long long>(g_frame), frustumsOnly ? "end of flush" : "end of P", firstAt >= 0x1000 ? "light" : "frustum",
+                 firstAt & 0xFFF, g_carryMainWins ? "main's value kept" : "overwritten (CRYMT_CARRYWIN=old)");
+}
+
+void WriteCarryStats(FILE* f)
+{
+    fprintf(f, "fill carry-back: calls=%llu with a conflict=%llu conflicting bytes=%llu frustums main had touched=%llu (%s); frustum offsets:",
+            static_cast<unsigned long long>(g_carryCalls), static_cast<unsigned long long>(g_carryConflictCalls),
+            static_cast<unsigned long long>(g_carryConflicts), static_cast<unsigned long long>(g_carryMainTouched),
+            g_carryMainWins ? "main wins" : "flush wins");
+    for (size_t b = 0; b < kFrustumBytes; b++)
+        if (g_carryConflictAt[b])
+            fprintf(f, " %zx x%u", b, g_carryConflictAt[b]);
+    fprintf(f, "\n");
+    fprintf(f, "fill shadow casters: frustum caster lists copied for the flush=%llu (%s)\n", static_cast<unsigned long long>(g_castersCopied),
+            g_casterCopy ? "on" : "off, CRYMT_CASTERCOPY=0");
 }
 
 void SignalEngineCallbacksDone()
@@ -11461,12 +11597,12 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         }
         wchar_t mask[16] = {};
         int fences = GetEnvironmentVariableW(L"CRYMT_FENCE", mask, 16) ? _wtoi(mask) : 0;
-        // The early release (main let go when preprocess is done, before shadow prep): on by default 2026-11-18..21 (18
-        // bench runs clean, MT +4..+12 %), OFF again since 2026-11-21. Main's next frame races with shadow prep: the sun's
-        // shadow drops out for single frames (Beach, every frame streamed, 12 s each: spawn room 12 pops -> 0, facade
-        // 54 -> 3 with the barrier; the clean game and CRYMT_FILL=0 / CRYMT_MODE=0 have none). CRYMT_EARLYBARRIER=1 turns it
-        // on (tests). Never in the editor.
-        g_shadowBarrier = g_editor || !(GetEnvironmentVariableW(L"CRYMT_EARLYBARRIER", mask, 16) && wcscmp(mask, L"0") != 0);
+        // The early release (main let go when preprocess is done, before shadow prep; per-thread render levels and the
+        // casters' poses taken on main make it safe): on by default since 2026-11-18 (18 bench runs clean, MT +4..+12 %).
+        // It dropped the sun's shadow for single frames until 2026-11-21: main's next UpdateLightSources refilled the
+        // frustums' caster lists in place while shadow prep still drew them (now copied, FlushLightsBegin).
+        // CRYMT_EARLYBARRIER=0 keeps the barrier. Not in the editor.
+        g_shadowBarrier = g_editor || (GetEnvironmentVariableW(L"CRYMT_EARLYBARRIER", mask, 16) && wcscmp(mask, L"0") == 0);
         g_casterCensus = GetEnvironmentVariableW(L"CRYMT_CASTERCENSUS", nullptr, 0) != 0;
         if (GetEnvironmentVariableW(L"CRYMT_PAK_RESTORED", mask, 16))
             SetupLog(wcscmp(mask, L"1") == 0 ? "GI: Game\\zzCryMT.pak was missing, the loader put it back (CryMTSettings.exe --gi-install)"
@@ -11703,6 +11839,9 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         g_frameLogOn = GetEnvironmentVariableW(L"CRYMT_FRAMELOG", level, 8) != 0 || g_gpuProf;
         g_censusOn = g_mode == 0 && GetEnvironmentVariableW(L"CRYMT_CENSUS", level, 8) != 0;
         g_fillOn = g_mode == 2 && GetEnvironmentVariableW(L"CRYMT_FILL", level, 8) != 0 && wcscmp(level, L"0") != 0; // 0: off
+        g_carryMainWins = !(GetEnvironmentVariableW(L"CRYMT_CARRYWIN", level, 8) && _wcsicmp(level, L"old") == 0);
+        g_casterCopy = !(GetEnvironmentVariableW(L"CRYMT_CASTERCOPY", level, 8) && wcscmp(level, L"0") == 0);
+        g_frustumLogOn = g_mode == 2 && GetEnvironmentVariableW(L"CRYMT_FRUSTUMLOG", level, 8) != 0 && wcscmp(level, L"0") != 0;
         g_frustumTest = g_mode == 2 && GetEnvironmentVariableW(L"CRYMT_FRUSTUMTEST", level, 8) != 0;
         if (g_fillOn)
             for (int s : {static_cast<int>(kSetDeferredTextures), 193}) // 193: 0x380E5860 stores a pointer at +0x28FA0

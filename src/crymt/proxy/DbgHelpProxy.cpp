@@ -146,11 +146,9 @@ void LoadCryMT(HMODULE self)
     }
     SetEnvironmentVariableW(L"CRYMT_MODE", L"2");
     SetEnvironmentVariableW(L"CRYMT_LEVEL", L"2");
-    // The fill window (main builds the next frame while the render thread draws) is OFF since 2026-11-21: it races with
-    // the render thread's shadow work and the sun's shadow dropped out for single frames (Beach facade, 50 s with every
-    // frame streamed: 66 pops in 5885 frames with it, none in 4994 without; -15 % frames). The user: no artifacts for
-    // speed. "CRYMT_FILL=1" in [Env] turns it on for tests (applied after).
-    SetEnvironmentVariableW(L"CRYMT_FILL", L"0");
+    // The fill window (main builds the next frame while the render thread draws). Its single-frame sun shadow dropouts
+    // (shared caster lists) are fixed in CryMT.dll since 2026-11-21; "CRYMT_FILL=0" in [Env] turns it off (applied after).
+    SetEnvironmentVariableW(L"CRYMT_FILL", L"1");
     SetEnvironmentVariableW(L"CRYMT_TERRAINOWN", L"1");
     if (mode != L"mt")
     {
@@ -181,11 +179,10 @@ void LoadCryMT(HMODULE self)
     // Console commands CryMT runs from the first frame (CRYMT_STARTCMD, one per frame): what the .cmd launchers pass on
     // the command line, plus the [CVars] lines of the ini ("r_Something=value"), so a plain start of Crysis.exe is the
     // same. A test script's own CRYMT_TESTCMD stays as it is and runs after these (it was overwritten here before).
-    // e_gsm_cache (far shadow cascades cached; on in the game's High spec, off in Very High; -25% shadow prep on harbor)
-    // was set to 1 here from v17 to 2026-11-21. With CryMT's fill window it drops the far sun shadow for single frames
-    // (Beach facade, every frame streamed: 3 pops in 12 s with it, none without), so the game's value stays. The
-    // launcher's option writes "e_gsm_cache=1" into [CVars] to turn it on (applied after).
-    std::wstring commands = L"r_DynTexMaxSize 256";
+    // e_gsm_cache 1: far shadow cascades cached (on in the game's High spec, off in Very High; -25% shadow prep on harbor,
+    // the user saw no difference). The launcher's option writes "e_gsm_cache=0" into [CVars] to turn it off (applied after).
+    // (Its single-frame far shadow dropouts with the fill window were the shared caster lists, fixed 2026-11-21.)
+    std::wstring commands = L"r_DynTexMaxSize 256;e_gsm_cache 1";
     if (wantDlss && !editor)
         commands += L";r_UseEdgeAA 0";
     wchar_t cvars[2048] = {};
