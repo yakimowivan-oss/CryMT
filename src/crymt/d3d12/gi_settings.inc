@@ -468,6 +468,6 @@
         FlushBarriers();
         m_list->CopyResource(m_giColor, color->res);
         m_barriers.push_back(Transition(m_giColor, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
-        m_giColorFrame = m_frame;
+        m_giColorFrame = m_scenePresents; // the scene window's presents (WaterPrevFrame)
         m_giFrame++;
     }

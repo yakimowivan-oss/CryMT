@@ -236,6 +236,7 @@
     // ---- GI geometry: the z-prepass draws voxelized into level 0 (kVoxGeomShader)
     struct VoxDraw
     {
+        uint32_t flush; // CryMT's top-level flush it came from (CryMTTopFlush; the GI log)
         const std::vector<uint8_t>* vsCode;
         uint64_t vsHash;
         Layout12* layout;
@@ -466,6 +467,7 @@
             return;
         }
         VoxDraw d{};
+        d.flush = ::CryMTTopFlush();
         d.serial = g_mainSerial;
         d.vsCode = &m_vs->code;
         d.vsHash = m_vs->contentHash;
@@ -1042,6 +1044,35 @@
     // cubeOnly: the engine cube's face just drawn (its "end" mark: its draws' data is still current), toWorld its camera.
     void RunVoxelGeometry(const float* toWorld, uint32_t stamp, bool cubeOnly = false)
     {
+        // CRYMT_GILOG: the draws this voxelization takes, by the top-level flush they came from (2026-11-21, the editor's
+        // game mode: a small second flush every frame; did its z-prepass draws reach the GI's voxels?).
+        if (FILE* giLogFile = GiLogFile(); giLogFile && !cubeOnly)
+        {
+            uint32_t ids[8] = {}, counts[8] = {};
+            int kinds = 0, more = 0;
+            for (const VoxDraw& d : m_voxDraws)
+            {
+                int k = 0;
+                while (k < kinds && ids[k] != d.flush)
+                    k++;
+                if (k == kinds)
+                {
+                    if (kinds == 8)
+                    {
+                        more++;
+                        continue;
+                    }
+                    ids[kinds++] = d.flush;
+                }
+                counts[k]++;
+            }
+            fprintf(giLogFile, "vox f %llu gi %llu flush %u z %zu shadow %zu cube %zu cams %zu from", static_cast<unsigned long long>(::CryMTWorldFrame()),
+                    static_cast<unsigned long long>(m_giFrame), ::CryMTTopFlush(), m_voxDraws.size(), m_shadowDraws.size(), m_cubeDraws.size(),
+                    m_voxCameraCopies.size());
+            for (int k = 0; k < kinds; k++)
+                fprintf(giLogFile, " %u:%u", ids[k], counts[k]);
+            fprintf(giLogFile, more ? " +%d\n" : "\n", more);
+        }
         if (cubeOnly ? (!Gi().geometry || m_cubeDraws.empty() || !EnsureVoxGeom())
                      : (!Gi().geometry || (m_voxDraws.empty() && m_shadowDraws.empty()) || !EnsureVoxGeom()))
         {

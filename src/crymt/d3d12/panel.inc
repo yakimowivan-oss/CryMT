@@ -553,7 +553,7 @@
             v = it.wrap ? it.lo + ((v - it.lo) % range + range) % range : std::min(std::max(v, it.lo), it.hi);
         }
         it.set(v);
-        Log("panel: %s = %d", PanelLang(it.label, false).c_str(), v);
+        Log("panel: %s = %d (world frame %llu)", PanelLang(it.label, false).c_str(), v, static_cast<unsigned long long>(::CryMTWorldFrame()));
     }
 
     static std::wstring Wide(const std::string& s)

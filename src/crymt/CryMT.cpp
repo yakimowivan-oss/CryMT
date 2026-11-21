@@ -1673,6 +1673,9 @@ void WriteTrace()
 
 // The world frame counter (EndEf3D dispatches since start; the same frame of a timedemo in every run), for capture.
 uint64_t CryMTWorldFrame() { return g_frame; }
+// Top-level flushes the render thread began (the D3D12 back end's GI log tags its voxel draws with it).
+uint32_t g_topFlushSerial;
+uint32_t CryMTTopFlush() { return g_topFlushSerial; }
 
 // The 3D engine's render recursion level as the calling thread sees it (its own with per-thread levels).
 int CryMTRenderLevel() { return g_threadLevel ? ThreadRenderLevel() : *kRenderLevel; }
@@ -3767,6 +3770,7 @@ void ExecuteCommand(Command& c)
         if (g_threadLevel && GetCurrentThreadId() == g_rtTid)
             SetThreadRenderLevel(0); // the flush runs as if inside main's RenderScene
         GpuFrameBegin(c.regs.rcx, c.count);
+        g_topFlushSerial++;
         // A new top-level flush: the jitter's suspension (since the last hand-over) ends here too, not only at the next
         // frame's level-0 camera. That one can run on main (a sync point, the fill window off, the editor's own camera),
         // where DlssCamera does not see it, and its frame then had no hand-over at all: drawn without CryMT's GI and
@@ -5965,6 +5969,16 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
             g_otherEndEf++;
             if (g_mode == 2)
                 WaitIdle(kEndEf3DSlot);
+            // CRYMT_JITTERCHECK (diagnosis 2026-11-21): the editor's other top-level renders (previews?) with their caller,
+            // viewport and thread, to set against the GI's pulses in Sandbox X's game mode (none in the game).
+            if (g_jitterCheck && g_jcLines++ < 4000)
+            {
+                const int* vp = reinterpret_cast<const int*>(static_cast<const uint8_t*>(self) + kViewportOffset);
+                FocusLog("jittercheck frame %llu: other EndEf3D from %llx, renderer %s, viewport %d,%d %dx%d, thread %s",
+                         static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(__builtin_return_address(0))),
+                         reinterpret_cast<uintptr_t>(self) == g_renderer ? "main" : "other", vp[0], vp[1], vp[2], vp[3],
+                         GetCurrentThreadId() == g_mainThread ? "main" : "other");
+            }
         }
         g_depth++;
         void* r = reinterpret_cast<EndEfFn>(g_orig[kEndEf3DSlot])(self, a, b, c);

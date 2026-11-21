@@ -39,6 +39,7 @@
     {
         m_giLastRun = m_giFrame;
         m_giRunFrame = m_frame;
+        m_giRunScene = m_scenePresents;
         m_note.gi = 1;
         if (!m_dsv || !m_giHaveCamera || !EnsureGiPipeline())
             return;
@@ -276,8 +277,22 @@
         // History reprojection: this view to the world, then the previous view and projection. A camera cut has none.
         float toWorld[16], reproj[16];
         RigidInverse(m_giView, toWorld);
-        if (CameraJump(m_giView, m_giCamPos, m_giPrevView, m_giPrevCamPos) > 10.0)
+        const bool resetBefore = m_giReset;
+        const double jump = CameraJump(m_giView, m_giCamPos, m_giPrevView, m_giPrevCamPos);
+        if (jump > 10.0)
             m_giReset = true;
+        // CRYMT_GILOG=1 (diagnosis 2026-11-21, the editor's game mode: the GI's shading pulsed on the road): one line per GI
+        // pass to logs\mt\gi_log.txt: the world frame (as the frame stream's ids), the GI frame, the camera's place and view
+        // axis, the jump measure, a history reset (j: the jump, o: another cause) and the time of day.
+        if (FILE* giLogFile = GiLogFile())
+        {
+            fprintf(giLogFile, "f %llu gi %llu flush %u cam %.4f %.4f %.4f view %.5f %.5f %.5f jump %.4f reset %s tod %.4f\n",
+                    static_cast<unsigned long long>(::CryMTWorldFrame()), static_cast<unsigned long long>(m_giFrame), ::CryMTTopFlush(),
+                    m_giCamPos[0], m_giCamPos[1], m_giCamPos[2], m_giView[2], m_giView[6], m_giView[10], jump,
+                    jump > 10.0 ? "j" : resetBefore ? "o" : "-", g_giControl.timeOfDay.load());
+            if ((m_giFrame & 63) == 0)
+                fflush(giLogFile);
+        }
         if (m_giReset)
         {
             memcpy(m_giPrevView, m_giView, sizeof(m_giPrevView));

@@ -913,7 +913,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             if (v)
                 v->Refresh();
             src[i] = v ? v->cpu : g_nullSrv;
-            if (v && s == kPS && m_giCpu.ptr && v->info == g_giPlaceholder && (m_giSrv || m_giRunFrame + 2 >= m_frame))
+            if (v && s == kPS && m_giCpu.ptr && v->info == g_giPlaceholder && (m_giSrv || m_giRunScene + 2 >= m_scenePresents))
                 src[i] = m_giCpu; // not a pass of long ago (frames without a main camera: the binoculars' frozen GTAO)
             if (v && s == kPS && m_jitterCpu.ptr && v->info == g_jitterPlaceholder)
                 src[i] = m_jitterCpu;

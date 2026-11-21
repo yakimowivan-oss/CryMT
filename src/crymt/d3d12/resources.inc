@@ -70,6 +70,23 @@ double ViewTurnCos(const float* view, const float* prevView)
     return (t - 1.0) / 2.0;
 }
 
+// CRYMT_GILOG=1 (diagnosis 2026-11-21): logs\mt\gi_log.txt, opened at the first line (null when off or failed).
+FILE* GiLogFile()
+{
+    static const bool on = GetEnvironmentVariableW(L"CRYMT_GILOG", nullptr, 0) != 0;
+    static FILE* file = nullptr;
+    static bool tried = false;
+    if (on && !tried)
+    {
+        tried = true;
+        if (fopen_s(&file, CryMTLog("gi_log.txt").c_str(), "w") != 0)
+            file = nullptr;
+        else if (file)
+            setvbuf(file, nullptr, _IOFBF, 1 << 16);
+    }
+    return file;
+}
+
 // The camera's move between two frames (metres), for the cut test.
 double CameraJump(const float* view, const float* camPos, const float* prevView, const float* prevCamPos)
 {
