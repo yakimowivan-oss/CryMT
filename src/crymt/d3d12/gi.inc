@@ -39,7 +39,6 @@
     {
         m_giLastRun = m_giFrame;
         m_giRunFrame = m_frame;
-        m_giRunScene = m_scenePresents;
         m_note.gi = 1;
         if (!m_dsv || !m_giHaveCamera || !EnsureGiPipeline())
             return;
@@ -286,10 +285,14 @@
         // axis, the jump measure, a history reset (j: the jump, o: another cause) and the time of day.
         if (FILE* giLogFile = GiLogFile())
         {
-            fprintf(giLogFile, "f %llu gi %llu flush %u cam %.4f %.4f %.4f view %.5f %.5f %.5f jump %.4f reset %s tod %.4f\n",
+            fprintf(giLogFile, "f %llu gi %llu flush %u cam %.4f %.4f %.4f view %.5f %.5f %.5f jump %.4f reset %s tod %.4f presents %llu stale %u "
+                               "sun %.4f %.4f %.4f %.0f col %.3f %.3f %.3f lamps %u color %p depth %p\n",
                     static_cast<unsigned long long>(::CryMTWorldFrame()), static_cast<unsigned long long>(m_giFrame), ::CryMTTopFlush(),
                     m_giCamPos[0], m_giCamPos[1], m_giCamPos[2], m_giView[2], m_giView[6], m_giView[10], jump,
-                    jump > 10.0 ? "j" : resetBefore ? "o" : "-", g_giControl.timeOfDay.load());
+                    jump > 10.0 ? "j" : resetBefore ? "o" : "-", g_giControl.timeOfDay.load(), static_cast<unsigned long long>(m_frame),
+                    m_giBindStale, m_giSun[0], m_giSun[1], m_giSun[2], m_giSun[3], m_giSun[4], m_giSun[5], m_giSun[6], m_giLampCount,
+                    static_cast<const void*>(m_giSceneColor), static_cast<const void*>(m_giSceneDepth));
+            m_giBindStale = 0;
             if ((m_giFrame & 63) == 0)
                 fflush(giLogFile);
         }

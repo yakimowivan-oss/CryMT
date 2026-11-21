@@ -913,8 +913,13 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             if (v)
                 v->Refresh();
             src[i] = v ? v->cpu : g_nullSrv;
-            if (v && s == kPS && m_giCpu.ptr && v->info == g_giPlaceholder && (m_giSrv || m_giRunScene + 2 >= m_scenePresents))
-                src[i] = m_giCpu; // not a pass of long ago (frames without a main camera: the binoculars' frozen GTAO)
+            if (v && s == kPS && m_giCpu.ptr && v->info == g_giPlaceholder)
+            {
+                if (m_giSrv || m_giRunFrame + 2 >= m_frame)
+                    src[i] = m_giCpu; // not a pass of long ago (frames without a main camera: the binoculars' frozen GTAO)
+                else
+                    m_giBindStale++; // the GI log (2026-11-21: never in Sandbox X's pulsing GI)
+            }
             if (v && s == kPS && m_jitterCpu.ptr && v->info == g_jitterPlaceholder)
                 src[i] = m_jitterCpu;
             if (v && s == kPS && m_fplusCpu.ptr && v->info == g_fplusPlaceholder)

@@ -368,8 +368,6 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         WriteVoxSnap();
     }
     m_frameFences[m_frame % kFramesInFlight] = g.signaled;
-    if (!m_panelChain || m_panelChain == chain)
-        m_scenePresents++; // the scene's window only (the editor presents its other windows too: ~3 per scene frame)
     m_frame++;
     m_stats.frames++;
     g_presented++;

@@ -917,11 +917,8 @@ private:
     ID3D10Texture2D* m_foliageTex = nullptr;
     Rtv12* m_foliageRtv = nullptr;
     Rtv12* m_shadowMaskRtv = nullptr; // the deferred shadow pass's target (the sun's shadow in red), for GTAO
-    uint64_t m_giRunFrame = ~0ull;      // m_frame of the last GI pass
-    // The scene window's presents (m_frame counts every swap chain's: the editor's other windows made it ~3 per scene frame,
-    // and the "up to 2 frames later" test below dropped the GI from surfaces in runs of frames, 2026-11-21: the editor's
-    // pulsing GI) and the last GI pass's count: the shaders get the GI texture up to 2 scene frames later.
-    uint64_t m_scenePresents = 0, m_giRunScene = ~0ull;
+    uint64_t m_giRunFrame = ~0ull;      // m_frame of the last GI pass: the shaders get the GI texture up to 2 frames later
+    uint32_t m_giBindStale = 0;         // draws since the last GI pass left without the GI texture (the GI log)
     // Per frame, for the capture key's log (the DLAA shake): DLSS and GI done, after the scene's hand-over the number of
     // reads of the DLSS'd colour, draws into it (with depth: 3D content after DLSS), the jitter DLSS was told.
     struct FrameNote

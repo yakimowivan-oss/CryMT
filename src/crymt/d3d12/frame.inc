@@ -12,7 +12,7 @@
         // The frame texture is updated at every main camera of a frame (6 at once seen on island): the frame's latest
         // camera is kept as this frame's, and moves to the previous one only when the frame changes (2026-11-15: each
         // later call took this frame's camera for the last one's and switched the previous frame off for the water).
-        if (m_ssrCurFrame != m_scenePresents) // the scene window's presents (the editor presents others too)
+        if (m_ssrCurFrame != m_frame)
         {
             if (m_ssrCurFrame != ~0ull)
             {
@@ -22,20 +22,20 @@
                 memcpy(m_ssrPrevShift, m_ssrCurShift, sizeof(m_ssrPrevShift));
                 m_ssrPrevCamFrame = m_ssrCurFrame;
             }
-            m_ssrCurFrame = m_scenePresents;
+            m_ssrCurFrame = m_frame;
         }
         memcpy(m_ssrCurView, info->view, sizeof(m_ssrCurView));
         memcpy(m_ssrCurProj, info->proj, sizeof(m_ssrCurProj));
         memcpy(m_ssrCurCamPos, info->camPos, sizeof(m_ssrCurCamPos));
         m_ssrCurShift[0] = info->shiftU;
         m_ssrCurShift[1] = info->shiftV;
-        const bool prevCamera = m_ssrPrevCamFrame + 1 == m_scenePresents;
+        const bool prevCamera = m_ssrPrevCamFrame + 1 == m_frame;
         // CRYMT_SSR_PREV=0: the current scene copy only, as before (A/B).
         static const bool allowed = [] {
             wchar_t v[8] = {};
             return !(GetEnvironmentVariableW(L"CRYMT_SSR_PREV", v, 8) && wcscmp(v, L"0") == 0);
         }();
-        m_ssrPrevOn = allowed && WaterSsrOn() && !m_hizFailed && m_giColor && m_giColorFrame + 1 == m_scenePresents && prevCamera && !info->reset;
+        m_ssrPrevOn = allowed && WaterSsrOn() && !m_hizFailed && m_giColor && m_giColorFrame + 1 == m_frame && prevCamera && !info->reset;
         static uint64_t logged, loggedFrame = ~0ull;
         if (logged < 3 && (m_frame % 600) == 599 && loggedFrame != m_frame)
         {
