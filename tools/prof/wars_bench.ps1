@@ -1,15 +1,17 @@
 # Crysis Wars 6729: the multiplayer maps' autotest demos (2 passes, the second counts) for each preset through the
-# dbghelp loader, like preset_bench.ps1 for Crysis. Writes JSON lines and a table.
+# dbghelp loader, like preset_bench.ps1 for Crysis. Writes JSON lines and a table. dx12 runs without anti-aliasing (the
+# mode's Auto gives DLAA on an RTX card since 2026-11-20), dlaa with DLAA, full with DLAA and GI. -Logs <dir>: the run's
+# CryMT logs are copied there as <map>_<preset>_*.
 #   powershell -File tools\prof\wars_bench.ps1 [-Presets 'vanilla,mt,dx12,dlaa'] [-Maps 'Mesa,Steelmill'] [-Width 2560 -Height 1440]
 param([string[]]$Presets = @('vanilla', 'mt', 'dx12', 'dlaa'), [string[]]$Maps = @(), [int]$Width = 2560, [int]$Height = 1440,
-      [string]$Out = "$PSScriptRoot\..\..\logs\wars_bench.jsonl", [int]$MaxSec = 400, [int]$SampleAt = 45)
+      [string]$Out = "$PSScriptRoot\..\..\logs\wars_bench.jsonl", [int]$MaxSec = 400, [int]$SampleAt = 45, [string]$Logs = '')
 $Presets = @($Presets | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $Maps = @($Maps | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $w = 'D:\Games\Crysis Wars'
 $all = [ordered]@{Armada = 'IA'; Outpost = 'IA'; Quarry = 'IA'; Steelmill = 'IA'; Beach = 'PS'; Mesa = 'PS'; Plantation = 'PS'; Refinery = 'PS';
                   Shore = 'PS'; Tarmac = 'PS'}
 if (-not $Maps.Count) { $Maps = @($all.Keys) }
-$presetArgs = @{vanilla = '-crymt=off'; mt = '-crymt=mt'; dx12 = '-crymt=dx12 -crymt-gi=0'; dlaa = '-crymt=dlaa -crymt-gi=0'}
+$presetArgs = @{vanilla = '-crymt=off'; mt = '-crymt=mt'; dx12 = '-crymt=dx12 -crymt-gi=0'; dlaa = '-crymt=dlaa -crymt-gi=0'; full = '-crymt=dlaa -crymt-gi=1'}
 if (-not (Test-Path "$w\Bin64\dbghelp.dll")) { throw 'no Bin64\dbghelp.dll in the Wars folder (the CryMT loader)' }
 if (-not (Test-Path "$w\Game\Config\crymt_q_autotest.cfg")) { Copy-Item 'D:\Games\Crysis\Game\Config\crymt_q_autotest.cfg' "$w\Game\Config\" }
 New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
@@ -24,7 +26,9 @@ foreach ($map in $Maps) {
         $fb = if (Test-Path $fault) { (Get-Item $fault).Length } else { 0 }
         $t0 = Get-Date
         $gameArgs = "-dx10 -devmode $($presetArgs[$p]) +r_Width $Width +r_Height $Height +r_Fullscreen 0 +sv_gamerules $rules +map multiplayer/$kind/$map s +exec crymt_q_autotest"
+        if ($p -eq 'dx12') { $env:CRYMT_AA = 'off' }
         $proc = Start-Process "$w\Bin64\Crysis.exe" -ArgumentList $gameArgs -WorkingDirectory "$w\Bin64" -PassThru
+        Remove-Item Env:CRYMT_AA -ErrorAction SilentlyContinue
         $cpuPerf = $null; $bg = ''
         if (-not $proc.WaitForExit($SampleAt * 1000)) {
             try {
@@ -39,6 +43,14 @@ foreach ($map in $Maps) {
         Get-Process CryMTReport -ErrorAction SilentlyContinue | Stop-Process -Force
         $stats = Get-Item "$mtLogs\crymt_stats.txt" -ErrorAction SilentlyContinue
         $ran = $p -eq 'vanilla' -or ($stats -and $stats.LastWriteTime -ge $t0)
+        if ($Logs) {
+            New-Item -ItemType Directory -Force $Logs | Out-Null
+            foreach ($n in 'crymt_focus.txt', 'crymt_stats.txt', 'd3d10_census.txt', 'd3d12.txt', 'crymt_hang.txt', 'crymt_fault.txt') {
+                $f = Get-Item "$mtLogs\$n" -ErrorAction SilentlyContinue
+                if ($f -and $f.LastWriteTime -ge $t0) { Copy-Item $f.FullName "$Logs\${map}_${p}_$n" -Force }
+            }
+            Copy-Item "$w\Game.log" "$Logs\${map}_${p}_Game.log" -ErrorAction SilentlyContinue
+        }
         $new = @(Get-Content $log -ErrorAction SilentlyContinue | Select-Object -Skip $before)
         $avgs = @($new | Select-String 'Average FPS:\s*([\d.]+)' | ForEach-Object { [double]$_.Matches[0].Groups[1].Value })
         $fa = if (Test-Path $fault) { (Get-Item $fault).Length } else { 0 }

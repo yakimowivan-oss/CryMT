@@ -7,6 +7,7 @@
 #include <d3d11.h>
 #include <tlhelp32.h>
 #include <dbghelp.h>
+#include <psapi.h>
 #include <winternl.h>
 #include <xmmintrin.h>
 
@@ -8789,31 +8790,146 @@ void TryPatchRenderer(uintptr_t base)
 
 LONG g_faults;
 
-void PrintUnwound(FILE* f, CONTEXT ctx)
+// Stacks of suspended threads. A suspended thread may hold the heap's or the loader's lock, so nothing between
+// SuspendThread and ResumeThread may allocate, print or look modules up through the loader: the module list is taken
+// before (EnumProcessModules reads the process's list without the loader lock), the unwind entries come from the modules'
+// own exception directories (RtlLookupFunctionEntry can take the function tables' lock), the frames go to a fixed array
+// and are printed once the thread runs again.
+struct StackModule
 {
-    for (int i = 0; i < 28 && ctx.Rip; i++)
+    uintptr_t base;
+    uint32_t size;
+    uintptr_t functions; // RUNTIME_FUNCTION array, sorted by address
+    uint32_t functionCount;
+    char name[64];
+};
+
+struct StackFrames
+{
+    uintptr_t rip[28];
+    int count;
+};
+
+template <typename T> bool ReadOwn(uintptr_t at, T* out)
+{
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at), out, sizeof(T), &got) && got == sizeof(T);
+}
+
+std::vector<StackModule> CollectStackModules()
+{
+    std::vector<StackModule> out;
+    std::vector<HMODULE> handles(1024);
+    DWORD needed = 0;
+    if (!K32EnumProcessModules(GetCurrentProcess(), handles.data(), static_cast<DWORD>(handles.size() * sizeof(HMODULE)), &needed))
+        return out;
+    handles.resize((std::min)(handles.size(), static_cast<size_t>(needed / sizeof(HMODULE))));
+    for (HMODULE h : handles)
     {
-        HMODULE mod = nullptr;
-        char name[MAX_PATH] = "?";
-        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCSTR>(ctx.Rip), &mod);
-        if (mod)
-            GetModuleFileNameA(mod, name, sizeof(name));
-        const char* base = strrchr(name, '\\');
-        fprintf(f, "  %s+0x%llx\n", base ? base + 1 : name,
-                static_cast<unsigned long long>(ctx.Rip - reinterpret_cast<uintptr_t>(mod)));
-        DWORD64 imageBase = 0;
-        RUNTIME_FUNCTION* fn = RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
-        if (!fn)
+        StackModule m{};
+        m.base = reinterpret_cast<uintptr_t>(h);
+        IMAGE_DOS_HEADER dos{};
+        IMAGE_NT_HEADERS64 nt{};
+        if (!ReadOwn(m.base, &dos) || dos.e_magic != IMAGE_DOS_SIGNATURE || !ReadOwn(m.base + dos.e_lfanew, &nt) || nt.Signature != IMAGE_NT_SIGNATURE)
+            continue;
+        m.size = nt.OptionalHeader.SizeOfImage;
+        const IMAGE_DATA_DIRECTORY& dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+        m.functions = dir.VirtualAddress ? m.base + dir.VirtualAddress : 0;
+        m.functionCount = dir.VirtualAddress ? dir.Size / sizeof(RUNTIME_FUNCTION) : 0;
+        if (!K32GetModuleBaseNameA(GetCurrentProcess(), h, m.name, sizeof(m.name)))
+            strcpy_s(m.name, "?");
+        out.push_back(m);
+    }
+    return out;
+}
+
+const StackModule* StackModuleAt(const std::vector<StackModule>& modules, uintptr_t rip)
+{
+    for (const StackModule& m : modules)
+        if (rip >= m.base && rip < m.base + m.size)
+            return &m;
+    return nullptr;
+}
+
+// No allocation, no lock: called while the thread of ctx is suspended.
+void UnwindFrames(const std::vector<StackModule>& modules, CONTEXT ctx, StackFrames* out)
+{
+    out->count = 0;
+    while (out->count < static_cast<int>(_countof(out->rip)) && ctx.Rip)
+    {
+        out->rip[out->count++] = ctx.Rip;
+        const StackModule* m = StackModuleAt(modules, ctx.Rip);
+        RUNTIME_FUNCTION fn{};
+        bool found = false;
+        if (m)
         {
-            ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
+            const auto rva = static_cast<uint32_t>(ctx.Rip - m->base);
+            for (uint32_t lo = 0, hi = m->functionCount; lo < hi && !found;)
+            {
+                const uint32_t mid = (lo + hi) / 2;
+                if (!ReadOwn(m->functions + mid * sizeof(fn), &fn))
+                    break;
+                if (rva < fn.BeginAddress)
+                    hi = mid;
+                else if (rva >= fn.EndAddress)
+                    lo = mid + 1;
+                else
+                    found = true;
+            }
+        }
+        if (!found)
+        {
+            DWORD64 ret = 0; // a leaf, or code without unwind entries
+            if (!ReadOwn(static_cast<uintptr_t>(ctx.Rsp), &ret))
+                break;
+            ctx.Rip = ret;
             ctx.Rsp += 8;
             continue;
         }
+        uint64_t top = 0;
+        if (!ReadOwn(static_cast<uintptr_t>(ctx.Rsp), &top))
+            break; // not a stack any more
         void* handlerData = nullptr;
         DWORD64 establisher = 0;
-        RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, ctx.Rip, fn, &ctx, &handlerData, &establisher, nullptr);
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, m->base, ctx.Rip, &fn, &ctx, &handlerData, &establisher, nullptr);
     }
+}
+
+bool CollectThreadFrames(const std::vector<StackModule>& modules, DWORD tid, StackFrames* out)
+{
+    out->count = 0;
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+    if (!h)
+        return false;
+    bool got = false;
+    if (SuspendThread(h) != static_cast<DWORD>(-1))
+    {
+        CONTEXT c{};
+        c.ContextFlags = CONTEXT_FULL;
+        got = GetThreadContext(h, &c) != 0;
+        if (got)
+            UnwindFrames(modules, c, out);
+        ResumeThread(h);
+    }
+    CloseHandle(h);
+    return got;
+}
+
+void PrintFrames(FILE* f, const std::vector<StackModule>& modules, const StackFrames& frames)
+{
+    for (int i = 0; i < frames.count; i++)
+    {
+        const StackModule* m = StackModuleAt(modules, frames.rip[i]);
+        fprintf(f, "  %s+0x%llx\n", m ? m->name : "?", static_cast<unsigned long long>(frames.rip[i] - (m ? m->base : 0)));
+    }
+}
+
+void PrintUnwound(FILE* f, const CONTEXT& ctx)
+{
+    const std::vector<StackModule> modules = CollectStackModules();
+    StackFrames frames{};
+    UnwindFrames(modules, ctx, &frames);
+    PrintFrames(f, modules, frames);
 }
 
 // The crash minidump (GetMainViewport.patch): written once by the unhandled-exception filter, through dbghelp's
@@ -9044,24 +9160,17 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* info)
     PrintUnwound(f, *info->ContextRecord);
     if (tid == g_rtTid && g_mainThread)
     {
-        HANDLE main = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, g_mainThread);
-        if (main && SuspendThread(main) != static_cast<DWORD>(-1))
+        const std::vector<StackModule> modules = CollectStackModules();
+        StackFrames frames{};
+        if (CollectThreadFrames(modules, g_mainThread, &frames))
         {
-            CONTEXT mc{};
-            mc.ContextFlags = CONTEXT_FULL;
-            if (GetThreadContext(main, &mc))
-            {
-                fprintf(f, "main thread at the same moment:\n");
-                PrintUnwound(f, mc);
-                fprintf(f, "main's last syncs (oldest first: reason/frame/shadow prep done):");
-                for (uint32_t k = g_mainSyncCount > 16 ? g_mainSyncCount - 16 : 0; k < g_mainSyncCount; k++)
-                    fprintf(f, " %d/%u/%d", g_mainSyncs[k % 16].reason, g_mainSyncs[k % 16].frame, g_mainSyncs[k % 16].shadowDone ? 1 : 0);
-                fprintf(f, "\n");
-            }
-            ResumeThread(main);
+            fprintf(f, "main thread at the same moment:\n");
+            PrintFrames(f, modules, frames);
+            fprintf(f, "main's last syncs (oldest first: reason/frame/shadow prep done):");
+            for (uint32_t k = g_mainSyncCount > 16 ? g_mainSyncCount - 16 : 0; k < g_mainSyncCount; k++)
+                fprintf(f, " %d/%u/%d", g_mainSyncs[k % 16].reason, g_mainSyncs[k % 16].frame, g_mainSyncs[k % 16].shadowDone ? 1 : 0);
+            fprintf(f, "\n");
         }
-        if (main)
-            CloseHandle(main);
     }
     fclose(f);
     return EXCEPTION_CONTINUE_SEARCH;
@@ -9069,82 +9178,70 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* info)
 
 // Watchdog: when the frame counter stays still for 10 s after the game has rendered, the stacks of main and
 // the render thread go to logs\mt\crymt_hang.txt, once per stall.
-void DumpThreadStack(FILE* f, DWORD tid, const char* name)
+void DumpThreadStack(FILE* f, const std::vector<StackModule>& modules, DWORD tid, const char* name)
 {
-    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
-    if (!h)
+    StackFrames frames{};
+    if (!CollectThreadFrames(modules, tid, &frames))
         return;
-    if (SuspendThread(h) != static_cast<DWORD>(-1))
-    {
-        CONTEXT c{};
-        c.ContextFlags = CONTEXT_FULL;
-        if (GetThreadContext(h, &c))
-        {
-            fprintf(f, "%s thread %lu:\n", name, tid);
-            PrintUnwound(f, c);
-        }
-        ResumeThread(h);
-    }
-    CloseHandle(h);
+    fprintf(f, "%s thread %lu:\n", name, tid);
+    PrintFrames(f, modules, frames);
 }
 
-// Whether the main thread is waiting in a window message loop (its instruction in win32u.dll: GetMessage, a modal
-// dialog): the Sandbox Editor draws no frames while nothing changes, which is no hang (a friend's editor report of
-// 2026-11-15 had crymt_hang.txt full of such "stalls", main in MFC's message loop).
-bool MainWaitsForMessages()
+// Whether the main thread still takes its window messages (IsHungAppWindow: not for 5 s): an editor without frames is no
+// hang then. Idling in GetMessage, a modal dialog (a friend's editor report of 2026-11-15), or looping without drawing a
+// viewport (2026-11-21 .. 24: 20 of Sandbox X's 37 "stalls" had main in our frame limiter, the render queue empty).
+// Main pumps no messages while it waits for the render thread, so a real hang is still written.
+bool MainTakesMessages()
 {
-    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, g_mainThread);
-    if (!t)
-        return false;
-    bool waits = false;
-    if (SuspendThread(t) != static_cast<DWORD>(-1))
-    {
-        CONTEXT c{};
-        c.ContextFlags = CONTEXT_CONTROL;
-        const bool got = GetThreadContext(t, &c) != 0;
-        ResumeThread(t);
-        HMODULE at = nullptr;
-        if (got && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                      reinterpret_cast<LPCWSTR>(c.Rip), &at))
-            waits = at == GetModuleHandleW(L"win32u.dll");
-    }
-    CloseHandle(t);
-    return waits;
+    HWND window = nullptr;
+    EnumThreadWindows(g_mainThread, [](HWND w, LPARAM out) -> BOOL {
+        if (!IsWindowVisible(w))
+            return TRUE;
+        *reinterpret_cast<HWND*>(out) = w;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&window));
+    return window && !IsHungAppWindow(window);
 }
 
 DWORD WINAPI WatchdogMain(void*)
 {
     uint64_t last = 0;
     int still = 0;
-    bool dumped = false;
+    int dumped = 0; // this stall: 1 noted (the editor takes messages), 2 all stacks written
     for (;;)
     {
         Sleep(1000);
         const uint64_t now = g_frame;
         still = now == last && now > 100 ? still + 1 : 0;
-        dumped = dumped && still > 0;
+        dumped = still > 0 ? dumped : 0;
         last = now;
-        if (still < 10 || dumped)
+        if (still < 10 || dumped == 2)
             continue;
-        if (g_editor && MainWaitsForMessages())
+        // An editor that takes its messages but draws no frames: no hang while it is in the background; in the foreground
+        // a short note once (2026-11-25: a stopped picture at a game mode start left no trace).
+        const bool idle = g_editor && MainTakesMessages();
+        if (idle)
         {
-            still = 0; // the editor idling in its message loop: no frames, no hang
-            continue;
+            DWORD foreground = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+            if (dumped || foreground != GetCurrentProcessId())
+                continue;
         }
-        dumped = true;
+        dumped = idle ? 1 : 2;
         FILE* f = nullptr;
         if (fopen_s(&f, g_hangPath.c_str(), "a") != 0 || !f)
             continue;
         SYSTEMTIME st;
         GetLocalTime(&st);
-        fprintf(f, "%02u:%02u:%02u stall at frame %llu read=%llu write=%llu async=%d fill window=%d build %s %s\n", st.wHour, st.wMinute,
-                st.wSecond, static_cast<unsigned long long>(now), static_cast<unsigned long long>(g_read.load()),
+        fprintf(f, "%02u:%02u:%02u %s at frame %llu read=%llu write=%llu async=%d fill window=%d build %s %s\n", st.wHour, st.wMinute,
+                st.wSecond, idle ? "no frames (the editor takes messages, in the foreground)" : "stall", static_cast<unsigned long long>(now), static_cast<unsigned long long>(g_read.load()),
                 static_cast<unsigned long long>(g_write.load()), g_async ? 1 : 0, g_fillWindow ? 1 : 0, __DATE__, __TIME__);
-        DumpThreadStack(f, g_mainThread, "main");
-        DumpThreadStack(f, g_rtTid, "render");
+        const std::vector<StackModule> modules = CollectStackModules();
+        DumpThreadStack(f, modules, g_mainThread, "main");
+        DumpThreadStack(f, modules, g_rtTid, "render");
         // Every other thread of the game too (a stall in CryPhysics' spin locks on 2026-11-11 had a third party: the
         // physics thread shares the "not main" caller slot with the render thread).
-        if (HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); snap != INVALID_HANDLE_VALUE)
+        if (HANDLE snap = idle ? INVALID_HANDLE_VALUE : CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); snap != INVALID_HANDLE_VALUE)
         {
             THREADENTRY32 te{};
             te.dwSize = sizeof(te);
@@ -9152,7 +9249,7 @@ DWORD WINAPI WatchdogMain(void*)
             for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
                 if (te.th32OwnerProcessID == GetCurrentProcessId() && te.th32ThreadID != self && te.th32ThreadID != g_mainThread &&
                     te.th32ThreadID != g_rtTid)
-                    DumpThreadStack(f, te.th32ThreadID, "other");
+                    DumpThreadStack(f, modules, te.th32ThreadID, "other");
             CloseHandle(snap);
         }
         fclose(f);
