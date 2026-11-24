@@ -159,8 +159,9 @@ void LoadCryMT(HMODULE self)
     }
     // The anti-aliasing (the launcher's CRYMT_AA in [Env], or the environment; 2026-11-20): DLSS starts for auto and dlaa
     // in the DX12 mode (the old "dlaa" mode is DX12 with DLAA); every temporal mode (auto, dlaa, fsr, taa, smaat2x) wants
-    // the small shader pak's jitter and motion patches. Not in the editor: its viewports are not the swap chain's size,
-    // DLSS was skipped there and the camera jitter alone shook the picture (the user, 2026-11-11).
+    // the small shader pak's jitter and motion patches. In Sandbox X too since 2026-11-25 (its viewports have had the scene
+    // hand-over with the jitter, the motion vectors and the depth since 2026-11-20); not in the stock Editor.exe, where the
+    // temporal modes are not tried. "CRYMT_DLSS=0" in [Env] (applied after) leaves Streamline out.
     wchar_t aa[16] = {};
     if (!GetEnvironmentVariableW(L"CRYMT_AA", aa, 16))
         GetPrivateProfileStringW(L"Env", L"CRYMT_AA", L"", aa, 16, ini.c_str());
@@ -168,7 +169,7 @@ void LoadCryMT(HMODULE self)
     const bool wantDlss = mode == L"dlaa" || (mode == L"dx12" && (aaAuto || _wcsicmp(aa, L"dlaa") == 0));
     const bool aaTemporal = wantDlss || (mode == L"dx12" && (_wcsicmp(aa, L"fsr") == 0 || _wcsicmp(aa, L"taa") == 0 ||
                                                              _wcsicmp(aa, L"smaat2x") == 0 || _wcsicmp(aa, L"t2x") == 0));
-    if (wantDlss && !editor)
+    if (wantDlss && (!editor || hostEditor))
         SetEnvironmentVariableW(L"CRYMT_DLSS", L"1");
     wchar_t borderless[8] = {};
     GetPrivateProfileStringW(L"CryMT", L"Borderless", L"1", borderless, 8, ini.c_str());

@@ -1730,7 +1730,7 @@ int Dx12AaDefault()
     }();
     if (chosen >= 0 && Dx12AaAvailable(chosen))
         return chosen;
-    // SMAA T2x where DLSS did not start (the user, 2026-11-20: 1x alone is too weak; DLSS never starts in an editor); it
+    // SMAA T2x where DLSS did not start (the user, 2026-11-20: 1x alone is too weak; in the stock Editor.exe it never does); it
     // is 1x in frames without motion vectors (menus).
     return dlss::Active() ? kAaDlaa : !smaa ? kAaEdge : kAaSmaaT2x;
 }
