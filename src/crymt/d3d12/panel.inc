@@ -450,6 +450,10 @@
             // game mode comes from (2026-11-20).
             {4, "Временной AA: отладка|Temporal AA: debug", 0, 5, 1, true, aaDebugNames, 0, nullptr, [] { return g_giControl.aaDebug.load(); },
              [] { return 0; }, [](int v) { g_giControl.aaDebug = v; }, true, nullptr},
+            // More than 32 lights in view (the engine's limit): the most important kept, or the engine's choice (LightSortHook).
+            {4, "Отбор ламп при лимите 32|Light pick at the 32 limit", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return g_giControl.lightPick < 0 || g_giControl.lightPick > 0 ? 1 : 0; }, [] { return 1; },
+             [](int v) { g_giControl.lightPick = v; }, true, nullptr},
             // The glow's halos resolved over time (glow.inc) and TAA's still lines (taa.hlsl), off to compare (2026-11-25).
             {4, "Ореолы свечения без дрожания|Steady glow halos", 0, 1, 1, true, onOff, 0, nullptr, [] { return GlowAaOn() ? 1 : 0; },
              [] { return GlowAaBase() ? 1 : 0; }, [](int v) { g_giControl.glowAa = v; }, true, nullptr},

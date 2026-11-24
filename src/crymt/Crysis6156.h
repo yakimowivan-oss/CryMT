@@ -269,6 +269,14 @@ constexpr uint32_t kLightFlagsFake = (1u << 23) | (1u << 17);
 // frame's list (lamps of the next rooms are not). IRenderNode::m_dwRndFlags is at + 0xC (+ 0x8 is m_fWSMaxViewDist, the
 // float-like values seen there; the entity system sets ERF_HIDDEN with "or dword ptr [rcx + 0xc], 0x100" at
 // CryEntitySystem 0x320729F4, tools\prof\find_imm_store.py).
+// The 3D engine takes at most 32 "real" lights a frame (a 32-bit mask per object). C3DEngine::UpdateLightSources sorts its
+// list (the sun, then shadow casters, then by the entity's ADDRESS: the comparator 0x300FCDA0, called through qsort at
+// 0x3010176B, "lea r9" 13 bytes before); PrepareLightSourcesForRendering (0x30102740) walks it, drops the lights whose
+// sphere the camera (0x302008F0, CCamera) does not see (0x30035080) and, from the 33rd on, every one ("No more than %d
+// real lsources allowed on the screen").
+constexpr uintptr_t kLightSortCall = 0x3010176B, kLightSortCompare = 0x300FCDA0, kSphereVisibleFn = 0x30035080, kPassCamera = 0x302008F0;
+constexpr uintptr_t kLightEntity = 0x90, kLightStartTime = 0x1E8; // in CDLight: its entity, the time it was last added at
+constexpr size_t kLightBytesSize = 0x258;
 constexpr uintptr_t kEngineLightEntities = 0x788, kEngineSunEntity = 0x800, kLightEntityLight = 0x38, kRenderNodeFlags = 0xC;
 // VisAreas: CVisAreaManager* at 0x3022B910 (made by 0x3011ED90, vtable 0x301D5738): VisAreas + 0x28 (count + 0x30),
 // portals + 0x38 (count + 0x40), occlusion areas + 0x48 (+ 0x50) (CRYMT_VISDUMP on village: 23 "visareaN", 54
