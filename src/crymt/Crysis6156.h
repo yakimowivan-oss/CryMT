@@ -281,6 +281,7 @@ constexpr uint32_t kLightFlagsFake = (1u << 23) | (1u << 17);
 // camera lies at its place in the list (+0x7A8, count +0x7B0, 0x218 each). Each light it drops goes through
 // FreeLightSourceComponents (0x300FDDD0).
 constexpr uintptr_t kLightPrepareCall = 0x3010E8C6, kLightPrepareFn = 0x30102740, kLightLimitCompare = 0x30102E75, kLightFreeFn = 0x300FDDD0;
+constexpr uintptr_t kEngineRealloc = 0x301BFF40; // void* (void* old, size_t bytes): the 3D engine's realloc (its light list grows by it)
 constexpr uintptr_t kLightCameraReserveFn = 0x300FCE30; // (the camera array, capacity, count)
 constexpr uintptr_t kSphereVisibleFn = 0x30035080; // bool (const CCamera*, const float sphere[4])
 constexpr uintptr_t kPassCamera = 0x302008F0;                     // CCamera of the pass (its Matrix34 first)
