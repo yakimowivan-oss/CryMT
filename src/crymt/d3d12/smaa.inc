@@ -184,6 +184,13 @@
         return true;
     }
 
+    // A swap chain lets its back buffer go (a resize, a window closed).
+    void ForgetBackbuffer(const TextureCore* bb)
+    {
+        if (m_sceneBackbuffer == bb)
+            m_sceneBackbuffer = nullptr;
+    }
+
     // atHud: from the "CryMT HUD" mark (else the present's fallback).
     void RunSmaa(TextureCore* bb, bool atHud)
     {

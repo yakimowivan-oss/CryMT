@@ -552,7 +552,7 @@
                                  std::memory_order_relaxed);
         if (info->reset) // the sun's maps of another place or level (the fog's shadows): their textures may be gone
             for (SunMap& s : m_sunMaps)
-                s = SunMap{};
+                DropSunMap(s);
         GiCamera(info);
         m_giInScene = info->valid != 0;
         // A frame whose GI pass did not run leaves its draws: dropped with the first camera of the next frame. Not at

@@ -220,8 +220,10 @@
         const double eye[3] = {toWorld[12], toWorld[13], toWorld[14]};
         for (int i = 0; i < kSunMaps && s.vfogSun > 0; i++)
         {
-            const SunMap& sm = m_sunMaps[i];
-            if (!sm.map || !sm.map->res || sm.frame + 600 < m_frame)
+            SunMap& sm = m_sunMaps[i];
+            if (sm.view && sm.frame + 600 < m_frame)
+                DropSunMap(sm);
+            if (!sm.view || !sm.view->info->res)
                 continue;
             double w = sm.mv[15], sx = 0;
             for (int r = 0; r < 3; r++)
@@ -280,7 +282,7 @@
             const D3D12_CPU_DESCRIPTOR_HANDLE at{cpu.ptr + (1 + c) * g.srvInc};
             if (c < picked)
             {
-                ResourceInfo* map = m_sunMaps[picks[c].index].map;
+                ResourceInfo* map = m_sunMaps[picks[c].index].view->info;
                 const auto* t = static_cast<const TextureCore*>(map);
                 D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
                 sd.Format = DepthSrvFormat(t->format);

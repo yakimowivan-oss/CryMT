@@ -617,7 +617,7 @@
         int slot = -1, oldest = 0;
         for (int i = 0; i < kSunMaps; i++)
         {
-            if (m_sunMaps[i].map == m_dsv->info)
+            if (m_sunMaps[i].view && m_sunMaps[i].view->info == m_dsv->info)
                 slot = i;
             if (m_sunMaps[i].frame < m_sunMaps[oldest].frame)
                 oldest = i;
@@ -631,11 +631,11 @@
         if (!sun)
         {
             if (slot >= 0)
-                m_sunMaps[slot] = SunMap{};
+                DropSunMap(m_sunMaps[slot]);
             return;
         }
         SunMap& s = m_sunMaps[slot >= 0 ? slot : oldest];
-        s.map = m_dsv->info;
+        Bind(s.view, m_dsv);
         memcpy(s.mv, m_vfogPendingMv, sizeof(s.mv));
         s.lightFar = lightFar;
         s.frame = m_frame;

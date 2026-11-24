@@ -490,6 +490,7 @@ public:
             }
         if (backbuffer)
         {
+            g_device->ForgetBackbuffer(backbuffer); // RunSmaa at the HUD mark takes the scene's last one
             backbuffer->Release();
             backbuffer = nullptr;
         }

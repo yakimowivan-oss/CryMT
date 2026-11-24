@@ -552,6 +552,14 @@ public:
         m_pastScene = true;
         m_sceneForPresent = true;
         m_doneColour = m_rtv[0] ? m_rtv[0]->info : nullptr;
+        m_doneWidth = 0;
+        if (m_doneColour && !m_doneColour->buffer)
+        {
+            const auto* t = static_cast<const TextureCore*>(m_doneColour);
+            m_doneWidth = t->width;
+            m_doneHeight = t->height;
+            m_doneFormat = t->format;
+        }
         if (CopyLog())
             m_handOverPass = CurrentPass();
         if (info)
@@ -959,11 +967,10 @@ private:
     // A texture of the scene colour's size and format (the last hand-over's).
     bool LikeSceneColour(const ResourceInfo* info) const
     {
-        if (!info || !m_doneColour || info->buffer || m_doneColour->buffer)
+        if (!info || !m_doneColour || info->buffer || !m_doneWidth)
             return false;
         const auto* a = static_cast<const TextureCore*>(info);
-        const auto* b = static_cast<const TextureCore*>(m_doneColour);
-        return a->width == b->width && a->height == b->height && a->format == b->format;
+        return a->width == m_doneWidth && a->height == m_doneHeight && a->format == m_doneFormat;
     }
     void NotePreCopy(const ResourceInfo* dst, const char* how = "copy")
     {
@@ -986,7 +993,9 @@ private:
     }
     FrameNote m_note{};
     FrameNote m_notes[16]{};
-    const ResourceInfo* m_doneColour = nullptr;
+    const ResourceInfo* m_doneColour = nullptr; // compared only: the engine may have let it go since
+    UINT m_doneWidth = 0, m_doneHeight = 0;     // its size (0: a buffer) and format
+    DXGI_FORMAT m_doneFormat = DXGI_FORMAT_UNKNOWN;
     bool m_pastScene = false;
     // The swap chain that presents the scene (the first present after a scene's hand-over, SceneDone): the panel and the
     // voxel view are drawn on its presents only. The editor's other windows present through the same device (Sandbox X's
@@ -1114,16 +1123,22 @@ private:
     // Stage 2, the sun's shadows in the fog: the sun's shadow maps seen drawn (NoteSunMap), kept by map so the cached
     // cascades (e_gsm_cache: not redrawn every frame) stay known; cleared with a reset (level load, camera cut). Per map
     // its light matrix (world positions, row vectors), the light's far distance, the frame it was last drawn in. A map
-    // reused for another light leaves the table.
+    // reused for another light leaves the table. The map's depth view is held (it keeps the texture): by a bare pointer
+    // the fog read a texture the engine had let go (2026-11-25, Sandbox X: a barrier on freed memory, the device removed).
     struct SunMap
     {
-        ResourceInfo* map = nullptr;
+        Dsv12* view = nullptr;
         float mv[16] = {};
         float lightFar = 0;
         uint64_t frame = 0;
     };
     static constexpr int kSunMaps = 6, kVfogCascades = 4;
     SunMap m_sunMaps[kSunMaps];
+    static void DropSunMap(SunMap& s)
+    {
+        Bind(s.view, static_cast<Dsv12*>(nullptr));
+        s = SunMap{};
+    }
     bool m_vfogShadowPending = false, m_vfogPendingSun = false; // PassMatrices: a shadow map's matrix, the sun's
     float m_vfogPendingMv[16] = {};
     uint32_t m_vfogCascadesUsed = 0; // the last fog pass's cascades (for the log)
