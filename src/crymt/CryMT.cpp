@@ -9549,7 +9549,7 @@ bool LightPickOn()
 {
     static const bool base = [] {
         wchar_t v[8] = {};
-        return !(GetEnvironmentVariableW(L"CRYMT_LIGHTPICK", v, 8) && _wtoi(v) == 0);
+        return GetEnvironmentVariableW(L"CRYMT_LIGHTPICK", v, 8) && _wtoi(v) != 0;
     }();
     const int live = g_giControl.lightPick;
     return live >= 0 ? live != 0 : base;
@@ -9766,7 +9766,7 @@ void HoldLights(uint8_t* engine, const void* const* before, int beforeCount)
     };
     static const bool base = [] {
         wchar_t v[8] = {};
-        return !(GetEnvironmentVariableW(L"CRYMT_LIGHTHOLD", v, 8) && _wtoi(v) == 0);
+        return GetEnvironmentVariableW(L"CRYMT_LIGHTHOLD", v, 8) && _wtoi(v) != 0;
     }();
     const int live = g_giControl.lightHold;
     int& total = *reinterpret_cast<int*>(engine + kEngineLightCount);
@@ -11037,6 +11037,7 @@ void SetTimeOfDay(float hours, bool force = true)
 
 void GiHotkeys()
 {
+    ApplyFullOpacity(); // the panel's "decals, glass under >4 lights" (main, once a frame)
     if (!g_giKeys)
         return;
     LARGE_INTEGER now, freq;
@@ -12335,8 +12336,18 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
                      : "recursive cloud draw site mismatch, clouds may show in the engine cube");
         SetupLog(ApplyFullOpacity() ? "transparent materials: the opacity's division by light passes found"
                                     : "transparent materials: the opacity's code differs, the engine's stays");
-        SetupLog(RedirectLightPrepare() ? "lights: the 32 most important kept (the engine keeps 32 by address)"
-                                        : "lights: the light preparation's code differs, the engine's 32 stay");
+        // The light pick and hold (LightPrepareHook) are PARKED (the user, 2026-11-25: lights still blink while moving
+        // through level 123 with them; back later): the engine's own choice unless CRYMT_LIGHTPICK=1 or CRYMT_LIGHTHOLD=1.
+        {
+            wchar_t v[8] = {};
+            const bool lightsWanted = (GetEnvironmentVariableW(L"CRYMT_LIGHTPICK", v, 8) && _wtoi(v) != 0) ||
+                                      (GetEnvironmentVariableW(L"CRYMT_LIGHTHOLD", v, 8) && _wtoi(v) != 0);
+            if (!lightsWanted)
+                SetupLog("lights: the engine's own choice (CryMT's pick and hold parked: CRYMT_LIGHTPICK=1 / CRYMT_LIGHTHOLD=1)");
+            else
+                SetupLog(RedirectLightPrepare() ? "lights: the 32 most important kept (the engine keeps 32 by address)"
+                                                : "lights: the light preparation's code differs, the engine's 32 stay");
+        }
         if (EnvCubeSetting("CRYMT_LIGHTCAMCHECK", 1) != 0) // 0: the engine's own test (A/B)
             SetupLog(RedirectCall(kLightCamTestCall, kLightCamTestFn, reinterpret_cast<const void*>(&LightCamTestThunk))
                          ? "projector lights' camera test checked (camera-index crash)"
