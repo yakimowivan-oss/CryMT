@@ -89,6 +89,12 @@ try:
         if targets:
             first[0] = ev
             break
+    if os.environ.get('RDC_TARGET'):  # the target's resource id (RDC_LIST shows them) instead
+        for t in ctrl.GetTextures():
+            if str(t.resourceId).endswith('::' + os.environ['RDC_TARGET']):
+                class Chosen:
+                    resource = t.resourceId
+                targets = [Chosen]
     if not targets:
         say('no draw with a colour target in a pass named like ' + marker)
         finish(1)

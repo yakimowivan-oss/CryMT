@@ -82,6 +82,10 @@ constexpr uintptr_t kRenderSystemGlobal = 0x382E6A98;
 constexpr uintptr_t kCasterRenderCall = 0x380BE98A;
 constexpr uint8_t kCasterRenderCode[] = {0x48, 0x8B, 0x03, 0x48, 0x8D, 0x94, 0x24, 0xC0, 0x02, 0x00, 0x00, 0x48, 0x8B, 0xCB, 0xFF, 0x50, 0x08};
 constexpr uintptr_t kFrustumCasters = 0x110; // PodArray<IShadowCaster*>*
+// The opacity of a material under 1 (FUN_38021530, per batch): renderer +0x13E94 = the opacity, divided by the batch's number
+// of light passes (+0x13E90, the item's byte +0x11, 0 with one) when there are more; it is the base pass's alpha too
+// (PI_AmbientOpacity). 0x3802172E: "je +0x10" over the division.
+constexpr uintptr_t kOpacityDivideJump = 0x3802172E;
 constexpr uintptr_t kBatchListFn = 0x380A4480;      // FX_ProcessBatchesList
 constexpr uintptr_t kTextureDataSizeFn = 0x38131D50; // int (w, h, depth, mips, format): bytes of the texture data, pure
 // SetCamera (0x380E25B0) builds the view matrix on the model-view stack and a right-handed D3DX-style projection on
@@ -269,14 +273,20 @@ constexpr uint32_t kLightFlagsFake = (1u << 23) | (1u << 17);
 // frame's list (lamps of the next rooms are not). IRenderNode::m_dwRndFlags is at + 0xC (+ 0x8 is m_fWSMaxViewDist, the
 // float-like values seen there; the entity system sets ERF_HIDDEN with "or dword ptr [rcx + 0xc], 0x100" at
 // CryEntitySystem 0x320729F4, tools\prof\find_imm_store.py).
-// The 3D engine takes at most 32 "real" lights a frame (a 32-bit mask per object). C3DEngine::UpdateLightSources sorts its
-// list (the sun, then shadow casters, then by the entity's ADDRESS: the comparator 0x300FCDA0, called through qsort at
-// 0x3010176B, "lea r9" 13 bytes before); PrepareLightSourcesForRendering (0x30102740) walks it, drops the lights whose
-// sphere the camera (0x302008F0, CCamera) does not see (0x30035080) and, from the 33rd on, every one ("No more than %d
-// real lsources allowed on the screen").
-constexpr uintptr_t kLightSortCall = 0x3010176B, kLightSortCompare = 0x300FCDA0, kSphereVisibleFn = 0x30035080, kPassCamera = 0x302008F0;
+// The 3D engine takes at most 32 "real" lights a frame (a 32-bit mask per object). RenderScene: UpdateLightSources sorts its
+// list (+0x760 CDLight by value, +0x768 count: the sun, then shadow casters, then by the entity's ADDRESS),
+// PrepareLightSourcesForRendering (0x30102740, called at 0x3010E8C6) walks it at level 0, drops the lights the camera, the
+// portals or their own area do not let through and, from the 33rd on, every one ("No more than %d real lsources allowed on
+// the screen": cmp r12d, 0x20 at 0x30102E75), leaving the real ones first (+0x780 count), the fake ones after. A projector's
+// camera lies at its place in the list (+0x7A8, count +0x7B0, 0x218 each). Each light it drops goes through
+// FreeLightSourceComponents (0x300FDDD0).
+constexpr uintptr_t kLightPrepareCall = 0x3010E8C6, kLightPrepareFn = 0x30102740, kLightLimitCompare = 0x30102E75, kLightFreeFn = 0x300FDDD0;
+constexpr uintptr_t kLightCameraReserveFn = 0x300FCE30; // (the camera array, capacity, count)
+constexpr uintptr_t kSphereVisibleFn = 0x30035080; // bool (const CCamera*, const float sphere[4])
+constexpr uintptr_t kPassCamera = 0x302008F0;                     // CCamera of the pass (its Matrix34 first)
 constexpr uintptr_t kLightEntity = 0x90, kLightStartTime = 0x1E8; // in CDLight: its entity, the time it was last added at
-constexpr size_t kLightBytesSize = 0x258;
+constexpr size_t kLightBytesSize = 0x258, kLightCameraBytes = 0x218;
+constexpr uintptr_t kEngineLights = 0x760, kEngineLightCount = 0x768, kEngineRealLights = 0x780, kEngineLightCameras = 0x7A8;
 constexpr uintptr_t kEngineLightEntities = 0x788, kEngineSunEntity = 0x800, kLightEntityLight = 0x38, kRenderNodeFlags = 0xC;
 // VisAreas: CVisAreaManager* at 0x3022B910 (made by 0x3011ED90, vtable 0x301D5738): VisAreas + 0x28 (count + 0x30),
 // portals + 0x38 (count + 0x40), occlusion areas + 0x48 (+ 0x50) (CRYMT_VISDUMP on village: 23 "visareaN", 54

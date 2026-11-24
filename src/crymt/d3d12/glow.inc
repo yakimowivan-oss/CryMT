@@ -208,6 +208,60 @@
         Log("post log: %s %s <- %s", what, PostLogName(a).c_str(), PostLogName(b).c_str());
     }
 
+    // crymt_gictl decallog 1: one frame's blended draws into the scene's colour: blending, depth test, the pixel shader, the
+    // textures, the first bytes of its constants.
+    uint64_t m_decalLogFrame = ~0ull;
+    int m_decalLogLines = 0;
+    void DecalLogDraw()
+    {
+        // Every blended draw into the scene's colour of one frame, from its first draw after the request to the hand-over.
+        const bool blended = m_blend && m_blend->d12.RenderTarget[0].BlendEnable && m_rtv[0] && m_rtv[0]->info && !m_rtv[0]->info->buffer &&
+                             m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT && m_dsv && !m_pastScene && !m_engineCubePass;
+        if (m_decalLogFrame == ~0ull)
+        {
+            if (!blended)
+                return;
+            m_decalLogFrame = m_frame + 1; // the next whole frame
+            m_decalLogLines = 0;
+            Log("decal log: frame %llu", static_cast<unsigned long long>(m_decalLogFrame));
+        }
+        if (m_frame > m_decalLogFrame)
+        {
+            m_decalLogFrame = ~0ull;
+            g_giControl.decalLog = false;
+            return;
+        }
+        if (!blended || m_frame != m_decalLogFrame || ++m_decalLogLines > 400)
+            return;
+        std::string reads;
+        if (m_ps)
+            for (UINT i = 0; i < std::min<UINT>(m_ps->srvEnd, 12); i++)
+                if (Srv12* v = m_stage[kPS].srv[i])
+                    reads += " t" + std::to_string(i) + "=[" + PostLogName(v->info) + "]";
+        const D3D12_RENDER_TARGET_BLEND_DESC b = m_blend ? m_blend->d12.RenderTarget[0] : D3D12_RENDER_TARGET_BLEND_DESC{};
+        std::string cbs;
+        for (int slot = 0; slot < 8; slot++)
+        {
+            const Buffer12* c = m_ps && (m_ps->cbMask >> slot & 1) ? m_stage[kPS].cb[slot] : nullptr;
+            if (!c || !c->Dynamic() || !c->slice.cpu)
+                continue;
+            char text[64];
+            snprintf(text, sizeof(text), " cb%d(%u)=", slot, c->desc.ByteWidth);
+            cbs += text;
+            const auto* f = reinterpret_cast<const float*>(c->slice.cpu);
+            for (UINT k = 0; k < std::min<UINT>(c->desc.ByteWidth / 4, 64); k++)
+            {
+                snprintf(text, sizeof(text), "%.3g%s", f[k], k % 4 == 3 ? "|" : ",");
+                cbs += text;
+            }
+        }
+        Log("decal draw: blend %d src %d dst %d op %d, alpha src %d dst %d, mask %x; depth %s func %d; rt %s; ps %016llx vs %016llx%s%s",
+            b.BlendEnable ? 1 : 0, b.SrcBlend, b.DestBlend, b.BlendOp, b.SrcBlendAlpha, b.DestBlendAlpha, b.RenderTargetWriteMask,
+            m_depth && m_depth->d12.DepthWriteMask ? "write" : "read", m_depth ? static_cast<int>(m_depth->d12.DepthFunc) : -1,
+            PostLogName(m_rtv[0] ? m_rtv[0]->info : nullptr).c_str(), static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0),
+            static_cast<unsigned long long>(m_vs ? m_vs->contentHash : 0), reads.c_str(), cbs.c_str());
+    }
+
     void PostLogDraw()
     {
         if (++m_postLogLines > 400)

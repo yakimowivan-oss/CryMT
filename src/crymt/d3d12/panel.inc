@@ -98,6 +98,7 @@
     }
     static const std::vector<PanelItem>& PanelItems()
     {
+        static const char* const fullOpacity[] = {"КАК В ИГРЕ (БЛЕДНЕЮТ)|AS THE GAME (PALE)", "ИСПРАВЛЕНО|FIXED"};
         static const char* const onOff[] = {"ВЫКЛ|OFF", "ВКЛ|ON"};
         static const char* const ao[] = {"SSAO ИГРЫ|GAME'S SSAO", "GTAO"};
         static const char* const gtaoAcc[] = {"ВЫКЛ|OFF", "0.5", "0.7", "0.9"};
@@ -454,6 +455,20 @@
             {4, "Отбор ламп при лимите 32|Light pick at the 32 limit", 0, 1, 1, true, onOff, 0, nullptr,
              [] { return g_giControl.lightPick < 0 || g_giControl.lightPick > 0 ? 1 : 0; }, [] { return 1; },
              [](int v) { g_giControl.lightPick = v; }, true, nullptr},
+            // Transparent materials (decals, glass) keep their opacity under more than 4 lights; lights lost for a few frames
+            // at portals kept (LightPrepareHook).
+            // The decals themselves (the engine's e_decals, through the console), to compare.
+            {4, "Декали|Decals", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.decals.load(); }, [] { return 1; },
+             [](int v) {
+                 CryMTConsoleCommand(v ? "e_decals 1" : "e_decals 0");
+                 g_giControl.decals = v;
+             },
+             true, nullptr},
+            {4, "Декали и стекло при >4 ламп|Decals, glass under >4 lights", 0, 1, 1, true, fullOpacity, 0, nullptr, [] { return CryMTFullOpacity(); },
+             [] { return CryMTFullOpacityBase(); }, [](int v) { g_giControl.fullOpacity = v; }, true, nullptr},
+            {4, "Лампы у порталов без моргания|Lights at portals held", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return g_giControl.lightHold < 0 || g_giControl.lightHold > 0 ? 1 : 0; }, [] { return 1; },
+             [](int v) { g_giControl.lightHold = v; }, true, nullptr},
             // The glow's halos resolved over time (glow.inc) and TAA's still lines (taa.hlsl), off to compare (2026-11-25).
             {4, "Ореолы свечения без дрожания|Steady glow halos", 0, 1, 1, true, onOff, 0, nullptr, [] { return GlowAaOn() ? 1 : 0; },
              [] { return GlowAaBase() ? 1 : 0; }, [](int v) { g_giControl.glowAa = v; }, true, nullptr},

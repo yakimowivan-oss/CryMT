@@ -53,6 +53,8 @@ uint32_t CryMTTopFlush();   // CryMT.cpp: top-level flushes the render thread be
 void CryMTConsoleCommand(const char* command); // CryMT.cpp, main thread: the panel's engine settings
 void CryMTSetTimeOfDay(float hours);           // CryMT.cpp, main thread: the panel's time of day
 void CryMTSetAaMode(int mode);                  // CryMT.cpp, main thread: the panel's anti-aliasing mode
+int CryMTFullOpacity();                         // CryMT.cpp: opacity under more than 4 lights kept, now and by default
+int CryMTFullOpacityBase();
 bool CryMTIsEditor();                           // CryMT.cpp: an editor hosts the engine (Editor.exe, CRYMT_EDITOR=1)
 GiControl g_giControl;
 

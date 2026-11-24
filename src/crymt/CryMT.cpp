@@ -3443,6 +3443,9 @@ void DlssBeforeList(uintptr_t renderer)
 // LightSortHook's counts: frames sorted, with more than 32 lights in view, lights that came in for another; the most in view.
 uint64_t g_lightPickFrames, g_lightPickOver, g_lightPickSwaps;
 int g_lightPickMost;
+extern uint64_t g_lightsHeld;
+int FullOpacityNow(); // below: the opacity under many lights kept, now
+bool ApplyFullOpacity(); // below: the switch's byte written (main, once a frame)
 void DlssWriteStats(FILE* f)
 {
     if (!g_dlssOn)
@@ -3454,7 +3457,8 @@ void DlssWriteStats(FILE* f)
                 static_cast<unsigned long long>(g_renderer), static_cast<int16_t>(viewport), static_cast<int16_t>(viewport >> 16),
                 static_cast<uint16_t>(viewport >> 32), static_cast<uint16_t>(viewport >> 48));
     }
-    fprintf(f, "lights: frames sorted %llu, with more than 32 in view %llu (most %d), lights that came in for another %llu\n",
+    fprintf(f, "\nlights held at portals %llu; opacity under many lights kept %d", static_cast<unsigned long long>(g_lightsHeld), FullOpacityNow());
+    fprintf(f, "\nlights: frames %llu, with more than 32 past the engine's tests %llu (most %d), lights that came in for another %llu\n",
             static_cast<unsigned long long>(g_lightPickFrames), static_cast<unsigned long long>(g_lightPickOver), g_lightPickMost,
             static_cast<unsigned long long>(g_lightPickSwaps));
     fprintf(f, "dlss: batch lists given the jitter back (their projection had lost it) %llu\n", static_cast<unsigned long long>(g_rejitteredLists));
@@ -9529,13 +9533,16 @@ void RenderSysEventHook(void* self, int event, uintptr_t wparam, uintptr_t lpara
     g_origRenderSysEvent(self, event, wparam, lparam);
 }
 
-// The frame's 32 lights (Crysis6156.h kLightSortCall): the engine keeps the first 32 of its list that the camera sees, by the
-// entities' addresses, so in a scene with more of them lamps near the camera go out as the view turns (the user's level 123,
-// 2026-11-25: DLights 32 of 32). With more than 32 in view the list is put into this order instead: the sun; the 31 most
-// important by brightness and by how large their sphere is from the camera (the lights kept in the frame before a little
-// ahead, shadow casters too), in the engine's own order; the others by importance (they take the places of those the
-// engine's portals reject). The least important of the kept ones are dimmed and a light that takes a place comes in over
-// 0.3 s, so a change is no pop. CRYMT_LIGHTPICK=0 (crymt_gictl lightpick, the panel): the engine's order.
+// The frame's 32 lights (Crysis6156.h kLightPrepareCall): the engine keeps the first 32 of its list that the camera and the
+// portals let through, by the entities' addresses, so in a scene with more of them lamps near the camera go out as the view
+// turns (the user's level 123, 2026-11-25: DLights 32 of 32). Its limit in PrepareLightSourcesForRendering is lifted to 127;
+// after it the 32 most important lights stay (brightness x how large their sphere is from the camera, the ones kept before
+// and shadow casters a little ahead), in the engine's order, and the others leave the list as the engine drops them. A light
+// that loses its place goes out over 0.3 s and one that waited in view comes in as long; one that just came into view is
+// there at once, and an important one (2.5 x) takes the weakest leaving one's place at once. The choice before 2026-11-25 02:00 was made
+// before the portals and dimmed lights for ones they then rejected (blinks at portals, the user).
+// CRYMT_LIGHTPICK=0 (crymt_gictl lightpick, the panel): the engine's 32.
+// CRYMT_LIGHTLOG=2: lights gone for 1 to 3 frames and back, to logs\mt\crymt_lightblink.txt, with where they were lost.
 bool LightPickOn()
 {
     static const bool base = [] {
@@ -9546,169 +9553,447 @@ bool LightPickOn()
     return live >= 0 ? live != 0 : base;
 }
 
-extern "C" void LightSortHook(uint8_t* list, size_t count, size_t size, int(__cdecl* compare)(const void*, const void*))
+struct LightKept
 {
-    constexpr int kLimit = 32, kMost = 128, kDimmed = 4;
-    struct Kept
-    {
-        const void* entity;
-        float fade;
-    };
-    static Kept kept[kLimit];
-    static int keptCount;
-    static const void* waiting[kMost]; // in view but left out in the frame before
-    static int waitingCount;
-    static int64_t lastTime;
-    if (size != kLightBytesSize || count > static_cast<size_t>(kMost) || count < 2 || !LightPickOn())
-    {
-        qsort(list, count, size, compare);
-        keptCount = waitingCount = 0;
-        return;
-    }
-    g_lightPickFrames++;
-    struct Item
-    {
-        uint8_t* light;
-        float importance;
-        int tier; // 0 the sun, 1 in view, 2 not in view or no real light
-    };
-    Item items[kMost];
-    const float* cam = reinterpret_cast<const float*>(kPassCamera);
-    const float eye[3] = {cam[3], cam[7], cam[11]};
-    const auto visible = reinterpret_cast<bool (*)(const void*, const float*)>(kSphereVisibleFn);
-    int inView = 0;
-    float newest = 0;
-    for (size_t i = 0; i < count; i++)
-        newest = std::max(newest, *reinterpret_cast<const float*>(list + i * size + kLightStartTime));
-    for (size_t i = 0; i < count; i++)
-    {
-        uint8_t* l = list + i * size;
-        Item& it = items[i];
-        it.light = l;
-        it.importance = 0;
-        const uint32_t flags = *reinterpret_cast<const uint32_t*>(l + kLightFlags);
-        const float* o = reinterpret_cast<const float*>(l + kLightOrigin);
-        const float radius = *reinterpret_cast<const float*>(l + kLightRadius);
-        if (flags & 0x40000)
-        {
-            it.tier = 0;
-            inView++;
-            continue;
-        }
-        const float sphere[4] = {o[0], o[1], o[2], radius};
-        it.tier = 2;
-        if ((flags & kLightFlagsFake) || !(radius > 0) || !visible(reinterpret_cast<const void*>(kPassCamera), sphere))
-            continue;
-        it.tier = 1;
-        inView++;
-        const float* c = reinterpret_cast<const float*>(l + kLightColour);
-        const float d = std::sqrt((o[0] - eye[0]) * (o[0] - eye[0]) + (o[1] - eye[1]) * (o[1] - eye[1]) + (o[2] - eye[2]) * (o[2] - eye[2]));
-        const float reach = radius / std::max(d, 0.5f * radius);
-        it.importance = reach * reach * (0.25f + std::min(std::max(c[0] * 0.2126f + c[1] * 0.7152f + c[2] * 0.0722f, 0.0f), 8.0f));
-        if (flags & 0x10)
-            it.importance *= 1.5f;
-        const void* entity = *reinterpret_cast<const void* const*>(l + kLightEntity);
-        for (int k = 0; k < keptCount; k++)
-            if (kept[k].entity == entity)
-                it.importance *= 1.3f;
-    }
-    g_lightPickMost = std::max(g_lightPickMost, inView);
-    if (inView <= kLimit)
-    {
-        qsort(list, count, size, compare);
-        keptCount = waitingCount = 0;
-        return;
-    }
-    g_lightPickOver++;
-    const int n = static_cast<int>(count);
-    std::sort(items, items + n, [compare](const Item& a, const Item& b) {
-        if (a.tier != b.tier)
-            return a.tier < b.tier;
-        if (a.tier == 1 && a.importance != b.importance)
-            return a.importance > b.importance;
-        return compare(a.light, b.light) < 0;
-    });
-    int suns = 0;
-    while (suns < n && items[suns].tier == 0)
-        suns++;
-    const int places = std::max(kLimit - suns, 0);
-    LARGE_INTEGER now, freq;
-    QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&freq);
-    const float step = std::min(std::max(static_cast<float>(now.QuadPart - lastTime) / static_cast<float>(freq.QuadPart), 0.0f), 0.1f) / 0.3f;
-    lastTime = now.QuadPart;
-    // The fades of the lights kept now; one not kept before that waited in view comes in from nothing.
-    Kept next[kLimit];
-    int nextCount = 0;
-    for (int k = 0; k < places && suns + k < n && items[suns + k].tier == 1; k++)
-    {
-        uint8_t* l = items[suns + k].light;
-        const void* entity = *reinterpret_cast<const void* const*>(l + kLightEntity);
-        const float target = k < places - kDimmed ? 1.0f : static_cast<float>(places - k) / static_cast<float>(kDimmed + 1);
-        float fade = -1;
-        for (int j = 0; j < keptCount; j++)
-            if (kept[j].entity == entity)
-                fade = kept[j].fade;
-        if (fade < 0)
-        {
-            bool waited = false;
-            for (int j = 0; j < waitingCount; j++)
-                waited |= waiting[j] == entity;
-            fade = waited ? 0.0f : target;
-            g_lightPickSwaps += waited ? 1 : 0;
-        }
-        fade = fade < target ? std::min(fade + step, target) : std::max(fade - step, target);
-        next[nextCount++] = {entity, fade};
-        // Only a light added again this frame (its colour is fresh): the others would be dimmed again and again.
-        if (fade < 1 && *reinterpret_cast<const float*>(l + kLightStartTime) >= newest - 0.0005f)
-            for (int c = 0; c < 3; c++)
-            {
-                reinterpret_cast<float*>(l + kLightColour)[c] *= fade;
-                reinterpret_cast<float*>(l + kLightColour + 0x10)[c] *= fade;
-            }
-    }
-    waitingCount = 0;
-    for (int k = suns + places; k < n && items[k].tier == 1; k++)
-        waiting[waitingCount++] = *reinterpret_cast<const void* const*>(items[k].light + kLightEntity);
-    memcpy(kept, next, sizeof(Kept) * nextCount);
-    keptCount = nextCount;
-    // The kept ones in the engine's own order (the light ids and their groups stay steady from frame to frame).
-    std::sort(items + suns, items + std::min(suns + places, n), [compare](const Item& a, const Item& b) { return compare(a.light, b.light) < 0; });
-    static uint8_t sorted[kMost * kLightBytesSize];
-    for (int i = 0; i < n; i++)
-        memcpy(sorted + i * size, items[i].light, size);
-    memcpy(list, sorted, n * size);
+    const void* entity;
+    float fade;
+};
+struct LightPickState
+{
+    LightKept kept[32];
+    int keptCount = 0;
+    const void* seen[128]; // the real lights that passed the engine's tests in the frame before
+    int seenCount = 0;
+    int64_t lastTime = 0;
+};
+
+// The light's place in importance from the pass camera.
+float LightImportance(const uint8_t* l, const float* eye)
+{
+    const float* o = reinterpret_cast<const float*>(l + kLightOrigin);
+    const float radius = std::max(*reinterpret_cast<const float*>(l + kLightRadius), 0.01f);
+    const float* c = reinterpret_cast<const float*>(l + kLightColour);
+    const float d = std::sqrt((o[0] - eye[0]) * (o[0] - eye[0]) + (o[1] - eye[1]) * (o[1] - eye[1]) + (o[2] - eye[2]) * (o[2] - eye[2]));
+    const float reach = radius / std::max(d, 0.5f * radius);
+    const float bright = std::min(std::max(c[0] * 0.2126f + c[1] * 0.7152f + c[2] * 0.0722f, 0.0f), 8.0f);
+    return reach * reach * (0.25f + bright) * (*reinterpret_cast<const uint32_t*>(l + kLightFlags) & 0x10 ? 1.5f : 1.0f);
 }
 
-// The sort's call is "call [rip + x]" (6 bytes): a near call to a jump and a nop in its place.
-bool RedirectLightSort()
+// Which of the `real` lights stay (keep[i]) and at what brightness (fade[i]); seconds: since the last call.
+void PickLights(LightPickState& st, const uint8_t* lights, int real, const float* eye, float seconds, bool* keep, float* fade)
 {
-    auto* p = reinterpret_cast<uint8_t*>(kLightSortCall);
-    const uint8_t* lea = p - 13;
-    int32_t rel = 0;
-    memcpy(&rel, lea + 3, 4);
-    if (p[0] != 0xFF || p[1] != 0x15 || lea[0] != 0x4C || lea[1] != 0x8D || lea[2] != 0x0D || kLightSortCall - 13 + 7 + rel != kLightSortCompare)
+    constexpr int kLimit = 32;
+    const float step = std::min(std::max(seconds, 0.0f), 0.1f) / 0.3f;
+    const auto entityOf = [&](int i) { return *reinterpret_cast<const void* const*>(lights + i * kLightBytesSize + kLightEntity); };
+    const auto find = [&](const void* e) {
+        for (int k = 0; k < st.keptCount; k++)
+            if (st.kept[k].entity == e)
+                return &st.kept[k];
+        return static_cast<LightKept*>(nullptr);
+    };
+    const auto wasSeen = [&](const void* e) {
+        for (int k = 0; k < st.seenCount; k++)
+            if (st.seen[k] == e)
+                return true;
         return false;
-    uint8_t* cave = nullptr;
-    for (uintptr_t hint = (kLightSortCall & ~uintptr_t{0xFFFF}) + 0x4000000; hint < kLightSortCall + 0x40000000 && !cave; hint += 0x10000)
-        cave = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(hint), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
-    if (!cave)
+    };
+    int suns = 0;
+    int order[128];
+    int n = 0;
+    float importance[128];
+    for (int i = 0; i < real; i++)
+    {
+        keep[i] = false;
+        fade[i] = 1.0f;
+        if (*reinterpret_cast<const uint32_t*>(lights + i * kLightBytesSize + kLightFlags) & 0x40000)
+        {
+            keep[i] = true;
+            suns++;
+            continue;
+        }
+        importance[i] = LightImportance(lights + i * kLightBytesSize, eye) * (find(entityOf(i)) ? 1.3f : 1.0f);
+        order[n++] = i;
+    }
+    const int places = std::max(kLimit - suns, 0);
+    std::sort(order, order + n, [&](int a, int b) { return importance[a] > importance[b]; });
+    // The wanted ones are the first `places`; the kept ones past them leave over 0.3 s, holding their place meanwhile.
+    int used = 0;
+    float out[128];
+    for (int k = 0; k < n; k++)
+    {
+        const int i = order[k];
+        const LightKept* was = find(entityOf(i));
+        out[i] = -1;
+        if (!was)
+            continue;
+        out[i] = k < places ? std::min(was->fade + step, 1.0f) : was->fade - step;
+        keep[i] = out[i] > 0.02f;
+        used += keep[i] ? 1 : 0;
+    }
+    for (int k = 0; k < std::min(n, places); k++)
+    {
+        const int i = order[k];
+        if (keep[i])
+            continue;
+        if (used >= places)
+        {
+            // No place: the weakest of the leaving ones goes at once for a much more important light.
+            int weakest = -1;
+            for (int j = n - 1; j >= places && weakest < 0; j--)
+                if (keep[order[j]])
+                    weakest = order[j];
+            if (weakest < 0 || importance[i] < 2.5f * importance[weakest])
+                continue;
+            keep[weakest] = false;
+            used--;
+        }
+        keep[i] = true;
+        used++;
+        out[i] = wasSeen(entityOf(i)) ? step : 1.0f; // it waited in view: in from nothing; new in view: at once
+        if (wasSeen(entityOf(i)))
+            g_lightPickSwaps++;
+    }
+    st.keptCount = st.seenCount = 0;
+    for (int i = 0; i < real; i++)
+    {
+        st.seen[st.seenCount++] = entityOf(i);
+        if (!keep[i] || (*reinterpret_cast<const uint32_t*>(lights + i * kLightBytesSize + kLightFlags) & 0x40000))
+            continue;
+        fade[i] = std::min(std::max(out[i], 0.0f), 1.0f);
+        st.kept[st.keptCount++] = {entityOf(i), fade[i]};
+    }
+}
+
+// CRYMT_LIGHTLOG=2: per frame each light's stage (0 not in the engine's list, 1 in it but rejected by the engine's tests,
+// 2 passed but left out by the pick, 3 drawn); a light drawn, gone for 1..3 frames and drawn again is a blink.
+uint64_t g_lightBlinks[3];
+void LogLightBlinks(const uint8_t* engine, const void* const* before, int beforeCount, const void* const* passed, int passedCount)
+{
+    struct Track
+    {
+        const void* entity;
+        uint64_t lastDrawn, lastFrame;
+        int lostStage;
+        float at[4];
+    };
+    static std::vector<Track> tracks;
+    static uint64_t frame;
+    frame++;
+    const uint8_t* lights = *reinterpret_cast<const uint8_t* const*>(engine + kEngineLights);
+    const int real = *reinterpret_cast<const int*>(engine + kEngineRealLights);
+    const auto has = [](const void* const* list, int n, const void* e) {
+        for (int i = 0; i < n; i++)
+            if (list[i] == e)
+                return true;
         return false;
-    const auto target = reinterpret_cast<uint64_t>(&LightSortHook);
-    cave[0] = 0x48;
-    cave[1] = 0xB8;
-    memcpy(cave + 2, &target, 8);
-    cave[10] = 0xFF;
-    cave[11] = 0xE0;
+    };
+    static FILE* file;
+    for (int i = 0; i < real; i++)
+    {
+        const uint8_t* l = lights + i * kLightBytesSize;
+        const void* e = *reinterpret_cast<const void* const*>(l + kLightEntity);
+        auto it = std::find_if(tracks.begin(), tracks.end(), [e](const Track& t) { return t.entity == e; });
+        if (it == tracks.end())
+        {
+            tracks.push_back({e, frame, frame, 3, {}});
+            it = tracks.end() - 1;
+        }
+        else if (it->lastDrawn + 1 < frame && it->lastDrawn + 4 >= frame)
+        {
+            g_lightBlinks[std::min(it->lostStage, 2)]++;
+            static int lines;
+            if (!file)
+                fopen_s(&file, CryMTLog("crymt_lightblink.txt").c_str(), "w");
+            if (file && lines++ < 2000)
+            {
+                const float* cam = reinterpret_cast<const float*>(kPassCamera);
+                fprintf(file, "frame %llu (light frame %llu): gone %llu frames, lost %s; light %.1f %.1f %.1f radius %.1f colour %.2f %.2f %.2f flags %x; camera %.2f %.2f %.2f; real %d of %d passed, list %d\n",
+                        static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(frame),
+                        static_cast<unsigned long long>(frame - it->lastDrawn - 1),
+                        it->lostStage == 0 ? "before the list" : it->lostStage == 1 ? "in the engine's tests" : "in the pick",
+                        *reinterpret_cast<const float*>(l + 4), *reinterpret_cast<const float*>(l + 8), *reinterpret_cast<const float*>(l + 12),
+                        *reinterpret_cast<const float*>(l + kLightRadius), *reinterpret_cast<const float*>(l + kLightColour),
+                        *reinterpret_cast<const float*>(l + kLightColour + 4), *reinterpret_cast<const float*>(l + kLightColour + 8),
+                        *reinterpret_cast<const uint32_t*>(l + kLightFlags), cam[3], cam[7], cam[11], real, passedCount, beforeCount);
+                fflush(file);
+            }
+        }
+        it->lastDrawn = frame;
+        it->lostStage = 3;
+    }
+    for (Track& t : tracks)
+        if (t.lastDrawn + 1 == frame) // drawn the frame before, not now
+            t.lostStage = has(passed, passedCount, t.entity) ? 2 : has(before, beforeCount, t.entity) ? 1 : 0;
+    if (tracks.size() > 4096)
+        tracks.clear();
+}
+
+// Lights the engine's portal and area tests lose for 1 to 3 frames as the camera crosses a portal (level 123, 2026-11-25: 14 in
+// one flight, with the engine's own choice of lights alike): a light that passed within the last 4 frames, whose sphere the
+// camera sees and whose entity is in the engine's list of this frame or among the level's lights, stays at the end of the real
+// lights, with its projector's camera. CRYMT_LIGHTHOLD=0 (crymt_gictl lighthold, the panel): not.
+uint64_t g_lightsHeld;
+void HoldLights(uint8_t* engine, const void* const* before, int beforeCount)
+{
+    struct Seen
+    {
+        const void* entity;
+        uint64_t frame;
+        bool hasCamera;
+        uint8_t light[kLightBytesSize];
+        uint8_t camera[kLightCameraBytes];
+    };
+    static std::vector<Seen> seen;
+    static uint64_t frame;
+    frame++;
+    static const bool base = [] {
+        wchar_t v[8] = {};
+        return !(GetEnvironmentVariableW(L"CRYMT_LIGHTHOLD", v, 8) && _wtoi(v) == 0);
+    }();
+    const int live = g_giControl.lightHold;
+    int& total = *reinterpret_cast<int*>(engine + kEngineLightCount);
+    int& real = *reinterpret_cast<int*>(engine + kEngineRealLights);
+    const int capacity = *reinterpret_cast<const int*>(engine + kEngineLightCount + 4);
+    uint8_t* lights = *reinterpret_cast<uint8_t**>(engine + kEngineLights);
+    uint8_t* cameras = *reinterpret_cast<uint8_t**>(engine + kEngineLightCameras);
+    int& cameraCount = *reinterpret_cast<int*>(engine + kEngineLightCameras + 8);
+    if (!(live >= 0 ? live != 0 : base) || !lights || real < 0 || real > 128 || real > total)
+    {
+        seen.clear();
+        return;
+    }
+    const auto entityOf = [&](int i) { return *reinterpret_cast<const void* const*>(lights + i * kLightBytesSize + kLightEntity); };
+    const int passed = real;
+    const auto inView = reinterpret_cast<bool (*)(const void*, const float*)>(kSphereVisibleFn);
+    const void* const* entities = *reinterpret_cast<const void* const* const*>(engine + kEngineLightEntities);
+    const int entityCount = *reinterpret_cast<const int*>(engine + kEngineLightEntities + 8);
+    for (const Seen& s : seen)
+    {
+        if (s.frame + 4 < frame || s.frame == frame || total + 1 > capacity || real >= 127)
+            continue;
+        bool now = false, alive = false;
+        for (int i = 0; i < passed && !now; i++)
+            now = entityOf(i) == s.entity;
+        if (now)
+            continue;
+        for (int i = 0; i < beforeCount && !alive; i++)
+            alive = before[i] == s.entity;
+        for (int i = 0; entities && i < entityCount && i < 4096 && !alive; i++)
+            alive = entities[i] == s.entity;
+        const float* o = reinterpret_cast<const float*>(s.light + kLightOrigin);
+        const float sphere[4] = {o[0], o[1], o[2], *reinterpret_cast<const float*>(s.light + kLightRadius)};
+        if (!alive || !inView(reinterpret_cast<const void*>(kPassCamera), sphere) || (s.hasCamera && !cameras))
+            continue;
+        if (s.hasCamera && real >= *reinterpret_cast<const int*>(engine + kEngineLightCameras + 12))
+        {
+            reinterpret_cast<void (*)(void*, int, int)>(kLightCameraReserveFn)(engine + kEngineLightCameras, real + 8, cameraCount);
+            cameras = *reinterpret_cast<uint8_t**>(engine + kEngineLightCameras);
+        }
+        uint8_t* at = lights + real * kLightBytesSize;
+        memmove(at + kLightBytesSize, at, (total - real) * kLightBytesSize);
+        memcpy(at, s.light, kLightBytesSize);
+        *reinterpret_cast<int*>(at) = -1;
+        memset(at + 0x118, 0, 0x80); // its render elements (the engine let them go with the light)
+        if (s.hasCamera)
+        {
+            memcpy(cameras + real * kLightCameraBytes, s.camera, kLightCameraBytes);
+            cameraCount = std::max(cameraCount, real + 1);
+        }
+        real++;
+        total++;
+        g_lightsHeld++;
+    }
+    // This frame's lights as they passed the engine's tests (not the held ones again).
+    for (int i = 0; i < passed; i++)
+    {
+        const uint8_t* l = lights + i * kLightBytesSize;
+        const uint32_t flags = *reinterpret_cast<const uint32_t*>(l + kLightFlags);
+        if (flags & 0x40000) // the sun
+            continue;
+        const void* e = entityOf(i);
+        auto it = std::find_if(seen.begin(), seen.end(), [e](const Seen& s) { return s.entity == e; });
+        if (it == seen.end())
+        {
+            seen.emplace_back();
+            it = seen.end() - 1;
+            it->entity = e;
+        }
+        it->frame = frame;
+        memcpy(it->light, l, kLightBytesSize);
+        it->hasCamera = (flags & 0x40) && cameras && i < cameraCount;
+        if (it->hasCamera)
+            memcpy(it->camera, cameras + i * kLightCameraBytes, kLightCameraBytes);
+    }
+    seen.erase(std::remove_if(seen.begin(), seen.end(), [](const Seen& s) { return s.frame + 8 < frame; }), seen.end());
+}
+
+extern "C" void LightPrepareHook(uint8_t* engine)
+{
+    static const bool blinkLog = [] {
+        wchar_t v[8] = {};
+        return GetEnvironmentVariableW(L"CRYMT_LIGHTLOG", v, 8) && _wtoi(v) == 2;
+    }();
+    const auto original = reinterpret_cast<void (*)(uint8_t*)>(kLightPrepareFn);
+    if (CryMTRenderLevel() != 0)
+    {
+        original(engine);
+        return;
+    }
+    ApplyFullOpacity();
+    static const void* before[128];
+    static const void* passed[128];
+    int beforeCount = 0, passedCount = 0;
+    const auto gather = [engine](const void** out, int count) {
+        const uint8_t* lights = *reinterpret_cast<const uint8_t* const*>(engine + kEngineLights);
+        count = std::min(count, 128);
+        for (int i = 0; i < count; i++)
+            out[i] = *reinterpret_cast<const void* const*>(lights + i * kLightBytesSize + kLightEntity);
+        return count;
+    };
+    beforeCount = gather(before, *reinterpret_cast<const int*>(engine + kEngineLightCount));
+    original(engine);
+    int& total = *reinterpret_cast<int*>(engine + kEngineLightCount);
+    int& real = *reinterpret_cast<int*>(engine + kEngineRealLights);
+    uint8_t* lights = *reinterpret_cast<uint8_t**>(engine + kEngineLights);
+    if (blinkLog)
+        passedCount = gather(passed, real);
+    HoldLights(engine, before, beforeCount);
+    lights = *reinterpret_cast<uint8_t**>(engine + kEngineLights);
+    static LightPickState state;
+    g_lightPickFrames++;
+    g_lightPickMost = std::max(g_lightPickMost, real);
+    g_lightPickOver += real > 32 ? 1 : 0;
+    const bool pick = LightPickOn();
+    if (real > 128 || real < 0 || real > total || !lights)
+        return;
+    bool keep[128];
+    float fade[128];
+    if (pick)
+    {
+        LARGE_INTEGER now, freq;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&freq);
+        const float* cam = reinterpret_cast<const float*>(kPassCamera);
+        const float eye[3] = {cam[3], cam[7], cam[11]};
+        PickLights(state, lights, real, eye, static_cast<float>(now.QuadPart - state.lastTime) / static_cast<float>(freq.QuadPart), keep, fade);
+        state.lastTime = now.QuadPart;
+        // Only a light added again this frame is dimmed (its colour is fresh: the others would be dimmed again and again).
+        float newest = 0;
+        for (int i = 0; i < real; i++)
+            newest = std::max(newest, *reinterpret_cast<const float*>(lights + i * kLightBytesSize + kLightStartTime));
+        for (int i = 0; i < real; i++)
+        {
+            uint8_t* l = lights + i * kLightBytesSize;
+            if (keep[i] && fade[i] < 1 && *reinterpret_cast<const float*>(l + kLightStartTime) >= newest - 0.0005f)
+                for (int c = 0; c < 3; c++)
+                {
+                    reinterpret_cast<float*>(l + kLightColour)[c] *= fade[i];
+                    reinterpret_cast<float*>(l + kLightColour + 0x10)[c] *= fade[i];
+                }
+        }
+    }
+    else // the engine's: the first 32
+    {
+        for (int i = 0; i < real; i++)
+            keep[i] = i < 32;
+        state.keptCount = state.seenCount = 0;
+    }
+    int kept = 0;
+    for (int i = 0; i < real; i++)
+        kept += keep[i] ? 1 : 0;
+    if (kept < real)
+    {
+        // The others leave the list (as the engine drops them); a projector's camera moves with its light.
+        uint8_t* cameras = *reinterpret_cast<uint8_t**>(engine + kEngineLightCameras);
+        int& cameraCount = *reinterpret_cast<int*>(engine + kEngineLightCameras + 8);
+        int newCameras = 0, to = 0;
+        for (int i = 0; i < real; i++)
+        {
+            uint8_t* l = lights + i * kLightBytesSize;
+            if (!keep[i])
+            {
+                reinterpret_cast<void (*)(uint8_t*, uint8_t*)>(kLightFreeFn)(engine, l);
+                continue;
+            }
+            if (to != i)
+            {
+                memcpy(lights + to * kLightBytesSize, l, kLightBytesSize);
+                if (cameras && i < cameraCount)
+                    memcpy(cameras + to * kLightCameraBytes, cameras + i * kLightCameraBytes, kLightCameraBytes);
+            }
+            if (i < cameraCount)
+                newCameras = to + 1;
+            to++;
+        }
+        memmove(lights + to * kLightBytesSize, lights + real * kLightBytesSize, (total - real) * kLightBytesSize);
+        total -= real - to;
+        real = to;
+        if (cameras)
+            cameraCount = std::min(cameraCount, newCameras);
+    }
+    if (blinkLog)
+        LogLightBlinks(engine, before, beforeCount, passed, passedCount);
+}
+
+// The engine's own limit (cmp r12d, 0x20) lifted to 127, its list then cut by LightPrepareHook.
+bool RedirectLightPrepare()
+{
+    auto* p = reinterpret_cast<uint8_t*>(kLightLimitCompare);
+    if (p[0] != 0x41 || p[1] != 0x83 || p[2] != 0xFC || p[3] != 0x20 ||
+        !RedirectCall(kLightPrepareCall, kLightPrepareFn, reinterpret_cast<const void*>(&LightPrepareHook)))
+        return false;
     DWORD old;
-    VirtualProtect(cave, 4096, PAGE_EXECUTE_READ, &old);
-    uint8_t code[6] = {0xE8, 0, 0, 0, 0, 0x90};
-    const int32_t newRel = static_cast<int32_t>(reinterpret_cast<intptr_t>(cave) - static_cast<intptr_t>(kLightSortCall + 5));
-    memcpy(code + 1, &newRel, 4);
-    VirtualProtect(p, 6, PAGE_EXECUTE_READWRITE, &old);
-    memcpy(p, code, 6);
-    VirtualProtect(p, 6, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), p, 6);
+    VirtualProtect(p, 4, PAGE_EXECUTE_READWRITE, &old);
+    p[3] = 0x7F;
+    VirtualProtect(p, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 4);
+    return true;
+}
+
+// A transparent material (decals, glass) keeps its opacity under more than 4 lights. The engine divides it by the batch's light
+// passes, for the base pass's alpha too: blood of opacity 0.99 on a floor with 8 lights was laid with 0.495, half see-through
+// (the user's stands on level 123, 2026-11-25: 4 lights right, 8 pale; by the lights in view, so it changed as the camera
+// turned; the game has it). The base pass is drawn once and the lights add on it, so nothing needs the division. One byte: the
+// "je" over it made a "jmp". Default where the GI runs (Full; the presets without it keep the game's look); CRYMT_FULLOPACITY=0 /
+// 1, crymt_gictl fullopacity, the panel (live: main writes the byte).
+int FullOpacityBase()
+{
+    static const int base = [] {
+        wchar_t v[8] = {};
+        if (GetEnvironmentVariableW(L"CRYMT_FULLOPACITY", v, 8))
+            return _wtoi(v) != 0 ? 1 : 0;
+        return GetEnvironmentVariableW(L"CRYMT_GI", v, 8) && _wtoi(v) != 0 ? 1 : 0;
+    }();
+    return base;
+}
+
+int FullOpacityNow() { return g_giControl.fullOpacity >= 0 ? (g_giControl.fullOpacity != 0 ? 1 : 0) : FullOpacityBase(); }
+
+// Once a frame on main: the byte as the switch says; false at a site that is not the engine's.
+bool ApplyFullOpacity()
+{
+    static int state = -1; // -1 not looked at, -2 another code there
+    if (state == -2)
+        return false;
+    auto* p = reinterpret_cast<uint8_t*>(kOpacityDivideJump);
+    if (state == -1)
+    {
+        if (p[0] != 0x74 || p[1] != 0x10)
+        {
+            state = -2;
+            return false;
+        }
+        DWORD old;
+        VirtualProtect(p, 2, PAGE_EXECUTE_READWRITE, &old);
+        state = 0;
+    }
+    const int want = FullOpacityNow();
+    if (want != state)
+    {
+        *reinterpret_cast<volatile uint8_t*>(p) = want ? 0xEB : 0x74;
+        FlushInstructionCache(GetCurrentProcess(), p, 2);
+        state = want;
+    }
     return true;
 }
 
@@ -10571,6 +10856,12 @@ void RunTestCommands()
                 g_giControl.aaDebug = v, keepGi = true;
             else if (_stricmp(name, "taastatic") == 0) // TAA: this frame's share on still pixels, percent (5; 0 off)
                 g_giControl.taaStatic = v, keepGi = true;
+            else if (_stricmp(name, "decallog") == 0) // the next frame's blended draws to d3d12.txt
+                g_giControl.decalLog = true, keepGi = true;
+            else if (_stricmp(name, "fullopacity") == 0) // opacity under more than 4 lights kept 1 / the engine's 0
+                g_giControl.fullOpacity = v, keepGi = true;
+            else if (_stricmp(name, "lighthold") == 0) // lights lost at portals held 1 / 0
+                g_giControl.lightHold = v, keepGi = true;
             else if (_stricmp(name, "lightpick") == 0) // more than 32 lights in view: the most important kept 1 / the engine's 0
                 g_giControl.lightPick = v, keepGi = true;
             else if (_stricmp(name, "glowaa") == 0) // the glow's halos resolved over time 1 / 0
@@ -11320,6 +11611,8 @@ void CryMTConsoleCommand(const char* command) { ConsoleCommand(command); }
 void CryMTSetTimeOfDay(float hours) { SetTimeOfDay(hours, true); }
 void CryMTSetAaMode(int mode) { SetAaMode(mode); }
 bool CryMTIsEditor() { return g_editor; }
+int CryMTFullOpacityBase() { return FullOpacityBase(); }
+int CryMTFullOpacity() { return FullOpacityNow(); }
 
 extern "C" void __cdecl FenceHook(int reason)
 {
@@ -11994,8 +12287,10 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         SetupLog(RedirectCall(kCloudRecursiveCall, kCloudRecursiveFn, reinterpret_cast<const void*>(&CloudRecursiveHook))
                      ? "recursive cloud draw checked (no clouds in the engine cube)"
                      : "recursive cloud draw site mismatch, clouds may show in the engine cube");
-        SetupLog(RedirectLightSort() ? "lights: the 32 most important kept (the engine keeps 32 by address)"
-                                     : "lights: the sort's call site mismatch, the engine's 32 stay");
+        SetupLog(ApplyFullOpacity() ? "transparent materials: the opacity's division by light passes found"
+                                    : "transparent materials: the opacity's code differs, the engine's stays");
+        SetupLog(RedirectLightPrepare() ? "lights: the 32 most important kept (the engine keeps 32 by address)"
+                                        : "lights: the light preparation's code differs, the engine's 32 stay");
         if (EnvCubeSetting("CRYMT_LIGHTCAMCHECK", 1) != 0) // 0: the engine's own test (A/B)
             SetupLog(RedirectCall(kLightCamTestCall, kLightCamTestFn, reinterpret_cast<const void*>(&LightCamTestThunk))
                          ? "projector lights' camera test checked (camera-index crash)"

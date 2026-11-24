@@ -768,6 +768,8 @@ bool Device::ApplyOnce(bool indexed)
     FlushBarriers();
     if (m_postLog)
         PostLogDraw();
+    if (g_giControl.decalLog.load(std::memory_order_relaxed))
+        DecalLogDraw();
     return true;
 }
 
