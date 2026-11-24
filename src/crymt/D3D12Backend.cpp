@@ -261,6 +261,11 @@ const char* const kTaaShader =
 #include "shaders/taa.hlsl"
     ;
 
+// The glow's halos resolved over time (Device::RunGlow, d3d12/glow.inc).
+const char* const kGlowShader =
+#include "shaders/glow.hlsl"
+    ;
+
 // FSR's depth input copied into R32F (Device::RunFsr, d3d12/fsr.inc).
 const char* const kFsrDepthShader =
 #include "shaders/fsr.hlsl"
@@ -537,9 +542,13 @@ public:
         RestoreListState();
     }
 
+#include "d3d12/glow.inc"
+
     void SceneDone(const DlssSceneInfo* info)
     {
         m_stats.scenes++;
+        if (m_postLog)
+            PostLogText("--- scene done", m_rtv[0] ? m_rtv[0]->info : nullptr, m_dsv ? m_dsv->info : nullptr);
         m_pastScene = true;
         m_sceneForPresent = true;
         m_doneColour = m_rtv[0] ? m_rtv[0]->info : nullptr;
@@ -828,6 +837,7 @@ public:
         }
         m_barriers.push_back(Transition(m_dlssOut, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         m_stats.dlssFrames++;
+        RunGlow(*info, color->width, color->height, motion);
     }
 #include "d3d12/dumps.inc"
 #include "d3d12/dlss.inc"
@@ -1876,6 +1886,8 @@ void Dx12WriteStats(FILE* f, double frames)
             static_cast<unsigned long long>(s.objectMotionCopies), static_cast<unsigned long long>(s.bendMotionPasses));
     fprintf(f, "  DLSS bias mask (water, particles): frames %llu, draws %llu, given to DLSS %llu\n", static_cast<unsigned long long>(s.biasFrames),
             static_cast<unsigned long long>(s.biasDraws), static_cast<unsigned long long>(s.biasGiven));
+    fprintf(f, "  glow: frames with glow lists %u, its halos resolved over time %llu (without history %llu)\n", dx12::g_device->m_glowFrames,
+            static_cast<unsigned long long>(s.glowRuns), static_cast<unsigned long long>(s.glowResets));
     fprintf(f, "  anti-aliasing: mode %d at the end; SMAA frames %llu, before the HUD %llu, T2x %llu (mixed with the frame before %llu); FSR frames %llu; "
                "TAA frames %llu (without history %llu)\n",
             Dx12AaMode(), static_cast<unsigned long long>(s.smaaRuns), static_cast<unsigned long long>(s.smaaAtHud), static_cast<unsigned long long>(s.smaaT2x),

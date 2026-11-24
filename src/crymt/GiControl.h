@@ -80,6 +80,8 @@ struct GiControl
                                                              // environment's sun hidden in shadow 1 / 0; -1 as CRYMT_*
     std::atomic<int> pbrFiles{-1}; // the .pbr companions' maps (Illum) 1 / 0; -1 as CRYMT_PBR_FILES
     std::atomic<int> taaFeedback{-1}, taaGamma{-1}, taaSharpen{-1}; // TAA tuning, percent; -1 as CRYMT_TAA_*
+    std::atomic<int> taaStatic{-1}; // ... this frame's share on still pixels whose change is the jitter's, percent (0: off)
+    std::atomic<int> glowAa{-1};    // the glow's halos resolved over time 1 / 0; -1 as CRYMT_GLOWAA (1)
     // The temporal anti-aliasing's parts off one at a time (panel: Engine > "Temporal AA: debug"; 2026-11-20, the grey
     // flicker in Sandbox X's game mode with T2x / FSR / TAA): 0 all on, 1 no camera jitter, 2 no motion vectors, 3 no
     // viewport depth cut-out (the editors), 4 no hand-over work at all (the jitter alone), 5 no jitter given back to

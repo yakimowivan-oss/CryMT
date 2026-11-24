@@ -450,6 +450,11 @@
             // game mode comes from (2026-11-20).
             {4, "Временной AA: отладка|Temporal AA: debug", 0, 5, 1, true, aaDebugNames, 0, nullptr, [] { return g_giControl.aaDebug.load(); },
              [] { return 0; }, [](int v) { g_giControl.aaDebug = v; }, true, nullptr},
+            // The glow's halos resolved over time (glow.inc) and TAA's still lines (taa.hlsl), off to compare (2026-11-25).
+            {4, "Ореолы свечения без дрожания|Steady glow halos", 0, 1, 1, true, onOff, 0, nullptr, [] { return GlowAaOn() ? 1 : 0; },
+             [] { return GlowAaBase() ? 1 : 0; }, [](int v) { g_giControl.glowAa = v; }, true, nullptr},
+            {4, "TAA: тонкие линии в покое|TAA: thin still lines", 0, 1, 1, true, onOff, 0, nullptr, [] { return TaaStatic() > 0 ? 1 : 0; },
+             [] { return TaaStaticBase() > 0 ? 1 : 0; }, [](int v) { g_giControl.taaStatic = v ? std::max(TaaStaticBase(), 5) : 0; }, true, nullptr},
             // The last tone curve: the engine's, Khronos PBR Neutral, AgX, AgX punchy (kTonemapDecl), to compare; the
             // exposure against each one's own, matched to the engine's mid tones.
             {4, "Тонмаппинг|Tone mapping", 0, 3, 1, true, tonemap, 0, nullptr, [] { return TonemapMode(); },

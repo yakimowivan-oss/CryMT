@@ -639,6 +639,8 @@
         FlushBarriers();
         m_list->ClearRenderTargetView(v->cpu, color, 0, nullptr);
         m_stats.rtClears++;
+        if (m_postLog)
+            PostLogText("clear", v->info, nullptr);
         NoteClear(static_cast<TextureCore*>(v->info), color, 0.0f, 0);
     }
 
@@ -682,6 +684,8 @@
         Require(st, D3D12_RESOURCE_STATE_COPY_SOURCE);
         FlushBarriers();
         m_list->CopyResource(dt->res, st->res);
+        if (m_postLog)
+            PostLogText("copy", dt, st);
     }
 
     void STDMETHODCALLTYPE CopySubresourceRegion(ID3D10Resource* dst, UINT dstSub, UINT x, UINT y, UINT z, ID3D10Resource* src, UINT srcSub,
@@ -703,6 +707,8 @@
         TextureCore* st = AsTexture(src);
         if (dt && st)
             CopyTexture(dt, dstSub, x, y, z, st, srcSub, box);
+        if (dt && st && m_postLog)
+            PostLogText("copy region", dt, st);
     }
 
     void STDMETHODCALLTYPE UpdateSubresource(ID3D10Resource* dst, UINT sub, const D3D10_BOX* box, const void* data, UINT rowPitch, UINT depthPitch) override;
@@ -723,6 +729,8 @@
         Require(st, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
         FlushBarriers();
         m_list->ResolveSubresource(dt->res, dstSub, st->res, srcSub, format);
+        if (m_postLog)
+            PostLogText("resolve", dt, st);
     }
 
     // ---- getters

@@ -148,6 +148,14 @@ void Device::PassName(const char* text)
         RunSmaa(m_sceneBackbuffer, true);
         return;
     }
+    // CryMT.cpp GpuBatchList around the top scene's glow lists.
+    if (!strcmp(text, "CryMT glow") || !strcmp(text, "CryMT glow end"))
+    {
+        m_glowList = !text[10];
+        if (m_glowList)
+            PostLogStart();
+        return;
+    }
     // CryMT.cpp EnvCubeUpdate marks the engine's cube render in stream order (with or without pass names).
     // "CryMT engine cube" (a face mixed in), "... fresh" (it replaces the old one), "... end" (the HDR copy takes it).
     // A start mark may end in " f<n>": the engine's face this render draws (the culling per face).
@@ -633,6 +641,11 @@ bool Device::ApplyOnce(bool indexed)
         }
         UnbindReflTargets();
     }
+    if (m_glowList && m_rtv[0])
+    {
+        m_glowTarget = m_rtv[0]->info;
+        m_glowTargetFrame = m_frame;
+    }
     if (m_pastScene && m_rtv[0] && m_rtv[0]->info == m_doneColour)
     {
         m_note.lateDraws++;
@@ -753,6 +766,8 @@ bool Device::ApplyOnce(bool indexed)
         m_stencilRefDirty = false;
     }
     FlushBarriers();
+    if (m_postLog)
+        PostLogDraw();
     return true;
 }
 
@@ -818,6 +833,9 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 if (!m_pastScene && s == kPS && m_rtv[0] && m_rtv[0]->info != v->info && LikeSceneColour(v->info) &&
                     LikeSceneColour(m_rtv[0]->info) && m_ps && m_ps->plainCopy)
                     NotePreCopy(m_rtv[0]->info, "copy shader");
+                // The half-size copy of the glow target the halos are made from (glow.inc), drawn before the hand-over.
+                if (s == kPS && m_glowTargetFrame == m_frame && v->info == m_glowTarget && !m_pastScene && m_rtv[0] && m_rtv[0]->info != v->info)
+                    NoteGlowCopy(static_cast<TextureCore*>(m_rtv[0]->info));
                 if (s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder)
                     Require(m_foliageSrv->info, kSrvState);
                 if (s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame)

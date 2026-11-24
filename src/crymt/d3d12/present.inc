@@ -176,6 +176,11 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
 {
     m_note.frame = m_frame;
     m_notes[m_frame % 16] = m_note;
+    if (m_postLog)
+    {
+        m_postLog = false;
+        Log("post log: present");
+    }
     if (CopyLog() && m_frame % 600 == 300)
     {
         Log("pre-DLSS copies, frame %llu: %u (hand-over in [%s])", static_cast<unsigned long long>(m_frame), m_preCopyCount, m_handOverPass.c_str());

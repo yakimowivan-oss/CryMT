@@ -8,6 +8,11 @@
 // own centre (Gaussian weights by each sample's distance with the jitter taken out: steady from frame to frame, as
 // Unreal's TAA). The first-person weapon (depth under 0.1, its own camera) often has no motion vectors (the engine's
 // motion blur pass gives them): there a tighter box and more of this frame, no ghost of its sway.
+// Still pixels (2026-11-25): a line thinner than a pixel is missed by every sample of the 3x3 neighbourhood in many of the
+// jitter's frames; the box then holds the background alone and cut the line out of the history again and again. The
+// history's alpha keeps the mean change of the pixel against its history while it stands still (0 where it moved): a
+// change within a few of those is the jitter's, the history is kept as it is and this frame mixed in by staticShare; a
+// greater one (a light, a shadow, something uncovered) takes the box as before.
 // Written to the history for the next frame; the scene's output is the history sharpened (sharpen: AMD's contrast-
 // adaptive sharpening, CAS, MIT, on the Karis-tonemapped colour; the history itself stays unsharpened).
 // A C++ raw string literal: D3D12Backend.cpp includes it as kTaaShader.
@@ -33,7 +38,8 @@ cbuffer Constants : register(b0)
     float2 jitter;    // pixels: how far the jitter moved this frame's image (+x right, +y down)
     float sharpness;  // sharpen: 0..1
     float writeOut;   // main: 1 writes the scene's output too (no sharpen pass: debug, sharpness 0)
-    float2 pad;
+    float staticShare; // this frame's share on still pixels whose change is the jitter's (0: off)
+    float devScale;    // how many mean changes against the history are still the jitter's
 };
 static const float kWeaponDepth = 0.1;
 
@@ -137,6 +143,7 @@ void main(uint3 id : SV_DispatchThreadID)
     const float2 prevUv = (float2(p) + 0.5) * invSize + motion;
     const bool weapon = nearest < kWeaponDepth;
     float3 result = centre;
+    float dev = 0.0;
     float3 debugColour = float3(0.0, 0.0, 1.0); // blue: no history
     if (reset < 0.5 && all(prevUv >= 0.0) && all(prevUv <= 1.0))
     {
@@ -154,13 +161,26 @@ void main(uint3 id : SV_DispatchThreadID)
         if (biasOn > 0.5)
             alpha = max(alpha, saturate(biasTex.Load(int3(p, 0))) * 0.9);
         result = lerp(clipped, centre, alpha);
+        if (staticShare > 0.0 && !weapon && length(motion * size) < 0.1)
+        {
+            const float oldDev = historyTex.SampleLevel(linearClamp, prevUv, 0).a;
+            const float3 d = abs(centre - history);
+            const float diff = max(d.x, max(d.y, d.z));
+            const float expected = devScale * oldDev + 0.01;
+            // How far the change is the jitter's: 1 within the expected, 0 from twice that on.
+            float same = saturate((2.0 * expected - diff) / expected);
+            if (biasOn > 0.5)
+                same *= saturate(1.0 - biasTex.Load(int3(p, 0)) * 4.0);
+            result = lerp(result, lerp(history, centre, staticShare), same);
+            dev = lerp(oldDev, diff, 0.1);
+        }
         const float moved = length(clipped - history) / max(length(history), 1.0e-3);
         debugColour = float3(saturate(moved * 4.0), 1.0 - saturate(moved * 4.0), 0.0);
     }
     const float3 rgb = InvTonemap(YCoCgToRgb(result));
     if (writeOut > 0.5)
         outTex[p] = debug > 0.5 ? float4(lerp(Luma(source.rgb).xxx * 0.3, debugColour, 0.5), source.a) : float4(rgb, source.a);
-    historyOut[p] = float4(rgb, 1.0);
+    historyOut[p] = float4(rgb, dev);
 }
 
 // The output: this frame's TAA result (t1 here) sharpened, CAS's way: each pixel against its 4 neighbours with a

@@ -20,6 +20,21 @@
     bool m_taaHavePrev = false;
     float m_taaPrevView[16] = {}, m_taaPrevPos[3] = {};
 
+    // This frame's share on still pixels, percent (CRYMT_TAA_STATIC 0..1, 0 off; live: crymt_gictl taastatic, the panel).
+    static int TaaStaticBase()
+    {
+        static const int base = [] {
+            char t[32] = {};
+            return GetEnvironmentVariableA("CRYMT_TAA_STATIC", t, sizeof(t)) ? static_cast<int>(atof(t) * 100.0 + 0.5) : 5;
+        }();
+        return base;
+    }
+    static int TaaStatic()
+    {
+        const int live = g_giControl.taaStatic;
+        return live >= 0 ? live : TaaStaticBase();
+    }
+
     static DXGI_FORMAT TypedColour(DXGI_FORMAT f)
     {
         return f == DXGI_FORMAT_R16G16B16A16_TYPELESS ? DXGI_FORMAT_R16G16B16A16_FLOAT : f;
@@ -155,6 +170,8 @@
         }();
         const int liveSharp = g_giControl.taaSharpen;
         const float sharpness = liveSharp >= 0 ? liveSharp * 0.01f : sharpBase;
+        // Still pixels (the shader's staticShare): the history's alpha is needed for it.
+        const float staticShare = TypedColour(colourFormat) == DXGI_FORMAT_R16G16B16A16_FLOAT ? TaaStatic() * 0.01f : 0.0f;
         const bool debugView = Dx12AaMode() == kAaTaaDebug;
         const bool sharpen = !debugView && sharpness > 0.0f;
         static const float speed = [] {
@@ -222,7 +239,7 @@
         g.dev->CreateUnorderedAccessView(m_taaHist[m_taaCur], nullptr, nullptr, at(6));
         const float c[16] = {static_cast<float>(w), static_cast<float>(h), 1.0f / w, 1.0f / h, reset ? 1.0f : 0.0f, feedback, gamma,
                              bias ? 1.0f : 0.0f, debugView ? 1.0f : 0.0f, speed, info.jitterX, info.jitterY, sharpness, sharpen ? 0.0f : 1.0f,
-                             0.0f, 0.0f};
+                             staticShare, 5.0f};
         PassName("CryMT TAA");
         m_list->SetComputeRootSignature(m_taaRoot);
         m_list->SetComputeRoot32BitConstants(0, 16, c, 0);

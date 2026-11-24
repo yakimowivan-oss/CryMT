@@ -3548,6 +3548,13 @@ extern "C" void __fastcall GpuBatchList(uintptr_t renderer, int first, int last,
     }
     if (g_dlssOn && first != last && GetCurrentThreadId() == g_rtTid)
         DlssBeforeList(renderer);
+    // The top scene's glow lists (filter 0x10), marked for the back end in stream order: their target is drawn with the
+    // camera's jitter before the scene's hand-over, so no anti-aliasing resolves it (d3d12/glow.inc).
+    const bool glow = g_dlssOn && (filter & 0x10) && first != last && GetCurrentThreadId() == g_rtTid &&
+                      *reinterpret_cast<const int*>(kRecurseLevel) == 1 &&
+                      renderer == (g_editor ? g_mainRenderer.load(std::memory_order_acquire) : g_renderer);
+    if (glow)
+        D3DLayerPassName("CryMT glow");
     const bool named = g_passNames && first != last;
     if (named)
         PassNameBegin(renderer, filter, nullptr);
@@ -3563,6 +3570,8 @@ extern "C" void __fastcall GpuBatchList(uintptr_t renderer, int first, int last,
     }
     if (named)
         PassNameEnd();
+    if (glow)
+        D3DLayerPassName("CryMT glow end");
 }
 
 // Jumps from the first 13 bytes of FUN_380A4480 to GpuBatchList; the trampoline runs them and continues.
@@ -10371,6 +10380,10 @@ void RunTestCommands()
                 g_giControl.taaGamma = v, keepGi = true;
             else if (_stricmp(name, "aadebug") == 0) // the temporal AA's parts off: 1 jitter, 2 motion vectors, 3 depth cut-out, 4 all
                 g_giControl.aaDebug = v, keepGi = true;
+            else if (_stricmp(name, "taastatic") == 0) // TAA: this frame's share on still pixels, percent (5; 0 off)
+                g_giControl.taaStatic = v, keepGi = true;
+            else if (_stricmp(name, "glowaa") == 0) // the glow's halos resolved over time 1 / 0
+                g_giControl.glowAa = v, keepGi = true;
             else if (_stricmp(name, "taasharpen") == 0) // TAA: the output's sharpening 0..100 (50)
                 g_giControl.taaSharpen = v, keepGi = true;
             else if (_stricmp(name, "smaa") == 0) // SMAA 1x 1 / no anti-aliasing 0

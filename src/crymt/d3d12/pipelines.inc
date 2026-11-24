@@ -214,6 +214,7 @@ struct Stats
     uint64_t smaaRuns, smaaAtHud; // SMAA 1x frames (d3d12/smaa.inc), of them at the "CryMT HUD" mark (before the HUD)
     uint64_t fsrFrames;           // FSR native AA frames (d3d12/fsr.inc)
     uint64_t smaaT2x, smaaT2xResolved; // SMAA T2x frames, of them mixed with the frame before
+    uint64_t glowRuns, glowResets;     // the glow's temporal pass (d3d12/glow.inc), of them without history
     uint64_t taaFrames, taaResets;     // TAA frames (d3d12/taa.inc), of them without history
     uint64_t voxGeomDraws, voxGeomNoCamera, voxGeomSkipped, voxGeomNoPso, voxGeomPsos, voxGeomFoliage; // RunVoxelGeometry
     uint64_t voxGeomSolid; // of voxGeomDraws: not foliage
