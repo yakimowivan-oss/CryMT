@@ -10113,6 +10113,52 @@ bool RedirectLightPrepare()
     return true;
 }
 
+// Lamps of a room seen through a door went out for a frame (mine 2389 2345 236: 8 times in 30 s, the engine's list 1 light in place
+// of 7; golden_run's "room behind a door", 2026-11-25). The engine takes a lamp when its VisArea was seen at most 2 ids ago, the id
+// moving on with every pass of the scene: 1 a frame, 2 with a planar reflection. The engine cube draws a face a frame (2), and
+// where main synchronizes with the render thread between the face and its own pass (the fill window's id caught up early) the
+// step is 3: every lamp of the room left out. None with the cube off, with a face every 4th frame or with CRYMT_FILL=0. The
+// tolerance is 6 with the GI (Full, where the cube is): one byte, 2 ids more than the worst step seen; the lamps' other tests
+// stay. CRYMT_LIGHTAREAS=<ids> (2 the engine's), crymt_gictl lightareas.
+int LightAreasBase()
+{
+    static const int base = [] {
+        wchar_t v[8] = {};
+        if (GetEnvironmentVariableW(L"CRYMT_LIGHTAREAS", v, 8))
+            return std::min(std::max(_wtoi(v), 2), 60);
+        return GetEnvironmentVariableW(L"CRYMT_GI", v, 8) && _wtoi(v) != 0 ? 6 : 2;
+    }();
+    return base;
+}
+
+// Once a frame on main, as ApplyFullOpacity; false at a site that is not the engine's.
+bool ApplyLightAreas()
+{
+    static int state = -1; // -1 not looked at, -2 another code there, else the tolerance
+    if (state == -2)
+        return false;
+    auto* p = reinterpret_cast<uint8_t*>(kLightAreaCompare);
+    if (state == -1)
+    {
+        if (p[0] != 0x83 || p[1] != 0xF8 || p[2] != 0x02 || p[3] != 0x0F || p[4] != 0x8E)
+        {
+            state = -2;
+            return false;
+        }
+        DWORD old;
+        VirtualProtect(p, 3, PAGE_EXECUTE_READWRITE, &old);
+        state = 2;
+    }
+    const int want = g_giControl.lightAreas >= 2 ? std::min(g_giControl.lightAreas.load(), 60) : LightAreasBase();
+    if (want != state)
+    {
+        reinterpret_cast<volatile uint8_t*>(p)[2] = static_cast<uint8_t>(want);
+        FlushInstructionCache(GetCurrentProcess(), p, 3);
+        state = want;
+    }
+    return true;
+}
+
 // A transparent material (decals, glass) keeps its opacity under more than 4 lights. The engine divides it by the batch's light
 // passes, for the base pass's alpha too: blood of opacity 0.99 on a floor with 8 lights was laid with 0.495, half see-through
 // (the user's stands on level 123, 2026-11-25: 4 lights right, 8 pale; by the lights in view, so it changed as the camera
@@ -11088,6 +11134,8 @@ void RunTestCommands()
                 g_giControl.glossEnv = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "gilamps") == 0) // tests: how many of the GI's lamps light the voxels
                 g_giControl.giLamps = std::min(std::max(v, 0), kGiLamps), keepGi = true;
+            else if (_stricmp(name, "lightareas") == 0) // lamps in VisAreas: the engine's frame tolerance (2 its own)
+                g_giControl.lightAreas = std::min(std::max(v, 2), 60), keepGi = true;
             else if (_stricmp(name, "masksun") == 0) // tests: 0 the shadow mask's red taken as the sun's everywhere, as before
                 g_giControl.maskSun = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "sssfacet") == 0) // the screen-space shadows' fade on surfaces the sun grazes: the cosine (0: none)
@@ -11223,6 +11271,7 @@ void SetTimeOfDay(float hours, bool force = true)
 void GiHotkeys()
 {
     ApplyFullOpacity(); // the panel's "decals, glass under >4 lights" (main, once a frame)
+    ApplyLightAreas();
     if (!g_giKeys)
         return;
     LARGE_INTEGER now, freq;
@@ -12530,6 +12579,7 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
                      : "recursive cloud draw site mismatch, clouds may show in the engine cube");
         SetupLog(ApplyFullOpacity() ? "transparent materials: the opacity's division by light passes found"
                                     : "transparent materials: the opacity's code differs, the engine's stays");
+        SetupLog(ApplyLightAreas() ? "lamps in VisAreas: the engine's frame tolerance found" : "lamps in VisAreas: the code of the engine's frame tolerance differs, it stays");
         // The light pick and hold (LightPrepareHook) are PARKED (the user, 2026-11-25: lights still blink while moving
         // through level 123 with them; back later): the engine's own choice unless CRYMT_LIGHTPICK=1 or CRYMT_LIGHTHOLD=1.
         {

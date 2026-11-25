@@ -81,6 +81,7 @@ struct GiControl
     std::atomic<int> matSsrFirst{-1};     // ... the first-person view's stock materials' way 0..3; -1 as CRYMT_MATSSR_FIRST
     std::atomic<int> glossEnv{-1};        // A: Illum's gloss map in the reflection's level 1 / 0; -1 as CRYMT_GLOSSENV
     std::atomic<int> giLamps{24};         // tests: how many of the GI's lamps light the voxels (8 as before 2026-11-25)
+    std::atomic<int> lightAreas{-1};      // lamps in VisAreas: the engine's frame tolerance (2 its own); -1 as CRYMT_LIGHTAREAS
     std::atomic<int> maskSun{1};          // tests: 0 the shadow mask's red taken as the sun's in rooms without it, as before
     std::atomic<int> sssFacet{-1};        // the screen-space shadows' fade on grazed surfaces, cosine x 1000; -1 as CRYMT_SSS_FACET
     std::atomic<int> sssFirst{1};         // the screen-space shadows' longer pass for the first-person view 1 / 0 (A/B)
