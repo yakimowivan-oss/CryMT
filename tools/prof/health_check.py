@@ -11,6 +11,8 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RULES = json.load(open(os.path.join(HERE, "golden_health.json"), encoding="utf-8"))
+# In an editor (several viewports) these are not 0 in sessions that looked right (2026-11-25, Sandbox X, 238000 frames): told, not red.
+EDITOR = ("GI reads after the scene", "shadow lights left out", "carry-back conflicts")
 SESSIONS = r"D:\Games\Crysis-RE\logs\sessions"
 
 
@@ -31,7 +33,8 @@ def check(d):
     gi = re.search(r", GI (\d+), voxel updates", census) if census else None
     preset = "mt" if census is None else "full" if gi and int(gi.group(1)) > 0 else "dx12"
     texts = {"crymt_stats.txt": stats, "d3d10_census.txt": census, "d3d12.txt": read(d, "d3d12.txt")}
-    out, n = [], 0
+    editor = "editor's main viewport" in stats
+    out, told, n = [], [], 0
     for r in RULES:
         if preset not in r.get("presets", [preset]) or texts.get(r["file"]) is None or "min" in r:
             continue
@@ -44,7 +47,7 @@ def check(d):
             v = float(m.group(1))
         n += 1
         if "max" in r and v > r["max"]:
-            out.append("%s %g (at most %g)" % (r["name"], v, r["max"]))
+            (told if editor and r["name"] in EDITOR else out).append("%s %g (at most %g)" % (r["name"], v, r["max"]))
     frames = re.search(r"^frames=(\d+)", stats, re.M)
     hang = read(d, "crymt_hang.txt") or ""
     stamp = datetime.datetime.fromtimestamp(when)
@@ -52,8 +55,10 @@ def check(d):
              if os.path.exists(os.path.join(d, "crymt_hang.txt")) and abs(os.path.getmtime(os.path.join(d, "crymt_hang.txt")) - when) < 3600]
     if hangs:
         out.append("hang records near the session: %s" % " ".join(t for t, _ in hangs[-3:]))
-    print("%s  %s  %s, %s frames: %s" % (stamp.strftime("%m-%d %H:%M"), d, preset, frames.group(1) if frames else "?",
+    print("%s  %s  %s%s, %s frames: %s" % (stamp.strftime("%m-%d %H:%M"), d, preset, " in an editor" if editor else "", frames.group(1) if frames else "?",
                                          "green (%d counters)" % n if not out else "RED\n    " + "\n    ".join(out)))
+    for t in told:
+        print("    in an editor, not judged: " + t)
     return len(out)
 
 
