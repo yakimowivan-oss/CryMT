@@ -78,6 +78,36 @@
         }
     }
 
+    // Poison test (CRYMT_POISON b): the blocks let go since the last list are filled by this one and go back to their heap
+    // once it completed (a new owner's data may come in an upload list before that).
+    void PoisonBlocks() // under g.lock, at the start of a list
+    {
+        if (g_blocks.poison.empty())
+            return;
+        if (!m_poisonBuffer)
+        {
+            m_poisonBuffer = CreateBufferResource(D3D12_HEAP_TYPE_UPLOAD, kPoisonPattern, D3D12_RESOURCE_STATE_GENERIC_READ);
+            if (m_poisonBuffer)
+                memcpy(MapWhole(m_poisonBuffer), PoisonPattern(), kPoisonPattern);
+        }
+        std::vector<Block> blocks;
+        blocks.swap(g_blocks.poison);
+        for (const Block& b : blocks)
+        {
+            const uint64_t bytes = 256ull << b.cls;
+            if (m_poisonBuffer)
+            {
+                PrepareCopyDest(b.page);
+                FlushBarriers();
+                for (uint64_t at = 0; at < bytes; at += kPoisonPattern)
+                    m_list->CopyBufferRegion(b.page->res, b.offset + at, m_poisonBuffer, 0, std::min(bytes - at, kPoisonPattern));
+                g_mem.poisonBlocks++;
+            }
+            DeferCall([b] { g_blocks.Put(b); });
+        }
+    }
+    ID3D12Resource* m_poisonBuffer = nullptr;
+
     void CopyBuffer(Buffer12* dst, uint64_t dstOffset, Buffer12* src, uint64_t srcOffset, uint64_t bytes)
     {
         if (dst->Dynamic() || !dst->Res() || !src->Res() || !bytes)
@@ -91,7 +121,11 @@
             return;
         }
         if (BufferPage* p = dst->Page())
+        {
+            MemWritten(dst->Track(), dst->Gpu(), static_cast<uint32_t>(dstOffset), static_cast<uint32_t>(bytes),
+                       (dst->desc.BindFlags & (D3D10_BIND_VERTEX_BUFFER | D3D10_BIND_INDEX_BUFFER)) != 0);
             PrepareCopyDest(p);
+        }
         if (dst->Staging())
             dst->gpuWriteSerial = g_mainSerial;
         MarkRead(src);

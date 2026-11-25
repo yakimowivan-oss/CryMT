@@ -32,6 +32,7 @@ void Device::UpdateSubresource(ID3D10Resource* dst, UINT sub, const D3D10_BOX* b
             else if (from < sizeof(b->head))
                 b->headKnown = false;
         }
+        MemWritten(b->Track(), b->Gpu(), from, bytes, (b->desc.BindFlags & (D3D10_BIND_VERTEX_BUFFER | D3D10_BIND_INDEX_BUFFER)) != 0);
         PrepareCopyDest(b->Page());
         FlushBarriers();
         m_list->CopyBufferRegion(b->Res(), b->Offset() + from, up.res, up.offset, bytes);

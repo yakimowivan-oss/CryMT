@@ -85,6 +85,12 @@ public:
         return E_NOINTERFACE;
     }
 
+    // The memory of a released object (memcheck.inc: kept and filled in a poison test).
+    static void operator delete(void* p, size_t n)
+    {
+        ObjectDelete(p, n);
+    }
+
     ULONG STDMETHODCALLTYPE AddRef() override
     {
         return m_refs.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1925,6 +1931,7 @@ void Dx12WriteStats(FILE* f, double frames)
             s.voxGeomSolid / frames, s.voxGeomStale / frames, static_cast<unsigned long long>(s.voxGeomStale));
     fprintf(f, "  GI geometry: lists between a frame's first draw kept and their replay %.1f on average, %llu at most (their memory held until it is done)\n",
             g_replayFrames ? static_cast<double>(g_replayLists) / g_replayFrames : 0.0, static_cast<unsigned long long>(g_replayMost));
+    MemCheckWrite(f);
     fprintf(f, "  GI geometry cache: animated %.1f, new %.1f per frame; level draws left to their turn %.1f per frame\n",
             s.voxGeomAnimated / frames, s.voxGeomFresh / frames, s.voxGeomInTurn / frames);
     fprintf(f, "  GI geometry cache, animated because: layout (bones or per-instance) %.1f, dynamic vertex buffer %.1f, no object buffer %.1f, its matrix not known %.1f per frame\n",

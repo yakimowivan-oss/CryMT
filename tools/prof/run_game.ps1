@@ -2,7 +2,9 @@
 # By default the game runs on a desktop of its own (CRYMT_BACKGROUND=1, the loader's src\crymt\proxy\Background.cpp): no
 # window, no mouse, no keys, no sound, below normal priority: the user goes on working. FPS measured that way counts only if nothing else runs;
 # -Show: a normal window in the foreground.
-# game.cfg is put back after the run: the engine writes r_Width, r_Fullscreen and the volumes of a test into it.
+# The engine's user folder (Documents\My Games\...) is a copy in D:\Games\Crysis-RE\testuser (CRYMT_USERDOCS): the player's
+# game.cfg and profiles copied before every run, the shader cache shared by a junction, no saves: tests leave the player's alone
+# (checked after the run: game.cfg, profiles and saves unchanged).
 #   $r = Invoke-GameRun -Mode 'dlaa' -Gi 1 -Map village -Commands 'crymt_waitlevel;crymt_wait 5;quit' -Out <folder> [-Env @{...}]
 #        [-Wars -Map multiplayer/IA/Steelmill] [-Dll <a CryMT.dll to run instead of the installed one>] [-Limit 300] [-Show]
 # Result: ExitCode (or 'forced'), Seconds, Hang / Crash (new hang records / reports), Problem (empty when nothing is wrong).
@@ -54,14 +56,26 @@ function Invoke-GameRun {
     if (-not (Test-Path "$g\Bin64\dbghelp.dll")) { throw "no $g\Bin64\dbghelp.dll (the CryMT loader)" }
     if ($Commands.Length -gt 8000) { throw "the test commands are $($Commands.Length) characters (at most 8191)" }
     $mt = "$g\CryMT\logs\mt"
-    $cfgs = @('Crysis', 'CrysisWars' | ForEach-Object { Join-Path ([Environment]::GetFolderPath('MyDocuments')) "My Games\$_\game.cfg" } | Where-Object { Test-Path $_ })
-    $saved = @{}; foreach ($c in $cfgs) { $saved[$c] = [IO.File]::ReadAllBytes($c) }
+    $docs = [Environment]::GetFolderPath('MyDocuments')
+    $testDocs = 'D:\Games\Crysis-RE\testuser'
+    foreach ($n in 'Crysis', 'Crysis Wars') {
+        $from = "$docs\My Games\$n"; $to = "$testDocs\My Games\$n"
+        if (-not (Test-Path $from)) { continue }
+        New-Item -ItemType Directory -Force $to | Out-Null
+        Remove-Item "$to\SaveGames", "$to\Profiles" -Recurse -Force -ErrorAction SilentlyContinue
+        Copy-Item "$from\game.cfg" $to -Force -ErrorAction SilentlyContinue
+        Copy-Item "$from\Profiles" $to -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path "$to\Shaders") -and (Test-Path "$from\Shaders")) { New-Item -ItemType Junction -Path "$to\Shaders" -Target "$from\Shaders" | Out-Null }
+    }
+    $mine = { @(Get-ChildItem "$docs\My Games\Crysis", "$docs\My Games\Crysis Wars" -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -notmatch '\\Shaders\\' } | ForEach-Object { "$($_.FullName)|$($_.LastWriteTimeUtc.Ticks)" }) }
+    $userBefore = & $mine
     $hangFile = "$mt\crymt_hang.txt"
     $hangFrom = if (Test-Path $hangFile) { (Get-Item $hangFile).Length } else { 0 }
     $reports = @(Get-ChildItem "$g\CryMT\reports" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
     $installed = if ($Wars) { "$g\CryMT\CryMT_Wars.dll" } else { "$g\CryMT\CryMT.dll" }; $kept = "$installed.run_game"
     if (Test-Path $kept) { Move-Item $kept $installed -Force } # a run broken off before it put the installed one back
-    $vars = @{CRYMT_TESTCMDSEC = '0'; CRYMT_TESTCMD = $Commands}
+    $vars = @{CRYMT_TESTCMDSEC = '0'; CRYMT_TESTCMD = $Commands; CRYMT_USERDOCS = $testDocs}
     if (-not $Show) { $vars['CRYMT_BACKGROUND'] = '1' }
     foreach ($e in $Env.Keys) { $vars[$e] = "$($Env[$e])" }
     $a = "-dx10 -DEVMODE -crymt=$Mode"
@@ -85,7 +99,6 @@ function Invoke-GameRun {
     } finally {
         foreach ($e in $vars.Keys) { Remove-Item "Env:$e" -ErrorAction SilentlyContinue }
         if ($Dll -and (Test-Path $kept)) { Copy-Item $kept $installed -Force; Remove-Item $kept }
-        foreach ($c in $cfgs) { [IO.File]::WriteAllBytes($c, $saved[$c]) }
         [CryMTTest.Desk]::Close()
     }
     $hang = 0
@@ -96,6 +109,8 @@ function Invoke-GameRun {
         if ($Out) { New-Item -ItemType Directory -Force $Out | Out-Null; [IO.File]::WriteAllText("$Out\crymt_hang_new.txt", $text) }
     }
     $crash = @(Get-ChildItem "$g\CryMT\reports" -ErrorAction SilentlyContinue | Where-Object { $reports -notcontains $_.Name -and $_.PSIsContainer }).Count
+    $touched = @(Compare-Object $userBefore (& $mine) | ForEach-Object { ($_.InputObject -split '\|')[0] } | Sort-Object -Unique)
+    if ($touched.Count) { $problem += "the player's files changed: $($touched[0]) (+$($touched.Count - 1))" }
     if ($exit -ne 0) { $problem += "exit $exit" }
     if ($hang) { $problem += "$hang hang records" }
     if ($crash) { $problem += "$crash crash reports" }

@@ -268,7 +268,95 @@
         // replay (ReplayHold), the rings' as long as they have room: a draw is skipped only when a ring went round.
         uint64_t serial;
         uint64_t ringHead, srvHead; // the upload and descriptor rings' heads when it was recorded
+        MemRef refs[12];            // its buffers' memory then (memcheck.inc), of the draws looked at
+        UINT refCount;
+        uint64_t geometryWrites; // g_geometryWriteCount when it was recorded
     };
+    // Its first vertex or index was written in place since it was recorded (how many vertices it reads is not known).
+    static bool ReplayRewritten(const VoxDraw& d)
+    {
+        const uint64_t n = g_geometryWriteCount - d.geometryWrites;
+        if (n > kMemWrites)
+            return true; // too many to tell
+        for (uint64_t k = 0; k < n; k++)
+        {
+            const GeometryWrite& w = g_geometryWrites[(g_geometryWriteCount - 1 - k) % kMemWrites];
+            for (UINT i = 0; i < d.vbCount; i++)
+            {
+                const D3D12_GPU_VIRTUAL_ADDRESS at = d.vb[i].BufferLocation + static_cast<uint64_t>(d.indexed ? std::max(d.base, 0) : d.start) * d.vb[i].StrideInBytes;
+                if (d.vb[i].BufferLocation && at >= w.from && at < w.to)
+                    return true;
+            }
+            if (d.indexed)
+            {
+                const D3D12_GPU_VIRTUAL_ADDRESS at = d.ib.BufferLocation + static_cast<uint64_t>(d.start) * (d.ib.Format == DXGI_FORMAT_R32_UINT ? 4 : 2);
+                if (at >= w.from && at < w.to)
+                    return true;
+            }
+        }
+        return false;
+    }
+    // The memory check: the draws looked at (every 8th, all in a poison test).
+    uint32_t m_memDraws = 0;
+    bool MemLook()
+    {
+        const int level = PoisonMask() ? 2 : g_giControl.memCheck.load(std::memory_order_relaxed);
+        return level >= 2 || (level == 1 && (m_memDraws++ & 7) == 0);
+    }
+    // `from`, `bytes`: what of the buffer the draw may read.
+    static void MemNote(VoxDraw& d, const Buffer12* b, uint64_t from, uint64_t bytes)
+    {
+        MemTrack* t = b ? b->Track() : nullptr;
+        if (b && !t)
+            g_mem.dedicated++;
+        if (t && d.refCount < std::size(d.refs))
+            d.refs[d.refCount++] = {t, t->frees, t->writes, static_cast<uint32_t>(from), static_cast<uint32_t>(std::min<uint64_t>(from + bytes, b->desc.ByteWidth))};
+    }
+    static void MemReplayed(const VoxDraw& d)
+    {
+        bool reused = false, updated = false;
+        for (UINT i = 0; i < d.refCount; i++)
+        {
+            const MemRef& r = d.refs[i];
+            if (r.track->frees != r.frees)
+            {
+                reused = true;
+                g_mem.reusedRefs++;
+            }
+            else if (r.track->writes != r.writes)
+            {
+                const uint32_t n = static_cast<uint16_t>(r.track->writes - r.writes);
+                if (!MemWrittenIn(r, n))
+                {
+                    g_mem.updatedElsewhere++;
+                    r.track->reader = static_cast<uint32_t>(g_mainSerial);
+                    continue;
+                }
+                if (!updated)
+                    LogLimited("memupdated", "memory check: frame %llu: a draw of list %llu is replayed in list %llu after bytes %u..%u of its buffer were written in place (%u writes); vs %016llx, %s, %u indices",
+                               static_cast<unsigned long long>(::CryMTWorldFrame()), static_cast<unsigned long long>(d.serial),
+                               static_cast<unsigned long long>(g_mainSerial), r.from, r.to, n, static_cast<unsigned long long>(d.vsHash),
+                               d.foliage ? "foliage" : d.animated ? "animated" : "solid", d.count);
+                updated = true;
+            }
+            r.track->reader = static_cast<uint32_t>(g_mainSerial);
+        }
+        g_mem.replays++;
+        g_mem.refs += d.refCount;
+        if (reused)
+        {
+            g_mem.reused++;
+            LogLimited("memreused", "memory check: a draw of list %llu is replayed in list %llu (done %llu) with memory let go since", static_cast<unsigned long long>(d.serial),
+                       static_cast<unsigned long long>(g_mainSerial), static_cast<unsigned long long>(g_doneSerial.load()));
+        }
+        if (updated)
+        {
+            g_mem.updated++;
+            if (g_mem.updatedLast != ::CryMTWorldFrame())
+                g_mem.updatedFrames++;
+            g_mem.updatedLast = ::CryMTWorldFrame();
+        }
+    }
     struct VoxCameraPatch
     {
         int slot = -1;
@@ -473,6 +561,7 @@
         d.serial = g_mainSerial;
         d.ringHead = m_frameRing.head;
         d.srvHead = m_srvRing.head;
+        d.geometryWrites = g_geometryWriteCount;
         d.vsCode = &m_vs->code;
         d.vsHash = m_vs->contentHash;
         d.layout = m_layout;
@@ -508,6 +597,23 @@
         d.psSrv = m_stage[kPS].srvTable;
         const StageState& st = m_stage[kVS];
         memcpy(d.cb, st.cbApplied, sizeof(d.cb));
+        if (MemLook())
+        {
+            for (UINT i = 0; i < d.vbCount; i++)
+                if (const Buffer12* b = m_vb[i].buffer)
+                {
+                    const uint64_t first = indexed ? static_cast<uint64_t>(std::max(base, 0)) : start;
+                    MemNote(d, b, d.vb[i].BufferLocation - b->Gpu() + first * d.vb[i].StrideInBytes, std::max(1u, d.vb[i].StrideInBytes));
+                }
+            if (indexed && m_ib)
+            {
+                const uint32_t size = d.ib.Format == DXGI_FORMAT_R32_UINT ? 4 : 2;
+                MemNote(d, m_ib, d.ib.BufferLocation - m_ib->Gpu() + static_cast<uint64_t>(start) * size, static_cast<uint64_t>(count) * size);
+            }
+            for (UINT i = 0; i < kRootCbSlots[kVS]; i++)
+                if (d.cb[i] && st.cb[i] && st.cb[i]->Gpu() == d.cb[i])
+                    MemNote(d, st.cb[i], 0, st.cb[i]->desc.ByteWidth);
+        }
         // Its identity, for voxelizing unchanged objects only now and then: the shader, the buffers and the range, and the
         // object's matrix (PI_ObjMatrix, 3x4 at c0 of VS slot 3) with the translation in the world (the camera-relative
         // matrices moved back by the eye), 2 cm / 0.001 steps. A spinning radar, a door, a falling piece: a new matrix every
@@ -1260,6 +1366,13 @@
                     m_stats.voxGeomStale++;
                     continue;
                 }
+                if (d.geometryWrites != g_geometryWriteCount && ReplayRewritten(d))
+                {
+                    g_geometryRewritten++;
+                    continue;
+                }
+                if (d.refCount)
+                    MemReplayed(d);
                 // The material shader where the z-prepass PS reads a texture; else the plain one, which alpha-tested
                 // materials only get with CRYMT_GI_GEOMETRY=2 (whole cards would fill the cells).
                 ID3DBlob* ps = d.texture >= 0 && Gi().materials ? MaterialPs(d.vs, d.texture, compiled) : nullptr;

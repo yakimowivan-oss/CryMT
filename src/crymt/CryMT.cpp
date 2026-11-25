@@ -10878,6 +10878,8 @@ void RunTestCommands()
                 g_giControl.contact = v;
             else if (_stricmp(name, "probes") == 0)
                 g_giControl.probes = v;
+            else if (_stricmp(name, "memcheck") == 0) // the replayed draws' memory looked at: 0 none, 1 every 8th draw, 2 all
+                g_giControl.memCheck = v;
             else if (_stricmp(name, "geometry") == 0)
                 g_giControl.geometry = v;
             else if (_stricmp(name, "env") == 0)

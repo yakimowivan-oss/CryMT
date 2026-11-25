@@ -283,6 +283,7 @@ void Device::Submit()
     m_srvRing.Reclaim();
     g_initRing.Reclaim();
     BeginList();
+    PoisonBlocks();
     SplitQueries(false);
     m_stats.submissions++;
     DrainDebugMessages();

@@ -44,6 +44,7 @@ struct GiControl
     std::atomic<bool> enabled{true}, panel{true}, fastTime{false};
     std::atomic<bool> weapon{true};     // GI on the first-person view (weapon, hands, held objects)
     std::atomic<int> view{0}; // voxel debug view: 0 off, 1 wire, 2 solid
+    std::atomic<int> memCheck{1};  // replayed draws' memory looked at (d3d12/memcheck.inc): 0 none, 1 every 8th draw, 2 all
     std::atomic<int> geometry{-1}; // voxel geometry: 0 off, 1 on, 2 with foliage as partly open
     std::atomic<int> gtao{-1};     // GTAO in place of the engine's SSAO 1, the SSAO 0
     std::atomic<int> gtaoHistory{-1}; // GTAO's own history weight, the panel's index: 0 off, 1 0.5, 2 0.7, 3 0.9; -1 as

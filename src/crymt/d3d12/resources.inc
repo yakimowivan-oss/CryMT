@@ -200,6 +200,12 @@ public:
         return !Dynamic() && !Staging() ? block.page : nullptr;
     }
 
+    // Its current memory's entry in the memory check (null: memory of its own, staging).
+    MemTrack* Track() const
+    {
+        return Dynamic() ? g_slices.Track(slice) : Staging() ? nullptr : g_blocks.Track(block);
+    }
+
     void STDMETHODCALLTYPE GetType(D3D10_RESOURCE_DIMENSION* d) override
     {
         *d = D3D10_RESOURCE_DIMENSION_BUFFER;
@@ -254,6 +260,7 @@ public:
         {
             slice = retired.front().slice;
             retired.pop_front();
+            g_slices.Done(slice);
         }
         else
             slice = g_slices.Alloc(desc.ByteWidth);

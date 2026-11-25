@@ -30,7 +30,7 @@ void LogLimited(const char* key, const char* format, ...)
     static std::unordered_map<std::string, int> counts;
     {
         std::lock_guard<std::mutex> guard(lock);
-        if (++counts[key] > 5)
+        if (++counts[key] > (strncmp(key, "mem", 3) == 0 ? 40 : 5))
             return;
     }
     char text[512];
@@ -275,6 +275,8 @@ struct AllocatorPool
 // ---------------------------------------------------------------------------------------------------------------------
 // Memory.
 // ---------------------------------------------------------------------------------------------------------------------
+#include "memcheck.inc"
+
 ID3D12Resource* CreateBufferResource(D3D12_HEAP_TYPE heap, uint64_t bytes, D3D12_RESOURCE_STATES state)
 {
     D3D12_HEAP_PROPERTIES hp{};
@@ -355,7 +357,14 @@ struct UploadRing
         while (!marks.empty() && marks.front().first <= g.completed &&
                (marks.front().first < g_replayHoldFence.load(std::memory_order_relaxed) || head - tail > size / 2))
         {
-            tail = marks.front().second;
+            const uint64_t to = marks.front().second;
+            for (uint64_t at = tail; (PoisonMask() & kPoisonRings) && at < to;)
+            {
+                const uint64_t n = std::min(to - at, size - at % size);
+                PoisonFill(cpu + at % size, n);
+                at += n;
+            }
+            tail = to;
             marks.pop_front();
         }
     }
@@ -391,7 +400,12 @@ struct Slice
     uint64_t offset = 0;
     uint8_t* cpu = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
-    int cls = -1; // -1: dedicated resource
+    int cls = -1; // the size class, the page's number above bit 8; -1: dedicated resource
+
+    int Class() const
+    {
+        return cls & 255;
+    }
 };
 
 int SizeClass(uint64_t bytes, int classes)
@@ -406,7 +420,9 @@ struct SliceHeap
 {
     static constexpr int kClasses = 15;
     static constexpr uint64_t kPage = 4u << 20;
+    static constexpr int kMaxPages = 8192; // 32 GB
     std::vector<Slice> free[kClasses];
+    MemTrack* tracks[kMaxPages] = {}; // per page, an entry per 256 bytes (memcheck.inc)
     ID3D12Resource* page = nullptr;
     uint8_t* pageCpu = nullptr;
     D3D12_GPU_VIRTUAL_ADDRESS pageGpu = 0;
@@ -445,11 +461,27 @@ struct SliceHeap
             pageCpu = MapWhole(page);
             pageGpu = page->GetGPUVirtualAddress();
             pageUsed = 0;
+            if (pages < kMaxPages)
+                tracks[pages] = static_cast<MemTrack*>(calloc(kPage >> 8, sizeof(MemTrack)));
             pages++;
         }
-        s = {page, pageUsed, pageCpu + pageUsed, pageGpu + pageUsed, c};
+        s = {page, pageUsed, pageCpu + pageUsed, pageGpu + pageUsed, c | static_cast<int>(pages - 1) << 8};
         pageUsed += bytesC;
         return s;
+    }
+
+    MemTrack* Track(const Slice& s) const
+    {
+        MemTrack* t = s.cls >= 0 && s.cls >> 8 < kMaxPages ? tracks[s.cls >> 8] : nullptr;
+        return t ? t + (s.offset >> 8) : nullptr;
+    }
+
+    // The GPU is done with it: noted, and filled in a poison test.
+    void Done(const Slice& s)
+    {
+        MemFreed(Track(s));
+        if ((PoisonMask() & kPoisonSlices) && s.cpu && s.cls >= 0)
+            PoisonFill(s.cpu, 256ull << s.Class());
     }
 
     void Free(const Slice& s) // the GPU is done with it
@@ -461,8 +493,9 @@ struct SliceHeap
             s.res->Release();
             return;
         }
+        Done(s);
         std::lock_guard<std::mutex> guard(m);
-        free[s.cls].push_back(s);
+        free[s.Class()].push_back(s);
     }
 
     uint64_t FreeBytes()
@@ -509,6 +542,7 @@ struct BufferPage
     uint64_t listSerial = 0;
     PageState listState = kPageCommon;
     bool dedicated = false;
+    MemTrack* tracks = nullptr; // an entry per 256 bytes (memcheck.inc); none for a dedicated one
 };
 
 struct Block
@@ -565,6 +599,7 @@ struct BlockHeap
                 return b;
             }
             p->gpu = p->res->GetGPUVirtualAddress();
+            p->tracks = static_cast<MemTrack*>(calloc(kPage >> 8, sizeof(MemTrack)));
             page = p;
             pageUsed = 0;
             pages++;
@@ -572,6 +607,11 @@ struct BlockHeap
         b = {page, pageUsed, page->gpu + pageUsed, c};
         pageUsed += bytesC;
         return b;
+    }
+
+    static MemTrack* Track(const Block& b)
+    {
+        return b.page && b.page->tracks ? b.page->tracks + (b.offset >> 8) : nullptr;
     }
 
     void Free(const Block& b) // the GPU is done with it
@@ -584,9 +624,20 @@ struct BlockHeap
             delete b.page;
             return;
         }
+        MemFreed(Track(b));
+        if (PoisonMask() & kPoisonBlocks)
+            poison.push_back(b); // filled by the next main list, then given back (Device::PoisonBlocks)
+        else
+            Put(b);
+    }
+
+    void Put(const Block& b)
+    {
         std::lock_guard<std::mutex> guard(m);
         free[b.cls].push_back(b);
     }
+
+    std::vector<Block> poison; // under g.lock
 
     uint64_t FreeBytes()
     {
@@ -632,16 +683,29 @@ struct CpuDescriptors
         return {h};
     }
 
-    void Free(D3D12_CPU_DESCRIPTOR_HANDLE h)
-    {
-        if (!h.ptr)
-            return;
-        std::lock_guard<std::mutex> guard(m);
-        freeList.push_back(h.ptr);
-    }
+    void Free(D3D12_CPU_DESCRIPTOR_HANDLE h); // below
 };
 CpuDescriptors g_srvCpu, g_rtvCpu, g_dsvCpu, g_samplerCpu;
 D3D12_CPU_DESCRIPTOR_HANDLE g_nullSrv, g_defaultSampler;
+
+// A shader resource view in place of what was let go: reads give zeros.
+void PoisonDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE h)
+{
+    if (!g_nullSrv.ptr || h.ptr == g_nullSrv.ptr)
+        return;
+    g.dev->CopyDescriptorsSimple(1, h, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    g_mem.poisonDescriptors++;
+}
+
+void CpuDescriptors::Free(D3D12_CPU_DESCRIPTOR_HANDLE h)
+{
+    if (!h.ptr)
+        return;
+    if ((PoisonMask() & kPoisonDescriptors) && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        PoisonDescriptor(h);
+    std::lock_guard<std::mutex> guard(m);
+    freeList.push_back(h.ptr);
+}
 extern std::atomic<int> g_sceneDumpFrames;
 bool MvSequence();
 int MvSequenceLevel(); // CRYMT_MVSEQ: 1 every target, 2 only DLSS's input, output and vectors (lighter at large sizes)
@@ -673,6 +737,9 @@ struct DescriptorRing
         while (!marks.empty() && marks.front().first <= g.completed &&
                (marks.front().first < g_replayHoldFence.load(std::memory_order_relaxed) || head - tail > size / 2))
         {
+            if (PoisonMask() & kPoisonDescriptors)
+                for (uint64_t at = tail; at < marks.front().second; at++)
+                    PoisonDescriptor({cpu0.ptr + static_cast<SIZE_T>(at % size) * inc});
             tail = marks.front().second;
             marks.pop_front();
         }
