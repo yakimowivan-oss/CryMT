@@ -11064,6 +11064,8 @@ void RunTestCommands()
                 g_giControl.matSsrFirst = std::min(std::max(v, 0), 3), keepGi = true;
             else if (_stricmp(name, "glossenv") == 0) // A: Illum's gloss map in the reflection's level 1 / 0
                 g_giControl.glossEnv = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "masksun") == 0) // tests: 0 the shadow mask's red taken as the sun's everywhere, as before
+                g_giControl.maskSun = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "sssfacet") == 0) // the screen-space shadows' fade on surfaces the sun grazes: the cosine (0: none)
                 g_giControl.sssFacet = std::min(std::max(static_cast<int>(value * 1000.0f + 0.5f), 0), 1000), keepGi = true;
             else if (_stricmp(name, "sssfirst") == 0) // the screen-space shadows' longer pass for the first-person view 1 / 0

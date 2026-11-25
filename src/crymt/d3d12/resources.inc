@@ -901,6 +901,8 @@ public:
     // vfFogColor, slHazeColPartialMieInScatter, slHazeColPartialRayleighInScatter (RunVfog reads them in the fog pass).
     int fogSlot[4] = {-1, -1, -1, -1};
     UINT fogOffset[4] = {};
+    bool shadowMask = false;    // the patched ShadowMaskGen's (CryMT_JitterSampler): draws into the screen's shadow mask ...
+    bool sunMask = false;       // ... with shadowMask: its sun's passes (CryMT_SSSSampler; the terrain's: varianceMapSampler0), not a lamp's
     int vfogSlot = -1;      // the patched fog pass's CryMT_VFogSampler texture slot (RunVfog's volume goes there)
     int vfogParamSlot = -1; // ... its CryMT_VFogParamSampler slot (the parameters, with the mark)
     int postParamSlot = -1; // the patched final HDR pass's CryMT_PostParamSampler slot (tone mapping: UpdatePostParams)
@@ -1002,6 +1004,10 @@ public:
                 env2DSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "CryMT_WaterEnvSampler") == 0)
                 waterEnvSamplerSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_JitterSampler") == 0)
+                shadowMask = true;
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && (strcmp(b.Name, "CryMT_SSSSampler") == 0 || strcmp(b.Name, "varianceMapSampler0") == 0))
+                sunMask = true;
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_VFogSampler") == 0)
                 vfogSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_VFogParamSampler") == 0)

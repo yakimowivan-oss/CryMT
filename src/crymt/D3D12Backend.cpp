@@ -943,6 +943,7 @@ private:
     ID3D10Texture2D* m_foliageTex = nullptr;
     Rtv12* m_foliageRtv = nullptr;
     Rtv12* m_shadowMaskRtv = nullptr; // the deferred shadow pass's target (the sun's shadow in red), for GTAO
+    uint64_t m_maskSunFrame = ~0ull;  // the last frame it drew the sun (else its red is a lamp's)
     uint64_t m_giRunFrame = ~0ull;      // m_frame of the last GI pass: the shaders get the GI texture up to 2 frames later
     uint32_t m_giBindStale = 0;         // draws since the last GI pass left without the GI texture (the GI log)
     // Per frame, for the capture key's log (the DLAA shake): DLSS and GI done, after the scene's hand-over the number of

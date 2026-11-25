@@ -231,12 +231,16 @@
             else
                 NullSrv(at(b0 + 1));
             const auto* mask = m_shadowMaskRtv ? static_cast<const TextureCore*>(m_shadowMaskRtv->info) : nullptr;
+            // Without the sun in it this frame (a room: a lamp's red, or no mask at all while a flickering lamp is off) it reads
+            // as all in the sun's shadow.
             if (mask && mask->width == m_giFullW && mask->height == m_giFullH)
             {
+                constexpr UINT one = D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
+                const bool sunless = g_giControl.maskSun && m_maskSunFrame != m_frame;
                 D3D12_SHADER_RESOURCE_VIEW_DESC md{};
                 md.Format = m_shadowMaskRtv->format;
                 md.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                md.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                md.Shader4ComponentMapping = sunless ? D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(one, one, one, one) : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 md.Texture2D.MipLevels = 1;
                 g.dev->CreateShaderResourceView(m_shadowMaskRtv->info->res, &md, at(b0 + 2));
             }

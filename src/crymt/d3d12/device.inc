@@ -553,6 +553,24 @@ bool Device::ApplyOnce(bool indexed)
         RunSsrBlur();
         PassNameEnd();
     }
+    // The deferred shadow pass (patched ShadowMaskGen; not the water, which reads the same frame texture) draws into the
+    // screen's shadow mask: kept for GTAO. Its red is the sun's, or where the sun is not drawn (a room) the first lamp's.
+    if (m_ps && m_ps->shadowMask && m_rtv[0] && m_rtv[0]->samples == 1)
+    {
+        if (m_ps->sunMask)
+            m_maskSunFrame = m_frame;
+        if (m_rtv[0] != m_shadowMaskRtv)
+        {
+            Bind(m_shadowMaskRtv, m_rtv[0]);
+            static bool logged = false;
+            if (!logged)
+            {
+                logged = true;
+                const auto* t = static_cast<const TextureCore*>(m_rtv[0]->info);
+                Log("sun shadow mask: %ux%u format %d", t->width, t->height, static_cast<int>(m_rtv[0]->format));
+            }
+        }
+    }
     if (m_ps && g_sssPlaceholder && m_sssTriedFrame != m_frame && m_zTargetFrame == m_frame && PsReads(g_sssPlaceholder))
     {
         m_sssTriedFrame = m_frame;
@@ -857,19 +875,6 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     Require(LastParticleLayer()->info, kSrvState);
                 if (s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlur.res)
                     Require(&m_ssrBlur, kSrvState);
-                // The deferred shadow pass (patched ShadowMaskGen: it reads the frame texture) draws into the screen's
-                // shadow mask (the sun in red, as the shaders read it): kept for GTAO.
-                if (s == kPS && v->info == g_jitterPlaceholder && m_rtv[0] && m_rtv[0]->samples == 1 && m_rtv[0] != m_shadowMaskRtv)
-                {
-                    Bind(m_shadowMaskRtv, m_rtv[0]);
-                    static bool logged = false;
-                    if (!logged)
-                    {
-                        logged = true;
-                        const auto* t = static_cast<const TextureCore*>(m_rtv[0]->info);
-                        Log("sun shadow mask: %ux%u format %d", t->width, t->height, static_cast<int>(m_rtv[0]->format));
-                    }
-                }
             }
         }
     if (s == kPS && m_giSrv)
