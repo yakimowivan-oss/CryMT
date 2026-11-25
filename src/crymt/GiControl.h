@@ -50,6 +50,7 @@ struct GiControl
     std::atomic<int> gtaoHistory{-1}; // GTAO's own history weight, the panel's index: 0 off, 1 0.5, 2 0.7, 3 0.9; -1 as
                                       // CRYMT_GI_GTAOHISTORY says
     std::atomic<int> contact{-1};  // contact shadows: 0 off, 1 the old 12 steps, 2 Bend's screen-space shadows
+    std::atomic<int> sssPlanar{1}; // 0: grazing ground taken as edges by the screen-space shadows (as before 2026-11-25; A/B)
     std::atomic<int> sssReach{-1}; // the screen-space shadows' reach (metres); -1 as CRYMT_SSS_REACH says
     std::atomic<int> sssWeapon{-1}; // their thickness on the weapon and hands, the panel's list index; -1 as CRYMT_SSS_WEAPONTHICK
     std::atomic<int> giNear{-1};    // the GI at full strength up to (out by 2.5 x, the baked occlusion in): the panel's list

@@ -11019,6 +11019,8 @@ void RunTestCommands()
                 g_giControl.matSsr = v, keepGi = true;
             else if (_stricmp(name, "matssrstrength") == 0) // ... its strength (0 .. 4)
                 g_giControl.matSsrStrength = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 400), keepGi = true;
+            else if (_stricmp(name, "sssplanar") == 0) // the screen-space shadows tell planes from edges 1 / 0 (A/B)
+                g_giControl.sssPlanar = v, keepGi = true;
             else if (_stricmp(name, "watertest") == 0) // 1: the water's mirrored ray may go below the horizon (A/B)
                 g_giControl.waterTest = v, keepGi = true;
             else if (_stricmp(name, "waterfarsky") == 0) // the far water's sky: 0 the screen's, 1 the cube's

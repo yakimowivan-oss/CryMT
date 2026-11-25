@@ -167,7 +167,7 @@
         k[6] = w;
         k[7] = h;
         put(8, s.sssThickness);
-        put(9, s.sssEdge);
+        put(9, g_giControl.sssPlanar ? s.sssEdge : -s.sssEdge);
         put(10, s.sssContrast);
         put(11, m_sssFar > 0 ? m_sssFar : 1000.0f);
         put(12, s.sssReach);

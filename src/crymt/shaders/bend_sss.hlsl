@@ -30,7 +30,7 @@ cbuffer CrySss : register(b0)
   int2 WaveOffset;         // the dispatch's
   int2 DepthSize;
   float SurfaceThickness;  // a pixel's assumed thickness, a share of its depth (Bend: 0.005)
-  float BilinearThreshold; // a depth step taken as an edge, a share of the depth (0.02)
+  float BilinearThreshold; // a depth step taken as an edge, a share of the depth (0.02); negative: planes not told from edges (A/B)
   float ShadowContrast;    // (4)
   float FarMeters;         // metres per unit of the linear depth
   float ReachMeters;       // pixels farther get no shadow (faded over the last quarter)
@@ -198,7 +198,15 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
     depth_thickness_scale[i] = abs(depths.x);
 
     // If depth variance is more than a specific threshold, then just use point filtering
-    bool use_point_filter = abs(depths.x - depths.y) > depth_thickness_scale[i] * BilinearThreshold;
+    bool use_point_filter = abs(depths.x - depths.y) > depth_thickness_scale[i] * abs(BilinearThreshold);
+    // CryMT: ground seen at a grazing angle steps by more than the threshold from row to row (2 %: within 50 rows of the
+    // horizon) without any edge, and its point-filtered steps shadowed each other, a moire at the horizon (the user, level
+    // 123, 2026-11-25). 1 / depth is linear on screen on a plane: no edge where the other neighbour continues the slope.
+    [branch] if (use_point_filter && BilinearThreshold > 0)
+    {
+      const float before = InvDepth(read_xy - offset_xy);
+      use_point_filter = abs(depths.x + depths.x - depths.y - before) > 0.5 * abs(depths.x - depths.y);
+    }
 
 #if BILINEAR_OFFSET_MODE
     bilinear = use_point_filter ? 0 : bilinear;
