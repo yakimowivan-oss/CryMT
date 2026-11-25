@@ -29,7 +29,7 @@ function At([string]$name, [bool]$turn, [bool]$d3d10) {
 }
 $quiet = 'crymt_gictl panel 0;r_DisplayInfo 0;cl_hud 0;g_godMode 1;ai_IgnorePlayer 1;c_shakeMult 0;e_wind 0;e_vegetation_bending 0;e_vegetation_wind 0;e_time_of_day_speed 0;r_MotionBlur 0'
 # no soldiers, vehicles or animals: they walk through the still views
-$player = '#g_localActor:EnablePhysics(false);#g_localActor.actor:HolsterItem(true);#for k,c in pairs({[[Grunt]],[[Boid]],[[Birds]],[[Fish]],[[Crabs]],[[Chickens]],[[Turtles]],[[Frogs]]}) do for i,e in pairs(System.GetEntitiesByClass(c) or {}) do System.RemoveEntity(e.id) end end;ai_SystemUpdate 0;crymt_wait 1'
+$player = '#g_localActor:EnablePhysics(false);#g_localActor.actor:HolsterItem(true);#for k,c in pairs({[[Grunt]],[[Boid]],[[Bugs]],[[Birds]],[[Fish]],[[Crabs]],[[Chickens]],[[Turtles]],[[Frogs]]}) do for i,e in pairs(System.GetEntitiesByClass(c) or {}) do System.RemoveEntity(e.id) end end;ai_SystemUpdate 0;crymt_wait 1'
 function Level([string]$hour) { "crymt_waitlevel;crymt_wait 2;$quiet;$player;e_time_of_day $hour" }
 $wars = @{Wars = $true; Map = 'multiplayer/IA/Steelmill s'; GameArgs = '+sv_gamerules InstantAction'}
 $next = ';map mine;crymt_wait 1;'
