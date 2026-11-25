@@ -29,7 +29,7 @@ $all = @{
 $vars = @()
 foreach ($v in $Variants) { $p = $v -split '=', 2; $vars += , @($p[0], $p[1]) }
 $order = @()
-$c = "crymt_waitlevel;r_MotionBlur 0;crymt_wait 2;#g_localActor:EnablePhysics(false);crymt_wait 1;crymt_capture 1;crymt_wait 1" # no motion blur in captures; a warm-up capture (no dumps)
+$c = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;crymt_wait 2;#g_localActor:EnablePhysics(false);crymt_wait 1;crymt_capture 1;crymt_wait 1" # no motion blur in captures; a warm-up capture (no dumps)
 foreach ($name in $Spots) {
     $s = $all[$name]
     if (-not $s) { "unknown spot $name"; return }

@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "Background.h"
 #include "DbgHelpExports.h"
 
 extern "C" {
@@ -303,6 +304,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
             void* fn = real ? reinterpret_cast<void*>(GetProcAddress(real, kDbgHelpNames[i])) : nullptr;
             g_dbghelp[i] = fn ? fn : reinterpret_cast<void*>(&MissingExport);
         }
+        BackgroundStart(); // also without CryMT (mode off): a hidden vanilla run
         LoadCryMT(self);
     }
     return TRUE;

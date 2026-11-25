@@ -10608,7 +10608,8 @@ const uint8_t* EngineEnv()
     return nullptr;
 }
 // Waits inside a queue (fast tests): "crymt_wait <seconds>" before the next command instead of the interval;
-// "crymt_waitlevel" until 100 3D scenes were handed over (a level is running; at most 2 minutes).
+// "crymt_waitlevel" until 100 more 3D scenes were handed over (a level is running; at most 2 minutes), so it waits for the
+// new level after a "map" too. The stock D3D10 renderer (MT only) hands over none: frames count there.
 struct CommandQueue
 {
     char text[8192]; // 1024 until 2026-11-13: a longer CRYMT_TESTCMD (Lua spawns) left the queue empty
@@ -10617,7 +10618,12 @@ struct CommandQueue
     DWORD last;
     bool hasDelay, waitLevel;
     DWORD delayMs;
+    uint64_t waitFrom;
 };
+uint64_t ScenesDone()
+{
+    return g_dlssOn ? g_dlssFrame : g_frame;
+}
 CommandQueue g_startCommands, g_testCommands;
 
 void ConsoleCommand(const char* command)
@@ -10720,9 +10726,10 @@ void RunTestCommands()
         q.last = now;
     if (q.waitLevel)
     {
-        if (g_dlssFrame < 100 && now - q.last < 120000)
+        if (ScenesDone() < q.waitFrom + 100 && now - q.last < 120000)
             return;
-        FocusLog("frame %llu: test commands: level running (scenes %u)", static_cast<unsigned long long>(g_frame), g_dlssFrame);
+        FocusLog("frame %llu: test commands: level running (scenes %llu)", static_cast<unsigned long long>(g_frame),
+                 static_cast<unsigned long long>(ScenesDone()));
         q.waitLevel = false;
         q.last = now;
     }
@@ -10746,6 +10753,7 @@ void RunTestCommands()
     if (_stricmp(command, "crymt_waitlevel") == 0)
     {
         q.waitLevel = true;
+        q.waitFrom = ScenesDone();
         return;
     }
     // The game's edge blur goes off ("r_UseEdgeAA 0": the loader's in DLAA mode, CryMT's own at the start with the D3D12
@@ -12635,7 +12643,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         // too since their viewports' depth is cut out at the colour's size, D3D12Backend SceneDone).
         g_dlssOn = g_mode == 2 && (GetEnvironmentVariableW(L"CRYMT_DLSS", level, 8) != 0 || GetEnvironmentVariableW(L"CRYMT_GI", level, 8) != 0 ||
                                    (GetEnvironmentVariableW(L"CRYMT_D3D12", level, 8) != 0 && wcscmp(level, L"0") != 0));
-        g_pauseOnFocus = g_mode == 2 && GetEnvironmentVariableW(L"CRYMT_PAUSEONFOCUS", level, 8) != 0 && wcscmp(level, L"0") != 0;
+        g_pauseOnFocus = g_mode == 2 && !GetEnvironmentVariableW(L"CRYMT_BACKGROUND", nullptr, 0) && GetEnvironmentVariableW(L"CRYMT_PAUSEONFOCUS", level, 8) != 0 && wcscmp(level, L"0") != 0;
         g_giKeys = GetEnvironmentVariableW(L"CRYMT_GI_KEYS", level, 8) != 0 && wcscmp(level, L"0") != 0;
         if (GetEnvironmentVariableA("CRYMT_RECORDKEYS", g_recordName, sizeof(g_recordName)) && g_recordName[0])
         {

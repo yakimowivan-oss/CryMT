@@ -1,11 +1,11 @@
 # The GI's own flicker at a still view, variants within ONE run (2026-11-25, the user's village spots): the player put at each
-# CamPos with the view angles the overlay shows, $Settle s (the camera drifts ~35 s after a teleport), then per variant its
+# CamPos with the view angles the overlay shows, no view shakes (c_shakeMult 0: the 35 s of camera drift), $Settle s, then per variant its
 # commands, $Wait s, $Record s of the GI stream (CRYMT_GISTREAM: the filtered GI and distances of every frame; tools\prof\
 # gistream.py). The user's ini as it is. Results: $Out\gistream.raw, crymt_focus.txt (the marks), census and stats.
 #   powershell -File tools\prof\gi_flicker.ps1 -Tag gf1 -Spots '1139 598 122 -4 31|1300 1585 106 -2 -16' -Variants 'base=|novox=gictl gitest 240'
 # A variant's commands: separated by ','; 'gictl ' is short for 'crymt_gictl '. -Frames 8: the presented frames too (1/8 size).
 param([string]$Tag = 'gf1', [string]$Map = 'village', [string]$Spots = '1139 598 122 -4 31|1300 1585 106 -2 -16',
-      [string]$Variants = 'base=', [string]$Pre = '', [double]$Settle = 40, [double]$Wait = 5, [double]$Record = 8,
+      [string]$Variants = 'base=', [string]$Pre = '', [double]$Settle = 8, [double]$Wait = 5, [double]$Record = 8,
       [int]$Width = 2560, [int]$Height = 1440, [int]$Frames = 0, [string]$Out = '', [string]$ExtraArgs = '', [hashtable]$Env2 = @{}, [int]$Limit = 420, [int]$Stream = 1)
 $g = 'D:\Games\Crysis'
 if (Get-Process Crysis, SandboxX, Editor, EditorLauncher -ErrorAction SilentlyContinue) { 'game or editor running: stop'; return }
@@ -13,7 +13,7 @@ if (-not $Out) { $Out = "D:\Games\Crysis-RE\logs\gi_flicker\$Tag" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $play = "$g\CryMT\logs\play"
 $before = @(Get-ChildItem $play -File | ForEach-Object { $_.Name })
-$c = "crymt_gictl stream 0;crymt_waitlevel;crymt_wait 2;g_godMode 1;ai_IgnorePlayer 1;#g_localActor:EnablePhysics(false);crymt_wait 1"
+$c = "crymt_gictl stream 0;crymt_waitlevel;crymt_wait 2;g_godMode 1;ai_IgnorePlayer 1;c_shakeMult 0;#g_localActor:EnablePhysics(false);crymt_wait 1"
 if ($Pre) { $c += ";$Pre" }
 $k = 0
 foreach ($spot in $Spots -split '\|') {
