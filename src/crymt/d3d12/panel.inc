@@ -428,7 +428,7 @@
              [](int v) { g_giControl.matSsrSmooth = v; }, true, nullptr},
             {3, "Яркость SSR|SSR brightness", 0, 1, 1, true, matSsrEnc, 0, nullptr, [] { return MatSsrEnc(); }, [] { return MatSsrEncBase(); },
              [](int v) { g_giControl.matSsrEnc = v; }, true, nullptr},
-            // A and B (the user's list, 2026-11-25): off, to compare.
+            // A and B (the user's list, 2026-11-25): A on, B off; apart from each other, so A, B, both or none.
             {3, "А: глянец Illum в отражении|A: Illum's gloss in the reflection", 0, 1, 1, true, onOff, 0, nullptr, [] { return GlossEnv(); },
              [] { return GlossEnvBase(); }, [](int v) { g_giControl.glossEnv = v; }, true, nullptr},
             {3, "Б: отражения без множителя света|B: reflections without the light factor", 0, 1, 1, true, onOff, 0, nullptr, [] { return MatSsrLightFree(); },

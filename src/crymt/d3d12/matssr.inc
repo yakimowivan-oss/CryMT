@@ -91,11 +91,11 @@
         return env;
     }
     static int MatSsrLightFree() { return g_giControl.matSsrLightFree >= 0 ? g_giControl.matSsrLightFree.load() : MatSsrLightFreeBase(); }
-    // A (the same list; off): Illum's gloss map (its alpha scales the specular power) in the environment's level and so in
+    // A (the same list; on since 2026-11-25, the user): Illum's gloss map (its alpha scales the specular power) in the environment's level and so in
     // the SSR's roughness (CRYMT_GLOSSENV): the materials' cubes carry it to the shaders in their alpha (2: on).
     static int GlossEnvBase()
     {
-        static const int env = MatSsrSetting(L"CRYMT_GLOSSENV", 0, 0, 1);
+        static const int env = MatSsrSetting(L"CRYMT_GLOSSENV", 1, 0, 1);
         return env;
     }
     static int GlossEnv() { return g_giControl.glossEnv >= 0 ? g_giControl.glossEnv.load() : GlossEnvBase(); }

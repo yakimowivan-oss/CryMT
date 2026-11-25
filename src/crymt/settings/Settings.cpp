@@ -1667,7 +1667,7 @@ const char* const kPbrRoughness = R"(
 #endif
 )";
 
-// CryMT: A of the user's list (2026-11-25, off by default): Illum reads the environment before its gloss map's alpha scales
+// CryMT: A of the user's list (2026-11-25, on by default): Illum reads the environment before its gloss map's alpha scales
 // the specular power (frag_custom_begin), so its level and the materials' SSR's roughness were the material's alone; with
 // it the environment is read again at the scaled power's level (kEnvLevelAgain). The switch: the materials' cubes' alpha
 // (2 on; back end GlossEnv, works without the GI). Inserted before the .pbr companion's own roughness.
