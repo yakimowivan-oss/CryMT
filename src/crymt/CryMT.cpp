@@ -10952,6 +10952,12 @@ void RunTestCommands()
             bool known = true, keepGi = false;
             if (_stricmp(name, "gi") == 0)
                 g_giControl.enabled = v != 0;
+            else if (_stricmp(name, "foliagegi") == 0) // leaves: the GI's occlusion times this
+                g_giControl.foliageGi = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 399), keepGi = true;
+            else if (_stricmp(name, "foliagebounce") == 0) // ... its bounce light
+                g_giControl.foliageBounce = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 300), keepGi = true;
+            else if (_stricmp(name, "foliagescatter") == 0) // ... the light scattered among them
+                g_giControl.foliageScatter = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 95), keepGi = true;
             else if (_stricmp(name, "gtaotod") == 0) // ... times the level's SSAO amount 1 / 0
                 g_giControl.gtaoTod = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "gtaofar") == 0) // GTAO's radius grows by itself every this many metres (0 not)

@@ -1690,6 +1690,11 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
             ao = 0;
         g.rgb *= mask < 0.8 ? k : b100 / 100;
         share = min(share * k, max(share, 0.9));
+        // Leaves let the light through and scatter it among them (motionParams.x for this pass: how much of what they stop goes
+        // on, CRYMT_GI_FOLIAGESCATTER): what is left of the sky, the part they take scattered on and on: v / (1 - w (1 - v)).
+        // Grass not: it has to match the ground it takes its colour from.
+        if (mask >= 0.8)
+            share = 1 - (1 - share) / (1 - motionParams.x * share);
     }
     outTex[id.xy] = float4(g.rgb * (1 - ao), 1 - (1 - share) * (1 - ao) + 2 * flags);
 }

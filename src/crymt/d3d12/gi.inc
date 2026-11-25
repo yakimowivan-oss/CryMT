@@ -515,6 +515,7 @@
                     static_cast<const TextureCore*>(m_shadowMaskRtv->info)->height == m_giFullH)
                     Require(m_shadowMaskRtv->info, kSrvState);
                 FlushBarriers();
+                PassName("CryMT GTAO"); // its own GPU time in the census (CRYMT_GPUPASSES)
                 std::vector<D3D12_RESOURCE_BARRIER> pre;
                 if (m_aoHistState[aoCur] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                     pre.push_back(Transition(m_aoHist[aoCur], m_aoHistState[aoCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -543,10 +544,15 @@
                 m_list->SetPipelineState(m_aoApplyPso);
                 m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + (aoTables + 12) * g.srvInc});
                 // motionParams.z for this pass: the leaves' factor (< 4) + 4 x floor(the grass's x 100)
-                const float foliageGi = std::min(s.foliageGi, 3.99f) + 4.0f * std::floor(std::min(std::max(s.grassGi, 0.0f), 10.0f) * 100.0f + 0.5f) +
-                                        4096.0f * std::floor(std::min(std::max(s.foliageBounce, 0.0f), 3.0f) * 100.0f + 0.5f);
+                const float leafGi = g_giControl.foliageGi >= 0 ? g_giControl.foliageGi / 100.0f : s.foliageGi;
+                const float leafBounce = g_giControl.foliageBounce >= 0 ? g_giControl.foliageBounce / 100.0f : s.foliageBounce;
+                const float foliageGi = std::min(leafGi, 3.99f) + 4.0f * std::floor(std::min(std::max(s.grassGi, 0.0f), 10.0f) * 100.0f + 0.5f) +
+                                        4096.0f * std::floor(std::min(std::max(leafBounce, 0.0f), 3.0f) * 100.0f + 0.5f);
+                const float scatter = std::min(std::max(g_giControl.foliageScatter >= 0 ? g_giControl.foliageScatter / 100.0f : s.foliageScatter, 0.0f), 0.95f);
+                m_list->SetComputeRoot32BitConstants(0, 1, &scatter, 32);
                 m_list->SetComputeRoot32BitConstants(0, 1, &foliageGi, 34);
                 m_list->Dispatch((m_giFullW + 7) / 8, (m_giFullH + 7) / 8, 1);
+                PassNameEnd();
                 m_barriers.push_back(Transition(m_aoRaw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 m_aoCur = aoCur;
             }

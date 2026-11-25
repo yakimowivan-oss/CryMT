@@ -147,6 +147,9 @@
         float foliageBounce = 0.5f;        // CRYMT_GI_FOLIAGEBOUNCE: the bounce light on leaves times this (their occlusion
                                            // keeps CRYMT_GI_FOLIAGEGI); 0.5 with the bounce +50% overall = half of before
                                            // (the user, 2026-11-14)
+        float foliageScatter = 0.6f;       // CRYMT_GI_FOLIAGESCATTER: the share of the light leaves stop that goes on among them
+                                           // (0 .. 0.95): canopies and bushes in the shade less black (trees at dawn were black,
+                                           // village 2026-11-25; 0: as before)
         float grassGi = 1.0f;              // CRYMT_GI_GRASSGI: the same for grass (marked apart by the z-prepass), which keeps
                                            // the engine's SSAO in place of GTAO (2026-11-10, the user: grass flat, too bright)
         float foliageGi = 1.5f;            // CRYMT_GI_FOLIAGEGI: the GI's occlusion and bounce on grass and leaves (the foliage
@@ -299,6 +302,7 @@
             v.gtaoNoFoliage = GetEnvironmentVariableW(L"CRYMT_GI_GTAOFOLIAGE", text, 32) && wcscmp(text, L"0") == 0;
             read(L"CRYMT_GI_FOLIAGEGI", v.foliageGi);
             read(L"CRYMT_GI_FOLIAGEBOUNCE", v.foliageBounce);
+            read(L"CRYMT_GI_FOLIAGESCATTER", v.foliageScatter);
             read(L"CRYMT_GI_GRASSGI", v.grassGi);
             v.particlesGi = !(GetEnvironmentVariableW(L"CRYMT_GI_PARTICLES", text, 32) && wcscmp(text, L"0") == 0);
             if (GetEnvironmentVariableW(L"CRYMT_VFOG", text, 32))

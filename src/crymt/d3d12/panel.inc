@@ -101,6 +101,8 @@
         static const char* const fullOpacity[] = {"КАК В ИГРЕ (БЛЕДНЕЮТ)|AS THE GAME (PALE)", "ИСПРАВЛЕНО|FIXED"};
         static const char* const onOff[] = {"ВЫКЛ|OFF", "ВКЛ|ON"};
         static const char* const ao[] = {"SSAO ИГРЫ|GAME'S SSAO", "GTAO"};
+        static const char* const leafScatter[] = {"ВЫКЛ|OFF", "0.3", "0.6", "0.8"};
+        static const int leafScatters[4] = {0, 30, 60, 80};
         static const char* const gtaoAcc[] = {"ВЫКЛ|OFF", "0.5", "0.7", "0.9"};
         static const char* const contact[] = {"ВЫКЛ|OFF", "СТАРЫЕ, 12 ШАГОВ|OLD, 12 STEPS", "SSS (BEND)"};
         static const char* const sssReach[] = {"100 М|100 M", "200 М|200 M", "500 М|500 M", "1000 М|1000 M", "2000 М|2000 M", "4000 М|4000 M"};
@@ -178,6 +180,28 @@
             {1, "Накопление GTAO|GTAO accumulation", 0, 3, 1, false, gtaoAcc, 0, nullptr,
              [] { const int v = g_giControl.gtaoHistory; return v >= 0 ? std::min(v, 3) : GtaoHistoryIndex(GiBase()); },
              [] { return GtaoHistoryIndex(GiBase()); }, [](int v) { g_giControl.gtaoHistory = v; }, true, nullptr},
+            // The radius' growth with the distance (GtaoFar; the user, 2026-11-25: the SSAO shades recesses of far mountains).
+            {1, "GTAO вдали (как SSAO)|GTAO far away (as the SSAO)", 0, 1, 1, true, onOff, 0, nullptr, [] { return GtaoFar() > 0 ? 1 : 0; },
+             [] { return GtaoFarBase() > 0 ? 1 : 0; }, [](int v) { g_giControl.gtaoFar = v ? (GtaoFarBase() > 0 ? GtaoFarBase() : 8) : 0; }, true, nullptr},
+            // The light among leaves (CRYMT_GI_FOLIAGESCATTER): trees and bushes in the shade went black under the GI.
+            {1, "Рассеяние света в листве|Light scattered in leaves", 0, 3, 1, false, leafScatter, 0, nullptr,
+             [] {
+                 const int v = g_giControl.foliageScatter >= 0 ? g_giControl.foliageScatter.load() : static_cast<int>(lroundf(GiBase().foliageScatter * 100.0f));
+                 int best = 0;
+                 for (int i = 1; i < 4; i++)
+                     if (abs(leafScatters[i] - v) < abs(leafScatters[best] - v))
+                         best = i;
+                 return best;
+             },
+             [] {
+                 const int v = static_cast<int>(lroundf(GiBase().foliageScatter * 100.0f));
+                 int best = 0;
+                 for (int i = 1; i < 4; i++)
+                     if (abs(leafScatters[i] - v) < abs(leafScatters[best] - v))
+                         best = i;
+                 return best;
+             },
+             [](int v) { g_giControl.foliageScatter = leafScatters[v]; }, true, nullptr},
             {1, "Контактные тени|Contact shadows", 0, 2, 1, true, contact, 0, nullptr,
              [] { const int v = g_giControl.contact; return v < 0 ? BaseContact() : v; },
              [] { return BaseContact(); }, [](int v) { g_giControl.contact = v; }, true, nullptr},

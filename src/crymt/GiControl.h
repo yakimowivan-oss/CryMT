@@ -49,6 +49,7 @@ struct GiControl
     std::atomic<int> gtao{-1};     // GTAO in place of the engine's SSAO 1, the SSAO 0
     std::atomic<int> gtaoFar{-1};  // GTAO's radius grows by itself every this many metres, 0 not; -1 as CRYMT_GI_GTAOFAR
     std::atomic<int> gtaoTod{1};   // ... its strength times the level's SSAO amount 1 / 0 (A/B)
+    std::atomic<int> foliageGi{-1}, foliageBounce{-1}, foliageScatter{-1}; // leaves: the GI's occlusion / bounce / scattering x 100; -1 as set
     std::atomic<int> gtaoHistory{-1}; // GTAO's own history weight, the panel's index: 0 off, 1 0.5, 2 0.7, 3 0.9; -1 as
                                       // CRYMT_GI_GTAOHISTORY says
     std::atomic<int> contact{-1};  // contact shadows: 0 off, 1 the old 12 steps, 2 Bend's screen-space shadows
