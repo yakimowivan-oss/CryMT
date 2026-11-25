@@ -75,6 +75,14 @@ function Invoke-GameRun {
     $reports = @(Get-ChildItem "$g\CryMT\reports" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
     $installed = if ($Wars) { "$g\CryMT\CryMT_Wars.dll" } else { "$g\CryMT\CryMT.dll" }; $kept = "$installed.run_game"
     if (Test-Path $kept) { Move-Item $kept $installed -Force } # a run broken off before it put the installed one back
+    # The logs of the player's own session are put aside: a run writes over them (health_check.py reads them there).
+    $mark = "D:\Games\Crysis-RE\logs\last_test_$(if ($Wars) { 'wars' } else { 'crysis' }).txt"
+    $was = Get-Item "$mt\crymt_stats.txt" -ErrorAction SilentlyContinue
+    if ($was -and (Test-Path $mark) -and [IO.File]::ReadAllText($mark).Trim() -ne "$($was.LastWriteTimeUtc.Ticks)") {
+        $keep = "D:\Games\Crysis-RE\logs\sessions\$($was.LastWriteTime.ToString('yyyyMMdd_HHmm'))$(if ($Wars) { '_wars' })"
+        New-Item -ItemType Directory -Force $keep | Out-Null
+        foreach ($n in 'crymt_focus.txt', 'crymt_stats.txt', 'd3d10_census.txt', 'd3d12.txt', 'zpass_census.txt') { Copy-Item "$mt\$n" $keep -Force -ErrorAction SilentlyContinue }
+    }
     $vars = @{CRYMT_TESTCMDSEC = '0'; CRYMT_TESTCMD = $Commands; CRYMT_USERDOCS = $testDocs}
     if (-not $Show) { $vars['CRYMT_BACKGROUND'] = '1' }
     foreach ($e in $Env.Keys) { $vars[$e] = "$($Env[$e])" }
@@ -116,6 +124,7 @@ function Invoke-GameRun {
     if ($crash) { $problem += "$crash crash reports" }
     $stats = Get-Item "$mt\crymt_stats.txt" -ErrorAction SilentlyContinue
     if ($Mode -ne 'off' -and (-not $stats -or $stats.LastWriteTime -lt $t0)) { $problem += 'CryMT did not write its stats' }
+    if ($stats) { [IO.File]::WriteAllText($mark, "$((Get-Item "$mt\crymt_stats.txt").LastWriteTimeUtc.Ticks)") }
     if ($Out) {
         New-Item -ItemType Directory -Force $Out | Out-Null
         foreach ($n in "$mt\crymt_focus.txt", "$mt\crymt_stats.txt", "$mt\d3d10_census.txt", "$mt\d3d12.txt", "$mt\zpass_census.txt", "$g\Game.log") {

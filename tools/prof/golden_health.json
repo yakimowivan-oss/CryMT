@@ -1,0 +1,403 @@
+[
+ {
+  "name": "replays of reused memory",
+  "file": "d3d10_census.txt",
+  "pattern": "memory check: replays of reused memory (\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "max": 0
+ },
+ {
+  "name": "memory let go under a replay",
+  "file": "d3d10_census.txt",
+  "pattern": "memory let go under a running replay (\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "max": 0
+ },
+ {
+  "name": "replays of rewritten bytes",
+  "file": "d3d10_census.txt",
+  "pattern": "replays of bytes written since the draw (\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "max": 0
+ },
+ {
+  "name": "replays looked at",
+  "file": "d3d10_census.txt",
+  "pattern": "replays looked at (\\d+)",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "min": 100000
+ },
+ {
+  "name": "GI passes",
+  "file": "d3d10_census.txt",
+  "pattern": ", GI (\\d+), voxel updates",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "min": 500
+ },
+ {
+  "name": "voxel updates",
+  "file": "d3d10_census.txt",
+  "pattern": "voxel updates (\\d+)",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "min": 500
+ },
+ {
+  "name": "replays stale",
+  "file": "d3d10_census.txt",
+  "pattern": "replays skipped as their list was done [\\d.]+ per frame \\((\\d+) in all\\)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "max": 0
+ },
+ {
+  "name": "pipelines failed",
+  "file": "d3d10_census.txt",
+  "pattern": "pipeline states \\d+ \\(failed (\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "max": 0
+ },
+ {
+  "name": "pipelines at draw failed",
+  "file": "d3d10_census.txt",
+  "pattern": "created at draw \\((\\d+) failed\\)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "max": 0
+ },
+ {
+  "name": "DLSS failures",
+  "file": "d3d10_census.txt",
+  "pattern": "dlss: active \\d+, evaluations \\d+, failures (\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "max": 0
+ },
+ {
+  "name": "DLSS evaluations",
+  "file": "d3d10_census.txt",
+  "pattern": "dlss: active \\d+, evaluations (\\d+)",
+  "presets": [
+   "dlaa"
+  ],
+  "min": 200
+ },
+ {
+  "name": "empty copy boxes",
+  "file": "d3d10_census.txt",
+  "pattern": "texture copies with an empty box skipped: (\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "max": 0
+ },
+ {
+  "name": "GI reads after the scene",
+  "file": "d3d10_census.txt",
+  "pattern": "GI reads after the scene (\\d+)",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "max": 0
+ },
+ {
+  "name": "Bend shadows frames",
+  "file": "d3d10_census.txt",
+  "pattern": "screen-space shadows \\(Bend\\): made in (\\d+) frames",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "min": 500
+ },
+ {
+  "name": "Bend shadows without z",
+  "file": "d3d10_census.txt",
+  "pattern": "frames without the z-prepass target (\\d+)",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "max": 0
+ },
+ {
+  "name": "SSR passes",
+  "file": "d3d10_census.txt",
+  "pattern": "materials SSR: (\\d+) passes",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "min": 500
+ },
+ {
+  "name": "draws skipped for pipelines",
+  "file": "d3d10_census.txt",
+  "pattern": "\\(packets [\\d.]+, skipped ([\\d.]+)\\)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "max": 1.0
+ },
+ {
+  "name": "fill lights mismatches",
+  "file": "crymt_stats.txt",
+  "pattern": "light ids checked=\\d+ mismatches=(\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull",
+   "mt",
+   "warsmt"
+  ],
+  "max": 0
+ },
+ {
+  "name": "fill fog mismatches",
+  "file": "crymt_stats.txt",
+  "pattern": "fill fog contributions queued=\\d+ checked=\\d+ mismatches=(\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull",
+   "mt",
+   "warsmt"
+  ],
+  "max": 0
+ },
+ {
+  "name": "fill particles mismatches",
+  "file": "crymt_stats.txt",
+  "pattern": "canUseGS checked=\\d+ mismatches=(\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull",
+   "mt",
+   "warsmt"
+  ],
+  "max": 0
+ },
+ {
+  "name": "texture update mismatches",
+  "file": "crymt_stats.txt",
+  "pattern": "texture updates queued=\\d+ checked=\\d+ mismatches=(\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull",
+   "mt",
+   "warsmt"
+  ],
+  "max": 0
+ },
+ {
+  "name": "query mismatches",
+  "file": "crymt_stats.txt",
+  "pattern": "querySnapshot hits=\\d+ mismatches=(\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull",
+   "mt",
+   "warsmt"
+  ],
+  "max": 0
+ },
+ {
+  "name": "object data not carried",
+  "file": "crymt_stats.txt",
+  "pattern": "objdata arrays not carried=(\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull",
+   "mt",
+   "warsmt"
+  ],
+  "max": 0
+ },
+ {
+  "name": "late misses without bones",
+  "file": "crymt_stats.txt",
+  "pattern": "late misses answered with no bones (\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull",
+   "mt",
+   "warsmt"
+  ],
+  "max": 0
+ },
+ {
+  "name": "shadow lights left out",
+  "file": "crymt_stats.txt",
+  "pattern": "^shadow frustum lists: lights past the frame's list left out (\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull",
+   "mt",
+   "warsmt"
+  ],
+  "max": 0
+ },
+ {
+  "name": "null cascades left out",
+  "file": "crymt_stats.txt",
+  "pattern": "^shadow frustum lists: null cascades left out (\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull",
+   "mt",
+   "warsmt"
+  ],
+  "max": 0
+ },
+ {
+  "name": "cube frustum lists not put back",
+  "file": "crymt_stats.txt",
+  "pattern": "frustum lists put back after a face \\d+ \\(could not, smaller now (\\d+)\\)",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "max": 0
+ },
+ {
+  "name": "carry-back conflicts",
+  "file": "crymt_stats.txt",
+  "pattern": "fill carry-back: calls=\\d+ with a conflict=(\\d+)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull",
+   "mt",
+   "warsmt"
+  ],
+  "max": 300
+ },
+ {
+  "name": "failed saves",
+  "file": "crymt_stats.txt",
+  "pattern": "async save: writes \\d+ \\(failed (\\d+)\\)",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "mt"
+  ],
+  "max": 0
+ },
+ {
+  "name": "device removed",
+  "file": "d3d12.txt",
+  "pattern": "device removed",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "count": 1,
+  "max": 0
+ },
+ {
+  "name": "Present failed",
+  "file": "d3d12.txt",
+  "pattern": "Present failed|Close failed|CreateCommittedResource .* failed|staging buffer .* failed",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "count": 1,
+  "max": 0
+ },
+ {
+  "name": "pyramid failed",
+  "file": "d3d12.txt",
+  "pattern": "pyramid failed [1-9]",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "count": 1,
+  "max": 0
+ },
+ {
+  "name": "memory check lines",
+  "file": "d3d12.txt",
+  "pattern": "^memory check",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull"
+  ],
+  "count": 1,
+  "max": 0
+ }
+]

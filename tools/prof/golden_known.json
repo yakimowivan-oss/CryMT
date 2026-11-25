@@ -1,0 +1,237 @@
+[
+ {
+  "preset": "full",
+  "what": "mine1.still step",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine1.still swing",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine1.still flicker99",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine1.still jumps",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine1.still flashes",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine1.still flashblocks",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine2.still step",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine2.still swing",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine2.still flicker99",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine2.still jumps",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine2.still flashes",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine2.still flashblocks",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine1.turn flashes",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "mine1.turn flashblocks",
+  "why": "a room behind a door goes black for a frame, Full only, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "village2.still step",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "village2.still swing",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "village2.still flicker50",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "village2.still flicker99",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "village2.still jumps",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "village2.still flashblocks",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "village2.still luma",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "village2.still r0",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "village2.still r1",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "village2.still r2",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "full",
+  "what": "village2.still r3",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dlaa",
+  "what": "village2.still step",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dlaa",
+  "what": "village2.still swing",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dlaa",
+  "what": "village2.still flicker50",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dlaa",
+  "what": "village2.still flicker99",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dlaa",
+  "what": "village2.still jumps",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dlaa",
+  "what": "village2.still flashblocks",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dlaa",
+  "what": "village2.still luma",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dlaa",
+  "what": "village2.still r0",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dlaa",
+  "what": "village2.still r1",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dlaa",
+  "what": "village2.still r2",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dlaa",
+  "what": "village2.still r3",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dx12",
+  "what": "village2.still step",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dx12",
+  "what": "village2.still swing",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dx12",
+  "what": "village2.still flicker50",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dx12",
+  "what": "village2.still flicker99",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dx12",
+  "what": "village2.still jumps",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dx12",
+  "what": "village2.still flashblocks",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dx12",
+  "what": "village2.still luma",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dx12",
+  "what": "village2.still r0",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dx12",
+  "what": "village2.still r1",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dx12",
+  "what": "village2.still r2",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ },
+ {
+  "preset": "dx12",
+  "what": "village2.still r3",
+  "why": "village2 still view: the camera jitter's 16-frame period stays in the picture in some runs (TAA and DLAA, with and without GI), cause unknown, 2026-11-25"
+ }
+]

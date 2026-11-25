@@ -10607,6 +10607,9 @@ const uint8_t* EngineEnv()
         return *reinterpret_cast<const uint8_t* const*>(kCryActionEnv);
     return nullptr;
 }
+uintptr_t g_origPresent10;      // the stock D3D10 path's capture (Present10Hook), 0 not hooked
+std::atomic<int> g_cap10Now{0}; // frames crymt_capture still wants there; main sets it, Present counts it down
+
 // Waits inside a queue (fast tests): "crymt_wait <seconds>" before the next command instead of the interval;
 // "crymt_waitlevel" until 100 more 3D scenes were handed over (a level is running; at most 2 minutes), so it waits for the
 // new level after a "map" too. The stock D3D10 renderer (MT only) hands over none: frames count there.
@@ -10879,7 +10882,7 @@ void RunTestCommands()
             else if (_stricmp(name, "probes") == 0)
                 g_giControl.probes = v;
             else if (_stricmp(name, "memcheck") == 0) // the replayed draws' memory looked at: 0 none, 1 every 8th draw, 2 all
-                g_giControl.memCheck = v;
+                g_giControl.memCheck = v, keepGi = true;
             else if (_stricmp(name, "geometry") == 0)
                 g_giControl.geometry = v;
             else if (_stricmp(name, "env") == 0)
@@ -10952,6 +10955,8 @@ void RunTestCommands()
                 g_giControl.giTest = v, keepGi = true;
             else if (_stricmp(name, "stream") == 0) // the frame / GI streams (CRYMT_CAPTURE_STREAM, CRYMT_GISTREAM) 1 / 0
                 g_giControl.stream = v, keepGi = true;
+            else if (_stricmp(name, "panel") == 0) // the panel shown 1 / 0 (tests hide it)
+                g_giControl.panel = v != 0, keepGi = true;
             else if (_stricmp(name, "glowaa") == 0) // the glow's halos resolved over time 1 / 0
                 g_giControl.glowAa = v, keepGi = true;
             else if (_stricmp(name, "taasharpen") == 0) // TAA: the output's sharpening 0..100 (50)
@@ -11013,7 +11018,10 @@ void RunTestCommands()
     }
     if (_strnicmp(command, "crymt_capture ", 14) == 0)
     {
-        Dx12CaptureNow(atoi(command + 14), (g_giControl.enabled ? 1 : 0) | (g_giControl.contact != 0 ? 4 : 0));
+        if (g_origPresent10) // the stock D3D10 path (CRYMT_CAPTURE_D3D10=1)
+            g_cap10Now = atoi(command + 14);
+        else
+            Dx12CaptureNow(atoi(command + 14), (g_giControl.enabled ? 1 : 0) | (g_giControl.contact != 0 ? 4 : 0));
         FocusLog("frame %llu: capture (contact shadows mode %d)", static_cast<unsigned long long>(g_frame), g_giControl.contact.load());
         return;
     }
@@ -11197,9 +11205,8 @@ void TimeSweep()
 // CRYMT_CAPTURE_D3D10=1 (tests on the D3D10 path: CRYMT_MODE=0 for the stock renderer, or mode 2 without CRYMT_D3D12):
 // the world frames CRYMT_CAPTURE_FRAME lists, CRYMT_CAPTURE_COUNT from each (8), read back at the swap chain's Present
 // into logs\play\<CRYMT_CAPTURE_TAG>_w<window>_c<n>.ppm, as the D3D12 back end's capture names them: stock references
-// for the same timedemo frames.
+// for the same timedemo frames. Without CRYMT_CAPTURE_FRAME: "crymt_capture <frames>" writes them (window 1, 2, ...).
 using Present10Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
-uintptr_t g_origPresent10;
 struct Capture10
 {
     std::vector<uint64_t> starts;
@@ -11262,7 +11269,16 @@ void Capture10Write(IDXGISwapChain* sc, size_t window, int index)
 HRESULT STDMETHODCALLTYPE Present10Hook(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
     Capture10& c = g_cap10;
-    if (c.window < c.starts.size() && g_frame >= c.starts[c.window])
+    if (g_cap10Now.load(std::memory_order_relaxed) > 0)
+    {
+        Capture10Write(sc, c.window, c.done++);
+        if (g_cap10Now.fetch_sub(1, std::memory_order_relaxed) == 1)
+        {
+            c.done = 0;
+            c.window++;
+        }
+    }
+    else if (c.window < c.starts.size() && g_frame >= c.starts[c.window])
     {
         Capture10Write(sc, c.window, c.done);
         if (++c.done >= c.count)
@@ -11282,12 +11298,13 @@ void Capture10Install()
     if (state == 0)
     {
         char text[256] = {};
-        if (!GetEnvironmentVariableA("CRYMT_CAPTURE_D3D10", text, sizeof(text)) || strcmp(text, "0") == 0 ||
-            !GetEnvironmentVariableA("CRYMT_CAPTURE_FRAME", text, sizeof(text)))
+        if (!GetEnvironmentVariableA("CRYMT_CAPTURE_D3D10", text, sizeof(text)) || strcmp(text, "0") == 0)
         {
             state = 2;
             return;
         }
+        text[0] = 0;
+        GetEnvironmentVariableA("CRYMT_CAPTURE_FRAME", text, sizeof(text));
         for (const char* q = text; *q;)
         {
             g_cap10.starts.push_back(static_cast<uint64_t>(atof(q)));
