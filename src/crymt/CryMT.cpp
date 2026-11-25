@@ -2701,7 +2701,7 @@ bool LampData(const uint8_t* l, float* data)
 // Every lamp of the level by value (main thread at PreUpdate, before the game update may delete a light entity; the
 // render thread picks from the copy): the light entities of C3DEngine + 0x788 but the sun's. Lamps a portal or the view
 // culls keep lighting the voxels, broken ones (deleted entities) stop. -1: none read (the frame's lights instead).
-constexpr int kLampSnapMax = 128;
+constexpr int kLampSnapMax = 2048; // 128 until 2026-11-25, the first of the list: core has 554 lamps, fleet 368
 constexpr int kVisSnapMax = 512;
 float g_visSnap[kVisSnapMax][40]; // the level's VisAreas (DlssSceneInfo::visAreas layout), under g_lampLock
 int g_visSnapCount;
@@ -2711,7 +2711,7 @@ int g_lampSnapCount = -1;
 
 void SnapshotLamps()
 {
-    float local[kLampSnapMax][12];
+    static float local[kLampSnapMax][12]; // main thread
     int n = -1;
     const auto* engine = *reinterpret_cast<const uint8_t* const*>(k3DEngineGlobal);
     if (engine)
@@ -3374,8 +3374,9 @@ void DlssBeforeList(uintptr_t renderer)
             memcpy(g_dlssScene.sun, sun, sizeof(sun));
         }
         // The lamps: the level's lamps (SnapshotLamps) or, without them, the frame's point lights and projectors but
-        // those within 1.5 m of the camera (the flashlight, muzzle flashes: they move with the view); the 8 nearest the
-        // camera by their edge. The player's flashlight (a projector within 1.5 m) is taken in either case: it is no
+        // those within 1.5 m of the camera (the flashlight, muzzle flashes: they move with the view); the kGiLamps nearest the
+        // camera: those whose radius holds it first, by how deep it is in it, then by their edge (by the edge alone a big
+        // lamp far away went before the small ones around the camera); those taken the last time keep a little lead. The player's flashlight (a projector within 1.5 m) is taken in either case: it is no
         // level lamp, and only lit the voxels through the screen's colour (the user, 2026-11-15: the shotgun's flashlight
         // showed in the GI with the voxel cones, not with the probes). CRYMT_GI_FLASHLIGHT=0: not.
         struct Lamp
@@ -3385,6 +3386,11 @@ void DlssBeforeList(uintptr_t renderer)
         };
         static Lamp found[kLampSnapMax];
         int lampCount = 0;
+        const auto lampKey = [&cam](const float* l) {
+            const float d[3] = {l[0] - cam[3], l[1] - cam[7], l[2] - cam[11]};
+            const float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            return dist < l[3] ? dist / l[3] - 1.0f : dist - l[3];
+        };
         // The VisAreas: the 16 nearest the camera within 40 m of their box.
         struct Area
         {
@@ -3396,7 +3402,8 @@ void DlssBeforeList(uintptr_t renderer)
         AcquireSRWLockShared(&g_lampLock);
         const bool level = g_lampSnapCount >= 0;
         for (int i = 0; level && i < g_lampSnapCount; i++)
-            memcpy(found[lampCount++].data, g_lampSnap[i], sizeof(g_lampSnap[i]));
+            if (lampKey(g_lampSnap[i]) < 70.0f) // the geometry's voxels reach +-64 m
+                memcpy(found[lampCount++].data, g_lampSnap[i], sizeof(g_lampSnap[i]));
         for (int i = 0; i < g_visSnapCount; i++)
         {
             const float* a = g_visSnap[i];
@@ -3439,11 +3446,16 @@ void DlssBeforeList(uintptr_t renderer)
         for (int i = 0; i < lampCount; i++)
         {
             const float* l = found[i].data;
-            const float d[3] = {l[0] - cam[3], l[1] - cam[7], l[2] - cam[11]};
-            found[i].key = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) - l[3];
+            found[i].key = lampKey(l);
+            for (uint32_t k = 0; k < g_dlssScene.lampCount; k++)
+                if (!memcmp(g_dlssScene.lamps[k], l, 4 * sizeof(float)))
+                {
+                    found[i].key -= found[i].key < 0 ? 0.1f : 1.0f;
+                    break;
+                }
         }
         std::sort(found, found + lampCount, [](const Lamp& a, const Lamp& b) { return a.key < b.key; });
-        g_dlssScene.lampCount = static_cast<uint32_t>(std::min(lampCount, 8));
+        g_dlssScene.lampCount = static_cast<uint32_t>(std::min(lampCount, kGiLamps));
         for (uint32_t i = 0; i < g_dlssScene.lampCount; i++)
             memcpy(g_dlssScene.lamps[i], found[i].data, sizeof(found[i].data));
     }
@@ -11074,6 +11086,8 @@ void RunTestCommands()
                 g_giControl.matSsrFirst = std::min(std::max(v, 0), 3), keepGi = true;
             else if (_stricmp(name, "glossenv") == 0) // A: Illum's gloss map in the reflection's level 1 / 0
                 g_giControl.glossEnv = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "gilamps") == 0) // tests: how many of the GI's lamps light the voxels
+                g_giControl.giLamps = std::min(std::max(v, 0), kGiLamps), keepGi = true;
             else if (_stricmp(name, "masksun") == 0) // tests: 0 the shadow mask's red taken as the sun's everywhere, as before
                 g_giControl.maskSun = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "sssfacet") == 0) // the screen-space shadows' fade on surfaces the sun grazes: the cosine (0: none)

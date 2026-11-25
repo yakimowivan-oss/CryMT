@@ -1193,7 +1193,7 @@ private:
     ID3D12PipelineState* m_voxPsoInject = nullptr; // the engine cube's face into the levels (kVoxShader "inject")
     ID3D12Resource* m_voxRoof = nullptr;          // its texture, R8 at half level 0's resolution
     float m_giSun[8] = {};                        // the last scene's sun (DlssSceneInfo::sun): towards it, valid, colour
-    float m_giLamps[8][12] = {};                  // and its lamps (DlssSceneInfo::lamps)
+    float m_giLamps[kGiLamps][12] = {};                  // and its lamps (DlssSceneInfo::lamps)
     uint32_t m_giLampCount = 0;
     float m_giVisAreas[16][40] = {};              // and the VisAreas near the camera (DlssSceneInfo::visAreas)
     uint32_t m_giVisAreaCount = 0;

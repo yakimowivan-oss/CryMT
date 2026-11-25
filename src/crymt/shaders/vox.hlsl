@@ -30,9 +30,9 @@ RWTexture3D<float4> voxels2 : register(u4);
 RWTexture3D<float4> voxels3 : register(u5);
 cbuffer VoxLamps : register(b1) // light: the lamps (DlssSceneInfo::lamps), world metres
 {
-    float4 lampPos[8];    // xyz, radius
-    float4 lampColour[8]; // rgb (HDR, times CRYMT_GI_LAMPS), the cosine of a projector's half angle (-2: a point light)
-    float4 lampDir[8];    // a projector's direction
+    float4 lampPos[24];    // xyz, radius (kGiLamps)
+    float4 lampColour[24]; // rgb (HDR, times CRYMT_GI_LAMPS), the cosine of a projector's half angle (-2: a point light)
+    float4 lampDir[24];    // a projector's direction
     float4 lampCount;
 };
 SamplerState pointClamp : register(s0);

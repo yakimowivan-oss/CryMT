@@ -1467,24 +1467,26 @@
         const bool geometry = Gi().geometry && m_voxOcc[0];
         // The lamps for the light pass (b1), uploaded before any state is set (an upload may start a new list).
         D3D12_GPU_VIRTUAL_ADDRESS lamps = 0;
-        const uint32_t lampCount = Gi().lampLight > 0 ? m_giLampCount : 0;
+        const uint32_t lampCount = Gi().lampLight > 0 ? std::min<uint32_t>(m_giLampCount, static_cast<uint32_t>(g_giControl.giLamps.load())) : 0;
         if (geometry)
         {
-            const UploadAlloc up = FrameUpload(512, 256);
+            // positions, colours, directions (kGiLamps float4s each), the count: vox.hlsl's VoxLamps
+            constexpr uint32_t kColour = kGiLamps * 4, kDir = kGiLamps * 8, kCount = kGiLamps * 12, kBytes = (kCount + 4) * 4;
+            const UploadAlloc up = FrameUpload((kBytes + 255) & ~255u, 256);
             if (up.cpu)
             {
                 auto* f = reinterpret_cast<float*>(up.cpu);
-                memset(f, 0, 512);
+                memset(f, 0, kBytes);
                 for (uint32_t k = 0; k < lampCount; k++)
                 {
                     const float* s = m_giLamps[k];
                     memcpy(f + k * 4, s, 4 * sizeof(float)); // position, radius
                     for (int i = 0; i < 3; i++)
-                        f[32 + k * 4 + i] = s[4 + i] * Gi().lampLight; // colour
-                    f[32 + k * 4 + 3] = s[7];                          // cosine of the half angle
-                    memcpy(f + 64 + k * 4, s + 8, 3 * sizeof(float));  // direction
+                        f[kColour + k * 4 + i] = s[4 + i] * Gi().lampLight; // colour
+                    f[kColour + k * 4 + 3] = s[7];                          // cosine of the half angle
+                    memcpy(f + kDir + k * 4, s + 8, 3 * sizeof(float));     // direction
                 }
-                f[96] = static_cast<float>(lampCount);
+                f[kCount] = static_cast<float>(lampCount);
                 lamps = up.res->GetGPUVirtualAddress() + up.offset;
             }
         }

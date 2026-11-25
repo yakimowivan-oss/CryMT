@@ -2,6 +2,8 @@
 #pragma once
 #include <cstdint>
 
+constexpr int kGiLamps = 24; // the GI's lamps (8 until 2026-11-25: fleet has 57 within 15 m); vox.hlsl's VoxLamps has the same
+
 struct DlssSceneInfo
 {
     float view[16];         // world to view, D3DX style (row vectors, rows in memory)
@@ -13,9 +15,9 @@ struct DlssSceneInfo
     uint32_t valid; // a main camera was seen this frame
     uint32_t pad;
     float sun[8];   // xyz towards the sun, w 1 when found; rgb its colour (HDR), a unused (the GI's voxel light)
-    // The lamps for the GI's voxel light (the 8 nearest the camera, not the sun), world metres: per lamp xyz position,
+    // The lamps for the GI's voxel light (the kGiLamps nearest the camera, not the sun), world metres: per lamp xyz position,
     // radius; rgb colour (HDR), the cosine of a projector's half angle (-2: a point light); xyz a projector's direction.
-    float lamps[8][12];
+    float lamps[kGiLamps][12];
     uint32_t lampCount;
     uint32_t pad2[3];
     // The VisAreas near the camera (up to 16, the nearest), world metres: per area x, y min and max, z min and max, the

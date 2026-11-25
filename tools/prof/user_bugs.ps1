@@ -34,6 +34,7 @@ foreach ($variant in $Variants -split '\|') {
         }
     }
     $c += ';crymt_wait 1;quit'
+    Remove-Item "$play\userbug_stream.raw" -Force -ErrorAction SilentlyContinue # a run before's (it would not count as new, and grow)
     $before = @(Get-ChildItem $play -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
     $r = Invoke-GameRun -Mode $Mode -Gi $Gi -Map $Map -GameArgs $GameArgs -Commands $c -Out $o -Env $e -Limit $Limit -Dll $Dll -Width $Width -Height $Height -Pak $(if ($Pak) { $Pak } else { $env:CRYMT_TESTPAK })
     "$name exit $($r.ExitCode) $($r.Seconds) s hang $($r.Hang) crash $($r.Crash) $($r.Problem)"

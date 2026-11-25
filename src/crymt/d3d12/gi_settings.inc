@@ -505,7 +505,7 @@
         m_giSceneDepth = m_dsv->info;
         memcpy(m_giSun, info->sun, sizeof(m_giSun));
         memcpy(m_giLamps, info->lamps, sizeof(m_giLamps));
-        m_giLampCount = std::min<uint32_t>(info->lampCount, 8);
+        m_giLampCount = std::min<uint32_t>(info->lampCount, kGiLamps);
         memcpy(m_giVisAreas, info->visAreas, sizeof(m_giVisAreas));
         m_giVisAreaCount = std::min<uint32_t>(info->visAreaCount, 16);
         if (m_rtv[0]->info != m_giSceneColor)
