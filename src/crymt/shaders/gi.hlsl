@@ -1299,7 +1299,7 @@ void upsample(uint3 id : SV_DispatchThreadID)
         outTex[id.xy] = float4((float)(((uint)frame >> 16) & 7) * 0.25 + 2 * (float)(((uint)frame >> 19) & 3), ((uint)options & 32) ? 1 : 0,
                                (float)((((uint)frame >> 11) & 31) | ((((uint)frame >> 21) & 7) << 5)),
                                2.0 * control); // red: PBR-lite's environment BRDF taken back (frame + 65536 x (4 - its level 0..4))
-                                               // + 2 x the nanosuit's reflection bits (frame + 524288 x ((level - 1) & 3));
+                                               // + 2 x the nanosuit's reflection level (frame + 524288 x level);
                                                // green: CryMT's POM; blue: the materials' flags (frame + 2048 x flags:
                                                // 1 PBR-lite on, 2 env shape off, 4 8 fixes on, 16 2D maps take the cube;
                                                // frame + 2^21 x: 32 Illum's energy conservation off, 64 Smith G and N.L

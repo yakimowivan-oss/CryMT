@@ -11060,8 +11060,18 @@ void RunTestCommands()
                 g_giControl.matSsrEnc = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "matssrlight") == 0) // B: the materials' reflections without the engine's light factor 1 / 0
                 g_giControl.matSsrLightFree = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "matssrfirst") == 0) // the first-person view's stock materials: 0 screen, 1 cube, 2 B, 3 B lifted
+                g_giControl.matSsrFirst = std::min(std::max(v, 0), 3), keepGi = true;
             else if (_stricmp(name, "glossenv") == 0) // A: Illum's gloss map in the reflection's level 1 / 0
                 g_giControl.glossEnv = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "sssfacet") == 0) // the screen-space shadows' fade on surfaces the sun grazes: the cosine (0: none)
+                g_giControl.sssFacet = std::min(std::max(static_cast<int>(value * 1000.0f + 0.5f), 0), 1000), keepGi = true;
+            else if (_stricmp(name, "sssfirst") == 0) // the screen-space shadows' longer pass for the first-person view 1 / 0
+                g_giControl.sssFirst = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "sssturn") == 0) // tests: their sun turned (azimuth), degrees
+                g_giControl.sssTurn = static_cast<int>(std::lround(value * 10.0f)), keepGi = true;
+            else if (_stricmp(name, "ssslift") == 0) // ... lifted (elevation), degrees
+                g_giControl.sssLift = static_cast<int>(std::lround(value * 10.0f)), keepGi = true;
             else if (_stricmp(name, "sssplanar") == 0) // the screen-space shadows tell planes from edges 1 / 0 (A/B)
                 g_giControl.sssPlanar = v, keepGi = true;
             else if (_stricmp(name, "watertest") == 0) // 1: the water's mirrored ray may go below the horizon (A/B)

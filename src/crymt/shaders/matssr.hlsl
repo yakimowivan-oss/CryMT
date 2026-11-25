@@ -31,9 +31,12 @@ cbuffer Constants : register(b0)
     float nearestOnly; // 1: only the nearest objects (the weapon drawn after the main pass: the late pass)
     float weaponMode;  // the nearest objects: 0 none, 1 exact (on-screen directions only), 2 the screen as a probe
     float edgeFade;    // the hits fade over this share of the screen's height at its borders
-    float encScale;    // the scene as the cube holds it: 1 - exp(-0.5 x encScale); 0: as it is (B takes the scale alone)
+    float encScale;    // the cube holds 1 - exp(-0.5 x encScale)
     float lightFree;   // B, 1: reflections of the scene's own brightness by the surface's reflectance (ps)
     float smoothing;   // 1: resolve blurs
+    float encWorld;    // 1: the scene taken as the cube holds it (without B)
+    float firstMode;   // the first-person view's stock materials: 0 the engine's way, the scene as on the screen; 1 the same, as
+                       // the cube holds it; 2 as B; 3 as B, low reflectances lifted
 };
 
 void vs(uint id : SV_VertexID, out float4 pos : SV_Position)
@@ -127,10 +130,26 @@ float HiZConfidence(float3 hit, float2 uv, float nearZ)
     return confidence * border.x * border.y;
 }
 
+// k and the roughness of a pixel; + 2 in the target's alpha marks a material with physical values (a .pbr companion).
+float4 LoadK(int3 p, out bool physical)
+{
+    float4 kr = reflK.Load(p);
+    physical = kr.a > 1.5;
+    kr.a -= physical ? 2 : 0;
+    return kr;
+}
+
+float4 LoadK(int3 p)
+{
+    bool physical;
+    return LoadK(p, physical);
+}
+
 // The traced hit of this pixel: the scene there times its weight, the weight (0: the cube alone).
 float4 Trace(int3 p)
 {
-    const float4 kr = reflK.Load(p);
+    bool physical;
+    const float4 kr = LoadK(p, physical);
     const float fade = saturate((maxRough - kr.a) / 0.15);
     if (max(kr.r, max(kr.g, kr.b)) <= 0 || fade <= 0)
         return 0;
@@ -225,7 +244,8 @@ float4 Trace(int3 p)
     if (any(!(seen >= 0 && seen < 65504)))
         return 0;
     seen = min(seen, 64);
-    if (encScale > 0 && lightFree < 0.5)
+    // The first-person view by its own setting (ps: its materials' low reflectance; the user, 2026-11-25).
+    if (nearest ? abs(firstMode - 1) < 0.5 && !(physical && lightFree > 0.5) : encWorld > 0.5 && lightFree < 0.5)
         seen = 1 - exp(-0.5 * encScale * seen);
     return float4(seen * weight, weight);
 }
@@ -246,7 +266,7 @@ void resolve(uint3 id : SV_DispatchThreadID)
         return;
     const int3 p = int3(id.xy, 0);
     const float4 h0 = hitTex.Load(p);
-    const float4 kr = reflK.Load(p);
+    const float4 kr = LoadK(p);
     const float radius = min(kr.a * kr.a * 0.12 * screenSize.y, 12);
     if (smoothing < 0.5 || radius < 0.75 || max(kr.r, max(kr.g, kr.b)) <= 0)
     {
@@ -276,7 +296,7 @@ void resolve(uint3 id : SV_DispatchThreadID)
         float sn, cs;
         sincos(i * 2.39996323, sn, cs);
         const int3 q = int3(clamp(p.xy + int2(round(float2(cs, sn) * d * radius)), 0, last), 0);
-        const float4 kq = reflK.Load(q);
+        const float4 kq = LoadK(q);
         const float4 rq = reflDir.Load(q);
         if (max(kq.r, max(kq.g, kq.b)) <= 0 || (rq.w >= 1.5) != nearest0)
             continue;
@@ -295,7 +315,8 @@ void resolve(uint3 id : SV_DispatchThreadID)
 float4 ps(float4 position : SV_Position) : SV_Target
 {
     const int3 p = int3(position.xy, 0);
-    const float4 kr = reflK.Load(p);
+    bool physical;
+    const float4 kr = LoadK(p, physical);
     const float kMax = max(kr.r, max(kr.g, kr.b));
     if (debug > 1.5)
     {
@@ -319,24 +340,37 @@ float4 ps(float4 position : SV_Position) : SV_Target
     if (kMax <= 0)
         return 0;
     const float4 h = hitTex.Load(p);
-    if (h.a <= 0 && lightFree < 0.5)
+    if (h.a <= 0 && lightFree < 0.5 && firstMode < 1.5)
         return 0;
     const float4 rd = reflDir.Load(p);
     if (debug > 0.5) // the weapon's hits cyan, the world's magenta
         return float4((rd.w >= 1.5 ? float3(0, 1, 1) : float3(1, 0, 1)) * h.a * strength, 0);
     const float3 cubeSeen = max(cube.SampleLevel(linearClamp, rd.xyz, kr.a * 6).rgb, 0);
     // Never more taken away than the cube's part added (k cube): the pixel cannot go below what it was without it.
-    if (lightFree < 0.5)
+    // So without B, and for the first-person view's stock materials unless its setting (firstMode) says B: their reflectance
+    // (SCAR 1.1 %, the suit 1.6 % at x4; a dielectric has 4 %) shows only by the engine's light factor (6 in the sun).
+    // Physical ones (a .pbr companion: imported weapons) take B with it.
+    const bool first = rd.w >= 1.5;
+    const bool asB = first && !physical ? firstMode > 1.5 : lightFree > 0.5;
+    if (!asB)
         return float4(max((h.rgb - cubeSeen * h.a) * kr.rgb * strength, -kr.rgb * cubeSeen), 0);
     // B: the engine's reflection is its LDR cube x the light on the surface x the reflectance: up to 4 x the reflectance in
     // the sun, next to nothing in the dark. In its place the scene's own brightness (the hits, the cube brought back to it)
     // x the reflectance (k / the light, which the direction's length carries; at most 1). The cube is brighter than the
     // scene indoors (no shadows, no GI in it): there, where the light is under 1, it stays dimmed by it.
     const float light = length(rd.xyz);
-    const float3 reflectance = min(kr.rgb / max(light, 0.0156), 1);
+    float3 reflectance = min(kr.rgb / max(light, 0.0156), 1);
+    float dark = min(light, 1);
+    if (first && !physical && firstMode > 2.5)
+    {
+        // Lifted along a curve that leaves the high ones alone (0.011 -> 0.057, 0.03 -> 0.12, 0.1 -> 0.19, 0.3 -> 0.31).
+        const float m = max(reflectance.r, max(reflectance.g, reflectance.b));
+        reflectance = min(reflectance * (1 + 5 * exp(-m / 0.06)), 1);
+        dark *= dark;
+    }
     const float3 cubeScene = -2 * log(max(1 - cubeSeen, 0.004)) / max(encScale, 0.01);
     const float s = min(strength, 1);
-    const float3 all = reflectance * (h.rgb * s + cubeScene * (1 - h.a * s) * min(light, 1));
+    const float3 all = reflectance * (h.rgb * s + cubeScene * (1 - h.a * s) * dark);
     return float4(max(all - kr.rgb * cubeSeen, -kr.rgb * cubeSeen), 0);
 }
 )CRYMT"

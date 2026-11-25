@@ -211,8 +211,19 @@
         // frame's jitter as the depth was drawn (the image shifted +x right, +y down: x + 2 shiftU w, y - 2 shiftV w).
         m_sssSun = info->sun[3] > 0;
         m_sssFar = info->farZ;
+        m_sssTan[0] = std::fabs(info->proj[0]) > 1e-6f ? 1.0f / std::fabs(info->proj[0]) : 1.0f;
+        m_sssTan[1] = std::fabs(info->proj[5]) > 1e-6f ? 1.0f / std::fabs(info->proj[5]) : 1.0f;
+        float toSun[3] = {info->sun[0], info->sun[1], info->sun[2]};
+        if (g_giControl.sssTurn != 0 || g_giControl.sssLift != 0) // tests: the sun turned (azimuth) and lifted, degrees x 10
+        {
+            const float az = std::atan2(toSun[1], toSun[0]) + g_giControl.sssTurn * 0.1f * 0.0174533f;
+            const float el = std::asin(std::min(std::max(toSun[2], -1.0f), 1.0f)) + g_giControl.sssLift * 0.1f * 0.0174533f;
+            toSun[0] = std::cos(az) * std::cos(el);
+            toSun[1] = std::sin(az) * std::cos(el);
+            toSun[2] = std::sin(el);
+        }
         for (int c = 0; c < 4; c++)
-            m_sssClip[c] = info->sun[0] * data[8 + c * 4] + info->sun[1] * data[9 + c * 4] + info->sun[2] * data[10 + c * 4];
+            m_sssClip[c] = toSun[0] * data[8 + c * 4] + toSun[1] * data[9 + c * 4] + toSun[2] * data[10 + c * 4];
         m_sssClip[0] += 2 * info->shiftU * m_sssClip[3];
         m_sssClip[1] -= 2 * info->shiftV * m_sssClip[3];
         if (memcmp(data, m_frameLast, sizeof(data)) == 0)

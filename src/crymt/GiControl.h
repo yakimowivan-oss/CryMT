@@ -74,7 +74,11 @@ struct GiControl
     std::atomic<int> matSsrSmooth{-1};    // ... rough surfaces' hits smoothed 1 / 0; -1 as CRYMT_MATSSR_SMOOTH
     std::atomic<int> matSsrEnc{-1};       // ... the scene as the cube holds it 1 / as on the screen 0; -1 as CRYMT_MATSSR_ENC
     std::atomic<int> matSsrLightFree{-1}; // ... B: without the engine's light factor 1 / 0; -1 as CRYMT_MATSSR_LIGHTFREE
+    std::atomic<int> matSsrFirst{-1};     // ... the first-person view's stock materials' way 0..3; -1 as CRYMT_MATSSR_FIRST
     std::atomic<int> glossEnv{-1};        // A: Illum's gloss map in the reflection's level 1 / 0; -1 as CRYMT_GLOSSENV
+    std::atomic<int> sssFacet{-1};        // the screen-space shadows' fade on grazed surfaces, cosine x 1000; -1 as CRYMT_SSS_FACET
+    std::atomic<int> sssFirst{1};         // the screen-space shadows' longer pass for the first-person view 1 / 0 (A/B)
+    std::atomic<int> sssTurn{0}, sssLift{0}; // tests: their sun turned / lifted, degrees x 10
     std::atomic<int> waterTest{0};        // 1: the water's mirrored ray may go below the horizon (as before 2026-11-25; A/B)
     std::atomic<int> waterFarSky{-1};     // the far water's sky: 0 the screen's, 1 the cube's; -1 as CRYMT_WATER_FARSKY
     std::atomic<int> waterBlur{-1};       // the water's SSR blur 0..3 (none, low, medium, high); -1 as CRYMT_WATER_SSR_BLUR

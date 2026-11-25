@@ -1211,19 +1211,19 @@ bool CryMT_PBROff(float part)
 }
 
 // The control texel's red: the environment BRDF's share taken back (0 .. 1: the panel's "Форма отражения" 100 .. 0 %)
-// plus 2 x the nanosuit's reflection level, stored as (level - 1) & 3 so the default (x8) is 0.
+// plus 2 x the nanosuit's reflection level (0 x4, the default: the user, 2026-11-25; 1 x8, 2 x16, 3 x32).
 float CryMT_EnvShapeWeak()
 {
   float r = tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).r;
   return saturate(r - 2 * floor(r / 2));
 }
 
-// The nanosuit's reflection strength (the panel's "Отражение нанокостюма": x4 x8 x16 x32, default x8 (the user); the every-material
-// base is 0.04 x 0.35 of the cube at normal view: at x8 the first-person arms gained +1.4 levels on average).
+// The nanosuit's reflection strength (the panel's "Отражение нанокостюма": x4 x8 x16 x32, default x4 (the user, x8 until 2026-11-25);
+// the every-material base is 0.04 x 0.35 of the cube at normal view: at x8 the first-person arms gained +1.4 levels on average).
 float CryMT_SuitScale()
 {
   float bits = floor(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).r / 2);
-  return exp2(fmod(bits + 1, 4) + 2);
+  return exp2(fmod(bits, 4) + 2);
 }
 #else
 float CryMT_EnvShapeWeak()
@@ -1825,6 +1825,8 @@ pixout_cryrefl CryMT_IlluminationPS(vert2FragGeneral IN)
   pixout_cryrefl R;
   R.Color = OUT.Color;
   R.ReflK = pPass.crymtReflK;
+  if (pPass.crymtPbr.z > 0.5) // a .pbr companion: physical values (the roughness + 2 for the back end's pass)
+    R.ReflK.a += 2;
   if (pPass.bVertexColors) // they multiply the whole pixel after the composition
     R.ReflK.rgb *= pPass.IN.Color.rgb;
   R.ReflDir = pPass.crymtReflDir;
@@ -2267,7 +2269,18 @@ std::wstring InstallGi()
                     // The sun's shadow mask with CryMT's screen-space shadows, also beyond the shadow maps.
                     Replace(frag, "    pPass.cShadowOcclMap = tex2Dproj(shadowOccludeMapSampler, pPass.IN.screenProj.xyzw);",
                             "    pPass.cShadowOcclMap = tex2Dproj(shadowOccludeMapSampler, pPass.IN.screenProj.xyzw);\n"
+                            "    pPass.crymtMaskRed = pPass.cShadowOcclMap.x; // CryMT: the mask's red without the sun's screen-space shadows\n"
                             "    pPass.cShadowOcclMap.x = CryMT_SunShadow(pPass.cShadowOcclMap.x, pPass.IN.screenProj); // CryMT: screen-space shadows") &&
+                    // The mask's red is the sun's only where the sun is drawn: in a room without it the first shadow casting
+                    // lamp's. The sun's screen-space shadows lay on the lamp's light there (Outpost's cave, the user,
+                    // 2026-11-25): a lamp takes the mask as the engine made it.
+                    Replace(frag, "    // make shadowed areas more interesting\n",
+                            "    half4 crymtMask = pPass.cShadowOcclMap; // CryMT\n"
+                            "    if (nType != LT_DIRECTIONAL)\n"
+                            "      crymtMask.x = pPass.crymtMaskRed;\n"
+                            "    // make shadowed areas more interesting\n") &&
+                    Replace(frag, "    half fOcclShadow = saturate( 1 - dot(pPass.cShadowOcclMap, ShadowChanMask) + 0.05);", "    half fOcclShadow = saturate( 1 - dot(crymtMask, ShadowChanMask) + 0.05);") &&
+                    Replace(frag, "      fOcclShadow = saturate( 1 - dot(pPass.cShadowOcclMap, ShadowChanMask)); ", "      fOcclShadow = saturate( 1 - dot(crymtMask, ShadowChanMask)); ") &&
                     Replace(terrain, "    shadowOccl = tex2Dproj(shadowOccludeMapSampler, IN.screenProj.xyzw);",
                             "    shadowOccl = tex2Dproj(shadowOccludeMapSampler, IN.screenProj.xyzw);\n"
                             "    shadowOccl.x = CryMT_SunShadow(shadowOccl.x, IN.screenProj); // CryMT: screen-space shadows") &&
@@ -2308,7 +2321,8 @@ std::wstring InstallGi()
                               "  half4 crymtEnvCube;    // CryMT materials SSR: the cube's radiance the reflection took (a: its level / 6)\n"
                               "  half4 crymtReflK;      // ... k (rgb) and that roughness, for the back end's pass\n"
                               "  half4 crymtReflDir;    // ... the reflection's direction (its length the light the environment is shaded by; w 1)\n"
-                              "  half crymtGlossEnv;    // ... the cube's alpha: 2 where Illum's gloss map counts (A)\n") &&
+                              "  half crymtGlossEnv;    // ... the cube's alpha: 2 where Illum's gloss map counts (A)\n"
+                              "  half crymtMaskRed;     // CryMT: the shadow mask's red without the sun's screen-space shadows\n") &&
                     // ... k and the direction at the composition, and Illum / Metal writing them out (CRYMT_MATSSR_SHADERS=0: not).
                     (!matSsrShaders ||
                      (Replace(frag, "    pPass.cSpecularAcc.xyz += pPass.cEnvironment.xyz;                                // 1 alu        \n",
@@ -2351,14 +2365,14 @@ std::wstring InstallGi()
                      // the field in the real struct fragPass, shadeLib.cfi's (fragLib.cfi's is documentation inside a comment)
                      (Replace(shadeLib, "  half3 cEnvironment;    // environment map\n",
                               "  half3 cEnvironment;    // environment map\n  half crymtSunEnv;      // CryMT PBR-lite: the share of the environment's sun hidden (its shadow)\n") &&
-                      Replace(frag, "      fOcclShadow = saturate( 1 - dot(pPass.cShadowOcclMap, ShadowChanMask));                    // 1 alu\n",
-                              "      fOcclShadow = saturate( 1 - dot(pPass.cShadowOcclMap, ShadowChanMask));                    // 1 alu\n"
-                              "    half crymtSpecShadow = CryMT_SpecShadow(saturate(1 - dot(pPass.cShadowOcclMap, ShadowChanMask)), fOcclShadow); // CryMT PBR-lite\n") &&
+                      Replace(frag, "      fOcclShadow = saturate( 1 - dot(crymtMask, ShadowChanMask));                    // 1 alu\n",
+                              "      fOcclShadow = saturate( 1 - dot(crymtMask, ShadowChanMask));                    // 1 alu\n"
+                              "    half crymtSpecShadow = CryMT_SpecShadow(saturate(1 - dot(crymtMask, ShadowChanMask)), fOcclShadow); // CryMT PBR-lite\n") &&
                       Replace(frag, "      pLight.fOcclShadow = fOcclShadow;\n",
                               "      pLight.fOcclShadow = fOcclShadow;\n      pLight.cSpecular.xyz *= crymtSpecShadow; // CryMT PBR-lite: no highlight in shadow\n") &&
                       Replace(frag, "    if (pPass.bParallaxOcclusionMapping)\n    {\n      float3 light = mul(pPass.mTangentToWS, vLight.xyz);\n",
                               "    if (nType == LT_DIRECTIONAL) // CryMT PBR-lite: the sun in the environment hidden in its shadow\n"
-                              "      pPass.crymtSunEnv = CryMT_SunEnvOcc(saturate(1 - dot(pPass.cShadowOcclMap, ShadowChanMask)), pPass.vReflVec, vLight, pPass.fSpecPow);\n\n"
+                              "      pPass.crymtSunEnv = CryMT_SunEnvOcc(saturate(1 - dot(crymtMask, ShadowChanMask)), pPass.vReflVec, vLight, pPass.fSpecPow);\n\n"
                               "    if (pPass.bParallaxOcclusionMapping)\n    {\n      float3 light = mul(pPass.mTangentToWS, vLight.xyz);\n") &&
                       Replace(frag, "    pPass.cEnvironment.xyz *= ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) ;                 // 2 alu\n",
                               "    pPass.cEnvironment.xyz *= ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) ;                 // 2 alu\n"

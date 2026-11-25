@@ -313,7 +313,7 @@
                                  0.0f, 0.0f, 0.0f, m_giReset ? 0.0f : s.temporal,
                                  s.maxDistance, static_cast<float>((g_giControl.giTest & 2 ? 5 : m_giFrame & 1023) + 2048 * ((s.pbrLite ? 1 : 0) + (s.pbrEnv ? 0 : 2) + (s.specShadow ? 4 : 0) + (s.envSun ? 8 : 0) +
                                                              (EnvEngineOn() && m_ldrCubeReady && (!g_giControl.active || g_giControl.envAll) ? 16 : 0)) +
-                                                     65536 * (4 - std::min(std::max((s.envShape + 12) / 25, 0), 4)) + 524288 * ((s.suitEnv - 1) & 3) +
+                                                     65536 * (4 - std::min(std::max((s.envShape + 12) / 25, 0), 4)) + 524288 * (s.suitEnv & 3) +
                                                      2097152 * ((s.pbrEnergy ? 0 : 1) + (s.pbrSmith ? 0 : 2) + (s.pbrLightFresnel ? 0 : 4))), s.debug, (s.fixedNoise ? 1.0f : 0.0f) + (s.nearest ? 2.0f : 0.0f) + (s.farProbes && s.probes > 0 ? 4.0f : 0.0f) + (s.narrowNormals ? 8.0f : 0.0f) +
                                  (cones && s.weaponGi && m_giCam && m_giPsoCamera ? 16.0f : 0.0f) + (s.pomOld ? 0.0f : 32.0f) + // 32: CryMT's POM (0, no GI texture: the game's)
                                  (s.mipOpacity >= 4 ? 64.0f : 0.0f) + (s.roofCells ? 128.0f : 0.0f) + (s.thinFix ? 256.0f : 0.0f) +

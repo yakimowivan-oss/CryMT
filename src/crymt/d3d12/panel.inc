@@ -120,6 +120,7 @@
         static const char* const matSsrRough[] = {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8"};
         static const char* const matSsrEdge[] = {"5%", "10%", "15%", "20%", "25%"};
         static const char* const matSsrEnc[] = {"КАК НА ЭКРАНЕ|AS ON SCREEN", "КАК У КУБКАРТЫ|AS THE CUBE MAP"};
+        static const char* const matSsrFirst[] = {"КАК НА ЭКРАНЕ|AS ON SCREEN", "КАК У КУБКАРТЫ|AS THE CUBE MAP", "ФИЗИЧНО (Б)|PHYSICAL (B)", "Б С ПОДЪЁМОМ|B, LIFTED"};
         static const char* const matSsrWeapon[] = {"ВЫКЛ|OFF", "ТОЧНО (ЧТО НА ЭКРАНЕ)|EXACT (ON SCREEN)", "ЭКРАН КАК ЗОНД|SCREEN AS PROBE"};
         static const char* const specShadow[] = {"КАК В ИГРЕ (5%)|GAME'S (5%)", "НЕТ|NONE"};
         static const char* const envSun[] = {"ВИДНО|SHOWN", "СКРЫТО|HIDDEN"};
@@ -426,9 +427,11 @@
              [](int v) { g_giControl.matSsrEdge = 5 + v * 5; }, true, nullptr},
             {3, "Сглаживание SSR|SSR smoothing", 0, 1, 1, true, onOff, 0, nullptr, [] { return MatSsrSmooth(); }, [] { return MatSsrSmoothBase(); },
              [](int v) { g_giControl.matSsrSmooth = v; }, true, nullptr},
-            {3, "Яркость SSR|SSR brightness", 0, 1, 1, true, matSsrEnc, 0, nullptr, [] { return MatSsrEnc(); }, [] { return MatSsrEncBase(); },
+            {3, "Яркость SSR (мир без Б)|SSR brightness (world without B)", 0, 1, 1, true, matSsrEnc, 0, nullptr, [] { return MatSsrEnc(); }, [] { return MatSsrEncBase(); },
              [](int v) { g_giControl.matSsrEnc = v; }, true, nullptr},
-            // A and B (the user's list, 2026-11-25): A on, B off; apart from each other, so A, B, both or none.
+            {3, "Отражения оружия и рук|Weapon and hands reflections", 0, 3, 1, true, matSsrFirst, 0, nullptr, [] { return MatSsrFirst(); },
+             [] { return MatSsrFirstBase(); }, [](int v) { g_giControl.matSsrFirst = v; }, true, nullptr},
+            // A and B (the user's list, 2026-11-25): both on; apart from each other, so A, B, both or none.
             {3, "А: глянец Illum в отражении|A: Illum's gloss in the reflection", 0, 1, 1, true, onOff, 0, nullptr, [] { return GlossEnv(); },
              [] { return GlossEnvBase(); }, [](int v) { g_giControl.glossEnv = v; }, true, nullptr},
             {3, "Б: отражения без множителя света|B: reflections without the light factor", 0, 1, 1, true, onOff, 0, nullptr, [] { return MatSsrLightFree(); },

@@ -80,7 +80,7 @@
         bool pbrSmith = true;              // CRYMT_PBR_SMITH=0: ... Illum's lights' highlight without Smith G and N.L
         bool pbrLightFresnel = true;       // CRYMT_PBR_LIGHTFRESNEL=0: ... the view's Fresnel on Illum's lights (not per light)
         int envShape = 100;                // CRYMT_PBR_ENV_STRENGTH: ... the environment BRDF's strength, percent (0 25 50 75 100)
-        int suitEnv = 1;                   // CRYMT_SUIT_ENV (4 8 16 32): the nanosuit's reflection strength, as a level 0..3 (x4 .. x32);
+        int suitEnv = 0;                   // CRYMT_SUIT_ENV (4 8 16 32): the nanosuit's reflection strength, as a level 0..3 (x4 .. x32);
                                            // default x8 (the user, 2026-11-18)
         bool farProbes = true;             // CRYMT_GI_FARPROBES=0: the cones' occlusion everywhere (with the probes past 32 m:
                                            // their occlusion, no cones traced there)
@@ -124,6 +124,8 @@
         float sssReach = 4000.0f;          // CRYMT_SSS_REACH: metres from the camera; faded over the last quarter (the
                                            // materials take them beyond the shadow maps too: fragLib, Terrain). 4000 m
                                            // since 2026-11-12 (the user; 0.235 ms at 5120x1440 against 0.231 at 1000 m)
+        float sssFacet = 0.08f;            // CRYMT_SSS_FACET: no shadow on surfaces the sun grazes (its cosine to their geometry
+                                           // under this, fading; 0: as Bend's)
         float sssNear = 0.0f;              // CRYMT_SSS_NEAR: metres; nearer pixels get none
         float sssWeaponThickness = 0.1f;   // CRYMT_SSS_WEAPONTHICK: the first-person view's thickness, a share of its depth (at
                                            // the world's 0.005 the weapon cast no shadow on the hands)
@@ -277,6 +279,7 @@
             read(L"CRYMT_SSS_EDGE", v.sssEdge);
             read(L"CRYMT_SSS_REACH", v.sssReach);
             read(L"CRYMT_SSS_NEAR", v.sssNear);
+            read(L"CRYMT_SSS_FACET", v.sssFacet);
             read(L"CRYMT_SSS_WEAPONTHICK", v.sssWeaponThickness);
             if (GetEnvironmentVariableW(L"CRYMT_GI_BAKED", text, 32))
             {

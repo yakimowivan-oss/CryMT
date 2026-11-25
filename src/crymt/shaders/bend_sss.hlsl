@@ -16,8 +16,15 @@ R"CRYMT(
 #ifndef BILINEAR_OFFSET_MODE
 #define BILINEAR_OFFSET_MODE 0
 #endif
+#ifndef FIRST_PERSON
+#define FIRST_PERSON 0 // 1: the second pass (CryMT): the first-person view's pixels alone, with rays several times as long
+#endif
+#ifndef SAMPLE_STEP
+#define SAMPLE_STEP 1 // the samples' distance in pixels past the first ones (CryMT: 2 in the first-person pass)
+#endif
 #define WAVE_SIZE 64
-#define READ_COUNT (SAMPLE_COUNT / WAVE_SIZE + 2)
+#define READ_COUNT (SAMPLE_COUNT * SAMPLE_STEP / WAVE_SIZE + 2)
+#define SAMPLE_AT(i) ((i) < HARD_SHADOW_SAMPLES ? (i) : HARD_SHADOW_SAMPLES + ((i) - HARD_SHADOW_SAMPLES) * SAMPLE_STEP)
 
 Texture2D<float> CryDepth : register(t0);   // the z-prepass's linear depth
 Texture2D<float> CryFoliage : register(t1); // the foliage mask (1 leaves, 0.6 grass)
@@ -36,16 +43,45 @@ cbuffer CrySss : register(b0)
   float ReachMeters;       // pixels farther get no shadow (faded over the last quarter)
   float FoliageCasts;      // 1: the foliage mask is not read
   float NearMeters;        // pixels nearer get no shadow
-  float WeaponThickness;   // SurfaceThickness for the first-person view (SurfaceThickness without the depth buffer)
+  float WeaponThickness;   // SurfaceThickness for the first-person view (SurfaceThickness without the depth buffer); + 16 in
+                           // the first pass: the second writes that view's pixels, not this one
+  float2 TanHalf;          // the view's half angles' tangents (x, y): view x = ndc x tan w
+  float FacetFade;         // the shadow fades out on surfaces the sun grazes, cosine up to this (0: not)
+  float SssPad;
 };
 
 groupshared float DepthData[READ_COUNT * WAVE_SIZE];
+groupshared uint AnyFirst; // FIRST_PERSON: a pixel of the group is the first-person view's
 
 // 1 / the linear depth (0: far, outside the texture).
 float InvDepth(int2 p)
 {
   float z = CryDepth.Load(int3(p, 0));
   return z > 0 ? 1 / z : 0;
+}
+
+// One axis' slope of the inverse depth at p (i0 its own), from the side that goes on straight (not across an edge).
+float SlopeAt(int2 p, int2 axis, float i0)
+{
+  const float a1 = InvDepth(p - axis), a2 = InvDepth(p - axis * 2), b1 = InvDepth(p + axis), b2 = InvDepth(p + axis * 2);
+  return abs(a2 - 2 * a1 + i0) < abs(b2 - 2 * b1 + i0) ? i0 - a1 : b1 - i0;
+}
+
+// CryMT: the cosine between the surface (its geometry, from the depth) and the sun. 1 / depth is affine on the screen over a
+// plane n.P = d: n.r / d for the pixel's view ray r = (x tan, y tan, 1); so its value at the sun's screen point (where the ray
+// towards the sun comes to 0) tells which side of the plane the sun is on, over |n / d| and that ray's length the cosine.
+float SunCosine(int2 p)
+{
+  const float i0 = InvDepth(p);
+  const float2 slope = float2(SlopeAt(p, int2(1, 0), i0), SlopeAt(p, int2(0, 1), i0)); // per pixel
+  const float2 toLight = LightCoordinate.xy - (p + 0.5);
+  const float atLight = i0 + dot(slope, toLight);
+  const float2 perNdc = slope * float2(0.5, -0.5) * DepthSize;        // per unit of ndc x, y
+  const float2 ndc = (p + 0.5) / DepthSize * float2(2, -2) - float2(1, -1);
+  const float3 n = float3(perNdc / TanHalf, i0 - dot(perNdc, ndc));   // n / d
+  const float2 ndcL = LightCoordinate.xy / DepthSize * float2(2, -2) - float2(1, -1);
+  const float3 rL = float3(ndcL * TanHalf, 1);
+  return -atLight * LightCoordinate.w / max(length(n) * length(rL), 1e-12);
 }
 
 // Gets the start pixel coordinates for the pixels in the wavefront. Also returns the delta to get to the next pixel after
@@ -114,7 +150,7 @@ float Visibility(float start_depth, float depth_scale, int sample_index)
   // The first number of hard shadow samples, a single pixel can produce a full shadow
   [unroll] for (i = 0; i < HARD_SHADOW_SAMPLES; i++)
   {
-    float depth_delta = abs(start_depth - DepthData[sample_index + i] * depth_scale);
+    float depth_delta = abs(start_depth - DepthData[sample_index + SAMPLE_AT(i)] * depth_scale);
 
     // We want to find the distance of the sample that is closest to the reference depth
     hard_shadow = min(hard_shadow, depth_delta);
@@ -123,7 +159,7 @@ float Visibility(float start_depth, float depth_scale, int sample_index)
   // Brute force go! The main shadow samples, averaged in to a set of 4 shadow values
   [unroll] for (i = HARD_SHADOW_SAMPLES; i < SAMPLE_COUNT - FADE_OUT_SAMPLES; i++)
   {
-    float depth_delta = abs(start_depth - DepthData[sample_index + i] * depth_scale);
+    float depth_delta = abs(start_depth - DepthData[sample_index + SAMPLE_AT(i)] * depth_scale);
 
     // Do the same as the hard_shadow code above, but this will accumulate to 4 separate values. By using 4 values, the
     // average shadow can be taken, which can help soften single-pixel shadows.
@@ -133,7 +169,7 @@ float Visibility(float start_depth, float depth_scale, int sample_index)
   // Final fade out samples
   [unroll] for (i = SAMPLE_COUNT - FADE_OUT_SAMPLES; i < SAMPLE_COUNT; i++)
   {
-    float depth_delta = abs(start_depth - DepthData[sample_index + i] * depth_scale);
+    float depth_delta = abs(start_depth - DepthData[sample_index + SAMPLE_AT(i)] * depth_scale);
 
     // Add the fade value to these samples
     const float fade_out = (float)(i + 1 - (SAMPLE_COUNT - FADE_OUT_SAMPLES)) / (float)(FADE_OUT_SAMPLES + 1) * 0.75;
@@ -175,7 +211,19 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 
   int i;
   const float2 write_xy = floor(pixel_xy);
+  const bool first = CryHwDepth.Load(int3((int2)write_xy, 0)) < 0.1 && all((int2)write_xy >= 0) && all((int2)write_xy < DepthSize);
+  bool work = true;
+#if FIRST_PERSON
+  if (inGroupThreadID == 0)
+    AnyFirst = 0;
+  GroupMemoryBarrierWithGroupSync();
+  uint before;
+  InterlockedOr(AnyFirst, first ? 1u : 0u, before);
+  GroupMemoryBarrierWithGroupSync();
+  work = AnyFirst != 0;
+#endif
 
+  [branch] if (work)
   [unroll] for (i = 0; i < READ_COUNT; i++)
   {
     // We sample depth twice per pixel per sample, and interpolate with an edge detect filter. Interpolation should only
@@ -238,10 +286,11 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   }
 
   // CryMT: the pixel's own distance; no shadow outside [near, reach] (the sky, far away).
-  const float start_meters = sampling_depth[0] > 0 ? FarMeters / sampling_depth[0] : 1e30;
+  const float start_meters = work && sampling_depth[0] > 0 ? FarMeters / sampling_depth[0] : 1e30;
   const bool skip_pixel = !(start_meters <= ReachMeters) || start_meters < NearMeters;
 
   // Write the shadow depths to LDS
+  [branch] if (work)
   [unroll] for (i = 0; i < READ_COUNT; i++)
   {
     // Perspective correct the shadowing depth, in this space, all light rays are parallel
@@ -261,6 +310,13 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   // Sync wavefronts now groupshared DepthData is written
   GroupMemoryBarrierWithGroupSync();
 
+#if FIRST_PERSON
+  if (!first)
+    return; // the world's: the first pass wrote it
+#else
+  if (first && WeaponThickness > 8)
+    return; // the second pass writes it
+#endif
   // If the starting depth isn't in depth bounds, then we don't need a shadow
   if (skip_pixel)
   {
@@ -287,8 +343,18 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   // CryMT: the first-person view (the hardware depth under 0.1) also with its own, thicker window, the darker result: a
   // window takes occluders 0.25 to 2 thicknesses above the ray, so the world's (a few millimetres at half a metre) missed
   // the weapon over the hands, and a thick one alone lost the small parts (the watch: shadows on the weapon fell 17%).
-  [branch] if (WeaponThickness != SurfaceThickness && CryHwDepth.Load(int3((int2)write_xy, 0)) < 0.1)
+  [branch] if (WeaponThickness != SurfaceThickness && first)
     result = min(result, Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / WeaponThickness) * scale_base, sample_index));
+
+  // CryMT: a surface the sun grazes or that faces a little away from it by its geometry shadows itself: whole facets of
+  // low-poly rocks and walls, their smooth normals lit, and stripes where the facet lies along the rays (the user, Outpost,
+  // 2026-11-25: "the shadow's angle"). The light and the shadow maps decide there; a surface well turned away (over 12 .. 24
+  // degrees) keeps its shadow. Not in the first-person view (no shadow maps there) and not on leaves and grass.
+  [branch] if (FacetFade > 0 && !first && result < 1 && !(CryFoliage.Load(int3((int2)write_xy, 0)) > 0.5))
+  {
+    const float cosine = SunCosine((int2)write_xy);
+    result = lerp(1, result, max(smoothstep(0, FacetFade, cosine), smoothstep(0.2, 0.4, -cosine)));
+  }
 
   // CryMT: skin (HumanSkin's z-prepass marks it 0.3 in the foliage mask) receives none for now (the user, 2026-11-15:
   // to be reworked later); it still casts.

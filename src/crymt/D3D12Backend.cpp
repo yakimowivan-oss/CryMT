@@ -1092,11 +1092,14 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE m_sssSrv{};
     ID3D12RootSignature* m_sssRoot = nullptr;
     ID3D12PipelineState* m_sssPso = nullptr;
+    ID3D12PipelineState* m_sssPsoFirst = nullptr; // the first-person view's pass
+    int m_sssCount[2] = {};                       // their samples
     bool m_sssFailed = false;
     uint64_t m_sssTriedFrame = ~0ull, m_sssFrame = ~0ull;
     float m_sssClip[4] = {};
     float m_sssFar = 0;
     bool m_sssSun = false;
+    float m_sssTan[2] = {1, 1}; // the view's half angles' tangents
     TextureCore* m_zTarget = nullptr;
     uint64_t m_zTargetFrame = ~0ull;
     UINT m_zMaxW = 0, m_zMaxH = 0, m_zPrevW = 0, m_zPrevH = 0; // BindFoliageMask: this frame's largest z-prepass, the last one's

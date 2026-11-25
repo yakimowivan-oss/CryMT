@@ -1,10 +1,24 @@
 // CryMT D3D12 back end, class Device: Bend's screen-space shadows.
 // Included inside the class in D3D12Backend.cpp, where this text stood.
 
-    // Bend's screen-space shadows (BendSss.h): compiled once with the sample count asked for; root: 16 constants (b0) and
+    // Bend's screen-space shadows (BendSss.h): compiled with the sample counts asked for; root: 20 constants (b0) and
     // a table of t0 the depth, t1 the foliage mask, t2 the hardware depth (the first-person view), u0 the result.
-    bool EnsureSssPipeline()
+    // The rays' lengths in pixels by the picture's height (Bend's 60 at 1080, so the same share of the screen everywhere); the
+    // first-person view's second pass 3 times as long (a weapon a hand's breadth from the eye covers hundreds of pixels:
+    // the hands under it stayed lit past 60; the user, 2026-11-25). A height's change compiles them anew.
+    bool EnsureSssPipeline(UINT height)
     {
+        const int want[2] = {std::min(std::max(static_cast<int>(Gi().sssSamples * height / 1080.0f + 0.5f), 16), 256),
+                             std::min(std::max(static_cast<int>(1.5f * Gi().sssSamples * height / 1080.0f + 0.5f), 32), 224)}; // every second pixel: 3 times as far
+        if (m_sssPso && (want[0] != m_sssCount[0] || want[1] != m_sssCount[1]))
+        {
+            for (ID3D12PipelineState** p : {&m_sssPso, &m_sssPsoFirst})
+            {
+                if (*p)
+                    DeferRelease(*p);
+                *p = nullptr;
+            }
+        }
         if (m_sssPso || m_sssFailed)
             return m_sssPso != nullptr;
         m_sssFailed = true;
@@ -13,28 +27,34 @@
         auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
         if (!compile || !g_serializeRoot)
             return false;
-        char samples[16];
-        snprintf(samples, sizeof(samples), "%d", Gi().sssSamples);
-        const D3D_SHADER_MACRO macros[] = {{"SAMPLE_COUNT", samples}, {nullptr, nullptr}};
-        ID3DBlob* code = nullptr;
-        ID3DBlob* errors = nullptr;
-        HRESULT hr = compile(kBendSssShader, strlen(kBendSssShader), "CryMT_BendSss", macros, nullptr, "main", "cs_5_0", 1 << 15 /* OPTIMIZATION_LEVEL3 */, 0,
-                             &code, &errors);
-        if (FAILED(hr))
+        ID3DBlob* code[2] = {};
+        for (int i = 0; i < 2; i++)
         {
-            Log("screen-space shadows shader: %s", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
-            if (code)
-                code->Release();
+            char samples[16];
+            snprintf(samples, sizeof(samples), "%d", want[i]);
+            const D3D_SHADER_MACRO macros[] = {{"SAMPLE_COUNT", samples}, {"FIRST_PERSON", i ? "1" : "0"}, {"SAMPLE_STEP", i ? "2" : "1"}, {nullptr, nullptr}};
+            ID3DBlob* errors = nullptr;
+            const HRESULT hr = compile(kBendSssShader, strlen(kBendSssShader), "CryMT_BendSss", macros, nullptr, "main", "cs_5_0", 1 << 15 /* OPTIMIZATION_LEVEL3 */, 0,
+                                       &code[i], &errors);
+            if (FAILED(hr))
+            {
+                Log("screen-space shadows shader: %s", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
+                if (code[i])
+                    code[i]->Release();
+                if (i && code[0])
+                    code[0]->Release();
+                if (errors)
+                    errors->Release();
+                return false;
+            }
             if (errors)
                 errors->Release();
-            return false;
         }
-        if (errors)
-            errors->Release();
+        HRESULT hr = S_OK;
         D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.Num32BitValues = 16;
+        params[0].Constants.Num32BitValues = 20;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {2, ranges};
         D3D12_ROOT_SIGNATURE_DESC rd{};
@@ -42,24 +62,29 @@
         rd.pParameters = params;
         ID3DBlob* blob = nullptr;
         ID3DBlob* rootErrors = nullptr;
-        hr = g_serializeRoot(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &rootErrors);
-        if (SUCCEEDED(hr))
+        if (!m_sssRoot)
+            hr = g_serializeRoot(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &rootErrors);
+        if (SUCCEEDED(hr) && !m_sssRoot)
             hr = g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
                                             reinterpret_cast<void**>(&m_sssRoot));
         if (blob)
             blob->Release();
         if (rootErrors)
             rootErrors->Release();
-        if (SUCCEEDED(hr))
+        for (int i = 0; i < 2; i++)
         {
-            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-            pd.pRootSignature = m_sssRoot;
-            pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-            hr = g.dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_sssPso));
+            if (SUCCEEDED(hr))
+            {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+                pd.pRootSignature = m_sssRoot;
+                pd.CS = {code[i]->GetBufferPointer(), code[i]->GetBufferSize()};
+                hr = g.dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(i ? &m_sssPsoFirst : &m_sssPso));
+            }
+            code[i]->Release();
+            m_sssCount[i] = want[i];
         }
-        code->Release();
         m_sssFailed = FAILED(hr);
-        Log("screen-space shadows pipeline: %s (%s samples)", SUCCEEDED(hr) ? "ready" : "failed", samples);
+        Log("screen-space shadows pipeline: %s (%d samples, the first-person view %d, every second pixel)", SUCCEEDED(hr) ? "ready" : "failed", want[0], want[1]);
         return SUCCEEDED(hr);
     }
 
@@ -74,9 +99,9 @@
             m_stats.sssNoDepth++;
             return;
         }
-        if (!EnsureSssPipeline())
-            return;
         const UINT w = z->width, h = z->height;
+        if (!EnsureSssPipeline(h))
+            return;
         if (!m_sss.res || m_sss.width != w || m_sss.height != h)
         {
             DeferRelease(m_sss.res);
@@ -160,7 +185,7 @@
         int size[2] = {static_cast<int>(w), static_cast<int>(h)}, lo[2] = {0, 0};
         Bend::DispatchList list = Bend::BuildDispatchList(clip, size, lo, size, false, 64);
         list.LightCoordinate_Shader[2] = 0; // the depth is 1 / linear depth: the sun, at infinity, at 0
-        uint32_t k[16] = {};
+        uint32_t k[20] = {};
         const auto put = [&k](int i, float v) { memcpy(&k[i], &v, sizeof(v)); };
         for (int i = 0; i < 4; i++)
             put(i, list.LightCoordinate_Shader[i]);
@@ -172,8 +197,14 @@
         put(11, m_sssFar > 0 ? m_sssFar : 1000.0f);
         put(12, s.sssReach);
         put(13, foliage && !s.contactFoliage ? 0.0f : 1.0f);
+        put(16, m_sssTan[0]);
+        put(17, m_sssTan[1]);
+        put(18, g_giControl.sssFacet >= 0 ? g_giControl.sssFacet / 1000.0f : s.sssFacet);
         put(14, s.sssNear);
         put(15, hw ? s.sssWeaponThickness : s.sssThickness); // the null view reads 0: all "first-person" without the buffer
+        const bool second = hw && m_sssPsoFirst && g_giControl.sssFirst; // the first-person view's pixels: the second pass's alone
+        if (second)
+            put(15, s.sssWeaponThickness + 16.0f);
         m_list->SetComputeRootSignature(m_sssRoot);
         m_list->SetPipelineState(m_sssPso);
         m_list->SetComputeRootDescriptorTable(1, gpu);
@@ -181,8 +212,25 @@
         {
             const Bend::DispatchData& d = list.Dispatch[i];
             memcpy(&k[4], d.WaveOffset_Shader, 2 * sizeof(int));
-            m_list->SetComputeRoot32BitConstants(0, 16, k, 0);
+            m_list->SetComputeRoot32BitConstants(0, 20, k, 0);
             m_list->Dispatch(d.WaveCount[0], d.WaveCount[1], d.WaveCount[2]);
+        }
+        // The first-person view's pixels again with the longer rays (the depth buffer tells them; groups without any leave at once).
+        if (second)
+        {
+            put(15, s.sssWeaponThickness);
+            D3D12_RESOURCE_BARRIER uav{};
+            uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            uav.UAV.pResource = bendOut->res;
+            m_list->ResourceBarrier(1, &uav);
+            m_list->SetPipelineState(m_sssPsoFirst);
+            for (int i = 0; i < list.DispatchCount; i++)
+            {
+                const Bend::DispatchData& d = list.Dispatch[i];
+                memcpy(&k[4], d.WaveOffset_Shader, 2 * sizeof(int));
+                m_list->SetComputeRoot32BitConstants(0, 20, k, 0);
+                m_list->Dispatch(d.WaveCount[0], d.WaveCount[1], d.WaveCount[2]);
+            }
         }
         if (m_giDumpWanted) // the capture key: the result as logs\play\<tag>_sss.pgm, the foliage mask as <tag>_foliage.pgm
         {
