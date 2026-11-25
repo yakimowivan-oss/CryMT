@@ -2344,6 +2344,32 @@ uint8_t* EmitFillThunk(uint8_t* c, uint64_t original, int method)
 
 void InstallMeshListHooks();
 
+// CREWaterOcean::GetDisplacementData (slot 24; kPassMethods: main reads it without a sync): [[this + 0x50]] is the water
+// simulation's grid, null for the moment between the render thread's making the simulation object and its filling it
+// (main's COcean::GetWaterLevel crashed there once, 2026-11-25, village's first seconds while shaders compiled). Nothing
+// then, as where there is no simulation yet. In place of the engine's when it is the code this repeats.
+const void* __fastcall OceanGrid(const uint8_t* self)
+{
+    const auto* sim = *reinterpret_cast<const uint8_t* const volatile*>(self + 0x50);
+    const auto* grid = sim ? *reinterpret_cast<const uint8_t* const volatile*>(sim) : nullptr;
+    if (!grid)
+        return nullptr;
+    const void* first = *reinterpret_cast<const void* const volatile*>(grid + 0x68);
+    return first == *reinterpret_cast<const void* const volatile*>(grid + 0x70) ? nullptr : first;
+}
+
+void PatchOceanGrid(int method)
+{
+    const auto* fn = reinterpret_cast<const uint8_t*>(g_methodOrig[method]);
+    constexpr uint8_t kHead[] = {0x48, 0x8B, 0x49, 0x50, 0x48, 0x85, 0xC9, 0x74, 0x05, 0xE9};                   // mov rcx,[rcx+50] ... jmp
+    constexpr uint8_t kBody[] = {0x48, 0x8B, 0x11, 0x48, 0x8B, 0x42, 0x70, 0x48, 0x39, 0x42, 0x68, 0x74, 0x05}; // [[rcx]+68] == [+70]
+    const auto* body = memcmp(fn, kHead, sizeof(kHead)) == 0 ? fn + 14 + *reinterpret_cast<const int32_t*>(fn + 10) : nullptr;
+    const bool known = body && memcmp(body, kBody, sizeof(kBody)) == 0;
+    if (known)
+        PatchRendererMethod(method, reinterpret_cast<uint8_t*>(&OceanGrid));
+    SetupLog(known ? "ocean grid: read with a check for its simulation" : "ocean grid: unknown code, as the engine's");
+}
+
 void InstallFillHooks()
 {
     if (!LoadRendererClasses())
@@ -2367,6 +2393,8 @@ void InstallFillHooks()
             bool pass = false;
             for (const PassMethod& p : kPassMethods)
                 pass = pass || (p.slot == s && strcmp(p.cls, cls.name) == 0);
+            if (pass && s == 24 && strcmp(cls.name, ".?AVCREWaterOcean@@") == 0)
+                PatchOceanGrid(cls.first + s);
             if (pass)
                 continue;
             const int method = cls.first + s;
