@@ -774,12 +774,14 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
     // its last update every frame (hot), one that has not changed for 8 updates in a row half as often (calm: the rays go
     // where the light moves). The offset texel's w: > 0 the hot frames left, <= 0 minus the calm updates (to -8).
     // visAreas[kProbeOptions].x, CRYMT_GI_PROBEFAST.
-    const bool fast = visAreas[kProbeOptions].x > 0.5;
+    const float probeOption = visAreas[kProbeOptions].x; // 1 the faster response, + 2 the probes frozen (diagnosis)
+    const bool frozen = probeOption > 1.5;
+    const bool fast = (frozen ? probeOption - 2 : probeOption) > 0.5;
     const float hot = fast ? offsetHot.w : 0;
     const bool calm = hot < -7.5;
     const uint base = (4u << c) - 1u; // every 4th, 8th, 16th, 32nd, 64th frame; calm probes half as often
     const uint period = calm ? base * 2 + 1 : base;
-    const bool due = !valid || hot > 0.5 || (((uint)slot + (uint)frame) & period) == 0;
+    const bool due = !valid || (!frozen && (hot > 0.5 || (((uint)slot + (uint)frame) & period) == 0));
     float4 ray = 0;
     float3 dir = 0;
     float hit = 0;

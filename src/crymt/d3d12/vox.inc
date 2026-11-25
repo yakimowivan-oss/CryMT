@@ -264,8 +264,10 @@
         // The main list it was recorded in. Its constants, dynamic vertices and texture table live in rings that free a
         // list's part once the GPU finished that list; a ring running full submits, waits and frees mid-frame. The replay
         // skips a draw whose list is done: its data may already be overwritten (GPU hangs in dense places, 2026-11-12:
-        // only with the voxel geometry on, 5 of 8 runs at village's start).
+        // only with the voxel geometry on, 5 of 8 runs at village's start). Since 2026-11-26 their memory is held for the
+        // replay (ReplayHold), the rings' as long as they have room: a draw is skipped only when a ring went round.
         uint64_t serial;
+        uint64_t ringHead, srvHead; // the upload and descriptor rings' heads when it was recorded
     };
     struct VoxCameraPatch
     {
@@ -469,6 +471,8 @@
         VoxDraw d{};
         d.flush = ::CryMTTopFlush();
         d.serial = g_mainSerial;
+        d.ringHead = m_frameRing.head;
+        d.srvHead = m_srvRing.head;
         d.vsCode = &m_vs->code;
         d.vsHash = m_vs->contentHash;
         d.layout = m_layout;
@@ -590,6 +594,11 @@
         }
         if (cube && m_cubeDraws.empty())
             RigidInverse(m_passMv, m_cubeToWorld); // the face's eye and axes (its grid and camera-relative positions)
+        if (!m_voxHold)
+        {
+            m_voxHold = true;
+            ReplayHoldBegin();
+        }
         (shadow ? m_shadowDraws : cube ? m_cubeDraws : m_voxDraws).push_back(d);
         if (shadow)
             m_stats.voxShadowRecorded++;
@@ -1042,6 +1051,35 @@
     }
 
     // cubeOnly: the engine cube's face just drawn (its "end" mark: its draws' data is still current), toWorld its camera.
+    bool m_voxHold = false; // a hold of the draws kept for the replay is on (ReplayHold)
+
+    // The draws kept for a replay that does not come (a frame without the GI pass, a resize), and their hold.
+    void DropVoxDraws()
+    {
+        m_voxDraws.clear();
+        m_voxCameraCopies.clear();
+        m_shadowDraws.clear();
+        m_shadowCopies.clear();
+        m_cubeDraws.clear();
+        m_cubeCopies.clear();
+        m_cubeKeys.clear();
+        if (m_voxHold)
+            ReplayHoldEnd(false);
+        m_voxHold = false;
+    }
+
+    // Draws were replayed into the list being recorded; with none left to replay the hold ends with it.
+    void VoxHoldReplayed()
+    {
+        if (!m_voxHold || !m_voxDraws.empty() || !m_shadowDraws.empty() || !m_cubeDraws.empty())
+            return;
+        ReplayHoldEnd(true);
+        m_voxHold = false;
+    }
+
+    uint32_t m_voxStreamDraws = 0;         // the z-prepass draws of this frame's voxelization (RecordVoxStream)
+    void RecordVoxStream(uint32_t levels); // present.inc (VoxStream)
+
     void RunVoxelGeometry(const float* toWorld, uint32_t stamp, bool cubeOnly = false)
     {
         // CRYMT_GILOG: the draws this voxelization takes, by the top-level flush they came from (2026-11-21, the editor's
@@ -1086,6 +1124,7 @@
             m_cubeDraws.clear();
             m_cubeCopies.clear();
             m_cubeKeys.clear();
+            VoxHoldReplayed();
             return;
         }
         // Jobs: the z-prepass draws into each level updated this frame along the frame's axis; the shadow job's draws
@@ -1215,7 +1254,8 @@
                 const VoxDraw& d = (*job.draws)[di];
                 if (d.foliage != (part == 1))
                     continue;
-                if (d.serial != g_mainSerial && SerialDone(d.serial)) // its list is done: its ring data may be reused
+                // Its data in a ring that went round since (a burst of uploads): may be overwritten before this list runs.
+                if (m_frameRing.head - d.ringHead > m_frameRing.size / 2 || m_srvRing.head - d.srvHead > m_srvRing.size / 2)
                 {
                     m_stats.voxGeomStale++;
                     continue;
@@ -1292,6 +1332,7 @@
         m_cubeDraws.clear();
         m_cubeCopies.clear();
         m_cubeKeys.clear();
+        VoxHoldReplayed();
         m_psoApplied = nullptr; // RunGi ends with RestoreListState (the cube's face: its "end" mark calls it)
     }
 
@@ -1307,6 +1348,7 @@
             EnsureVoxSix();
         // Geometry stamps (frames + 1, kept within float precision for the constants); the update takes the last three.
         const uint32_t stamp = static_cast<uint32_t>(m_giFrame & 0xFFFFFF) + 1;
+        m_voxStreamDraws = static_cast<uint32_t>(m_voxDraws.size());
         RunVoxelGeometry(toWorld, stamp);
         GiStamp(4);
         const bool geometry = Gi().geometry && m_voxOcc[0];
@@ -1335,6 +1377,8 @@
         }
         // Level 0 every frame, level 1 every 2nd, level 2 every 4th, level 3 every 8th (the first frames: all of them).
         bool update[kVoxLevels] = {VoxUpdates(0), VoxUpdates(1), VoxUpdates(2), VoxUpdates(3)};
+        for (int l = 0; l < kVoxLevels; l++)
+            update[l] = update[l] && !(g_giControl.giTest & (16 << l)); // diagnosis: the level frozen
         UINT tables = 0;
         for (int l = 0; l < kVoxLevels; l++)
             tables += update[l] ? kVoxMips : 0; // the update, then one table per mip (u0 the level below, u2 the level)
@@ -1485,6 +1529,7 @@
         }
         m_voxValid = true;
         m_stats.voxPasses++;
+        RecordVoxStream((update[0] ? 1u : 0u) | (update[1] ? 2u : 0u) | (update[2] ? 4u : 0u) | (update[3] ? 8u : 0u));
         if (g_voxSnapWanted.load(std::memory_order_relaxed) && m_voxSnap.empty())
             RecordVoxSnap(toWorld);
     }

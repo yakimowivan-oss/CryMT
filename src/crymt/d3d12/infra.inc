@@ -107,6 +107,29 @@ struct InFlight
 };
 std::deque<InFlight> g_inFlight;
 
+// The GI's voxel geometry replays draws recorded in earlier main lists (VoxDraw) with their buffers' GPU addresses: what
+// those draws read must outlive the list of the replay, not only their own. A hold runs from the list of the first draw
+// kept to the list that replays them (~0 until it comes); memory retired in it is reused once that last list completed.
+// (A fixed margin of 2 lists, CRYMT_SLICEMARGIN, was right with a submission every 2048 draws; with every 512, since
+// 2026-11-18, the replay came more lists later: the next frame's data was read as vertices and matrices, giant triangles
+// across the grid in single frames - about 95 % of village's opaque cells - and the GI's shade stepped 10 % darker in a
+// frame and recovered over ~30: the user's flicker at middle distances and the pulsing in Sandbox X, 2026-11-26.)
+struct ReplayHold
+{
+    uint64_t from, until;
+    uint64_t fence; // of the list `from` once submitted, 0 before
+};
+std::deque<ReplayHold> g_replayHolds;                 // under g.lock
+std::atomic<uint64_t> g_replayHoldFrom{~0ull};        // the oldest hold's `from`, ~0 none
+std::atomic<uint64_t> g_replayHoldFence{~0ull};       // ... its fence (the rings' marks), ~0 none or not submitted
+uint64_t g_replayLists, g_replayFrames, g_replayMost; // the lists between a frame's first draw kept and the replay (the census)
+
+void ReplayHoldsChanged() // under g.lock
+{
+    g_replayHoldFrom.store(g_replayHolds.empty() ? ~0ull : g_replayHolds.front().from, std::memory_order_release);
+    g_replayHoldFence.store(g_replayHolds.empty() || !g_replayHolds.front().fence ? ~0ull : g_replayHolds.front().fence, std::memory_order_release);
+}
+
 void Retire() // under g.lock
 {
     PollFence();
@@ -115,11 +138,57 @@ void Retire() // under g.lock
         g_doneSerial.store(g_inFlight.front().serial, std::memory_order_release);
         g_inFlight.pop_front();
     }
+    if (!g_replayHolds.empty())
+    {
+        while (!g_replayHolds.empty() && g_replayHolds.front().until <= g_doneSerial.load(std::memory_order_relaxed))
+            g_replayHolds.pop_front();
+        ReplayHoldsChanged();
+    }
 }
 
 inline bool SerialDone(uint64_t serial)
 {
     return serial <= g_doneSerial.load(std::memory_order_acquire);
+}
+
+// Memory last used in this list may be written again (extra: that many more lists).
+inline bool ReuseDone(uint64_t serial, uint64_t extra = 0)
+{
+    return SerialDone(serial + extra) && serial < g_replayHoldFrom.load(std::memory_order_acquire);
+}
+
+// The list being recorded has a draw that will be replayed (a hold begins, once until its replay).
+void ReplayHoldBegin()
+{
+    static const bool off = [] { // CRYMT_REPLAYHOLD=0: the old margin alone (A/B)
+        wchar_t v[8] = {};
+        return GetEnvironmentVariableW(L"CRYMT_REPLAYHOLD", v, 8) && wcscmp(v, L"0") == 0;
+    }();
+    if (off)
+        return;
+    std::lock_guard<std::recursive_mutex> guard(g.lock);
+    if (g_replayHolds.empty() || g_replayHolds.back().until != ~0ull)
+        g_replayHolds.push_back({g_mainSerial, ~0ull, 0});
+    ReplayHoldsChanged();
+}
+
+// The draws were replayed in the list being recorded, or dropped.
+void ReplayHoldEnd(bool replayed)
+{
+    std::lock_guard<std::recursive_mutex> guard(g.lock);
+    if (g_replayHolds.empty() || g_replayHolds.back().until != ~0ull)
+        return;
+    if (replayed)
+    {
+        g_replayHolds.back().until = g_mainSerial;
+        const uint64_t lists = g_mainSerial - g_replayHolds.back().from;
+        g_replayLists += lists;
+        g_replayFrames++;
+        g_replayMost = std::max(g_replayMost, lists);
+    }
+    else
+        g_replayHolds.pop_back();
+    ReplayHoldsChanged();
 }
 
 // Waits for a submitted main list.
@@ -167,7 +236,7 @@ void DeferCall(std::function<void()> call)
 
 void RunDeferred() // under g.lock
 {
-    while (!g_deferred.empty() && SerialDone(g_deferred.front().serial))
+    while (!g_deferred.empty() && ReuseDone(g_deferred.front().serial))
     {
         Deferred d = std::move(g_deferred.front());
         g_deferred.pop_front();
@@ -280,9 +349,11 @@ struct UploadRing
         cpu = res ? MapWhole(res) : nullptr;
     }
 
+    // What a replay still reads stays (ReplayHold), as long as half of the ring is free.
     void Reclaim()
     {
-        while (!marks.empty() && marks.front().first <= g.completed)
+        while (!marks.empty() && marks.front().first <= g.completed &&
+               (marks.front().first < g_replayHoldFence.load(std::memory_order_relaxed) || head - tail > size / 2))
         {
             tail = marks.front().second;
             marks.pop_front();
@@ -405,7 +476,7 @@ struct SliceHeap
 };
 SliceHeap g_slices;
 // How many more main lists a retired dynamic-buffer slice is kept after the one it was renamed in (CRYMT_SLICEMARGIN,
-// default 2). The GI's voxel geometry replays the z-prepass draws with their buffers' GPU addresses later in the frame,
+// default 2; the replays' own lifetime is ReplayHold's since 2026-11-26). The GI's voxel geometry replays the z-prepass draws with their buffers' GPU addresses later in the frame,
 // often in a later list (a submission every 2048 draws); freed when only their own list was done, the slices were
 // written again (with direct maps by the producer, a frame ahead) before the replay ran: objects stamped into the grid
 // where the next frame's constants put them, voxels "boiling" on a still camera (the user, 2026-11-11).
@@ -597,9 +668,10 @@ struct DescriptorRing
         gpu0 = heap->GetGPUDescriptorHandleForHeapStart();
     }
 
-    void Reclaim()
+    void Reclaim() // as UploadRing's
     {
-        while (!marks.empty() && marks.front().first <= g.completed)
+        while (!marks.empty() && marks.front().first <= g.completed &&
+               (marks.front().first < g_replayHoldFence.load(std::memory_order_relaxed) || head - tail > size / 2))
         {
             tail = marks.front().second;
             marks.pop_front();

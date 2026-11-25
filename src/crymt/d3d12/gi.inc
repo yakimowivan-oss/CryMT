@@ -35,6 +35,9 @@
         }
     }
 
+    static bool GiStreamOn(); // present.inc (GiStream)
+    void RecordGiStream(ID3D12Resource* gi, ID3D12Resource* dist);
+
     void RunGi()
     {
         m_giLastRun = m_giFrame;
@@ -94,7 +97,8 @@
                             : 0.0f;
             for (uint32_t k = 0; k < m_giVisAreaCount; k++)
                 memcpy(f + 4 + k * 40, m_giVisAreas[k], sizeof(m_giVisAreas[k]));
-            f[(kVisFloat4s - 1) * 4 + 0] = Gi().probeFast ? 1.0f : 0.0f;   // [161].x: the probes' faster response (probes)
+            f[(kVisFloat4s - 1) * 4 + 0] = (Gi().probeFast ? 1.0f : 0.0f) + (g_giControl.giTest & 1 ? 2.0f : 0.0f); // [161].x: the probes'
+                                                                         // faster response (probes), + 2 frozen (diagnosis)
             f[(kVisFloat4s - 1) * 4 + 1] = Gi().skyOcclusion ? 1.0f : 0.0f; // [161].y: the cones' occlusion from the sky only
             f[(kVisFloat4s - 1) * 4 + 2] = Gi().cellAxes ? 1.0f : 0.0f;     // [161].z: the cones' surface test by the cell read
             f[(kVisFloat4s - 1) * 4 + 3] = Gi().gtaoHistoryWeight;          // [161].w: GTAO's history weight (gtaoBlur)
@@ -307,7 +311,7 @@
         float c[kGiConstants] = {static_cast<float>(m_giFullW), static_cast<float>(m_giFullH), static_cast<float>(m_giW), static_cast<float>(m_giH),
                                  1.0f / m_giProj[0], 1.0f / m_giProj[5], m_giProj[10], m_giProj[14],
                                  0.0f, 0.0f, 0.0f, m_giReset ? 0.0f : s.temporal,
-                                 s.maxDistance, static_cast<float>((m_giFrame & 1023) + 2048 * ((s.pbrLite ? 1 : 0) + (s.pbrEnv ? 0 : 2) + (s.specShadow ? 4 : 0) + (s.envSun ? 8 : 0) +
+                                 s.maxDistance, static_cast<float>((g_giControl.giTest & 2 ? 5 : m_giFrame & 1023) + 2048 * ((s.pbrLite ? 1 : 0) + (s.pbrEnv ? 0 : 2) + (s.specShadow ? 4 : 0) + (s.envSun ? 8 : 0) +
                                                              (EnvEngineOn() && m_ldrCubeReady && (!g_giControl.active || g_giControl.envAll) ? 16 : 0)) +
                                                      65536 * (4 - std::min(std::max((s.envShape + 12) / 25, 0), 4)) + 524288 * ((s.suitEnv - 1) & 3) +
                                                      2097152 * ((s.pbrEnergy ? 0 : 1) + (s.pbrSmith ? 0 : 2) + (s.pbrLightFresnel ? 0 : 4))), s.debug, (s.fixedNoise ? 1.0f : 0.0f) + (s.nearest ? 2.0f : 0.0f) + (s.farProbes && s.probes > 0 ? 4.0f : 0.0f) + (s.narrowNormals ? 8.0f : 0.0f) +
@@ -448,6 +452,8 @@
         m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + 6 * g.srvInc});
         m_list->Dispatch(groupsX, groupsY, 1);
         GiStamp(2);
+        if (GiStreamOn())
+            RecordGiStream(m_giHist[cur], m_giDist[cur]); // both writable here (UAV), as after it
         if (m_giDumpWanted)
         {
             D3D12_RESOURCE_BARRIER b = Transition(m_giRaw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);

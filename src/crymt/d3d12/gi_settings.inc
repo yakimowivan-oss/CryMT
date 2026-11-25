@@ -99,10 +99,10 @@
         bool thinFix = true;               // CRYMT_GI_THIN=0: thin features keep their own (chance) GI
         bool roomLight = true;             // CRYMT_GI_ROOMLIGHT=0: cones from inside a VisArea take light from outside it too
                                            // (2026-11-13: sunlit roofs and outer walls leaked in through the coarse mips)
-        int dirLight = 1;                  // CRYMT_GI_DIRLIGHT: the cells' light, 0 one colour for all directions, 1 a colour
+        int dirLight = 2;                  // CRYMT_GI_DIRLIGHT: the cells' light, 0 one colour for all directions, 1 a colour
                                            // and the direction it goes out stronger (L1: a thin wall lit outside stays dark
-                                           // inside; the voxels page; default since 2026-11-14, the user), 2 six directions
-                                           // (+-X, +-Y, +-Z, ~220 MB more, made when first asked for)
+                                           // inside; the voxels page; default 2026-11-14..25), 2 six directions (+-X, +-Y,
+                                           // +-Z, ~220 MB more; default since 2026-11-26, the user: +0.9 ms GPU at QHD)
         int probes = 0;                    // CRYMT_GI_PROBES=1: GI v2, irradiance probes traced through the voxels in place
                                            // of the cones near the camera (kGiShader "probes", ProbeLight); 2: the probes'
                                            // light with the cones' occlusion

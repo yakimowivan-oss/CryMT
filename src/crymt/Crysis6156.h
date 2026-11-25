@@ -181,6 +181,11 @@ constexpr uintptr_t kRdObjFlagsA = 0xAF4;    // PI_ObjMatrix is camera-relative 
 constexpr uintptr_t kRdObjFlagsB = 0xAEC;    // ... and when bits 0..2 are set and bit 10 is clear here
 constexpr uintptr_t kRdRelativeOrigin = 0x28F44; // float x, y, z subtracted from camera-relative matrices
 constexpr uintptr_t kRendererGlobal = 0x382E7530;    // CD3D9Renderer* (gRenDev)
+// BeginFrame (0x380E4860) changes the display mode itself when one of the cvars differs from what the renderer has
+// (0x380E4CA0): ICVar* r_Width, r_Height, r_Fullscreen, r_ColorBits at + 0x287B8 (4 pointers, GetIVal slot 1) against the
+// ints at + 0x28CE8, + 0x28CEC, the byte at + 0x2CDF0, the int at + 0x28CF0. The same in Wars.
+constexpr uintptr_t kRendererModeCvars = 0x287B8;
+constexpr uintptr_t kRendererWidth = 0x28CE8, kRendererHeight = 0x28CEC, kRendererFullscreen = 0x2CDF0, kRendererColorBits = 0x28CF0;
 constexpr uintptr_t kRdShader = 0xA68;               // CShader* of the batch (vtable +0x28: GetName)
 constexpr uintptr_t kRdShaderRes = 0xAB0;           // SRenderShaderResources* of the batch
 constexpr uintptr_t kRdCurObject = 0xA78;            // CRenderObject* being drawn

@@ -86,6 +86,8 @@ struct GiControl
     std::atomic<int> lightHold{-1};    // a light lost at a portal kept for up to 4 frames 1 / 0; -1 as CRYMT_LIGHTHOLD (1)
     std::atomic<bool> decalLog{false}; // CRYMT_DECALLOG: log the decal draws of the next frame
     std::atomic<int> lightPick{-1}; // more than 32 lights on the screen: the most important kept 1 / the engine's 0; -1 as CRYMT_LIGHTPICK (1)
+    std::atomic<int> giTest{0};     // diagnosis (crymt_gictl gitest): 1 the probes frozen, 2 the trace's noise fixed, 16 << l the voxel level l frozen
+    std::atomic<int> stream{1};     // diagnosis (crymt_gictl stream): the frame / GI streams recorded 1 / 0
     std::atomic<int> glowAa{-1};    // the glow's halos resolved over time 1 / 0; -1 as CRYMT_GLOWAA (1)
     // The temporal anti-aliasing's parts off one at a time (panel: Engine > "Temporal AA: debug"; 2026-11-20, the grey
     // flicker in Sandbox X's game mode with T2x / FSR / TAA): 0 all on, 1 no camera jitter, 2 no motion vectors, 3 no

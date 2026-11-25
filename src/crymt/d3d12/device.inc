@@ -254,6 +254,9 @@ void Device::Submit()
         LogDred();
     }
     g_inFlight.push_back({g_mainSerial, fence});
+    for (ReplayHold& h : g_replayHolds)
+        if (h.from == g_mainSerial)
+            h.fence = fence;
     m_allocs.Put(m_alloc, fence);
     m_frameRing.Mark(fence);
     m_srvRing.Mark(fence);
@@ -287,6 +290,7 @@ void Device::Submit()
 
 void Device::WaitIdle()
 {
+    DropVoxDraws(); // what their hold keeps must go too (swap chain buffers before a resize)
     Submit();
     WaitFence(g.signaled);
     std::lock_guard<std::recursive_mutex> guard(g.lock);

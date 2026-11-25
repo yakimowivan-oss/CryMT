@@ -5140,6 +5140,34 @@ uintptr_t HandleSpecial(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
 }
 } // namespace
 
+// Main, at BeginFrame: the engine would change the display mode in it (kRendererModeCvars). On the render thread its window
+// calls (DXGI's ResizeTarget, SetWindowPos, ShowWindow..) wait for main's answer, and a listener of the size event on main
+// that uses the renderer waits for the render thread: the picture stopped for good at r_Width in a window (2026-11-26).
+// Such a BeginFrame runs on main, the render thread idle, as the game runs it.
+bool ModeChangePending()
+{
+    static int inRow;
+    if (g_editor || !g_renderer || inRow > 120)
+        return false;
+    const auto* r = reinterpret_cast<const uint8_t*>(g_renderer);
+    void* const* cvars = reinterpret_cast<void* const*>(r + kRendererModeCvars);
+    int v[4];
+    for (int i = 0; i < 4; i++)
+    {
+        if (!cvars[i])
+            return false;
+        v[i] = (*reinterpret_cast<int (***)(void*)>(cvars[i]))[1](cvars[i]);
+    }
+    const bool pending = v[0] != *reinterpret_cast<const int*>(r + kRendererWidth) || v[1] != *reinterpret_cast<const int*>(r + kRendererHeight) ||
+                         v[2] != r[kRendererFullscreen] || v[3] != *reinterpret_cast<const int*>(r + kRendererColorBits);
+    inRow = pending ? inRow + 1 : 0; // a mode the renderer never takes must not keep every frame's BeginFrame on main
+    if (pending && inRow <= 3)
+        FocusLog("frame %llu: display mode change (%d x %d fullscreen %d, %d bits; now %d x %d %d %d): BeginFrame on main",
+                 static_cast<unsigned long long>(g_frame), v[0], v[1], v[2], v[3], *reinterpret_cast<const int*>(r + kRendererWidth),
+                 *reinterpret_cast<const int*>(r + kRendererHeight), r[kRendererFullscreen], *reinterpret_cast<const int*>(r + kRendererColorBits));
+    return pending;
+}
+
 // rbp points at the gate's saved rbp: [1] is the caller's return address, [6..] its stack arguments.
 extern "C" uintptr_t GateC(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
 {
@@ -5408,7 +5436,7 @@ extern "C" uintptr_t GateC(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
         WaitIdle(static_cast<int>(idx));
         TranslateProxies(&f->rdx, 3, const_cast<uint64_t*>(reinterpret_cast<const uint64_t*>(rbp + 6)), ProxyStackArgs(idx));
     }
-    const uint8_t policy = g_policy[idx];
+    const uint8_t policy = idx == kBeginFrame && ModeChangePending() ? static_cast<uint8_t>(kSync) : g_policy[idx];
     if (policy == kDirect)
         return orig;
     if (policy == kSync || (!g_async && (g_frame < g_warmupFrames || (policy == kSpecial && !IsSpecialMutator(idx)))))
@@ -10910,6 +10938,10 @@ void RunTestCommands()
                 g_giControl.lightHold = v, keepGi = true;
             else if (_stricmp(name, "lightpick") == 0) // more than 32 lights in view: the most important kept 1 / the engine's 0
                 g_giControl.lightPick = v, keepGi = true;
+            else if (_stricmp(name, "gitest") == 0) // diagnosis: GiControl::giTest
+                g_giControl.giTest = v, keepGi = true;
+            else if (_stricmp(name, "stream") == 0) // the frame / GI streams (CRYMT_CAPTURE_STREAM, CRYMT_GISTREAM) 1 / 0
+                g_giControl.stream = v, keepGi = true;
             else if (_stricmp(name, "glowaa") == 0) // the glow's halos resolved over time 1 / 0
                 g_giControl.glowAa = v, keepGi = true;
             else if (_stricmp(name, "taasharpen") == 0) // TAA: the output's sharpening 0..100 (50)

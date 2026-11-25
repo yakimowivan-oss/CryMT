@@ -143,6 +143,258 @@ void CaptureStreamWrite(size_t slot)
         fflush(s.file);
 }
 
+// CRYMT_GISTREAM=1: every frame's GI (the filter's result at the GI's size, RGBA16F: light, occlusion) and its distances, each
+// averaged over 4 x 4 GI texels (distances: the block's top-left texel), to logs\play\<tag>_gistream.raw: width and height
+// (uint32), then per frame the world frame (uint32), the time (double, s), and width x height x 5 floats. While crymt_gictl
+// stream is 1. For the GI's own flicker over time and distance (2026-11-26; tools\prof\gistream.py).
+struct GiStream
+{
+    int on = -1;
+    FILE* file = nullptr;
+    UINT width = 0, height = 0;
+    ID3D12Resource* buffers[kFramesInFlight][2] = {};
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp[kFramesInFlight][2] = {};
+    uint32_t worldFrames[kFramesInFlight] = {};
+    double times[kFramesInFlight] = {};
+    bool filled[kFramesInFlight] = {};
+};
+GiStream g_giStream;
+
+// CRYMT_GISTREAM=2: also the grids' opacity at mip 2 (32^3 blocks of 4 cells, bytes) of every level, with the camera, the
+// grids' first cells and the geometry's draw counts, to <tag>_voxstream.raw: per frame the world frame (uint32), the time
+// (double), 3 floats of the camera, 12 ints of grids, 4 uint32 (z-prepass draws, replays skipped, the GI frame, the levels
+// updated as bits), then 4 x 32^3 bytes.
+struct VoxStream
+{
+    FILE* file = nullptr;
+    ID3D12Resource* buffers[kFramesInFlight][kVoxLevels] = {};
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
+    uint8_t head[kFramesInFlight][4 + 8 + 12 + 48 + 16] = {};
+    bool filled[kFramesInFlight] = {};
+};
+VoxStream g_voxStream;
+
+void VoxStreamWrite(size_t slot)
+{
+    VoxStream& s = g_voxStream;
+    s.filled[slot] = false;
+    if (!s.file)
+    {
+        char path[MAX_PATH];
+        snprintf(path, sizeof(path), "%s%s_voxstream.raw", CryMTCapture("").c_str(), g_capture.tag);
+        if (fopen_s(&s.file, path, "wb") != 0 || !s.file)
+            return;
+    }
+    constexpr UINT n = kVoxN >> 2;
+    std::vector<uint8_t> out(static_cast<size_t>(n) * n * n * kVoxLevels);
+    for (int l = 0; l < kVoxLevels; l++)
+    {
+        void* p = nullptr;
+        if (FAILED(s.buffers[slot][l]->Map(0, nullptr, &p)) || !p)
+            return;
+        for (UINT z = 0; z < n; z++)
+            for (UINT y = 0; y < n; y++)
+            {
+                const auto* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(p) + (static_cast<size_t>(z) * n + y) * s.fp.Footprint.RowPitch);
+                for (UINT x = 0; x < n; x++)
+                {
+                    const uint16_t v = row[x * 4 + 3];
+                    const uint32_t e = (v >> 10) & 31, m = v & 1023;
+                    const float f = e == 31 ? 0.0f : e ? std::ldexp(static_cast<float>(1024 + m), static_cast<int>(e) - 25) : std::ldexp(static_cast<float>(m), -24);
+                    out[((static_cast<size_t>(l) * n + z) * n + y) * n + x] = static_cast<uint8_t>(std::min(std::max(f, 0.0f), 1.0f) * 255.0f + 0.5f);
+                }
+            }
+        s.buffers[slot][l]->Unmap(0, nullptr);
+    }
+    fwrite(s.head[slot], 1, sizeof(s.head[slot]), s.file);
+    fwrite(out.data(), 1, out.size(), s.file);
+}
+
+// After the voxel update (the grids writable, UAV): mip 2 of every level into this frame's slot.
+void Device::RecordVoxStream(uint32_t levels)
+{
+    static const int mode = [] {
+        wchar_t text[8];
+        return GetEnvironmentVariableW(L"CRYMT_GISTREAM", text, 8) ? _wtoi(text) : 0;
+    }();
+    if (mode != 2 || g_giControl.stream == 0 || !m_vox[0])
+        return;
+    VoxStream& s = g_voxStream;
+    const size_t slot = m_frame % kFramesInFlight;
+    if (s.filled[slot])
+        VoxStreamWrite(slot);
+    D3D12_RESOURCE_BARRIER b[kVoxLevels];
+    for (int l = 0; l < kVoxLevels; l++)
+        b[l] = Transition(m_vox[l], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    FlushBarriers();
+    m_list->ResourceBarrier(kVoxLevels, b);
+    const D3D12_RESOURCE_DESC rd = m_vox[0]->GetDesc();
+    UINT64 total = 0;
+    g.dev->GetCopyableFootprints(&rd, 2, 1, 0, &s.fp, nullptr, nullptr, &total);
+    bool ok = true;
+    for (int l = 0; l < kVoxLevels; l++)
+    {
+        if (!s.buffers[slot][l])
+            s.buffers[slot][l] = CreateBufferResource(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!s.buffers[slot][l])
+        {
+            ok = false;
+            continue;
+        }
+        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+        to.pResource = s.buffers[slot][l];
+        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        to.PlacedFootprint = s.fp;
+        from.pResource = m_vox[l];
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        from.SubresourceIndex = 2;
+        NoteCopy("voxel stream", to, 0, 0, 0, from, nullptr);
+        m_list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
+    for (D3D12_RESOURCE_BARRIER& x : b)
+        std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+    m_list->ResourceBarrier(kVoxLevels, b);
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    uint8_t* h = s.head[slot];
+    const auto put = [&h](const void* p, size_t k) { memcpy(h, p, k); h += k; };
+    const uint32_t frame = static_cast<uint32_t>(::CryMTWorldFrame());
+    const double time = static_cast<double>(now.QuadPart) / static_cast<double>(freq.QuadPart);
+    float toWorld[16];
+    RigidInverse(m_giView, toWorld);
+    const uint32_t tail[4] = {m_voxStreamDraws, static_cast<uint32_t>(m_stats.voxGeomStale), static_cast<uint32_t>(m_giFrame), levels};
+    put(&frame, 4);
+    put(&time, 8);
+    put(toWorld + 12, 12);
+    put(m_voxGrid, sizeof(m_voxGrid));
+    put(tail, 16);
+    s.filled[slot] = ok;
+}
+
+bool Device::GiStreamOn()
+{
+    if (g_giStream.on < 0)
+    {
+        wchar_t text[8];
+        g_giStream.on = GetEnvironmentVariableW(L"CRYMT_GISTREAM", text, 8) && wcscmp(text, L"0") != 0 ? 1 : 0;
+    }
+    return g_giStream.on == 1 && g_giControl.stream != 0;
+}
+
+void GiStreamWrite(size_t slot)
+{
+    GiStream& s = g_giStream;
+    s.filled[slot] = false;
+    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &f0 = s.fp[slot][0], &f1 = s.fp[slot][1];
+    const UINT w = f0.Footprint.Width / 4, h = f0.Footprint.Height / 4;
+    if (!s.file)
+    {
+        char path[MAX_PATH];
+        snprintf(path, sizeof(path), "%s%s_gistream.raw", CryMTCapture("").c_str(), g_capture.tag);
+        if (fopen_s(&s.file, path, "wb") != 0 || !s.file)
+        {
+            s.on = 0;
+            return;
+        }
+        s.width = w;
+        s.height = h;
+        fwrite(&s.width, 4, 1, s.file);
+        fwrite(&s.height, 4, 1, s.file);
+    }
+    void *p0 = nullptr, *p1 = nullptr;
+    if (w != s.width || h != s.height || FAILED(s.buffers[slot][0]->Map(0, nullptr, &p0)) || !p0)
+        return;
+    if (FAILED(s.buffers[slot][1]->Map(0, nullptr, &p1)) || !p1)
+    {
+        s.buffers[slot][0]->Unmap(0, nullptr);
+        return;
+    }
+    const auto half = [](uint16_t v) {
+        const uint32_t e = (v >> 10) & 31, m = v & 1023;
+        if (e == 31)
+            return 0.0f; // infinite or not a number: the GI should have none
+        const float f = e ? std::ldexp(static_cast<float>(1024 + m), static_cast<int>(e) - 25) : std::ldexp(static_cast<float>(m), -24);
+        return v & 0x8000 ? -f : f;
+    };
+    static float table[65536];
+    static bool ready = false;
+    if (!ready)
+    {
+        for (uint32_t v = 0; v < 65536; v++)
+            table[v] = half(static_cast<uint16_t>(v));
+        ready = true;
+    }
+    std::vector<float> out(static_cast<size_t>(w) * h * 5);
+    for (UINT y = 0; y < h; y++)
+        for (UINT x = 0; x < w; x++)
+        {
+            float sum[4] = {};
+            for (UINT dy = 0; dy < 4; dy++)
+            {
+                const auto* src = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(p0) + static_cast<size_t>(y * 4 + dy) * f0.Footprint.RowPitch) + x * 16;
+                for (UINT k = 0; k < 16; k++)
+                    sum[k & 3] += table[src[k]];
+            }
+            float* dst = &out[(static_cast<size_t>(y) * w + x) * 5];
+            for (int c = 0; c < 4; c++)
+                dst[c] = sum[c] / 16;
+            dst[4] = *reinterpret_cast<const float*>(static_cast<const uint8_t*>(p1) + static_cast<size_t>(y * 4) * f1.Footprint.RowPitch + static_cast<size_t>(x) * 16);
+        }
+    s.buffers[slot][0]->Unmap(0, nullptr);
+    s.buffers[slot][1]->Unmap(0, nullptr);
+    fwrite(&s.worldFrames[slot], 4, 1, s.file);
+    fwrite(&s.times[slot], 8, 1, s.file);
+    fwrite(out.data(), 4, out.size(), s.file);
+}
+
+// The GI and its distances into this frame's slot of the GI stream (GiStream).
+void Device::RecordGiStream(ID3D12Resource* gi, ID3D12Resource* dist)
+{
+    const size_t slot = m_frame % kFramesInFlight; // its last use is done (as the frame stream's, PresentFrame)
+    if (g_giStream.filled[slot])
+        GiStreamWrite(slot);
+    ID3D12Resource* src[2] = {gi, dist};
+    D3D12_RESOURCE_BARRIER b[2] = {Transition(gi, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                   Transition(dist, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)};
+    m_list->ResourceBarrier(2, b);
+    for (int i = 0; i < 2; i++)
+    {
+        D3D12_RESOURCE_DESC rd = src[i]->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = g_giStream.fp[slot][i];
+        if (g_giStream.buffers[slot][i] && (fp.Footprint.Width != rd.Width || fp.Footprint.Height != rd.Height))
+        {
+            g_giStream.buffers[slot][i]->Release();
+            g_giStream.buffers[slot][i] = nullptr;
+        }
+        if (!g_giStream.buffers[slot][i])
+        {
+            UINT64 total = 0;
+            g.dev->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
+            g_giStream.buffers[slot][i] = CreateBufferResource(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+        if (!g_giStream.buffers[slot][i])
+            continue;
+        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+        to.pResource = g_giStream.buffers[slot][i];
+        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        to.PlacedFootprint = fp;
+        from.pResource = src[i];
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        NoteCopy("GI stream", to, 0, 0, 0, from, nullptr);
+        m_list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
+    for (D3D12_RESOURCE_BARRIER& x : b)
+        std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+    m_list->ResourceBarrier(2, b);
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&freq);
+    g_giStream.worldFrames[slot] = static_cast<uint32_t>(::CryMTWorldFrame());
+    g_giStream.times[slot] = static_cast<double>(now.QuadPart) / static_cast<double>(freq.QuadPart);
+    g_giStream.filled[slot] = g_giStream.buffers[slot][0] && g_giStream.buffers[slot][1];
+}
+
 void CaptureWrite(int index)
 {
     const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = g_capture.footprints[index];
@@ -174,6 +426,7 @@ void CaptureWrite(int index)
 
 HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, TextureCore* backbuffer, UINT sync, UINT flags)
 {
+    DropVoxDraws(); // of a frame whose GI pass did not take them
     m_note.frame = m_frame;
     m_notes[m_frame % 16] = m_note;
     if (m_postLog)
@@ -207,7 +460,7 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         RunVoxelView(backbuffer);
     }
     // Only the scene's window (the editor presents several), and with CRYMT_CAPTURE_STREAM_HUD only frames with the HUD.
-    if (g_stream.scale && m_panelChain == chain && (!g_stream.hudOnly || m_hudMarkFrame == m_frame))
+    if (g_stream.scale && g_giControl.stream != 0 && m_panelChain == chain && (!g_stream.hudOnly || m_hudMarkFrame == m_frame))
     {
         // This slot's last frame is done (the wait at the end of the present kFramesInFlight - 1 frames ago).
         const size_t slot = m_frame % kFramesInFlight;
@@ -412,6 +665,11 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
             static_cast<unsigned long long>(g_slices.pages), static_cast<unsigned long long>(g_slices.dedicated), g_slices.FreeBytes() / 1048576.0,
             static_cast<unsigned long long>(g_blocks.pages), static_cast<unsigned long long>(g_blocks.dedicated), g_blocks.FreeBytes() / 1048576.0);
     }
+    if (static const bool heapLog = GetEnvironmentVariableW(L"CRYMT_HEAPLOG", nullptr, 0) != 0; heapLog && m_frame % 300 == 0) // tests
+        Log("heaps, frame %llu (world %llu): upload pages %llu, %.1f MB free; default pages %llu, %.1f MB free; holds %zu, deferred %zu",
+            static_cast<unsigned long long>(m_frame), static_cast<unsigned long long>(::CryMTWorldFrame()), static_cast<unsigned long long>(g_slices.pages),
+            g_slices.FreeBytes() / 1048576.0, static_cast<unsigned long long>(g_blocks.pages), g_blocks.FreeBytes() / 1048576.0,
+            g_replayHolds.size(), g_deferred.size());
     WaitFence(m_frameFences[m_frame % kFramesInFlight]);
     if (GetTickCount() - g_pipes.savedAt > 5000)
     {

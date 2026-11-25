@@ -250,7 +250,7 @@ public:
         g_renames[kind]++;
         g_renameBytes[kind] += desc.ByteWidth;
         retired.push_back({slice, g_mainSerial});
-        if (SerialDone(retired.front().serial + SliceMargin()))
+        if (ReuseDone(retired.front().serial, SliceMargin()))
         {
             slice = retired.front().slice;
             retired.pop_front();
@@ -270,7 +270,7 @@ public:
         retired.push_back({slice, g_mainSerial});
         slice = s;
         generation++;
-        while (!retired.empty() && SerialDone(retired.front().serial + SliceMargin()))
+        while (!retired.empty() && ReuseDone(retired.front().serial, SliceMargin()))
         {
             g_slices.Free(retired.front().slice);
             retired.pop_front();
