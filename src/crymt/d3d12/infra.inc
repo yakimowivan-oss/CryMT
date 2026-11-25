@@ -113,7 +113,7 @@ std::deque<InFlight> g_inFlight;
 // (A fixed margin of 2 lists, CRYMT_SLICEMARGIN, was right with a submission every 2048 draws; with every 512, since
 // 2026-11-18, the replay came more lists later: the next frame's data was read as vertices and matrices, giant triangles
 // across the grid in single frames - about 95 % of village's opaque cells - and the GI's shade stepped 10 % darker in a
-// frame and recovered over ~30: the user's flicker at middle distances and the pulsing in Sandbox X, 2026-11-26.)
+// frame and recovered over ~30: the user's flicker at middle distances and the pulsing in Sandbox X, 2026-11-25.)
 struct ReplayHold
 {
     uint64_t from, until;
@@ -476,7 +476,7 @@ struct SliceHeap
 };
 SliceHeap g_slices;
 // How many more main lists a retired dynamic-buffer slice is kept after the one it was renamed in (CRYMT_SLICEMARGIN,
-// default 2; the replays' own lifetime is ReplayHold's since 2026-11-26). The GI's voxel geometry replays the z-prepass draws with their buffers' GPU addresses later in the frame,
+// default 2; the replays' own lifetime is ReplayHold's since 2026-11-25). The GI's voxel geometry replays the z-prepass draws with their buffers' GPU addresses later in the frame,
 // often in a later list (a submission every 2048 draws); freed when only their own list was done, the slices were
 // written again (with direct maps by the producer, a frame ahead) before the replay ran: objects stamped into the grid
 // where the next frame's constants put them, voxels "boiling" on a still camera (the user, 2026-11-11).

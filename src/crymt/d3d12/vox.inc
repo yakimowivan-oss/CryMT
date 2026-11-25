@@ -264,7 +264,7 @@
         // The main list it was recorded in. Its constants, dynamic vertices and texture table live in rings that free a
         // list's part once the GPU finished that list; a ring running full submits, waits and frees mid-frame. The replay
         // skips a draw whose list is done: its data may already be overwritten (GPU hangs in dense places, 2026-11-12:
-        // only with the voxel geometry on, 5 of 8 runs at village's start). Since 2026-11-26 their memory is held for the
+        // only with the voxel geometry on, 5 of 8 runs at village's start). Since 2026-11-25 their memory is held for the
         // replay (ReplayHold), the rings' as long as they have room: a draw is skipped only when a ring went round.
         uint64_t serial;
         uint64_t ringHead, srvHead; // the upload and descriptor rings' heads when it was recorded

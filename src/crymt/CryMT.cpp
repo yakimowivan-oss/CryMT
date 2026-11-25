@@ -5142,7 +5142,7 @@ uintptr_t HandleSpecial(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
 
 // Main, at BeginFrame: the engine would change the display mode in it (kRendererModeCvars). On the render thread its window
 // calls (DXGI's ResizeTarget, SetWindowPos, ShowWindow..) wait for main's answer, and a listener of the size event on main
-// that uses the renderer waits for the render thread: the picture stopped for good at r_Width in a window (2026-11-26).
+// that uses the renderer waits for the render thread: the picture stopped for good at r_Width in a window (2026-11-25).
 // Such a BeginFrame runs on main, the render thread idle, as the game runs it.
 bool ModeChangePending()
 {

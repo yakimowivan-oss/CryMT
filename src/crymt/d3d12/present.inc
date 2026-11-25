@@ -146,7 +146,7 @@ void CaptureStreamWrite(size_t slot)
 // CRYMT_GISTREAM=1: every frame's GI (the filter's result at the GI's size, RGBA16F: light, occlusion) and its distances, each
 // averaged over 4 x 4 GI texels (distances: the block's top-left texel), to logs\play\<tag>_gistream.raw: width and height
 // (uint32), then per frame the world frame (uint32), the time (double, s), and width x height x 5 floats. While crymt_gictl
-// stream is 1. For the GI's own flicker over time and distance (2026-11-26; tools\prof\gistream.py).
+// stream is 1. For the GI's own flicker over time and distance (2026-11-25; tools\prof\gistream.py).
 struct GiStream
 {
     int on = -1;

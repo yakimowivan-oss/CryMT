@@ -1,4 +1,4 @@
-﻿# Resolution changes in the game and level changes, one run (2026-11-26: r_Width from the console stopped the picture for good;
+﻿# Resolution changes in the game and level changes, one run (2026-11-25: r_Width from the console stopped the picture for good;
 # the voxel replays' memory hold): village, 1920x1080 and back, mine, 123. Ends at the first record in crymt_hang.txt.
 #   powershell -File tools\prof\resize_test.ps1
 param([string]$Maps = 'mine,123', [string]$Extra = '-mod SandboxX', [switch]$NoResize)

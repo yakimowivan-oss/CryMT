@@ -102,7 +102,7 @@
         int dirLight = 2;                  // CRYMT_GI_DIRLIGHT: the cells' light, 0 one colour for all directions, 1 a colour
                                            // and the direction it goes out stronger (L1: a thin wall lit outside stays dark
                                            // inside; the voxels page; default 2026-11-14..25), 2 six directions (+-X, +-Y,
-                                           // +-Z, ~220 MB more; default since 2026-11-26, the user: +0.9 ms GPU at QHD)
+                                           // +-Z, ~220 MB more; default since 2026-11-25, the user: +0.9 ms GPU at QHD)
         int probes = 0;                    // CRYMT_GI_PROBES=1: GI v2, irradiance probes traced through the voxels in place
                                            // of the cones near the camera (kGiShader "probes", ProbeLight); 2: the probes'
                                            // light with the cones' occlusion

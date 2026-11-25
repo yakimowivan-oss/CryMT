@@ -1,4 +1,4 @@
-# The GI's own flicker at a still view, variants within ONE run (2026-11-26, the user's village spots): the player put at each
+# The GI's own flicker at a still view, variants within ONE run (2026-11-25, the user's village spots): the player put at each
 # CamPos with the view angles the overlay shows, $Settle s (the camera drifts ~35 s after a teleport), then per variant its
 # commands, $Wait s, $Record s of the GI stream (CRYMT_GISTREAM: the filtered GI and distances of every frame; tools\prof\
 # gistream.py). The user's ini as it is. Results: $Out\gistream.raw, crymt_focus.txt (the marks), census and stats.
