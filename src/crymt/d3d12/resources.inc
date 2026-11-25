@@ -899,8 +899,9 @@ public:
     bool plainCopy = false;     // a pixel shader that only samples one texture into its output (IsPlainCopy)
     // The engine's fog constants where the shader declares them (constant buffer slot, byte offset; -1 none): vfParams,
     // vfFogColor, slHazeColPartialMieInScatter, slHazeColPartialRayleighInScatter (RunVfog reads them in the fog pass).
-    int fogSlot[4] = {-1, -1, -1, -1};
-    UINT fogOffset[4] = {};
+    // ... and [4] the engine's SSAO pass's SSAO_params (the level's amount and radius, NoteSsaoParams).
+    int fogSlot[5] = {-1, -1, -1, -1, -1};
+    UINT fogOffset[5] = {};
     bool shadowMask = false;    // the patched ShadowMaskGen's (CryMT_JitterSampler): draws into the screen's shadow mask ...
     bool sunMask = false;       // ... with shadowMask: its sun's passes (CryMT_SSSSampler; the terrain's: varianceMapSampler0), not a lamp's
     int vfogSlot = -1;      // the patched fog pass's CryMT_VFogSampler texture slot (RunVfog's volume goes there)
@@ -1088,7 +1089,7 @@ public:
             }
         }
         // The fog's constants (fogSlot): the buffer's slot from its binding by name.
-        static const char* const kFogVars[4] = {"vfParams", "vfFogColor", "slHazeColPartialMieInScatter", "slHazeColPartialRayleighInScatter"};
+        static const char* const kFogVars[5] = {"vfParams", "vfFogColor", "slHazeColPartialMieInScatter", "slHazeColPartialRayleighInScatter", "SSAO_params"};
         for (UINT i = 0; i < d.ConstantBuffers; i++)
             if (ID3D10ShaderReflectionConstantBuffer* cb = r->GetConstantBufferByIndex(i))
             {
@@ -1107,7 +1108,7 @@ public:
                     D3D10_SHADER_VARIABLE_DESC vd{};
                     ID3D10ShaderReflectionVariable* var = cb->GetVariableByIndex(j);
                     if (var && SUCCEEDED(var->GetDesc(&vd)) && vd.Name)
-                        for (int k = 0; k < 4; k++)
+                        for (int k = 0; k < 5; k++)
                             if (strcmp(vd.Name, kFogVars[k]) == 0)
                             {
                                 fogSlot[k] = slot;

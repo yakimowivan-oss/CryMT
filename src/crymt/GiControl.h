@@ -47,6 +47,8 @@ struct GiControl
     std::atomic<int> memCheck{1};  // replayed draws' memory looked at (d3d12/memcheck.inc): 0 none, 1 every 8th draw, 2 all
     std::atomic<int> geometry{-1}; // voxel geometry: 0 off, 1 on, 2 with foliage as partly open
     std::atomic<int> gtao{-1};     // GTAO in place of the engine's SSAO 1, the SSAO 0
+    std::atomic<int> gtaoFar{-1};  // GTAO's radius grows by itself every this many metres, 0 not; -1 as CRYMT_GI_GTAOFAR
+    std::atomic<int> gtaoTod{1};   // ... its strength times the level's SSAO amount 1 / 0 (A/B)
     std::atomic<int> gtaoHistory{-1}; // GTAO's own history weight, the panel's index: 0 off, 1 0.5, 2 0.7, 3 0.9; -1 as
                                       // CRYMT_GI_GTAOHISTORY says
     std::atomic<int> contact{-1};  // contact shadows: 0 off, 1 the old 12 steps, 2 Bend's screen-space shadows
@@ -66,6 +68,7 @@ struct GiControl
     std::atomic<int> vfogHaze{-1};  // ... the near air's share of light taken, percent (0 none); -1 as CRYMT_VFOG_HAZE
     std::atomic<int> vfogSamples{-1}; // ... the sun's shadow samples per cell (1, 4, 8); -1 as CRYMT_VFOG_SAMPLES
     std::atomic<int> tonemap{-1};   // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy; -1 as CRYMT_TONEMAP
+    std::atomic<int> tonemapCurve{-1};    // ... its curve: 0 the game's, 1 the operator's own; -1 as CRYMT_TONEMAP_CURVE
     std::atomic<int> tonemapExposure{-1}; // ... its exposure, percent of its own; -1 as CRYMT_TONEMAP_EXPOSURE
     std::atomic<int> matSsr{-1};          // SSR on the materials 0 off, 1 on, 2 debug; -1 as CRYMT_MATSSR
     std::atomic<int> matSsrStrength{-1};  // ... its strength, percent; -1 as CRYMT_MATSSR_STRENGTH

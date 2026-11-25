@@ -1516,7 +1516,9 @@ void gtao(uint3 id : SV_DispatchThreadID)
     float3 N = normalize(cross(dx, dy));
     if (dot(N, P) > 0)
         N = -N;
-    float gR = motionParams.x > 0 ? motionParams.x : radius;
+    // The radius grows with the distance as the engine's SSAO's does (1 + z / 8 m: from some metres on a constant part of the
+    // screen; recesses of far mountains): motionParams.z per metre, 0 not.
+    float gR = (motionParams.x > 0 ? motionParams.x : radius) * (1 + P.z * motionParams.z);
     float2 gRUv = min(gR / (P.z * invProj) * 0.5, 0.15);
     float radiusPx = length(gRUv * fullSize);
     if (radiusPx < 2)
@@ -1577,6 +1579,10 @@ void gtao(uint3 id : SV_DispatchThreadID)
         vis += pnLen * ((cosN + 2 * h0 * sinN - cos(2 * h0 - n)) + (cosN + 2 * h1 * sinN - cos(2 * h1 - n))) * 0.25;
     }
     float occlusion = saturate(1 - vis / slices);
+    // Leaves and grass let light through: their cards taken as solid closed a far forest (0.81 of its light against the
+    // SSAO's 0.95, village, 2026-11-25): the more of the radius is the distance's, the less.
+    if (motionParams.z > 0 && srcTex.Load(int3(px, 0)).x > 0.5)
+        occlusion *= lerp(1, 0.35, saturate(P.z * motionParams.z / 4));
     if (((uint)options & 8388608) && srcTex.Load(int3(px, 0)).x > 0.5)
         occlusion *= lerp(1, 0.2, saturate(historyTex.Load(int3(px, 0)).x));
     distOut[id.xy] = occlusion;

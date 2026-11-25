@@ -271,6 +271,22 @@
         static const float scale[4] = {1.0f, 1.29f, 0.65f, 1.29f};
         return scale[std::min(std::max(mode, 0), 3)];
     }
+    // Their curve (CRYMT_TONEMAP_CURVE; the panel's "Кривая тонмаппинга"): 0 the game's (only the operator's colour, default),
+    // 1 the operator's own. The level's colour grading after the final pass cuts the blacks (village: under 0.03 of the
+    // scene to 0), made for the game's curve without a toe: the own curves gave 17 .. 33 % of black against 6.6 (2026-11-25).
+    static int TonemapCurveBase()
+    {
+        static const int env = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_TONEMAP_CURVE", v, 8) && _wtoi(v) == 1 ? 1 : 0;
+        }();
+        return env;
+    }
+    static int TonemapCurve()
+    {
+        const int panel = g_giControl.tonemapCurve;
+        return panel < 0 ? TonemapCurveBase() : std::min(panel, 1);
+    }
     static int TonemapExposureBase()
     {
         static const int env = [] {
@@ -312,7 +328,8 @@
             g.dev->CreateShaderResourceView(m_postParam, nullptr, m_postParamSrv);
         }
         const int mode = TonemapMode();
-        const float data[4] = {static_cast<float>(mode), TonemapScaleFor(mode) * TonemapExposure() / 100.0f, 0.0f, 4242.0f};
+        const bool own = TonemapCurve() == 1;
+        const float data[4] = {static_cast<float>(mode), (own ? TonemapScaleFor(mode) : 1.0f) * TonemapExposure() / 100.0f, own ? 1.0f : 0.0f, 4242.0f};
         if (!memcmp(data, m_postParamLast, sizeof(data)))
             return;
         const UploadAlloc up = FrameUpload(256, 512);

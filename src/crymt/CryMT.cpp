@@ -10952,6 +10952,10 @@ void RunTestCommands()
             bool known = true, keepGi = false;
             if (_stricmp(name, "gi") == 0)
                 g_giControl.enabled = v != 0;
+            else if (_stricmp(name, "gtaotod") == 0) // ... times the level's SSAO amount 1 / 0
+                g_giControl.gtaoTod = v ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "gtaofar") == 0) // GTAO's radius grows by itself every this many metres (0 not)
+                g_giControl.gtaoFar = std::min(std::max(v, 0), 1000), keepGi = true;
             else if (_stricmp(name, "gtao") == 0)
                 g_giControl.gtao = v;
             else if (_stricmp(name, "contact") == 0)
@@ -11088,6 +11092,8 @@ void RunTestCommands()
                 g_giControl.matSsrRough = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 10), 100), keepGi = true;
             else if (_stricmp(name, "tonemap") == 0) // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy
                 g_giControl.tonemap = v, keepGi = true;
+            else if (_stricmp(name, "tonemapcurve") == 0) // ... its curve: 0 the game's, 1 the operator's own
+                g_giControl.tonemapCurve = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "tonemapexp") == 0) // ... its exposure, times its own (0.25 .. 4)
                 g_giControl.tonemapExposure = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 25), 400), keepGi = true;
             else

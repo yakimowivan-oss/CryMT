@@ -553,6 +553,8 @@ bool Device::ApplyOnce(bool indexed)
         RunSsrBlur();
         PassNameEnd();
     }
+    if (m_ps && m_ps->fogSlot[4] >= 0)
+        NoteSsaoParams();
     // The deferred shadow pass (patched ShadowMaskGen; not the water, which reads the same frame texture) draws into the
     // screen's shadow mask: kept for GTAO. Its red is the sun's, or where the sun is not drawn (a room) the first lamp's.
     if (m_ps && m_ps->shadowMask && m_rtv[0] && m_rtv[0]->samples == 1)

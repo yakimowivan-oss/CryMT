@@ -1115,8 +1115,10 @@ const char* const kFPlusLight = R"(#if %DYN_BRANCHING
 const char* const kGiAmbient = R"(  // custom ambient pass
   frag_custom_ambient(pPass, amb);
 
+  pPass.crymtSkyGi = g_PS_SkyColor.xyz; // CryMT GI: the sky's light on the ground under the pixel (Vegetation.cfx GetTerrainColor)
 #if !%_RT_FOG
   pPass.cAmbientAcc.xyz = CryMT_GIAmbient(pPass.cAmbientAcc.xyz, pPass.IN.screenProj);
+  pPass.crymtSkyGi = CryMT_GIAmbient(pPass.crymtSkyGi, pPass.IN.screenProj);
 #endif)";
 
 std::string g_patchFailed; // the text the last failed Replace looked for (--gi-install writes it to cache\\gi_install_error.txt)
@@ -1997,11 +1999,46 @@ float3 CryMT_AgX(float3 c, bool punchy)
   return saturate(mul(fromRec2020, c));
 }
 
+// The operators' colour over the game's own curve: greys come out as 1 - exp(-x), so shadows and middle tones stay as the
+// level's colour grading expects them (it cuts the blacks after this pass; an operator's own toe under that cut crushed
+// them). Neutral: the colour's ratios kept, towards white as the peak goes past the curve; AgX: the curve per channel in
+// its inset primaries.
+float3 CryMT_OverGameCurve(float3 x, bool agx, bool punchy)
+{
+  if (!agx)
+  {
+    float m = max(x.r, max(x.g, x.b));
+    float v = 1 - exp(-m);
+    float g = 1 - 1 / (0.15 * (m - v) + 1); // the scene's values are gamma ones: squared the sky went white
+    return lerp(x * (v / max(m, 1e-4)), v.xxx, g);
+  }
+  const float3x3 toRec2020 = {0.6274, 0.3293, 0.0433, 0.0691, 0.9195, 0.0113, 0.0164, 0.0880, 0.8956};
+  const float3x3 fromRec2020 = {1.6605, -0.5876, -0.0728, -0.1246, 1.1329, -0.0083, -0.0182, -0.1006, 1.1187};
+  const float3x3 inset = {0.856627153315983, 0.0951212405381588, 0.0482516061458583,
+                          0.137318972929847, 0.761241990602591, 0.101439036467562,
+                          0.11189821299995, 0.0767994186031903, 0.811302368396859};
+  const float3x3 outset = {1.1271005818144368, -0.11060664309660323, -0.016493938717834573,
+                           -0.1413297634984383, 1.157823702216272, -0.016493938717834257,
+                           -0.14132976349843826, -0.11060664309660294, 1.2519364065950405};
+  float3 c = mul(inset, mul(toRec2020, pow(x, 2.2)));
+  c = pow(1 - exp(-pow(max(c, 0), 1 / 2.2)), 2.2);
+  if (punchy)
+  {
+    float l = dot(c, float3(0.2627, 0.6780, 0.0593));
+    c = l + 1.3 * (c - l);
+  }
+  c = mul(fromRec2020, mul(outset, c));
+  return pow(saturate(c), 1 / 2.2);
+}
+
+// p: x the operator (0 the engine's curve), y its exposure, z 1 the operator's own curve (0: the game's), w the mark.
 half3 CryMT_Tonemap(half3 engine, half3 exposed)
 {
   float4 p = tex2Dlod(CryMT_PostParamSampler, float4(0.5, 0.5, 0, 0));
   if (abs(p.w - 4242) > 0.5 || p.x < 0.5)
     return engine;
+  if (p.z < 0.5)
+    return CryMT_OverGameCurve(max((float3)exposed, 0) * p.y, p.x > 1.5, p.x > 2.5);
   float3 lin = pow(max((float3)exposed, 0), 2.2) * p.y;
   float3 o = p.x < 1.5 ? CryMT_PbrNeutral(lin) : CryMT_AgX(lin, p.x > 2.5);
   return pow(saturate(o), 1 / 2.2);
@@ -2239,6 +2276,7 @@ std::wstring InstallGi()
     const bool fplusLoop = !(GetEnvironmentVariableW(L"CRYMT_FPLUS_SHADERS", fpv, 8) && fpv[0] == L'0');
     // CRYMT_VFOG_SHADERS=0 (tests): the fog pass as the game's (the editor showed no fog, 2026-11-15).
     const bool vfogShaders = !(GetEnvironmentVariableW(L"CRYMT_VFOG_SHADERS", fpv, 8) && fpv[0] == L'0');
+    const bool grassTerrain = !(GetEnvironmentVariableW(L"CRYMT_GRASSTERRAIN_SHADERS", fpv, 8) && fpv[0] == L'0');
     const bool tonemapShaders = !(GetEnvironmentVariableW(L"CRYMT_TONEMAP_SHADERS", fpv, 8) && fpv[0] == L'0');
     const bool matSsrShaders = !(GetEnvironmentVariableW(L"CRYMT_MATSSR_SHADERS", fpv, 8) && fpv[0] == L'0');
     wchar_t pbrv[16] = {};
@@ -2290,6 +2328,14 @@ std::wstring InstallGi()
                             "  if (LightsNum_DB)\n  #if D3D10\n    fOccFactor = saturate(pPass.pCustom.fOcclShadowAcc / max((LightsNum_DB < 0 || LightsNum_DB > 64) ? "
                             "asfloat(LightsNum_DB) : (float)LightsNum_DB, 1.0)); // CryMT: the count is a float's bits under D3D10\n"
                             "  #else\n    fOccFactor = pPass.pCustom.fOcclShadowAcc / LightsNum_DB;\n  #endif\n") &&
+                    // Grass (and leaves far away) take the terrain's colour lit by the sun and the sky: the sky's part with the GI, as
+                    // the terrain itself has it. Without it grass in the GI's shade kept the open sky's light: pale against the
+                    // ground (the user: "трава в тени ... не освещается корректно"; CRYMT_GRASSTERRAIN_SHADERS=0: not).
+                    (!grassTerrain ||
+                     (Replace(vegetation, "half4 GetTerrainColor(sampler2D s, float2 terrainTC, float fTerrNdotL, float shadowOccl, float fSkyBr, float SSAOVal)",
+                              "half4 GetTerrainColor(sampler2D s, float2 terrainTC, float fTerrNdotL, float shadowOccl, float fSkyBr, float SSAOVal, half3 crymtSky)") &&
+                      Replace(vegetation, "g_PS_SkyColor.xyz * fSkyAccess); ", "crymtSky * fSkyAccess); // CryMT GI: the sky's light with the GI\n") &&
+                      Replace(vegetation, "pPass.cShadowOcclMap.x, OutdoorAOFragInfo.r, pPass.cAOMapVal);", "pPass.cShadowOcclMap.x, OutdoorAOFragInfo.r, pPass.cAOMapVal, pPass.crymtSkyGi);"))) &&
                     // Forward+ test: the single-pass light loop also takes CryMT's tile lamps (kFPlusDecl). With
                     // CRYMT_FPLUS_SHADERS=0 (tests) only the loop's light count is fixed.
                     (fplusLoop ? Replace(frag, dbLoop, kFPlusLoop) &&
@@ -2322,7 +2368,8 @@ std::wstring InstallGi()
                               "  half4 crymtReflK;      // ... k (rgb) and that roughness, for the back end's pass\n"
                               "  half4 crymtReflDir;    // ... the reflection's direction (its length the light the environment is shaded by; w 1)\n"
                               "  half crymtGlossEnv;    // ... the cube's alpha: 2 where Illum's gloss map counts (A)\n"
-                              "  half crymtMaskRed;     // CryMT: the shadow mask's red without the sun's screen-space shadows\n") &&
+                              "  half crymtMaskRed;     // CryMT: the shadow mask's red without the sun's screen-space shadows\n"
+                              "  half3 crymtSkyGi;      // CryMT GI: the sky's ambient with the GI (grass's share of the terrain's colour)\n") &&
                     // ... k and the direction at the composition, and Illum / Metal writing them out (CRYMT_MATSSR_SHADERS=0: not).
                     (!matSsrShaders ||
                      (Replace(frag, "    pPass.cSpecularAcc.xyz += pPass.cEnvironment.xyz;                                // 1 alu        \n",

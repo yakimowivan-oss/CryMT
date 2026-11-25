@@ -91,6 +91,23 @@
         return m_vfogNull3d;
     }
 
+    // The engine's SSAO pass (AmbientOcclusion.cfx, SSAO_params: x the amount - r_SSAO_amount times the time of day's -, y the
+    // bias, z the radius): kept for GTAO, which takes that pass's place.
+    void NoteSsaoParams()
+    {
+        const float* p = PsFogConstant(4, 16);
+        if (!p || !std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+            return;
+        m_ssaoFrame = m_frame;
+        if (memcmp(m_ssaoParams, p, 16))
+        {
+            static int lines = 0;
+            if (lines++ < 12)
+                Log("SSAO_params: amount %.3f bias %.3f radius %.3f %.3f", p[0], p[1], p[2], p[3]);
+            memcpy(m_ssaoParams, p, 16);
+        }
+    }
+
     // An engine constant the bound pixel shader declares (Shader12::fogSlot), from its dynamic constant buffer; null when
     // not there.
     const float* PsFogConstant(int i, UINT bytes) const

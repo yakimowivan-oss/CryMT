@@ -3,9 +3,10 @@
 # as the overlay shows them, then the stream's seconds and (optional) the time of day.
 #   powershell -File tools\prof\user_bugs.ps1 -Tag beach1 -Map 'multiplayer/PS/Beach s' -GameArgs '+sv_gamerules InstantAction'
 #       -Spots 'hor 1508 2207 196 0 153 3|oce 1508 2206 196 -4 -78 25' -Variants 'ssr=|planar=CRYMT_WATERCUBE:0'
+# -Dumps: which dumps of the captures to keep beside the pictures, a regular expression ('all': every one, 0.4 GB a capture; '_gi\.f16|_mv00_in').
 # -Pak: a shader pak of make_pak.ps1 for the run. A variant: name=VAR:value,VAR:value. Results: logs\userbugs\<tag>\<variant>\ (stream.raw, spot_<name>.ppm, the logs).
 param([string]$Tag = 'b1', [string]$Map = 'village', [string]$GameArgs = '', [string]$Spots = '', [string]$Variants = 'base=', [string]$Pre = '', [string]$Live = '',
-      [double]$Settle = 8, [int]$Limit = 260, [string]$Mode = 'dlaa', [string]$Gi = '1', [string]$Dll = '', [int]$Width = 2560, [int]$Height = 1440, [string]$Pak = '')
+      [double]$Settle = 8, [int]$Limit = 260, [string]$Mode = 'dlaa', [string]$Gi = '1', [string]$Dll = '', [int]$Width = 2560, [int]$Height = 1440, [string]$Pak = '', [string]$Dumps = '')
 . "$PSScriptRoot\run_game.ps1"
 $play = 'D:\Games\Crysis\CryMT\logs\play'
 foreach ($variant in $Variants -split '\|') {
@@ -41,6 +42,9 @@ foreach ($variant in $Variants -split '\|') {
     # the plain picture of each capture, in the order of the spots; the capture's other dumps are not needed here
     $pics = @($new | Where-Object { $_.Name -match '^key_.*_(out|c0|w0_c0)\.ppm$' -or $_.Name -match '^key_[0-9_a-z]*\.ppm$' })
     "pictures: $(@($new | Where-Object { $_.Name -match '_w1_c1.ppm$' }).Count)"
-    $new | Where-Object { $_.Name -match '^key_' } | ForEach-Object { Move-Item $_.FullName "$o\$($_.Name)" -Force }
+    $new | Where-Object { $_.Name -match '^key_' } | ForEach-Object {
+        if ($Dumps -eq 'all' -or $_.Name -match '_w\d_c\d\.ppm$|mvinfo\.txt$' -or ($Dumps -and $_.Name -match $Dumps)) { Move-Item $_.FullName "$o\$($_.Name)" -Force }
+        else { Remove-Item $_.FullName -Force }
+    }
     "spots: $($names -join ' ')"
 }

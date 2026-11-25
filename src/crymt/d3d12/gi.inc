@@ -10,6 +10,26 @@
         return false;
     }
 
+    // GTAO's radius grows by itself every this many metres (CRYMT_GI_GTAOFAR, 0 not: the engine's SSAO 8).
+    static int GtaoFarBase()
+    {
+        static const int env = [] {
+            wchar_t v[16] = {};
+            return GetEnvironmentVariableW(L"CRYMT_GI_GTAOFAR", v, 16) ? std::min(std::max(_wtoi(v), 0), 1000) : 8;
+        }();
+        return env;
+    }
+    // The level's SSAO amount (time of day's, r_SSAO_amount; NoteSsaoParams) times GTAO's strength (CRYMT_GI_GTAOTOD=0: not).
+    float GtaoAmount() const
+    {
+        static const bool on = [] {
+            wchar_t v[8] = {};
+            return !(GetEnvironmentVariableW(L"CRYMT_GI_GTAOTOD", v, 8) && wcscmp(v, L"0") == 0);
+        }();
+        return on && g_giControl.gtaoTod && m_ssaoFrame != ~0ull && m_ssaoFrame + 60 >= m_frame ? std::min(std::max(m_ssaoParams[0], 0.0f), 4.0f) : 1.0f;
+    }
+    static int GtaoFar() { return g_giControl.gtaoFar >= 0 ? g_giControl.gtaoFar.load() : GtaoFarBase(); }
+
     bool PsUsesGiPlaceholder() const
     {
         const StageState& st = m_stage[kPS];
@@ -338,7 +358,7 @@
         c[59] = s.nearOcclusion;
         c[60] = s.occFar;
         c[32] = s.gtaoRadius;      // motionParams.x: GTAO radius (m)
-        c[33] = s.gtao;            // motionParams.y: GTAO strength (0 off)
+        c[33] = s.gtao * GtaoAmount(); // motionParams.y: GTAO strength (0 off)
         c[34] = s.ambientFloor;    // motionParams.z
         c[35] = s.outdoorStrength; // motionParams.w
         c[61] = s.occStrength;
@@ -506,6 +526,9 @@
                 m_aoHistState[aoPrev] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 m_list->SetPipelineState(m_aoPso);
                 m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + aoTables * g.srvInc});
+                // motionParams.z for this pass: the radius' growth per metre (CRYMT_GI_GTAOFAR)
+                const float gtaoFar = GtaoFar() > 0 ? 1.0f / static_cast<float>(GtaoFar()) : 0.0f;
+                m_list->SetComputeRoot32BitConstants(0, 1, &gtaoFar, 34);
                 m_list->Dispatch((aoW + 7) / 8, (aoH + 7) / 8, 1);
                 D3D12_RESOURCE_BARRIER rawToRead = Transition(m_aoRaw, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 m_list->ResourceBarrier(1, &rawToRead);
