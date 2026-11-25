@@ -69,6 +69,8 @@ struct GiControl
     std::atomic<int> matSsr{-1};          // SSR on the materials 0 off, 1 on, 2 debug; -1 as CRYMT_MATSSR
     std::atomic<int> matSsrStrength{-1};  // ... its strength, percent; -1 as CRYMT_MATSSR_STRENGTH
     std::atomic<int> matSsrRough{-1};     // ... the roughness it reaches to, percent; -1 as CRYMT_MATSSR_ROUGH
+    std::atomic<int> waterTest{0};        // 1: the water's mirrored ray may go below the horizon (as before 2026-11-25; A/B)
+    std::atomic<int> waterFarSky{-1};     // the far water's sky: 0 the screen's, 1 the cube's; -1 as CRYMT_WATER_FARSKY
     std::atomic<int> waterBlur{-1};       // the water's SSR blur 0..3 (none, low, medium, high); -1 as CRYMT_WATER_SSR_BLUR
     std::atomic<int> matSsrWeapon{-1};    // ... the weapon: 0 none, 1 exact, 2 the screen as a probe; -1 as CRYMT_MATSSR_WEAPON
     // GI v2's probes and the cones, live for tests in one run (crymt_gictl); -1 as their CRYMT_GI_* variables say

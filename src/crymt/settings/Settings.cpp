@@ -557,6 +557,12 @@ half4 CryMT_WaterReflection(half4 planar, half3 viewVec, half3 normal, float4 sc
   float2 screenSize = floor(1 / max(abs(float2(ddx(uvP.x), ddy(uvP.y))), 1e-6) + 0.5); // before any branch
   half3 n = normalize(half3(normal.xy * 0.5, normal.z));
   half3 r = 2 * dot(viewVec, n) * n - viewVec;
+  // Seen from above, water mirrors what is above it. A wave's tilt can turn the mirrored ray below the horizon at grazing
+  // angles: there the screen shows the water itself (the ocean writes no depth, so it counts as the sky) and the previous
+  // frame's water was mirrored in it, dark dashes along the horizon (the user, Beach, 2026-11-25).
+  float4 wf = CryMT_WaterFrame(12); // x the blur, y 1: the ray as it was (A/B, crymt_gictl watertest 1), z 1: the far water's sky from the cube
+  if (viewVec.z > 0 && wf.y < 0.5)
+    r = normalize(half3(r.xy, max(abs(r.z), 0.002)));
   float4 hz = CryMT_WaterFrame(7);
   // The engine's cube has every face flipped vertically against D3D's cube layout (its face cameras' images are mirrored;
   // measured against screen captures in each direction, 2026-11-13): within the face, y for the X and Z faces, z for the
@@ -588,6 +594,13 @@ half4 CryMT_WaterReflection(half4 planar, half3 viewVec, half3 normal, float4 sc
     float2 uvSky = Rh.xy / Rh.z;
     float2 skyEdge = smoothstep(0, 0.04, uvSky) * (1 - smoothstep(0.96, 1, uvSky));
     float wSky = skyEdge.x * skyEdge.y;
+    // z: far away a pixel covers many waves (its length on the water, metres, by the grazing angle): not one mirrored point
+    // of the sky but the cube's mip of it, as the planar reflection and the cube alone show the far sea.
+    if (wf.z > 0.5)
+    {
+      float pixelAngle = 2 / max(length(c1.xyz) * screenSize.y, 1);
+      wSky *= 1 - smoothstep(0.5, 4, wP * pixelAngle / max(viewVec.z, 0.002));
+    }
     if (wSky > 0 && tex2Dlod(CryMT_WaterDepthSampler, float4(uvSky, 0, 0)).r >= 0.999)
     {
       half3 sky = tex2Dlod(sceneMap, float4(uvSky, 0, 0)).rgb;

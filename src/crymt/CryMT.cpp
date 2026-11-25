@@ -97,6 +97,8 @@ extern bool g_frustumLogOn;
 bool g_frustumTest; // CRYMT_FRUSTUMTEST, see ProbeSnapshot
 void (*g_translateProxies)(uint64_t* regs, int nregs, uint64_t* stack, int nstack); // set by InstallProxyHooks
 uint64_t g_flushLightsCopied; // fill mode light copies (FlushLightsBegin)
+int g_flushOceanFlags = -1;   // the 3D engine's ocean render flags as the flush found them at its start (OceanFlagsHook)
+uint64_t g_oceanFlagReads, g_oceanFlagRaced;
 uint64_t g_lightIdChecks;     // EF_ADDDlight ids emulated by main and checked on the render thread
 uint64_t g_lightIdMismatch;
 const char* RendererMethodName(int method);
@@ -1459,6 +1461,8 @@ void WriteStats()
         fprintf(f, "fill polygons queued=%llu, permanent objects queued=%llu, level light queries answered=%llu\n",
                 static_cast<unsigned long long>(g_polysQueued), static_cast<unsigned long long>(g_permQueued),
                 static_cast<unsigned long long>(g_levelLightQueries));
+        fprintf(f, "caustics: ocean flag reads=%llu, main had changed it=%llu\n", static_cast<unsigned long long>(g_oceanFlagReads),
+                static_cast<unsigned long long>(g_oceanFlagRaced));
         fprintf(f, "fill fog contributions queued=%llu checked=%llu mismatches=%llu; fill lights queued=%llu\n", static_cast<unsigned long long>(g_fogQueued),
                 static_cast<unsigned long long>(g_fogChecks), static_cast<unsigned long long>(g_fogMismatch),
                 static_cast<unsigned long long>(g_fillLightsQueued));
@@ -7259,6 +7263,8 @@ void FlushLightsBegin()
     g_flushUsed = 0;
     if (!g_fillOn)
         return;
+    if (const auto* engine3d = *reinterpret_cast<const uint8_t* const*>(k3DEngineGlobal))
+        g_flushOceanFlags = engine3d[kOceanRenderFlags];
     auto* list = reinterpret_cast<uint8_t*>(g_renderer) + (1 + 0xF4) * 16;
     auto** lights = *reinterpret_cast<uint8_t***>(list);
     const int count = *reinterpret_cast<const int*>(list + 8);
@@ -10009,6 +10015,48 @@ extern "C" void LightPrepareHook(uint8_t* engine)
         LogLightBlinks(engine, before, beforeCount, passed, passedCount);
 }
 
+// The caustics pass reads whether the ocean is seen from the 3D engine, once a frame, at its first draw (kCausticsOceanCall).
+// In the fill window that is after main's next RenderScene has cleared the flag: no caustics in nearly every frame, and
+// for single frames where the flush came first the whole ocean flashed (the user, Beach, 2026-11-25: 14-19 of 2000 frames,
+// none with CRYMT_FILL=0). The render thread gets the flags as they were at the flush's start, main held.
+// CRYMT_OCEANFLAGS=0: the engine's own read (A/B).
+extern "C" uint8_t OceanFlagsHook(const uint8_t* engine3d)
+{
+    const uint8_t live = engine3d[kOceanRenderFlags];
+    if (!g_fillOn || g_flushOceanFlags < 0 || GetCurrentThreadId() != g_rtTid)
+        return live;
+    g_oceanFlagReads++;
+    if (((live ^ g_flushOceanFlags) & 2) != 0)
+        g_oceanFlagRaced++;
+    return static_cast<uint8_t>(g_flushOceanFlags);
+}
+
+bool RedirectOceanFlags()
+{
+    auto* p = reinterpret_cast<uint8_t*>(kCausticsOceanCall);
+    if (p[0] != 0xFF || p[1] != 0x92 || p[2] != 0xB0 || p[3] || p[4] || p[5])
+        return false;
+    uint8_t* cave = nullptr;
+    for (uintptr_t hint = (kCausticsOceanCall & ~uintptr_t{0xFFFF}) + 0x4000000; hint < kCausticsOceanCall + 0x40000000 && !cave; hint += 0x10000)
+        cave = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(hint), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (!cave)
+        return false;
+    const auto target = reinterpret_cast<uint64_t>(&OceanFlagsHook);
+    cave[0] = 0x48; cave[1] = 0xB8;
+    memcpy(cave + 2, &target, 8);
+    cave[10] = 0xFF; cave[11] = 0xE0;
+    DWORD old;
+    VirtualProtect(cave, 4096, PAGE_EXECUTE_READ, &old);
+    const int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(cave) - static_cast<intptr_t>(kCausticsOceanCall + 5));
+    VirtualProtect(p, 6, PAGE_EXECUTE_READWRITE, &old);
+    p[0] = 0xE8;
+    memcpy(p + 1, &rel, 4);
+    p[5] = 0x90;
+    VirtualProtect(p, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 6);
+    return true;
+}
+
 // The engine's own limit (cmp r12d, 0x20) lifted to 127, its list then cut by LightPrepareHook.
 bool RedirectLightPrepare()
 {
@@ -10971,6 +11019,10 @@ void RunTestCommands()
                 g_giControl.matSsr = v, keepGi = true;
             else if (_stricmp(name, "matssrstrength") == 0) // ... its strength (0 .. 4)
                 g_giControl.matSsrStrength = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 400), keepGi = true;
+            else if (_stricmp(name, "watertest") == 0) // 1: the water's mirrored ray may go below the horizon (A/B)
+                g_giControl.waterTest = v, keepGi = true;
+            else if (_stricmp(name, "waterfarsky") == 0) // the far water's sky: 0 the screen's, 1 the cube's
+                g_giControl.waterFarSky = v, keepGi = true;
             else if (_stricmp(name, "waterblur") == 0) // the water's SSR blur 0..3
                 g_giControl.waterBlur = std::min(std::max(v, 0), 3), keepGi = true;
             else if (_stricmp(name, "matssrweapon") == 0) // ... the weapon: 0 none, 1 exact, 2 the screen as a probe
@@ -12413,6 +12465,9 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
                          : "projector lights' camera test site mismatch, not checked");
         if (g_fillOn && !RedirectCall(kRenderInnerCall, kRenderInnerFn, reinterpret_cast<const void*>(&RenderInnerHook)))
             SetupLog("fill window: render inner call not hooked");
+        if (g_fillOn && EnvCubeSetting("CRYMT_OCEANFLAGS", 1) != 0)
+            SetupLog(RedirectOceanFlags() ? "caustics: the ocean's visibility taken at the flush's start"
+                                          : "caustics: the ocean flag's read site mismatch, not patched");
         SetupLog(PatchMaterialRefCount() ? "material reference counts made atomic" : "material reference count code differs, not patched");
         if (g_fillOn && GetEnvironmentVariableW(L"CRYMT_TERRAINOWN", nullptr, 0) &&
             (!RedirectCall(kTerrainReuseCall, kTerrainUpdateRenderMeshFn, reinterpret_cast<const void*>(&TerrainReuseHook)) ||

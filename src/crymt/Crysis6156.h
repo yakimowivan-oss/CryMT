@@ -503,6 +503,10 @@ constexpr uintptr_t kTerrainNodeTexture = 0x11C;
 constexpr uintptr_t kTerrainNodeTexture2 = 0x11E;
 constexpr uintptr_t k3DCVarsGlobal = 0x3022B8E0; // Cry3DEngineBase::m_pCVars
 constexpr uintptr_t k3DEngineGlobal = 0x3022B8D8; // Cry3DEngineBase::m_p3DEngine
+// The caustics pass asks once a frame whether the ocean is seen: call [rdx+0xB0] (I3DEngine::GetOceanRenderFlags, slot 22) in
+// FUN_3802BFA0, bit 1 (OCR_OCEANVOLUME_VISIBLE). C3DEngine keeps the flags at +0x741; RenderScene clears bit 1 (0x3010E91C).
+constexpr uintptr_t kCausticsOceanCall = 0x3802C09C;
+constexpr size_t kOceanRenderFlags = 0x741;
 // C3DEngine::Update compiles one queued voxel object (terrain sculpting: cliffs, overhangs) and one queued road a
 // frame: FUN_30141FE0(terrain) at 0x300F8143 takes the nearest of C3DEngine+0x8E8 (count +0x8F0) and rebuilds it
 // (FUN_3014E050 "Compiling voxel object": frees the old mesh data at +0x160, clears layer slots at +0xA0);

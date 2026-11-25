@@ -92,6 +92,22 @@
         return kAlpha[WaterBlurLevel()];
     }
 
+    // The far water's sky (CRYMT_WATER_FARSKY, the reflections page): 0 the screen's where the mirrored direction lands
+    // (default), 1 the cube's, blurred, where a pixel covers many waves (nearer the game's look; the user has not chosen).
+    static int WaterFarSkyBase()
+    {
+        static const int env = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_WATER_FARSKY", v, 8) ? std::min(std::max(_wtoi(v), 0), 1) : 0;
+        }();
+        return env;
+    }
+    static int WaterFarSky()
+    {
+        const int panel = g_giControl.waterFarSky;
+        return panel < 0 ? WaterFarSkyBase() : std::min(panel, 1);
+    }
+
     // The two targets (RGBA16F, the scene's size) beside the scene's colour for an opaque draw of a patched material;
     // cleared to zero (no reflection) at the frame's first such draw.
     void BindReflTargets()
