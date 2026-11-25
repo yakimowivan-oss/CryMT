@@ -496,6 +496,8 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
             g_stream.filled[slot] = true;
         }
     }
+    if (m_giDumpWanted && m_frame > m_giDumpSet + 2) // not taken up (the GI is off): not every frame from now on
+        m_giDumpWanted = false;
     if (const int keyFrames = g_captureKeyFrames.exchange(0); keyFrames > 0 && g_capture.done == 0 && g_capture.buffers.empty())
     {
         SYSTEMTIME t;
@@ -519,6 +521,8 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         g_capture.window = 0;
         m_dumpTag = g_capture.tag;
         m_giDumpWanted = !plain;
+        m_giDumpSet = m_frame;
+        m_ssrDumpWanted = !plain;
         m_engineCubeDumpWanted = !plain;
         m_sceneDumpIndex = 0;
         g_sceneDumpFrames = plain ? 0 : MvSequence() ? std::max(keyFrames - 1, 1) : 1; // the scenes before the capture's last present

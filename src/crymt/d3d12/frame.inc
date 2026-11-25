@@ -35,7 +35,8 @@
             wchar_t v[8] = {};
             return !(GetEnvironmentVariableW(L"CRYMT_SSR_PREV", v, 8) && wcscmp(v, L"0") == 0);
         }();
-        m_ssrPrevOn = allowed && WaterSsrOn() && !m_hizFailed && m_giColor && m_giColorFrame + 1 == m_frame && prevCamera && !info->reset;
+        ID3D12Resource* const prevScene = m_giColorFrame + 1 == m_frame ? m_giColor : m_sceneCopyFrame + 1 == m_frame ? m_sceneCopy : nullptr;
+        m_ssrPrevOn = allowed && WaterSsrOn() && !m_hizFailed && prevScene && prevCamera && !info->reset;
         static uint64_t logged, loggedFrame = ~0ull;
         if (logged < 3 && (m_frame % 600) == 599 && loggedFrame != m_frame)
         {
@@ -47,12 +48,12 @@
                 m_giColor ? 1 : 0, static_cast<unsigned long long>(m_giColorFrame), static_cast<unsigned long long>(m_ssrPrevCamFrame),
                 info->reset, LastParticleLayer() ? 1 : 0, static_cast<unsigned long long>(m_partDraws));
         }
-        if (m_ssrPrevOn && m_ssrPrevRes != m_giColor)
+        if (m_ssrPrevOn && m_ssrPrevRes != prevScene)
         {
             if (!m_ssrPrevSrv.ptr)
                 m_ssrPrevSrv = g_srvCpu.Alloc();
-            g.dev->CreateShaderResourceView(m_giColor, nullptr, m_ssrPrevSrv);
-            m_ssrPrevRes = m_giColor;
+            g.dev->CreateShaderResourceView(prevScene, nullptr, m_ssrPrevSrv);
+            m_ssrPrevRes = prevScene;
         }
         if (m_ssrPrevOn)
         {

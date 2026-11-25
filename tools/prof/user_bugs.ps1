@@ -3,9 +3,9 @@
 # as the overlay shows them, then the stream's seconds and (optional) the time of day.
 #   powershell -File tools\prof\user_bugs.ps1 -Tag beach1 -Map 'multiplayer/PS/Beach s' -GameArgs '+sv_gamerules InstantAction'
 #       -Spots 'hor 1508 2207 196 0 153 3|oce 1508 2206 196 -4 -78 25' -Variants 'ssr=|planar=CRYMT_WATERCUBE:0'
-# A variant: name=VAR:value,VAR:value. Results: logs\userbugs\<tag>\<variant>\ (stream.raw, spot_<name>.ppm, the logs).
+# -Pak: a shader pak of make_pak.ps1 for the run. A variant: name=VAR:value,VAR:value. Results: logs\userbugs\<tag>\<variant>\ (stream.raw, spot_<name>.ppm, the logs).
 param([string]$Tag = 'b1', [string]$Map = 'village', [string]$GameArgs = '', [string]$Spots = '', [string]$Variants = 'base=', [string]$Pre = '', [string]$Live = '',
-      [double]$Settle = 8, [int]$Limit = 260, [string]$Mode = 'dlaa', [string]$Gi = '1', [string]$Dll = '')
+      [double]$Settle = 8, [int]$Limit = 260, [string]$Mode = 'dlaa', [string]$Gi = '1', [string]$Dll = '', [int]$Width = 2560, [int]$Height = 1440, [string]$Pak = '')
 . "$PSScriptRoot\run_game.ps1"
 $play = 'D:\Games\Crysis\CryMT\logs\play'
 foreach ($variant in $Variants -split '\|') {
@@ -34,13 +34,13 @@ foreach ($variant in $Variants -split '\|') {
     }
     $c += ';crymt_wait 1;quit'
     $before = @(Get-ChildItem $play -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-    $r = Invoke-GameRun -Mode $Mode -Gi $Gi -Map $Map -GameArgs $GameArgs -Commands $c -Out $o -Env $e -Limit $Limit -Dll $Dll
+    $r = Invoke-GameRun -Mode $Mode -Gi $Gi -Map $Map -GameArgs $GameArgs -Commands $c -Out $o -Env $e -Limit $Limit -Dll $Dll -Width $Width -Height $Height -Pak $(if ($Pak) { $Pak } else { $env:CRYMT_TESTPAK })
     "$name exit $($r.ExitCode) $($r.Seconds) s hang $($r.Hang) crash $($r.Crash) $($r.Problem)"
     $new = @(Get-ChildItem $play -File -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Name } | Sort-Object LastWriteTime)
     $new | Where-Object { $_.Name -match 'stream\.raw$' } | ForEach-Object { Move-Item $_.FullName "$o\stream.raw" -Force }
     # the plain picture of each capture, in the order of the spots; the capture's other dumps are not needed here
     $pics = @($new | Where-Object { $_.Name -match '^key_.*_(out|c0|w0_c0)\.ppm$' -or $_.Name -match '^key_[0-9_a-z]*\.ppm$' })
-    "pictures: $(($new | Where-Object { $_.Name -notmatch 'stream' } | ForEach-Object { $_.Name }) -join ' ')"
+    "pictures: $(@($new | Where-Object { $_.Name -match '_w1_c1.ppm$' }).Count)"
     $new | Where-Object { $_.Name -match '^key_' } | ForEach-Object { Move-Item $_.FullName "$o\$($_.Name)" -Force }
     "spots: $($names -join ' ')"
 }

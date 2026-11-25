@@ -128,8 +128,41 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
     }
     c = sum / max(weight, 1e-4);
   }
-  dst[id] = float4(1 - exp(-0.5 * c * scaleAll), 1);
-  dst2[id] = float4(1 - exp(-0.5 * c * scaleOwn), 1);
+  // alpha (blend here): 1, or 2 where Illum takes its gloss map into the reflection's level (GlossEnv; fragLib reads it)
+  dst[id] = float4(1 - exp(-0.5 * c * scaleAll), blend);
+  dst2[id] = float4(1 - exp(-0.5 * c * scaleOwn), blend);
+}
+
+// The GI the main view has on its surfaces on average (ldr: last frame's GI texture, face x size its size; 32 x 18 of its
+// pixels, the sky's and the weapon's left out), into dst2's one texel by blend (time based); kept where too few are left.
+[numthreads(1, 1, 1)]
+void cubeGiMean(uint3 id : SV_DispatchThreadID)
+{
+  float4 sum = 0;
+  float n = 0;
+  [loop] for (uint i = 0; i < 576; i++)
+  {
+    float4 v = ldr.Load(int4((uint2(i % 32, i / 32) * 2 + 1) * uint2(face, size) / uint2(64, 36), 0, 0));
+    float flags = floor(v.a * 0.5);
+    float4 g = float4(v.rgb, saturate(v.a - 2 * flags));
+    if (flags > 0.5 && flags < 1.5 && any(g > 0) && all(g < 100))
+    {
+      sum += g;
+      n++;
+    }
+  }
+  float4 old = dst2[uint3(0, 0, 0)];
+  if (n >= 30)
+    dst2[uint3(0, 0, 0)] = old.a >= 0 && all(old < 100) ? lerp(old, sum / n, blend) : sum / n;
+}
+
+// The cube faces' GI texture (the GI on; the engine's faces take it by screen position, 64x64): that mean everywhere but
+// the top-left texel, the shaders' control (0: the engine's own forms of what the GI's flags switch).
+[numthreads(8, 8, 1)]
+void cubeGi(uint3 id : SV_DispatchThreadID)
+{
+  float4 v = dst2[uint3(0, 0, 0)];
+  dst[uint3(id.xy, 0)] = all(id.xy == 0) ? 0 : max(v, 0);
 }
 
 [numthreads(8, 8, 1)]

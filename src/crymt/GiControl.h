@@ -70,6 +70,11 @@ struct GiControl
     std::atomic<int> matSsr{-1};          // SSR on the materials 0 off, 1 on, 2 debug; -1 as CRYMT_MATSSR
     std::atomic<int> matSsrStrength{-1};  // ... its strength, percent; -1 as CRYMT_MATSSR_STRENGTH
     std::atomic<int> matSsrRough{-1};     // ... the roughness it reaches to, percent; -1 as CRYMT_MATSSR_ROUGH
+    std::atomic<int> matSsrEdge{-1};      // ... the hits' fade at the screen's borders, percent; -1 as CRYMT_MATSSR_EDGE
+    std::atomic<int> matSsrSmooth{-1};    // ... rough surfaces' hits smoothed 1 / 0; -1 as CRYMT_MATSSR_SMOOTH
+    std::atomic<int> matSsrEnc{-1};       // ... the scene as the cube holds it 1 / as on the screen 0; -1 as CRYMT_MATSSR_ENC
+    std::atomic<int> matSsrLightFree{-1}; // ... B: without the engine's light factor 1 / 0; -1 as CRYMT_MATSSR_LIGHTFREE
+    std::atomic<int> glossEnv{-1};        // A: Illum's gloss map in the reflection's level 1 / 0; -1 as CRYMT_GLOSSENV
     std::atomic<int> waterTest{0};        // 1: the water's mirrored ray may go below the horizon (as before 2026-11-25; A/B)
     std::atomic<int> waterFarSky{-1};     // the far water's sky: 0 the screen's, 1 the cube's; -1 as CRYMT_WATER_FARSKY
     std::atomic<int> waterBlur{-1};       // the water's SSR blur 0..3 (none, low, medium, high); -1 as CRYMT_WATER_SSR_BLUR
@@ -135,6 +140,7 @@ struct GiControl
     std::atomic<int> envCubeMip{-1};    // ... the mip level the water reads (debug), -1 as the hardware picks
     std::atomic<int> envCubeBlend{-1};  // ... a new face mixed in: 0 replaces, 1 half, 2 a quarter; -1 as CRYMT_ENVCUBE_BLEND
     std::atomic<int> envCubeDown{-1};   // ... its -Z face drawn 1 / left out 0 (the water looks up); -1 as CRYMT_ENVCUBE_DOWN
+    std::atomic<int> envCubeOwnLight{-1}; // ... its light: 0 the main view's GI, 1 its mean, 2 the engine's own; -1 as CRYMT_ENVCUBE_OWNLIGHT
     std::atomic<int> envCubeEntities{-1}; // ... entities in it (vehicles, characters, objects) 1 / 0; -1 as CRYMT_ENVCUBE_ENTITIES
     std::atomic<int> envCubeClouds{-1};   // ... the clouds in it 1 / 0 (they are entities too); -1 as CRYMT_ENVCUBE_CLOUDS
     std::atomic<float> envOwnScale{1.0f}, envAllScale{1.0f}; // their strengths

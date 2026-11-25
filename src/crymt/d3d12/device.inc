@@ -175,6 +175,7 @@ void Device::PassName(const char* text)
         }
         m_engineCubePass = !end;
         m_psoDirty = true; // its culling (EngineCubeCull)
+        m_stage[kPS].srvDirty = true; // ... and the screen's GI left out of it (EngineCubeOwnLight)
         // The cube's slice the render ended in, for the face number its start mark gave: the culling per face goes by the
         // slice (EngineCubeSlice).
         if (end && m_engineCubeFace >= 0 && m_engineCubeLastFace >= 0)
@@ -197,7 +198,10 @@ void Device::PassName(const char* text)
         }
         // The surfaces the face shows (its depth and colour) into the levels, outside the camera's view.
         if (!end)
+        {
             m_cubeFaceNoted = false;
+            RunCubeGi();
+        }
         else if (m_cubeFaceNoted)
         {
             PassName("CryMT GI cube inject");
@@ -938,7 +942,12 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             if (v)
                 v->Refresh();
             src[i] = v ? v->cpu : g_nullSrv;
-            if (v && s == kPS && m_giCpu.ptr && v->info == g_giPlaceholder)
+            if (v && s == kPS && v->info == g_giPlaceholder && m_engineCubePass && EngineCubeOwnLight())
+            {
+                if (m_cubeGiFrame == m_frame && m_cubeGiSrv.ptr)
+                    src[i] = m_cubeGiSrv; // else the placeholder
+            }
+            else if (v && s == kPS && m_giCpu.ptr && v->info == g_giPlaceholder)
             {
                 if (m_giSrv || m_giRunFrame + 2 >= m_frame)
                     src[i] = m_giCpu; // not a pass of long ago (frames without a main camera: the binoculars' frozen GTAO)

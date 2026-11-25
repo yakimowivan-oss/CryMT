@@ -91,7 +91,9 @@ const char* const kEnvAll = R"(#if D3D10
     // The level by the gloss: the engine's cube holds GGX of roughness L / 6 at level L (the voxel cube one level):
     // alpha from the specular power (sqrt(2 / (n + 2))), roughness sqrt(alpha).
     half crymtLod = 6 * sqrt(sqrt(2 / (pPass.fSpecPow + 2)));
-    half3 crymtCube = texCUBElod(CryMT_EnvSampler, float4(pPass.vReflVec.xyz, crymtLod)).rgb;
+    half4 crymtCube4 = texCUBElod(CryMT_EnvSampler, float4(pPass.vReflVec.xyz, crymtLod));
+    half3 crymtCube = crymtCube4.rgb;
+    pPass.crymtGlossEnv = crymtCube4.a; // 2: A on (kGlossEnv)
     pPass.crymtEnvCube = half4(crymtCube, crymtLod / 6); // CryMT materials SSR: the cube's radiance taken
     pPass.cEnvironment = crymtCube * (0.04 + 0.96 * crymtF) * 0.35;
     pPass.nReflectionMapping = 3;
@@ -480,9 +482,10 @@ bool CryMT_PrevUv(float4 s, out float2 uv)
   return w > 0 && all(uv >= 0) && all(uv <= 1);
 }
 
+// The level's own size, rounded down, not the fractional one (matssr.hlsl's HiZLoad: bands at odd sizes).
 float CryMT_HiZLoad(float2 mipPos, float mip, float2 mipRes)
 {
-  return tex2Dlod(CryMT_HiZSampler, float4((floor(mipPos) + 0.5) / mipRes, 0, mip)).r;
+  return tex2Dlod(CryMT_HiZSampler, float4((floor(mipPos) + 0.5) / max(floor(mipRes), 1), 0, mip)).r;
 }
 
 // FFX_SSSR_HierarchicalRaymarch: origin and direction in screen space ([0, 1]^2 and the pyramid's depth); true where the
@@ -1116,11 +1119,16 @@ const char* const kGiAmbient = R"(  // custom ambient pass
   pPass.cAmbientAcc.xyz = CryMT_GIAmbient(pPass.cAmbientAcc.xyz, pPass.IN.screenProj);
 #endif)";
 
+std::string g_patchFailed; // the text the last failed Replace looked for (--gi-install writes it to cache\\gi_install_error.txt)
+
 bool Replace(std::string& text, const std::string& from, const std::string& to)
 {
     const size_t at = text.find(from);
     if (at == std::string::npos || text.find(from, at + 1) != std::string::npos)
+    {
+        g_patchFailed = (at == std::string::npos ? "not found: " : "found more than once: ") + from;
         return false;
+    }
     text.replace(at, from.size(), to);
     return true;
 }
@@ -1379,6 +1387,13 @@ half4 CryMT_ReflK(half3 envFinal, half4 cubeSample)
   if (m < 1e-4)
     return 0;
   return half4(min(envFinal / max(cubeSample.rgb, 0.05 * m), 8), cubeSample.a);
+}
+
+// The light the engine shades the environment by (ambient + diffuse): luminance, kept apart from k as the length of the
+// reflection's direction (B: the back end takes it out again, matssr.hlsl lightFree).
+half CryMT_ReflLight(half3 light)
+{
+  return clamp(dot(light, float3(0.2126, 0.7152, 0.0722)), 0.0156, 32);
 }
 
 // How far above the geometric surface the reflection leaves (0 below it, 1 from ~15 degrees up): a normal-mapped
@@ -1652,6 +1667,17 @@ const char* const kPbrRoughness = R"(
 #endif
 )";
 
+// CryMT: A of the user's list (2026-11-25, off by default): Illum reads the environment before its gloss map's alpha scales
+// the specular power (frag_custom_begin), so its level and the materials' SSR's roughness were the material's alone; with
+// it the environment is read again at the scaled power's level (kEnvLevelAgain). The switch: the materials' cubes' alpha
+// (2 on; back end GlossEnv, works without the GI). Inserted before the .pbr companion's own roughness.
+const char* const kGlossEnv = R"(
+#if D3D10
+  if (pPass.crymtGlossEnv > 1.5 && pPass.crymtLightPbr.w > 0.5 && pPass.crymtEnvCube.a > 0)
+    pPass.crymtEnvCube.a = -1 - sqrt(2 / (pPass.fSpecPow + 2));
+#endif
+)";
+
 const char* const kEnvLevelAgain = R"(
 #if D3D10
 #if !%TEMP_VEGETATION
@@ -1700,7 +1726,8 @@ const char* const kCustomEnv = R"(
     half3 crymtAdd = crymtEnv * pPass.cGlossMap.xyz * MatSpecColor.xyz * CryMT_SuitScale();
     cOut.xyz += crymtAdd;
     pPass.crymtReflK = CryMT_ReflK(crymtAdd, pPass.crymtEnvCube);
-    pPass.crymtReflDir = half4(normalize(pPass.vReflVec.xyz), CryMT_ReflAbove(pPass.vReflVec.xyz, pPass.mTangentToWS[2], pPass.vNormal.xyz));
+    pPass.crymtReflDir = half4(normalize(pPass.vReflVec.xyz) * CryMT_ReflLight(pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz),
+                               CryMT_ReflAbove(pPass.vReflVec.xyz, pPass.mTangentToWS[2], pPass.vNormal.xyz));
   }
 #endif
 )";
@@ -2232,7 +2259,9 @@ std::wstring InstallGi()
                             "  //////////////////////////////////////////////////////////////////////////////////////////////////\n  // Compute coeficients") &&
                     // A material's own cube map at the level of its gloss (the engine's copy holds GGX by level).
                     Replace(frag, "pPass.cEnvironment = GetEnvironmentCMap(envMapSamplerCUBE, pPass.vReflVec.xyz);",
-                            "pPass.cEnvironment = texCUBElod(envMapSamplerCUBE, float4(pPass.vReflVec.xyz, 6 * sqrt(sqrt(2 / (pPass.fSpecPow + 2))))).xyz; // CryMT\n"
+                            "half4 crymtOwn4 = texCUBElod(envMapSamplerCUBE, float4(pPass.vReflVec.xyz, 6 * sqrt(sqrt(2 / (pPass.fSpecPow + 2))))); // CryMT\n"
+                            "      pPass.cEnvironment = crymtOwn4.xyz;\n"
+                            "      pPass.crymtGlossEnv = crymtOwn4.a;\n"
                             "      pPass.crymtEnvCube = half4(pPass.cEnvironment, sqrt(sqrt(2 / (pPass.fSpecPow + 2)))); // CryMT materials SSR") &&
                     Replace(frag, "#include \"CommonRAM.cfi\"\n", std::string(kGiDecl) + kFPlusDecl + kPbrLite) && // PBR-lite before frag_final_composition (its Fresnel)
                     // The sun's shadow mask with CryMT's screen-space shadows, also beyond the shadow maps.
@@ -2278,13 +2307,15 @@ std::wstring InstallGi()
                             "  half3 cEnvironment;    // environment map\n"
                               "  half4 crymtEnvCube;    // CryMT materials SSR: the cube's radiance the reflection took (a: its level / 6)\n"
                               "  half4 crymtReflK;      // ... k (rgb) and that roughness, for the back end's pass\n"
-                              "  half4 crymtReflDir;    // ... the reflection's direction (w 1)\n") &&
+                              "  half4 crymtReflDir;    // ... the reflection's direction (its length the light the environment is shaded by; w 1)\n"
+                              "  half crymtGlossEnv;    // ... the cube's alpha: 2 where Illum's gloss map counts (A)\n") &&
                     // ... k and the direction at the composition, and Illum / Metal writing them out (CRYMT_MATSSR_SHADERS=0: not).
                     (!matSsrShaders ||
                      (Replace(frag, "    pPass.cSpecularAcc.xyz += pPass.cEnvironment.xyz;                                // 1 alu        \n",
                               "    pPass.crymtReflK = CryMT_ReflK(pPass.cEnvironment.xyz * lerp(pPass.cGlossMap.xyz, 1, CryMT_SpecFresnelWeight(pPass.fNdotE, pPass.fSpecPow)) *\n"
                               "                                   MatSpecColor.xyz, pPass.crymtEnvCube); // CryMT materials SSR\n"
-                              "    pPass.crymtReflDir = half4(normalize(pPass.vReflVec.xyz), CryMT_ReflAbove(pPass.vReflVec.xyz, pPass.mTangentToWS[2], pPass.vNormal.xyz));\n"
+                              "    pPass.crymtReflDir = half4(normalize(pPass.vReflVec.xyz) * CryMT_ReflLight(pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz),\n"
+                              "                               CryMT_ReflAbove(pPass.vReflVec.xyz, pPass.mTangentToWS[2], pPass.vNormal.xyz));\n"
                               "    pPass.cSpecularAcc.xyz += pPass.cEnvironment.xyz;                                // 1 alu        \n") &&
                       Replace(frag, "      pPass.cEnvironment = GetEnvironment2DMap(envMapSampler, pPass.vReflVec.xy);      \n",
                               "      pPass.cEnvironment = GetEnvironment2DMap(envMapSampler, pPass.vReflVec.xy);      \n"
@@ -2380,6 +2411,9 @@ std::wstring InstallGi()
                     // environment is read again at this roughness) and before PBR-lite's specular AA.
                     (!pbrLight || Replace(frag, "  // do custom pass setup\n  frag_custom_begin(pPass);",
                                           std::string("  // do custom pass setup\n  frag_custom_begin(pPass);") + kPbrRoughness)) &&
+                    // A (kGlossEnv): inserted last, so it runs first.
+                    (!pbrLight || Replace(frag, "  // do custom pass setup\n  frag_custom_begin(pPass);",
+                                          std::string("  // do custom pass setup\n  frag_custom_begin(pPass);") + kGlossEnv)) &&
                     Replace(metal, "void frag_custom_begin(inout fragPass pPass)\n{\n",
                             "void frag_custom_begin(inout fragPass pPass)\n{\n  // CryMT: Metal's environment reflection at 1.0 (fragLib's is 0.35; no preprocessor: CryFX failed on it)\n"
                             "  if (pPass.nReflectionMapping == 3)\n    pPass.cEnvironment *= 2.85;\n") &&
@@ -2833,7 +2867,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show)
     g_ini = g_dir + L"CryMT.ini";
     // Without the window (scripted installs, tests): --gi-install / --gi-remove; exit code 0 on success.
     if (args && wcsstr(args, L"--gi-install"))
-        return InstallGi().empty() ? 0 : 1;
+    {
+        const bool done = InstallGi().empty();
+        if (!done)
+            WriteAll(g_dir + L"cache\\gi_install_error.txt", g_patchFailed);
+        return done ? 0 : 1;
+    }
     if (args && wcsstr(args, L"--gi-remove"))
     {
         RemoveGi();

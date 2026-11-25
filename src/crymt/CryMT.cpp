@@ -6483,11 +6483,12 @@ void EnvCubeUpdate()
     }
     entry[1] = 1;
     *reinterpret_cast<int*>(0x382E984C) = 0; // the renderer's "all faces next time" (FUN_380D4F00 clears it after a render)
-    // The -Z face (the water's reflections look up, it is skipped in the turn) is drawn again once the camera is
+    // The -Z face is drawn in its turn (CRYMT_ENVCUBE_DOWN, default 1 since 2026-11-25: the materials reflect the ground, and
+    // one drawn only after moves kept what the moment after the move had shown). 0: drawn again once the camera is
     // CRYMT_ENVCUBE_DOWNMOVE metres (4) from where it was last drawn: the cube follows the camera face by face, so a walk
     // never counted as a jump and the down face kept the start's ground for the whole game (the user, island 2026-11-13:
-    // a hut's floor in the cube on the beach). CRYMT_ENVCUBE_DOWN=1 / the panel draws it in every turn.
-    static const int downBase = EnvCubeSetting("CRYMT_ENVCUBE_DOWN", 0) != 0 ? 1 : 0;
+    // a hut's floor in the cube on the beach).
+    static const int downBase = EnvCubeSetting("CRYMT_ENVCUBE_DOWN", 1) != 0 ? 1 : 0;
     static const float downMove = static_cast<float>(std::max(EnvCubeSetting("CRYMT_ENVCUBE_DOWNMOVE", 4), 1));
     static float downPos[3] = {1e9f, 1e9f, 1e9f};
     const float ddx = cam[0] - downPos[0], ddy = cam[1] - downPos[1], ddz = cam[2] - downPos[2];
@@ -11015,10 +11016,24 @@ void RunTestCommands()
                 g_giControl.suitEnv = v >= 32 ? 3 : v >= 16 ? 2 : v >= 8 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "envshape") == 0) // ... the environment BRDF's strength, percent (0 25 50 75 100)
                 g_giControl.envShape = std::min(std::max(v, 0), 100), keepGi = true;
+            else if (_stricmp(name, "cubeownlight") == 0) // the engine cube's light: 0 the main view's GI, 1 its mean, 2 the engine's own
+                g_giControl.envCubeOwnLight = std::max(v, 0), keepGi = true;
+            else if (_stricmp(name, "cubedown") == 0) // its -Z face in its turn 1 / 0
+                g_giControl.envCubeDown = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "matssr") == 0) // SSR on the materials 0 off, 1 on, 2 debug
                 g_giControl.matSsr = v, keepGi = true;
             else if (_stricmp(name, "matssrstrength") == 0) // ... its strength (0 .. 4)
                 g_giControl.matSsrStrength = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 400), keepGi = true;
+            else if (_stricmp(name, "matssredge") == 0) // ... the hits' fade at the screen's borders, percent (1..40)
+                g_giControl.matSsrEdge = std::min(std::max(v, 1), 40), keepGi = true;
+            else if (_stricmp(name, "matssrsmooth") == 0) // ... rough surfaces' hits smoothed 1 / 0
+                g_giControl.matSsrSmooth = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "matssrenc") == 0) // ... the scene as the cube holds it 1, as on the screen 0
+                g_giControl.matSsrEnc = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "matssrlight") == 0) // B: the materials' reflections without the engine's light factor 1 / 0
+                g_giControl.matSsrLightFree = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "glossenv") == 0) // A: Illum's gloss map in the reflection's level 1 / 0
+                g_giControl.glossEnv = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "sssplanar") == 0) // the screen-space shadows tell planes from edges 1 / 0 (A/B)
                 g_giControl.sssPlanar = v, keepGi = true;
             else if (_stricmp(name, "watertest") == 0) // 1: the water's mirrored ray may go below the horizon (A/B)

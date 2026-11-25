@@ -1031,6 +1031,9 @@ private:
     uint64_t m_reflFrame = ~0ull, m_matSsrTriedFrame = ~0ull, m_reflDraws = 0;
     ID3D12RootSignature* m_matSsrRoot = nullptr;
     ID3D12PipelineState* m_matSsrPso = nullptr;
+    ID3D12PipelineState* m_matSsrCs[2] = {}; // trace, resolve
+    TextureCore m_ssrHit[2]{};               // their results
+    D3D12_CPU_DESCRIPTOR_HANDLE m_ssrHitSrv[2]{}, m_ssrHitUav[2]{};
     bool m_matSsrFailed = false;
     const void* m_reflScene = nullptr;   // the scene target the materials drew into with them (the passes draw there)
     uint64_t m_reflLateFrame = ~0ull, m_matSsrLateFrame = ~0ull; // materials drawn after the main pass (the weapon): its late pass
@@ -1063,6 +1066,10 @@ private:
     bool m_ssrPrevOn = false;
     uint64_t m_ssrPrevBinds = 0;
     ID3D12Resource* m_ssrPrevRes = nullptr;
+    ID3D12Resource* m_sceneCopy = nullptr; // the previous frame's scene without the GI (SceneCopyDone)
+    UINT m_sceneCopyW = 0, m_sceneCopyH = 0;
+    DXGI_FORMAT m_sceneCopyFormat{};
+    uint64_t m_sceneCopyFrame = ~0ull;
     D3D12_CPU_DESCRIPTOR_HANDLE m_ssrPrevSrv{};
     float m_ssrPrevView[16] = {}, m_ssrPrevProj[16] = {}, m_ssrPrevCamPos[4] = {}, m_ssrPrevShift[2] = {};
     float m_ssrCurView[16] = {}, m_ssrCurProj[16] = {}, m_ssrCurCamPos[4] = {}, m_ssrCurShift[2] = {};
@@ -1280,6 +1287,11 @@ private:
     // came; each face is decoded, turned to D3D's layout and mixed in when the engine has drawn it.
     TextureCore m_hdrCube{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_hdrCubeSrv{}, m_hdrCubeUav[12]{};
+    TextureCore m_cubeGi, m_cubeGiMean; // the cube faces' GI texture, the main view's mean GI (RunCubeGi)
+    D3D12_CPU_DESCRIPTOR_HANDLE m_cubeGiSrv{};
+    ID3D12PipelineState* m_cubeGiPso[2] = {};
+    uint64_t m_cubeGiFrame = ~0ull;
+    double m_cubeGiTime = 0;
     ID3D12RootSignature* m_cubeRoot = nullptr;
     ID3D12PipelineState* m_cubeDecodePso = nullptr;
     ID3D12PipelineState* m_cubeDownPso = nullptr;

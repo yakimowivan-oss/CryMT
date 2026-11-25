@@ -17,9 +17,9 @@
         auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
         if (!compile || !g_serializeRoot)
             return false;
-        ID3DBlob* code[3] = {};
-        const char* entries[3] = {"cubeDecode", "cubeDown", "cubePrefilter"};
-        for (int i = 0; i < 3; i++)
+        ID3DBlob* code[5] = {};
+        const char* entries[5] = {"cubeDecode", "cubeDown", "cubePrefilter", "cubeGiMean", "cubeGi"};
+        for (int i = 0; i < 5; i++)
         {
             ID3DBlob* errors = nullptr;
             if (FAILED(compile(kCubeShader, strlen(kCubeShader), "CryMT_Cube", nullptr, nullptr, entries[i], "cs_5_0", 1 << 15, 0, &code[i], &errors)))
@@ -60,8 +60,8 @@
             blob->Release();
         if (rootErrors)
             rootErrors->Release();
-        ID3D12PipelineState** psos[3] = {&m_cubeDecodePso, &m_cubeDownPso, &m_cubeEncodePso};
-        for (int i = 0; i < 3; i++)
+        ID3D12PipelineState** psos[5] = {&m_cubeDecodePso, &m_cubeDownPso, &m_cubeEncodePso, &m_cubeGiPso[0], &m_cubeGiPso[1]};
+        for (int i = 0; i < 5; i++)
         {
             if (SUCCEEDED(hr))
             {
@@ -80,6 +80,102 @@
         m_cubeFailed = FAILED(hr);
         Log("engine cube in HDR: pipeline %s", SUCCEEDED(hr) ? "ready" : "failed");
         return SUCCEEDED(hr);
+    }
+
+    // Before the engine draws a face of its cube: with the GI on, the faces' GI texture from the mean of the main view's GI
+    // (cubeGiMean over ~0.7 s, cubeGi; EngineCubeOwnLight), read in place of the main view's texture itself. Without the
+    // GI (or its first frames) they take the placeholder: the engine's own ambient light. (The camera's GI value was tried:
+    // a mean over the whole sphere brings the sunlit ground's light to the ground itself, 2026-11-25.)
+    void RunCubeGi()
+    {
+        if (EngineCubeOwnLight() != 1 || !Gi().on || !m_giFull || !m_giFullSrv.ptr || m_giCpu.ptr != m_giFullSrv.ptr || m_giRunFrame + 2 < m_frame ||
+            !EnsureCubePipeline() || !m_cubeGiPso[1])
+            return;
+        for (int i = 0; i < 2; i++)
+        {
+            TextureCore& t = i ? m_cubeGi : m_cubeGiMean;
+            if (t.res)
+                continue;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = d.Height = i ? 64 : 1;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            d.SampleDesc.Count = 1;
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.res))))
+            {
+                t.res = nullptr;
+                return;
+            }
+            t.width = t.height = i ? 64 : 1;
+            t.depthOrArray = 1;
+            t.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            t.samples = 1;
+            t.mips = 1;
+            t.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            if (i)
+            {
+                m_cubeGiSrv = g_srvCpu.Alloc();
+                g.dev->CreateShaderResourceView(t.res, nullptr, m_cubeGiSrv);
+            }
+            m_cubeGiTime = 0;
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+        while (!m_srvRing.TryAlloc(4, cpu, gpu))
+        {
+            Submit();
+            WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+            PollFence();
+            m_srvRing.Reclaim();
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC vd{};
+        vd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        vd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        vd.Texture2DArray = {0, 1, 0, 1, 0, 0.0f};
+        g.dev->CreateShaderResourceView(m_giFull, &vd, cpu);
+        g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        ud.Texture2DArray = {0, 0, 1, 0};
+        g.dev->CreateUnorderedAccessView(m_cubeGi.res, nullptr, &ud, {cpu.ptr + 2 * g.srvInc});
+        g.dev->CreateUnorderedAccessView(m_cubeGiMean.res, nullptr, &ud, {cpu.ptr + 3 * g.srvInc});
+        Require(&m_cubeGi, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        FlushBarriers();
+        const double now = static_cast<double>(GetTickCount64());
+        const float blend = m_cubeGiTime > 0 ? static_cast<float>(1.0 - std::exp(-std::max(now - m_cubeGiTime, 0.0) / 700.0)) : 1.0f;
+        m_cubeGiTime = now;
+        uint32_t k[8] = {m_giFullH, m_giFullW, 0, 0, 0, 0, 0, 0};
+        memcpy(&k[2], &blend, sizeof(float));
+        m_list->SetComputeRootSignature(m_cubeRoot);
+        m_list->SetPipelineState(m_cubeGiPso[0]);
+        m_list->SetComputeRoot32BitConstants(0, 8, k, 0);
+        m_list->SetComputeRootDescriptorTable(1, gpu);
+        m_list->Dispatch(1, 1, 1);
+        D3D12_RESOURCE_BARRIER uav{};
+        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav.UAV.pResource = m_cubeGiMean.res;
+        m_list->ResourceBarrier(1, &uav);
+        m_list->SetPipelineState(m_cubeGiPso[1]);
+        m_list->Dispatch(8, 8, 1);
+        m_list->ResourceBarrier(1, &uav);
+        if (m_giDumpWanted) // <tag>_cubegi.f16: the value (texel 1 on)
+        {
+            Require(&m_cubeGi, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            FlushBarriers();
+            RecordDump(m_cubeGi.res, "cubegi", 1);
+        }
+        Require(&m_cubeGi, kSrvState);
+        FlushBarriers();
+        RestoreListState();
+        m_cubeGiFrame = m_frame;
     }
 
     // After the engine drew a face of its cube (the "CryMT engine cube end" mark): that face decoded into the HDR copy
@@ -314,6 +410,8 @@
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, m_ldrCubeOwnUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             const float r = std::min(m / 6.0f, 1.0f), alpha = r * r;
             uint32_t k[8] = {dsize, 0, 0, 0, 0, 0, 0, size};
+            const float mark = GlossEnv() ? 2.0f : 1.0f;
+            memcpy(&k[2], &mark, sizeof(float));
             memcpy(&k[4], &alpha, sizeof(float));
             memcpy(&k[5], &scaleAll, sizeof(float));
             memcpy(&k[6], &scaleOwn, sizeof(float));

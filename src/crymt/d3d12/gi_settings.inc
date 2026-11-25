@@ -443,8 +443,51 @@
     // scene's targets; they must not become the GI's source nor run its pass (GetMainViewport.patch, 2026-11-14).
     bool GiSolidFill() const { return !m_raster || m_raster->desc.FillMode == D3D10_FILL_SOLID; }
 
+    // The finished scene kept for the SSR's previous frame (the water's and the materials') where the GI, whose copy it is
+    // otherwise, is off.
+    void SceneCopyDone(const DlssSceneInfo* info)
+    {
+        if (!WaterSsrOn() || !GiSolidFill() || !info || !info->valid || !m_rtv[0])
+            return;
+        auto* color = static_cast<TextureCore*>(m_rtv[0]->info);
+        if (!color->res || color->samples != 1 || color->format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+            return;
+        if (!m_sceneCopy || m_sceneCopyW != color->width || m_sceneCopyH != color->height)
+        {
+            DeferRelease(m_sceneCopy);
+            m_sceneCopy = nullptr;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = color->width;
+            d.Height = color->height;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = color->format;
+            d.SampleDesc.Count = 1;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSrvState, nullptr, __uuidof(ID3D12Resource),
+                                                      reinterpret_cast<void**>(&m_sceneCopy))))
+            {
+                m_sceneCopy = nullptr;
+                return;
+            }
+            m_sceneCopyW = color->width;
+            m_sceneCopyH = color->height;
+            Log("SSR without the GI: the previous frame's scene %ux%u", m_sceneCopyW, m_sceneCopyH);
+        }
+        Require(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        m_barriers.push_back(Transition(m_sceneCopy, kSrvState, D3D12_RESOURCE_STATE_COPY_DEST));
+        FlushBarriers();
+        m_list->CopyResource(m_sceneCopy, color->res);
+        m_barriers.push_back(Transition(m_sceneCopy, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
+        m_sceneCopyFrame = m_frame;
+    }
+
     void GiSceneDone(const DlssSceneInfo* info)
     {
+        if (!Gi().on)
+            SceneCopyDone(info);
         if (!Gi().on || !GiSolidFill() || !info || !info->valid || !m_rtv[0] || !m_dsv)
             return;
         auto* color = static_cast<TextureCore*>(m_rtv[0]->info);

@@ -4,9 +4,10 @@
 // The patched Illum / Metal pixel shaders (Settings.cpp: CryMT_IlluminationPS, CryMT_MetalPS) write per pixel what their
 // environment term added per unit of the cube's radiance (k) with the cube level's roughness (SV_Target3), and the
 // reflection's direction (SV_Target4). For opaque scene draws the back end binds two targets there (BindReflTargets);
-// once a frame, before the scene's fog pass (the opaque scene is done), a full-screen pass marches the depth pyramid and
-// adds k (previous frame's scene - cube) where the ray meets the scene (RunMatSsr). Needs the engine cube for the
-// materials (the subtraction reads the same cube) and the water's previous-frame machinery (WaterPrevFrame).
+// once a frame, before the scene's fog pass (the opaque scene is done), a compute pass marches the depth pyramid, another
+// smooths what it found over rough surfaces, and a full-screen pass adds k (previous frame's scene - cube) where the ray
+// met the scene (RunMatSsr). Needs the engine cube for the materials (the subtraction reads the same cube) and the water's
+// previous-frame machinery (WaterPrevFrame); not the GI (SceneCopyDone makes the previous frame's scene without it).
 
     // CRYMT_MATSSR: 0 off, 1 on (default), 2 debug (hits magenta, the weapon's cyan), 3 the weapon's pixels coloured by
     // why they take none; the reflections page's "SSR на материалах".
@@ -53,6 +54,51 @@
         const int panel = g_giControl.matSsrRough;
         return panel > 0 ? panel : MatSsrRoughBase();
     }
+
+    // A switch or a number from the environment, the live value over it.
+    static int MatSsrSetting(const wchar_t* name, int fallback, int lo, int hi)
+    {
+        wchar_t v[16] = {};
+        return std::min(std::max(GetEnvironmentVariableW(name, v, 16) ? _wtoi(v) : fallback, lo), hi);
+    }
+    // The hits' fade at the screen's borders, percent of its height (CRYMT_MATSSR_EDGE, 15; 5 until 2026-11-25: a hard arc
+    // in mirror spheres where the ground under the screen's lower border ends).
+    static int MatSsrEdgeBase()
+    {
+        static const int env = MatSsrSetting(L"CRYMT_MATSSR_EDGE", 15, 1, 40);
+        return env;
+    }
+    static int MatSsrEdge() { return g_giControl.matSsrEdge > 0 ? std::min(g_giControl.matSsrEdge.load(), 40) : MatSsrEdgeBase(); }
+    // The smoothing of rough surfaces' hits (CRYMT_MATSSR_SMOOTH, 1).
+    static int MatSsrSmoothBase()
+    {
+        static const int env = MatSsrSetting(L"CRYMT_MATSSR_SMOOTH", 1, 0, 1);
+        return env;
+    }
+    static int MatSsrSmooth() { return g_giControl.matSsrSmooth >= 0 ? g_giControl.matSsrSmooth.load() : MatSsrSmoothBase(); }
+    // The scene's brightness in it: 1 (default) as the cube holds it (1 - exp(-0.5 x)), 0 as on the screen (CRYMT_MATSSR_ENC).
+    static int MatSsrEncBase()
+    {
+        static const int env = MatSsrSetting(L"CRYMT_MATSSR_ENC", 1, 0, 1);
+        return env;
+    }
+    static int MatSsrEnc() { return g_giControl.matSsrEnc >= 0 ? g_giControl.matSsrEnc.load() : MatSsrEncBase(); }
+    // B (the user's list, 2026-11-25; off): the materials' reflections (SSR and cube) without the light the engine shades
+    // the environment by (CRYMT_MATSSR_LIGHTFREE): the scene's own brightness x the surface's reflectance (matssr.hlsl ps).
+    static int MatSsrLightFreeBase()
+    {
+        static const int env = MatSsrSetting(L"CRYMT_MATSSR_LIGHTFREE", 0, 0, 1);
+        return env;
+    }
+    static int MatSsrLightFree() { return g_giControl.matSsrLightFree >= 0 ? g_giControl.matSsrLightFree.load() : MatSsrLightFreeBase(); }
+    // A (the same list; off): Illum's gloss map (its alpha scales the specular power) in the environment's level and so in
+    // the SSR's roughness (CRYMT_GLOSSENV): the materials' cubes carry it to the shaders in their alpha (2: on).
+    static int GlossEnvBase()
+    {
+        static const int env = MatSsrSetting(L"CRYMT_GLOSSENV", 0, 0, 1);
+        return env;
+    }
+    static int GlossEnv() { return g_giControl.glossEnv >= 0 ? g_giControl.glossEnv.load() : GlossEnvBase(); }
 
     // The first-person weapon and hands (CRYMT_MATSSR_WEAPON): 0 none, 1 exact (only directions that land on the screen),
     // 2 the screen as a probe (default: off-screen directions take the nearest screen point, blurred and weaker the
@@ -202,10 +248,10 @@
         auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
         if (!compile || !g_serializeRoot)
             return false;
-        ID3DBlob* code[2] = {};
-        const char* entries[2] = {"vs", "ps"};
-        const char* targets[2] = {"vs_5_0", "ps_5_0"};
-        for (int i = 0; i < 2; i++)
+        ID3DBlob* code[4] = {};
+        const char* entries[4] = {"vs", "ps", "trace", "resolve"};
+        const char* targets[4] = {"vs_5_0", "ps_5_0", "cs_5_0", "cs_5_0"};
+        for (int i = 0; i < 4; i++)
         {
             ID3DBlob* errors = nullptr;
             if (FAILED(compile(kMatSsrShader, strlen(kMatSsrShader), "CryMT_MatSsr", nullptr, nullptr, entries[i], targets[i], 1 << 15, 0, &code[i], &errors)))
@@ -213,21 +259,22 @@
                 Log("materials SSR shader %s: %s", entries[i], errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
                 if (errors)
                     errors->Release();
-                if (code[0])
-                    code[0]->Release();
+                for (int j = 0; j < i; j++)
+                    code[j]->Release();
                 return false;
             }
             if (errors)
                 errors->Release();
         }
-        D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 7, 0, 0, 0};
+        // One layout for the three passes: t0..t7, then u0 (the compute passes').
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 8}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.Num32BitValues = 8;
-        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[0].Constants.Num32BitValues = 12;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        params[1].DescriptorTable = {1, &range};
-        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].DescriptorTable = {2, ranges};
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_STATIC_SAMPLER_DESC samplers[2]{};
         for (int i = 0; i < 2; i++)
         {
@@ -235,7 +282,7 @@
             samplers[i].AddressU = samplers[i].AddressV = samplers[i].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
             samplers[i].MaxLOD = D3D12_FLOAT32_MAX;
             samplers[i].ShaderRegister = i;
-            samplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+            samplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         }
         D3D12_ROOT_SIGNATURE_DESC rd{};
         rd.NumParameters = 2;
@@ -279,13 +326,62 @@
             pd.SampleDesc.Count = 1;
             hr = g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_matSsrPso));
         }
-        code[0]->Release();
-        code[1]->Release();
+        for (int i = 0; i < 2 && SUCCEEDED(hr); i++)
+        {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
+            cd.pRootSignature = m_matSsrRoot;
+            cd.CS = {code[2 + i]->GetBufferPointer(), code[2 + i]->GetBufferSize()};
+            hr = g.dev->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_matSsrCs[i]));
+        }
+        for (ID3DBlob* c : code)
+            c->Release();
         if (FAILED(hr))
             m_matSsrPso = nullptr;
         m_matSsrFailed = FAILED(hr);
         Log("materials SSR pipeline: %s", SUCCEEDED(hr) ? "ready" : "failed");
         return SUCCEEDED(hr);
+    }
+
+    // The trace's result and the smoothed one (RGBA16F, unordered access, at the reflection targets' size).
+    bool EnsureSsrHit()
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            TextureCore& t = m_ssrHit[i];
+            if (t.res && t.width == m_reflW && t.height == m_reflH)
+                continue;
+            DeferRelease(t.res);
+            t.res = nullptr;
+            t.width = t.height = 0;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = m_reflW;
+            d.Height = m_reflH;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            d.SampleDesc.Count = 1;
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.res))))
+            {
+                t.res = nullptr;
+                return false;
+            }
+            t.width = m_reflW;
+            t.height = m_reflH;
+            t.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            t.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            if (!m_ssrHitSrv[i].ptr)
+                m_ssrHitSrv[i] = g_srvCpu.Alloc();
+            if (!m_ssrHitUav[i].ptr)
+                m_ssrHitUav[i] = g_srvCpu.Alloc();
+            g.dev->CreateShaderResourceView(t.res, nullptr, m_ssrHitSrv[i]);
+            g.dev->CreateUnorderedAccessView(t.res, nullptr, nullptr, m_ssrHitUav[i]);
+        }
+        return true;
     }
 
     bool EnsureSsrBlurPipeline()
@@ -465,15 +561,16 @@
             RunHiz();
             PassNameEnd();
         }
-        if (m_hizFrame != m_frame || !EnsureMatSsrPipeline())
+        if (m_hizFrame != m_frame || !EnsureMatSsrPipeline() || !EnsureSsrHit())
         {
             m_stats.matSsrSkipped++;
             return;
         }
         RunSsrBlur(); // once a frame
+        constexpr UINT kTable = 9; // t0..t7, u0
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        while (!m_srvRing.TryAlloc(7, cpu, gpu))
+        while (!m_srvRing.TryAlloc(3 * kTable, cpu, gpu))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -481,25 +578,66 @@
             m_srvRing.Reclaim();
         }
         const bool blur = m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr;
-        const D3D12_CPU_DESCRIPTOR_HANDLE views[7] = {m_reflSrv[0]->cpu, m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv,
-                                                      blur ? m_ssrBlurSrv : m_ssrPrevSrv};
-        for (int i = 0; i < 7; i++)
-            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + i * g.srvInc}, views[i], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const bool smooth = MatSsrSmooth() != 0;
+        for (UINT pass = 0; pass < 3; pass++)
+        {
+            const D3D12_CPU_DESCRIPTOR_HANDLE views[kTable] = {m_reflSrv[0]->cpu, m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv,
+                                                               blur ? m_ssrBlurSrv : m_ssrPrevSrv,
+                                                               pass == 0 ? m_ssrHitSrv[1] : m_ssrHitSrv[pass == 2 && smooth ? 1 : 0],
+                                                               m_ssrHitUav[pass == 1 ? 1 : 0]};
+            for (UINT i = 0; i < kTable; i++)
+                g.dev->CopyDescriptorsSimple(1, {cpu.ptr + (pass * kTable + i) * g.srvInc}, views[i], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
         Require(m_reflSrv[0]->info, kSrvState);
         Require(m_reflSrv[1]->info, kSrvState);
         Require(&m_hiz, kSrvState);
         Require(&m_ldrCube, kSrvState);
         if (blur)
             Require(&m_ssrBlur, kSrvState);
-        Require(scene->info, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        Require(&m_ssrHit[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        Require(&m_ssrHit[1], kSrvState);
         FlushBarriers();
         const int mode = MatSsrMode();
-        const float k[8] = {static_cast<float>(m_reflW), static_cast<float>(m_reflH), MatSsrRough() / 100.0f, MatSsrStrength() / 100.0f,
-                            mode == 2 ? 1.0f : mode == 3 ? 2.0f : 0.0f, 120.0f, nearestOnly ? 1.0f : 0.0f, static_cast<float>(MatSsrWeapon())};
+        const float scaleAll = g_giControl.active ? g_giControl.envAllScale.load() : 1.0f; // as the cube holds it (EncodeMaterialsCube)
+        const float k[12] = {static_cast<float>(m_reflW), static_cast<float>(m_reflH), MatSsrRough() / 100.0f, MatSsrStrength() / 100.0f,
+                             mode == 2 ? 1.0f : mode == 3 ? 2.0f : 0.0f, 120.0f, nearestOnly ? 1.0f : 0.0f, static_cast<float>(MatSsrWeapon()),
+                             MatSsrEdge() / 100.0f, MatSsrEnc() || MatSsrLightFree() ? std::max(scaleAll, 0.01f) : 0.0f, MatSsrLightFree() ? 1.0f : 0.0f, smooth ? 1.0f : 0.0f};
+        m_list->SetComputeRootSignature(m_matSsrRoot);
+        m_list->SetComputeRoot32BitConstants(0, 12, k, 0);
+        m_list->SetComputeRootDescriptorTable(1, gpu);
+        m_list->SetPipelineState(m_matSsrCs[0]);
+        m_list->Dispatch((m_reflW + 7) / 8, (m_reflH + 7) / 8, 1);
+        if (smooth)
+        {
+            Require(&m_ssrHit[0], kSrvState);
+            Require(&m_ssrHit[1], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            FlushBarriers();
+            m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + kTable * g.srvInc});
+            m_list->SetPipelineState(m_matSsrCs[1]);
+            m_list->Dispatch((m_reflW + 7) / 8, (m_reflH + 7) / 8, 1);
+        }
+        if (m_ssrDumpWanted && !nearestOnly && m_matSsrLateFrame != m_frame) // the capture: k, the direction, the hits (<tag>_reflk.f16 ...)
+        {
+            TextureCore* hit = &m_ssrHit[smooth ? 1 : 0];
+            Require(m_reflSrv[0]->info, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Require(m_reflSrv[1]->info, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Require(hit, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            FlushBarriers();
+            RecordDump(m_reflSrv[0]->info->res, "reflk", 1);
+            RecordDump(m_reflSrv[1]->info->res, "refldir", 1);
+            RecordDump(hit->res, "ssrhit", 1);
+            m_ssrDumpWanted = false;
+            Require(m_reflSrv[0]->info, kSrvState);
+            Require(m_reflSrv[1]->info, kSrvState);
+        }
+        Require(&m_ssrHit[0], kSrvState);
+        Require(&m_ssrHit[1], kSrvState);
+        Require(scene->info, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        FlushBarriers();
         m_list->SetGraphicsRootSignature(m_matSsrRoot);
         m_list->SetPipelineState(m_matSsrPso);
-        m_list->SetGraphicsRoot32BitConstants(0, 8, k, 0);
-        m_list->SetGraphicsRootDescriptorTable(1, gpu);
+        m_list->SetGraphicsRoot32BitConstants(0, 12, k, 0);
+        m_list->SetGraphicsRootDescriptorTable(1, {gpu.ptr + 2 * kTable * g.srvInc});
         const D3D12_VIEWPORT viewport = {0, 0, static_cast<float>(m_reflW), static_cast<float>(m_reflH), 0, 1};
         const D3D12_RECT scissor = {0, 0, static_cast<LONG>(m_reflW), static_cast<LONG>(m_reflH)};
         m_list->RSSetViewports(1, &viewport);

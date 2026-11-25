@@ -166,6 +166,8 @@
         m_voxSnap.clear();
     }
     bool m_giDumpWanted = false;
+    uint64_t m_giDumpSet = 0; // the frame it was wanted
+    bool m_ssrDumpWanted = false; // ... the materials' SSR (RunMatSsr, after the GI pass has taken the other)
 
     // res is in COPY_SOURCE with the barriers flushed.
     // kind 6: an RGBK cube face (the engine's environment cube; sub = the face), written decoded as <name>.ppm.

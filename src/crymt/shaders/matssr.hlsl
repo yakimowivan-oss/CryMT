@@ -1,9 +1,13 @@
-// CryMT: screen-space reflections on the materials (Device::RunMatSsr), a full-screen pass added onto the scene before the
-// fog pass. The patched Illum / Metal pixel shaders write per pixel what their environment term added per unit of the
-// cube's radiance (k, rgb; a: the cube level's roughness, lod / 6) and the reflection's direction (world; w 1), into two
-// targets the back end binds for opaque scene draws. Here the ray is marched through the depth pyramid (the water's
-// FFX_SSSR-style march, Settings.cpp kWaterEnvDecl) and where it meets the scene the previous frame's finished scene
-// there replaces the cube: + k (scene - cube) x confidence. The cube is the materials' (HDR, GGX levels, D3D's layout).
+// CryMT: screen-space reflections on the materials (Device::RunMatSsr), three passes before the scene's fog pass. The patched
+// Illum / Metal pixel shaders write per pixel what their environment term added per unit of the cube's radiance (k, rgb; a:
+// the cube level's roughness, lod / 6) and the reflection's direction (world, its length the light the engine shaded the
+// environment by; w 1), into two targets the back end binds for opaque scene draws. trace: the ray is marched through the
+// depth pyramid (the water's FFX_SSSR-style march, Settings.cpp kWaterEnvDecl); where it meets the scene, the previous
+// frame's finished scene there times the hit's weight, and the weight (faded at the screen's borders, towards the march's
+// end, where the surface is too rough, where the ray passes behind). resolve: both blurred together over a rough surface's
+// lobe (no hard edge between hits and misses). ps: + k (scene - cube) x weight, added onto the scene. The cube is the
+// materials' (GGX levels, D3D's layout), which holds 1 - exp(-0.5 x) of its radiance x as the game's LDR maps would: the
+// scene is taken the same way (encScale; 0: as it is, as until 2026-11-25: 1.3 .. 3 times the cube's for the same light).
 // A C++ raw string literal: D3D12Backend.cpp includes it as kMatSsrShader (tools\prof\shader_check.py compiles it).
 R"CRYMT(
 Texture2D<float4> reflK : register(t0);
@@ -13,6 +17,8 @@ Texture2D<float4> frameTex : register(t3);    // CryMT's frame texture (16 x 1)
 Texture2D<float4> prevScene : register(t4);   // the previous frame's finished scene
 TextureCube<float4> cube : register(t5);      // the materials' cube
 Texture2D<float4> blurScene : register(t6);   // the previous frame's scene halved level by level (RunSsrBlur), 6 levels
+Texture2D<float4> hitTex : register(t7);      // resolve: trace's, ps: resolve's result (the scene x weight, weight)
+RWTexture2D<float4> outHit : register(u0);
 SamplerState pointClamp : register(s0);
 SamplerState linearClamp : register(s1);
 cbuffer Constants : register(b0)
@@ -24,6 +30,10 @@ cbuffer Constants : register(b0)
     float maxDistance; // metres: no rays from further pixels
     float nearestOnly; // 1: only the nearest objects (the weapon drawn after the main pass: the late pass)
     float weaponMode;  // the nearest objects: 0 none, 1 exact (on-screen directions only), 2 the screen as a probe
+    float edgeFade;    // the hits fade over this share of the screen's height at its borders
+    float encScale;    // the scene as the cube holds it: 1 - exp(-0.5 x encScale); 0: as it is (B takes the scale alone)
+    float lightFree;   // B, 1: reflections of the scene's own brightness by the surface's reflectance (ps)
+    float smoothing;   // 1: resolve blurs
 };
 
 void vs(uint id : SV_VertexID, out float4 pos : SV_Position)
@@ -45,13 +55,17 @@ bool PrevUv(float4 s, out float2 uv)
     return w > 0 && all(uv >= 0) && all(uv <= 1);
 }
 
+// A level's texture is the full size halved and rounded down, the march's cells are exactly 2^mip pixels: where a size is
+// odd there is a part cell more than texels, and the last texel holds it (hizDown; the sampler clamps). Until 2026-11-25
+// the cell was looked up by the fractional size: every cell of the levels from the odd one on read a neighbour, the march
+// skipped or stopped early in bands (rings in the reflections at 2272x1228; 1920x1080 and 5120x1440 have odd levels too).
 float HiZLoad(float2 mipPos, float mip, float2 mipRes)
 {
-    return hiz.SampleLevel(pointClamp, (floor(mipPos) + 0.5) / mipRes, mip);
+    return hiz.SampleLevel(pointClamp, (floor(mipPos) + 0.5) / max(floor(mipRes), 1), mip);
 }
 
 // FFX_SSSR_HierarchicalRaymarch (as the water's).
-float3 HiZMarch(float3 origin, float3 direction, out bool valid)
+float3 HiZMarch(float3 origin, float3 direction, out bool valid, out float stepFade)
 {
     const float big = 3.402823466e+38;
     const float3 invDir = float3(direction.x != 0 ? 1 / direction.x : big, direction.y != 0 ? 1 / direction.y : big,
@@ -90,6 +104,7 @@ float3 HiZMarch(float3 origin, float3 direction, out bool valid)
         i++;
     }
     valid = mip < 0;
+    stepFade = 1 - smoothstep(72, 96, (float)i); // the march gave up at 96: faded before, no edge there
     return pos;
 }
 
@@ -107,37 +122,19 @@ float HiZConfidence(float3 hit, float2 uv, float nearZ)
     const float wSurface = nearZ / surfaceZ, wHit = nearZ / max(hit.z, 1e-7);
     float confidence = 1 - smoothstep(0, 0.3 + 0.02 * wSurface, abs(wHit - wSurface));
     confidence *= confidence;
-    const float2 fov = 0.05 * float2(screenSize.y / screenSize.x, 1);
+    const float2 fov = edgeFade * float2(screenSize.y / screenSize.x, 1);
     const float2 border = smoothstep(0, fov, hit.xy) * (1 - smoothstep(1 - fov, 1, hit.xy));
     return confidence * border.x * border.y;
 }
 
-float4 ps(float4 position : SV_Position) : SV_Target
+// The traced hit of this pixel: the scene there times its weight, the weight (0: the cube alone).
+float4 Trace(int3 p)
 {
-    const int3 p = int3(position.xy, 0);
     const float4 kr = reflK.Load(p);
     const float fade = saturate((maxRough - kr.a) / 0.15);
-    if ((max(kr.r, max(kr.g, kr.b)) <= 0 || fade <= 0) && debug < 1.5)
+    if (max(kr.r, max(kr.g, kr.b)) <= 0 || fade <= 0)
         return 0;
     const float4 rd = reflDir.Load(p);
-    if (debug > 1.5)
-    {
-        // Why the nearest objects' pixels take no reflection: red no reflection data (k 0), orange too rough, blue the
-        // ray below the geometric surface, yellow it points back, green it would be taken.
-        if (rd.w < 1.5)
-            return 0;
-        float3 c = float3(0, 1, 0);
-        const float3 rr = normalize(rd.xyz);
-        if (max(kr.r, max(kr.g, kr.b)) <= 0)
-            c = float3(1, 0, 0);
-        else if (fade <= 0)
-            c = float3(1, 0.5, 0);
-        else if (rd.w - 2 <= 0)
-            c = float3(0, 0, 1);
-        else if (dot(rr, F(5).xyz) <= 0.02)
-            c = float3(1, 1, 0);
-        return float4(c * 0.5, 0);
-    }
     // w: how far the reflection leaves above the geometric surface (the material's CryMT_ReflAbove; 0 below it or not
     // written), + 2 for the nearest objects (the first-person weapon and hands, %_RT_NEAREST: their own depth range).
     const bool nearest = rd.w >= 1.5;
@@ -148,7 +145,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const float nearZ = F(7).z;
     if (nearZ <= 0)
         return 0;
-    const float2 uvP = position.xy / screenSize;
+    const float2 uvP = (p.xy + 0.5) / screenSize;
     const float4 f0 = F(0), c0 = F(2), c1 = F(3), c3 = F(5);
     // The ray's direction as a homogeneous screen point (u w, v w, w) with the jitter.
     const float xR = dot(r, c0.xyz), yR = dot(r, c1.xyz), wR = dot(r, c3.xyz);
@@ -206,8 +203,9 @@ float4 ps(float4 position : SV_Position) : SV_Target
         const float3 origin = float3(uvP, nearZ / wP);
         const float3 endPoint = float3(Eh.xy / Eh.z, nearZ / Eh.z);
         bool valid;
-        const float3 hit = HiZMarch(origin, endPoint - origin, valid);
-        confidence = valid ? HiZConfidence(hit, uvP, nearZ) : 0;
+        float stepFade;
+        const float3 hit = HiZMarch(origin, endPoint - origin, valid, stepFade);
+        confidence = valid ? HiZConfidence(hit, uvP, nearZ) * stepFade : 0;
         if (confidence <= 0)
             return 0;
         const float wHit = nearZ / max(hit.z, 1e-7);
@@ -215,9 +213,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
             return 0;
         distPx = length((hit.xy - uvP) * screenSize);
     }
-    const float weight = confidence * fade * strength * above;
-    if (debug > 0.5)
-        return float4((nearest ? float3(0, 1, 1) : float3(1, 0, 1)) * weight, 0); // the weapon's cyan, the world's magenta
+    const float weight = confidence * fade * above;
     // Rough surfaces: the scene blurred as wide as the lobe's footprint at the hit (alpha = roughness^2 times the
     // distance; the halved levels from 1 on), sharp ones the scene itself.
     const float footprint = max(kr.a * kr.a * distPx, 1);
@@ -229,8 +225,118 @@ float4 ps(float4 position : SV_Position) : SV_Target
     if (any(!(seen >= 0 && seen < 65504)))
         return 0;
     seen = min(seen, 64);
-    const float3 cubeSeen = max(cube.SampleLevel(linearClamp, r, kr.a * 6).rgb, 0);
+    if (encScale > 0 && lightFree < 0.5)
+        seen = 1 - exp(-0.5 * encScale * seen);
+    return float4(seen * weight, weight);
+}
+
+[numthreads(8, 8, 1)]
+void trace(uint3 id : SV_DispatchThreadID)
+{
+    if (all(id.xy < (uint2)screenSize))
+        outHit[id.xy] = Trace(int3(id.xy, 0));
+}
+
+// The traced scene and weight of a rough surface blurred together over about its lobe's footprint (alpha x 12 % of the
+// screen's height, at most 12 pixels), over pixels of the same surface: their depth, direction and roughness alike.
+[numthreads(8, 8, 1)]
+void resolve(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)screenSize))
+        return;
+    const int3 p = int3(id.xy, 0);
+    const float4 h0 = hitTex.Load(p);
+    const float4 kr = reflK.Load(p);
+    const float radius = min(kr.a * kr.a * 0.12 * screenSize.y, 12);
+    if (smoothing < 0.5 || radius < 0.75 || max(kr.r, max(kr.g, kr.b)) <= 0)
+    {
+        outHit[id.xy] = h0;
+        return;
+    }
+    const int2 last = int2(screenSize) - 1;
+    const int e = (int)ceil(radius);
+    // Nothing around, or all hits with full weight alike: nothing to smooth.
+    const float a0 = hitTex.Load(int3(clamp(p.xy + int2(e, 0), 0, last), 0)).a, a1 = hitTex.Load(int3(clamp(p.xy - int2(e, 0), 0, last), 0)).a;
+    const float a2 = hitTex.Load(int3(clamp(p.xy + int2(0, e), 0, last), 0)).a, a3 = hitTex.Load(int3(clamp(p.xy - int2(0, e), 0, last), 0)).a;
+    if (h0.a + a0 + a1 + a2 + a3 <= 0)
+    {
+        outHit[id.xy] = 0;
+        return;
+    }
+    const float4 rd0 = reflDir.Load(p);
+    const float3 r0 = normalize(rd0.xyz + 1e-6);
+    const float nearZ = F(7).z;
+    const bool nearest0 = rd0.w >= 1.5;
+    const float w0 = nearZ / max(hiz.Load(p), 1e-7);
+    float4 sum = h0;
+    float weights = 1;
+    [unroll] for (int i = 0; i < 10; i++)
+    {
+        const float d = sqrt((i + 0.5) / 10);
+        float sn, cs;
+        sincos(i * 2.39996323, sn, cs);
+        const int3 q = int3(clamp(p.xy + int2(round(float2(cs, sn) * d * radius)), 0, last), 0);
+        const float4 kq = reflK.Load(q);
+        const float4 rq = reflDir.Load(q);
+        if (max(kq.r, max(kq.g, kq.b)) <= 0 || (rq.w >= 1.5) != nearest0)
+            continue;
+        const float wq = nearZ / max(hiz.Load(q), 1e-7);
+        float w = exp(-2 * d * d);
+        w *= nearest0 ? 1 : exp(-abs(wq - w0) / (0.02 * w0 + 0.03));
+        const float c = saturate(dot(r0, normalize(rq.xyz + 1e-6)));
+        w *= c * c * c * c * c * c * c * c;
+        w *= saturate(1 - abs(kq.a - kr.a) * 6);
+        sum += hitTex.Load(q) * w;
+        weights += w;
+    }
+    outHit[id.xy] = sum / weights;
+}
+
+float4 ps(float4 position : SV_Position) : SV_Target
+{
+    const int3 p = int3(position.xy, 0);
+    const float4 kr = reflK.Load(p);
+    const float kMax = max(kr.r, max(kr.g, kr.b));
+    if (debug > 1.5)
+    {
+        // Why the nearest objects' pixels take no reflection: red no reflection data (k 0), orange too rough, blue the
+        // ray below the geometric surface, yellow it points back, green it would be taken.
+        const float4 rd = reflDir.Load(p);
+        if (rd.w < 1.5)
+            return 0;
+        float3 c = float3(0, 1, 0);
+        const float3 rr = normalize(rd.xyz);
+        if (kMax <= 0)
+            c = float3(1, 0, 0);
+        else if (kr.a >= maxRough)
+            c = float3(1, 0.5, 0);
+        else if (rd.w - 2 <= 0)
+            c = float3(0, 0, 1);
+        else if (dot(rr, F(5).xyz) <= 0.02)
+            c = float3(1, 1, 0);
+        return float4(c * 0.5, 0);
+    }
+    if (kMax <= 0)
+        return 0;
+    const float4 h = hitTex.Load(p);
+    if (h.a <= 0 && lightFree < 0.5)
+        return 0;
+    const float4 rd = reflDir.Load(p);
+    if (debug > 0.5) // the weapon's hits cyan, the world's magenta
+        return float4((rd.w >= 1.5 ? float3(0, 1, 1) : float3(1, 0, 1)) * h.a * strength, 0);
+    const float3 cubeSeen = max(cube.SampleLevel(linearClamp, rd.xyz, kr.a * 6).rgb, 0);
     // Never more taken away than the cube's part added (k cube): the pixel cannot go below what it was without it.
-    return float4(max(kr.rgb * (seen - cubeSeen) * weight, -kr.rgb * cubeSeen), 0);
+    if (lightFree < 0.5)
+        return float4(max((h.rgb - cubeSeen * h.a) * kr.rgb * strength, -kr.rgb * cubeSeen), 0);
+    // B: the engine's reflection is its LDR cube x the light on the surface x the reflectance: up to 4 x the reflectance in
+    // the sun, next to nothing in the dark. In its place the scene's own brightness (the hits, the cube brought back to it)
+    // x the reflectance (k / the light, which the direction's length carries; at most 1). The cube is brighter than the
+    // scene indoors (no shadows, no GI in it): there, where the light is under 1, it stays dimmed by it.
+    const float light = length(rd.xyz);
+    const float3 reflectance = min(kr.rgb / max(light, 0.0156), 1);
+    const float3 cubeScene = -2 * log(max(1 - cubeSeen, 0.004)) / max(encScale, 0.01);
+    const float s = min(strength, 1);
+    const float3 all = reflectance * (h.rgb * s + cubeScene * (1 - h.a * s) * min(light, 1));
+    return float4(max(all - kr.rgb * cubeSeen, -kr.rgb * cubeSeen), 0);
 }
 )CRYMT"

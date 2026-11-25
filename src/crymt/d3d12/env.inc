@@ -129,16 +129,34 @@
     {
         static const int env = [] {
             wchar_t v[8] = {};
-            return GetEnvironmentVariableW(L"CRYMT_ENVCUBE_CULL", v, 8) ? std::min(std::max(_wtoi(v), 0), 3) : 3;
+            return GetEnvironmentVariableW(L"CRYMT_ENVCUBE_CULL", v, 8) ? std::min(std::max(_wtoi(v), 0), 3) : 2;
         }();
         return env;
+    }
+    // The engine's cube without the main view's GI (2026-11-25): the GI texture is the main view's, read by screen position,
+    // and the cube faces took it too: silhouettes of what the player saw on the ground in the cube, lit by it. 0: so; 1
+    // (default): with the GI on the main view's mean GI for the whole face (RunCubeGi), without it the placeholder (the
+    // engine's own ambient light: the cube works without the GI); 2: the placeholder always. CRYMT_ENVCUBE_OWNLIGHT,
+    // crymt_gictl cubeownlight.
+    static int EngineCubeOwnLight()
+    {
+        static const int env = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_ENVCUBE_OWNLIGHT", v, 8) ? std::min(std::max(_wtoi(v), 0), 2) : 1;
+        }();
+        const int live = g_giControl.envCubeOwnLight;
+        return live < 0 ? env : std::min(live, 2);
     }
     static int EngineCubeCull()
     {
         const int panel = g_giControl.envCubeCull;
         return panel < 0 ? EngineCubeCullBase() : std::min(panel, 3);
     }
-    // 3 (the default since 2026-11-13 night): per face of the cube (its D3D slice, +X -X +Y -Y +Z -Z). Village, each
+    // The default is 2 again since 2026-11-25: 123, island and village, two places each, all six faces against no culling:
+    // inverted 0.4-5.8 % of pixels off, the engine's 12-63 % in slice 3 too (the near ground missing there: a white or brown
+    // block in the reflections, the user's bug 4). A capture's cube dumps show the cube as it was at the capture before:
+    // the measurement of 2026-11-14 below most likely compared each mode's picture with the one before it.
+    // 3 (the default 2026-11-13 .. 25): per face of the cube (its D3D slice, +X -X +Y -Y +Z -Z). Village, each
     // slice drawn with every mode and compared with no culling (closed meshes look the same with the right one):
     // slices 0 1 2 4 5 the inverted one, slice 3 (-Y) the engine's (its image is not mirrored; the walls had holes in
     // it - the user). Island 2026-11-14 (tools\prof\cube_modes.ps1 + cube_faces_vs.py, against no culling): slice 3
@@ -176,12 +194,13 @@
         g_giControl.envCubeBlend = saved;
         return b;
     }
-    // The -Z face (the water's reflections look up): CRYMT_ENVCUBE_DOWN 1 draws it, default 0 (once after each start).
+    // The -Z face: CRYMT_ENVCUBE_DOWN 1 draws it in its turn (default since 2026-11-25: the materials reflect the ground),
+    // 0 only after moves (the water's reflections look up).
     static int EngineCubeDownBase()
     {
         static const int env = [] {
             wchar_t v[8] = {};
-            return GetEnvironmentVariableW(L"CRYMT_ENVCUBE_DOWN", v, 8) ? (_wtoi(v) != 0 ? 1 : 0) : 0;
+            return GetEnvironmentVariableW(L"CRYMT_ENVCUBE_DOWN", v, 8) ? (_wtoi(v) != 0 ? 1 : 0) : 1;
         }();
         return env;
     }

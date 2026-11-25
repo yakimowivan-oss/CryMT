@@ -18,15 +18,17 @@ ALL = {
     'kVoxGeomShader': (['voxelize'], 'ps_5_0'),
     'kVfogShader': (['vfog'], 'cs_5_0'),
     'kHizShader': (['hizInit', 'hizDown'], 'cs_5_0'),
-    'kCubeShader': (['cubeDecode', 'cubeDown', 'cubePrefilter'], 'cs_5_0'),
+    'kCubeShader': (['cubeDecode', 'cubeDown', 'cubePrefilter', 'cubeGiMean', 'cubeGi'], 'cs_5_0'),
     'kEnv2DShader': (['env2d'], 'cs_5_0'),
     'kDepthAlignShader': (['AlignDepth'], 'cs_5_0'),
     'kBendSssShader': (['main'], 'cs_5_0'),
     'kMatSsrShader': (['ps'], 'ps_5_0'),  # its vs: -t vs_5_0
+    'kMatSsrShader ': (['trace', 'resolve'], 'cs_5_0'),
     'kSsrBlurShader': (['downFirst', 'downNext'], 'cs_5_0'),
 }
 
 def extract(name):
+    name = name.strip()
     for f in ('D3D12Backend.cpp', 'BendSss.h'):
         src = open(os.path.join(SRC, f), encoding='utf-8').read()
         m = re.search(r'const char\* const ' + re.escape(name) + r' =\s*#include "([^"]+)"', src)

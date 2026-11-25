@@ -49,7 +49,7 @@ public static class Desk {
 
 function Invoke-GameRun {
     param([string]$Mode = 'dlaa', [string]$Gi = '', [string]$Map = 'village', [string]$Commands = 'crymt_waitlevel;crymt_wait 5;quit', [string]$Out = '',
-          [hashtable]$Env = @{}, [string]$GameArgs = '', [switch]$Wars, [string]$Dll = '', [int]$Limit = 300, [switch]$Show,
+          [hashtable]$Env = @{}, [string]$GameArgs = '', [switch]$Wars, [string]$Dll = '', [string]$Pak = $env:CRYMT_TESTPAK, [int]$Limit = 300, [switch]$Show,
           [int]$Width = 2560, [int]$Height = 1440)
     $g = if ($Wars) { 'D:\Games\Crysis Wars' } else { 'D:\Games\Crysis' }
     if (Get-Process Crysis, SandboxX, Editor, EditorLauncher -ErrorAction SilentlyContinue) { throw 'the game or an editor is running' }
@@ -74,6 +74,7 @@ function Invoke-GameRun {
     $hangFrom = if (Test-Path $hangFile) { (Get-Item $hangFile).Length } else { 0 }
     $reports = @(Get-ChildItem "$g\CryMT\reports" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
     $installed = if ($Wars) { "$g\CryMT\CryMT_Wars.dll" } else { "$g\CryMT\CryMT.dll" }; $kept = "$installed.run_game"
+    $testPak = "$g\Game\zzzCryMTtest.pak" # -Pak / CRYMT_TESTPAK (make_pak.ps1): over the installed zzCryMT.pak in runs with the GI, gone after them
     if (Test-Path $kept) { Move-Item $kept $installed -Force } # a run broken off before it put the installed one back
     # The logs of the player's own session are put aside: a run writes over them (health_check.py reads them there).
     $mark = "D:\Games\Crysis-RE\logs\last_test_$(if ($Wars) { 'wars' } else { 'crysis' }).txt"
@@ -94,6 +95,7 @@ function Invoke-GameRun {
     $exit = 'forced'; $problem = @()
     try {
         if ($Dll) { Copy-Item $installed $kept -Force; Copy-Item $Dll $installed -Force }
+        if ($Pak -and $Gi -eq '1' -and -not $Wars) { Copy-Item $Pak $testPak -Force }
         foreach ($e in $vars.Keys) { Set-Item "Env:$e" $vars[$e] }
         $id = [CryMTTest.Desk]::Start("`"$g\Bin64\Crysis.exe`" $a", "$g\Bin64", (-not $Show))
         foreach ($e in $vars.Keys) { Remove-Item "Env:$e" -ErrorAction SilentlyContinue }
@@ -107,6 +109,7 @@ function Invoke-GameRun {
     } finally {
         foreach ($e in $vars.Keys) { Remove-Item "Env:$e" -ErrorAction SilentlyContinue }
         if ($Dll -and (Test-Path $kept)) { Copy-Item $kept $installed -Force; Remove-Item $kept }
+        Remove-Item $testPak -Force -ErrorAction SilentlyContinue
         [CryMTTest.Desk]::Close()
     }
     $hang = 0

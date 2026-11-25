@@ -118,6 +118,8 @@
         static const char* const waterBlur[] = {"ВЫКЛ|OFF", "СЛАБОЕ|LOW", "СРЕДНЕЕ|MEDIUM", "СИЛЬНОЕ|HIGH"};
         static const char* const matSsr[] = {"ВЫКЛ|OFF", "ВКЛ|ON", "ОТЛАДКА (ПОПАДАНИЯ)|DEBUG (HITS)", "ОТЛАДКА ОРУЖИЯ|DEBUG (WEAPON)"};
         static const char* const matSsrRough[] = {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8"};
+        static const char* const matSsrEdge[] = {"5%", "10%", "15%", "20%", "25%"};
+        static const char* const matSsrEnc[] = {"КАК НА ЭКРАНЕ|AS ON SCREEN", "КАК У КУБКАРТЫ|AS THE CUBE MAP"};
         static const char* const matSsrWeapon[] = {"ВЫКЛ|OFF", "ТОЧНО (ЧТО НА ЭКРАНЕ)|EXACT (ON SCREEN)", "ЭКРАН КАК ЗОНД|SCREEN AS PROBE"};
         static const char* const specShadow[] = {"КАК В ИГРЕ (5%)|GAME'S (5%)", "НЕТ|NONE"};
         static const char* const envSun[] = {"ВИДНО|SHOWN", "СКРЫТО|HIDDEN"};
@@ -419,6 +421,18 @@
             {3, "SSR до шероховатости|SSR up to roughness", 0, 5, 1, false, matSsrRough, 0, nullptr,
              [] { return std::min(std::max((MatSsrRough() - 25) / 10, 0), 5); }, [] { return std::min(std::max((MatSsrRoughBase() - 25) / 10, 0), 5); },
              [](int v) { g_giControl.matSsrRough = 30 + v * 10; }, true, nullptr},
+            {3, "Затухание SSR у краёв экрана|SSR fade at the screen's borders", 0, 4, 1, false, matSsrEdge, 0, nullptr,
+             [] { return std::min(std::max((MatSsrEdge() - 3) / 5, 0), 4); }, [] { return std::min(std::max((MatSsrEdgeBase() - 3) / 5, 0), 4); },
+             [](int v) { g_giControl.matSsrEdge = 5 + v * 5; }, true, nullptr},
+            {3, "Сглаживание SSR|SSR smoothing", 0, 1, 1, true, onOff, 0, nullptr, [] { return MatSsrSmooth(); }, [] { return MatSsrSmoothBase(); },
+             [](int v) { g_giControl.matSsrSmooth = v; }, true, nullptr},
+            {3, "Яркость SSR|SSR brightness", 0, 1, 1, true, matSsrEnc, 0, nullptr, [] { return MatSsrEnc(); }, [] { return MatSsrEncBase(); },
+             [](int v) { g_giControl.matSsrEnc = v; }, true, nullptr},
+            // A and B (the user's list, 2026-11-25): off, to compare.
+            {3, "А: глянец Illum в отражении|A: Illum's gloss in the reflection", 0, 1, 1, true, onOff, 0, nullptr, [] { return GlossEnv(); },
+             [] { return GlossEnvBase(); }, [](int v) { g_giControl.glossEnv = v; }, true, nullptr},
+            {3, "Б: отражения без множителя света|B: reflections without the light factor", 0, 1, 1, true, onOff, 0, nullptr, [] { return MatSsrLightFree(); },
+             [] { return MatSsrLightFreeBase(); }, [](int v) { g_giControl.matSsrLightFree = v; }, true, nullptr},
             // The nanosuit's (Cloth with anisotropic specular) environment reflection, times its base.
             {3, "Отражение нанокостюма|Nanosuit reflection", 0, 3, 1, false, suitEnv, 0, nullptr,
              [] { const int v = g_giControl.suitEnv; return v < 0 ? GiBase().suitEnv : std::min(v, 3); },
