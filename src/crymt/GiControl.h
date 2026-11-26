@@ -172,6 +172,8 @@ struct GiControl
     std::atomic<int> envCubeClouds{-1};   // ... the clouds in it 1 / 0 (they are entities too); -1 as CRYMT_ENVCUBE_CLOUDS
     std::atomic<int> envBox{-1};          // the materials' reflections projected on the camera's room (its VisArea's box) 1 / 0;
                                           // -1 as CRYMT_ENVBOX (CryMT.cpp EnvBoxUpdate)
+    std::atomic<int> envCubeRoomDist{-1}; // the objects' view distance in the cube's faces in a room, percent of their own
+                                          // (the engine's recursive passes: 10); -1 as CRYMT_ENVCUBE_ROOMDIST (EnvCubeViewDistSet)
     std::atomic<float> envOwnScale{1.0f}, envAllScale{1.0f}; // their strengths
 };
 extern GiControl g_giControl;

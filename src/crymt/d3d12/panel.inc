@@ -154,6 +154,7 @@
         static const char* const cubeMip[] = {"АВТО|AUTO", "0", "1", "2", "3", "4", "5", "6", "7", "8"};
         static const char* const cubeBlend[] = {"ВЫКЛ|OFF", "50%", "25%"};
         static const char* const cubeSize[] = {"64", "128", "256", "512"};
+        static const char* const cubeRoomDist[] = {"10% (КАК В ИГРЕ)|10% (GAME'S)", "20%", "30%", "50%", "100%"};
         static const char* const giNear[] = {"30 М (ДО 75)|30 M (TO 75)", "40 М (ДО 100)|40 M (TO 100)", "50 М (ДО 125)|50 M (TO 125)",
                                              "62 М (ДО 155)|62 M (TO 155)"};
         static const char* const giMethod[] = {"КОНУСЫ|CONES", "ПРОБЫ (GI v2)|PROBES (GI v2)", "СВЕТ ПРОБ, ТЕНЬ КОНУСОВ|PROBE LIGHT, CONE SHADE"};
@@ -451,6 +452,12 @@
             {3, "Проекция по комнате (VisArea)|Box projection (VisArea)", 0, 1, 1, true, onOff, 0, nullptr,
              [] { const int v = g_giControl.envBox; return v < 0 ? EnvBoxBase() : v; }, [] { return EnvBoxBase(); },
              [](int v) { g_giControl.envBox = v; }, true, nullptr},
+            // The objects' view distance in the cube in a room (CryMT.cpp EnvCubeViewDistSet): the engine's recursive passes
+            // show a prop to 10 % of its own distance (the stand's far wall tiles missing in the cube).
+            {3, "Дальность объектов в кубкарте (в помещении)|Objects' distance in the cube (indoors)", 0, 4, 1, false, cubeRoomDist, 0, nullptr,
+             [] { const int v = g_giControl.envCubeRoomDist; return EnvCubeRoomDistIndex(v > 0 ? v : EnvCubeRoomDistBase()); },
+             [] { return EnvCubeRoomDistIndex(EnvCubeRoomDistBase()); }, [](int v) { g_giControl.envCubeRoomDist = kEnvCubeRoomDists[v]; }, true,
+             nullptr},
             {3, "Снимок кубкарты (logs\\play)|Cube map picture (logs\\play)", 0, 1, 1, true, cubePicture, 0, nullptr, [] { return 0; },
              [] { return 0; }, [](int) { g_cubeDumpWanted = true; }, false, nullptr},
             // The water's SSR hit from the blur pyramid by its footprint (the shimmer on bumpy water).

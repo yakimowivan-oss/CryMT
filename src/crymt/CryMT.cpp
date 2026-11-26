@@ -598,6 +598,7 @@ uint64_t g_shadowDrawTicks, g_shadowDraws; // nested flushes of PrepareDepthMap 
 uint64_t g_preSignals;
 uint64_t g_envCubeFaces, g_envCubeFull, g_envCubeTicks, g_envCubeSkips, g_envCubeSwaps, g_envDepthFreed; // EnvCubeUpdate
 uint64_t g_envBoxChanges, g_envBoxFacesIn, g_envBoxFacesOut; // EnvBoxUpdate: room changes; faces handed a box / none
+uint64_t g_envCubeRoomFaces; // EnvCubeUpdate: faces drawn in a room with CryMT's objects' view distance (EnvCubeViewDistSet)
 // Main inside its top-level C3DEngine::RenderWorld (WorldPush / WorldPop): the flush is the scene's. The editor's previews
 // (Material Editor, the asset browser's previews and thumbnails: Sandbox X, 2026-11-19) flush objects of their own outside
 // it; the engine cube must not follow their cameras (EnvCubeUpdate, editor only). Flushes passed over: g_envCubeOffScene.
@@ -1361,9 +1362,9 @@ void WriteStats()
         }
         fprintf(f, "engine cube: own frame id %d, main's frame id caught up %llu times\n", EnvCubeOwnFrame(),
                 static_cast<unsigned long long>(g_frameIdCaughtUp));
-        fprintf(f, "engine cube: box projection: faces with a room %llu, without %llu, room changes %llu\n",
+        fprintf(f, "engine cube: box projection: faces with a room %llu, without %llu, room changes %llu; faces drawn with the room's view distance %llu\n",
                 static_cast<unsigned long long>(g_envBoxFacesIn), static_cast<unsigned long long>(g_envBoxFacesOut),
-                static_cast<unsigned long long>(g_envBoxChanges));
+                static_cast<unsigned long long>(g_envBoxChanges), static_cast<unsigned long long>(g_envCubeRoomFaces));
         fprintf(f, "engine cube: light ids put back after its EF_ADDDlight %llu (lights outside the 3D engine's list %llu, overflow %llu)\n",
                 static_cast<unsigned long long>(g_cubeIdsRestored), static_cast<unsigned long long>(g_cubeIdsOutside),
                 static_cast<unsigned long long>(g_cubeIdsOverflow));
@@ -6576,7 +6577,8 @@ bool EnvBoxRoom(const float p[3], EnvBoxShape& out)
 // The data (6 texels, one a face of the last level): +X the box centre's whole part (multiples of 8 m: exact in the cube's
 // half floats) and the mark -1024; -X the rest of it, the yaw's cosine; +Y the half extents, the yaw's sine; -Y the cube
 // centre's whole part, the strength; +Z the rest of it, the fade margin (m); -Z unused.
-void EnvBoxUpdate(const float cam[3])
+// Returns whether the camera stands in a room (a VisArea), with the switch on or off (the cube's view distance there).
+bool EnvBoxUpdate(const float cam[3])
 {
     static const int base = EnvCubeSetting("CRYMT_ENVBOX", 0) != 0 ? 1 : 0;
     const int setting = g_giControl.envBox.load();
@@ -6594,12 +6596,13 @@ void EnvBoxUpdate(const float cam[3])
     const float dt = last ? static_cast<float>(std::min((now - last) / freq, 0.25)) : 0.0f;
     last = now;
     EnvBoxShape room{};
+    const bool inRoom = EnvBoxRoom(cam, room);
     if (!on)
     {
         have = false;
         strength = 0;
     }
-    else if (EnvBoxRoom(cam, room))
+    else if (inRoom)
     {
         bool same = have;
         for (int k = 0; k < 3 && same; k++)
@@ -6678,6 +6681,38 @@ void EnvBoxUpdate(const float cam[3])
                  static_cast<unsigned long long>(g_frame), target.c[0], target.c[1], target.c[2], target.h[0], target.h[1], target.h[2],
                  target.yaw * 57.29578f, cam[0], cam[1], cam[2]);
     }
+    return inRoom;
+}
+
+// The objects' view distance in the cube's faces: the engine's e_recursion_view_dist_ratio (Cry3DEngine's CVars object,
+// *0x3022B8E0 + 0x2B0, a float, 0.1 by default) shows a prop in a recursive pass to a tenth of its own distance, so on the
+// user's stand (level 123, 2026-11-26) the far walls' tiles were missing from the cube 5-10 m away (0.3 had them all, 1.0
+// the same). In a room (the camera in a VisArea) the face is drawn with CryMT's ratio (the reflections page,
+// CRYMT_ENVCUBE_ROOMDIST in percent), the engine's value put back right after it; outside rooms the engine's own. The
+// address is trusted only if it held the engine's default the first time (Wars' layout is assumed, not checked).
+float* EnvCubeViewDistSet(bool inRoom, float& saved)
+{
+    static const int base = std::min(std::max(EnvCubeSetting("CRYMT_ENVCUBE_ROOMDIST", 30), 1), 400);
+    const int setting = g_giControl.envCubeRoomDist.load();
+    const float ratio = static_cast<float>(setting > 0 ? setting : base) / 100.0f;
+    const auto cvars = *reinterpret_cast<const uintptr_t*>(0x3022B8E0);
+    if (!cvars)
+        return nullptr;
+    auto* at = reinterpret_cast<float*>(cvars + 0x2B0);
+    static int trusted = -1;
+    if (trusted < 0)
+    {
+        trusted = std::fabs(*at - 0.1f) < 1e-6f ? 1 : 0;
+        FocusLog("engine cube: e_recursion_view_dist_ratio (CVars + 0x2B0) %.3f: %s", *at,
+                 trusted ? "the engine's default, CryMT's ratio in rooms" : "unexpected, left alone");
+    }
+    if (!trusted || !inRoom)
+        return nullptr;
+    saved = *at;
+    if (!(saved > 0.0001f && saved < 100.0f) || saved >= ratio) // the user's own value reaches as far already
+        return nullptr;
+    *at = ratio;
+    return at;
 }
 
 void EnvCubeUpdate()
@@ -6915,7 +6950,7 @@ void EnvCubeUpdate()
     // The back end lets the encode pass read its source (Device::ReleaseOutput) and takes the face into its HDR copy at the
     // end, replacing the old one while the cube is new here (fresh). " f<n>": the engine's face this render draws (entry +8),
     // for the back end's culling per face.
-    EnvBoxUpdate(cam); // the materials' box projection for this face (its mark before the face's)
+    const bool inRoom = EnvBoxUpdate(cam); // the materials' box projection for this face (its mark before the face's)
     char cubeMark[48];
     snprintf(cubeMark, sizeof(cubeMark), "%s f%d", facesDrawn < 6 ? "CryMT engine cube fresh" : "CryMT engine cube",
              std::min(std::max(*reinterpret_cast<const int*>(entry + 8), 0), 5));
@@ -7131,7 +7166,14 @@ void EnvCubeUpdate()
         }
     }
     g_cubeRendering = true;
+    float savedViewDist = 0;
+    float* const viewDistAt = EnvCubeViewDistSet(inRoom, savedViewDist); // the objects' distance in a room's faces
     reinterpret_cast<uint64_t(__fastcall*)(uint8_t*, uint32_t, uint64_t, char)>(kEnvCubeRenderFn)(entry, drawFlags, ~0ull, 0);
+    if (viewDistAt)
+    {
+        *viewDistAt = savedViewDist;
+        g_envCubeRoomFaces++;
+    }
     g_cubeRendering = false;
     for (int i = 0; i < keptCount; i++)
         if (*kept[i].at != kept[i].value)
@@ -11458,6 +11500,8 @@ void RunTestCommands()
                 g_giControl.envCubeDown = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "envbox") == 0) // the materials' reflections projected on the camera's room 1 / 0
                 g_giControl.envBox = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "cuberoomdist") == 0) // the objects' view distance in the cube in a room, percent (10 = the engine's)
+                g_giControl.envCubeRoomDist = std::min(std::max(v, 1), 400), keepGi = true;
             else if (_stricmp(name, "matssr") == 0) // SSR on the materials 0 off, 1 on, 2 debug
                 g_giControl.matSsr = v, keepGi = true;
             else if (_stricmp(name, "matssrstrength") == 0) // ... its strength (0 .. 4)
@@ -11554,6 +11598,7 @@ void RunTestCommands()
     {
         FocusLog("frame %llu: census counts reset", static_cast<unsigned long long>(g_frame));
         D3DLayerResetStats();
+        g_envCubeFaces = g_envCubeTicks = g_envCubeRoomFaces = 0; // the cube's cost from here (crymt_stats "ms a render")
         return;
     }
     if (_stricmp(command, "quit") == 0)

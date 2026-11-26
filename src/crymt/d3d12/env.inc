@@ -232,6 +232,25 @@
         }();
         return env;
     }
+    // The objects' view distance in the cube's faces in a room (CryMT.cpp EnvCubeViewDistSet), percent of their own: the panel's
+    // steps; CRYMT_ENVCUBE_ROOMDIST (default 30, as CryMT.cpp's).
+    static constexpr int kEnvCubeRoomDists[5] = {10, 20, 30, 50, 100};
+    static int EnvCubeRoomDistBase()
+    {
+        static const int env = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_ENVCUBE_ROOMDIST", v, 8) ? std::min(std::max(_wtoi(v), 1), 400) : 30;
+        }();
+        return env;
+    }
+    static int EnvCubeRoomDistIndex(int percent)
+    {
+        int best = 0;
+        for (int i = 1; i < 5; i++)
+            if (std::abs(kEnvCubeRoomDists[i] - percent) < std::abs(kEnvCubeRoomDists[best] - percent))
+                best = i;
+        return best;
+    }
     // Its brightness on the water (CRYMT_ENVCUBE_SCALE, default 1: the engine drew it as it draws the planar reflection).
     static float EngineCubeScale()
     {
