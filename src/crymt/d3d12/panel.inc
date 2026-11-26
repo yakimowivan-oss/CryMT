@@ -187,7 +187,8 @@
             {0, "Окклюзия под укрытием|Occlusion under cover", 0, 30, 1, false, nullptr, 0.1f, "x%.1f",
              [] { return static_cast<int>(lroundf(g_giControl.occlusionScale * 10.0f)); }, [] { return 10; },
              [](int v) { g_giControl.occlusionScale = v / 10.0f; }, true, nullptr},
-            {0, "Отражённый свет|Bounce light", 0, 40, 1, false, nullptr, 0.1f, "x%.1f",
+            // whole steps x0 .. x4 (the user, 2026-11-26: tenths took too many presses)
+            {0, "Отражённый свет|Bounce light", 0, 40, 10, false, nullptr, 0.1f, "x%.1f",
              [] { return static_cast<int>(lroundf(g_giControl.bounceScale * 10.0f)); }, [] { return 10; },
              [](int v) { g_giControl.bounceScale = v / 10.0f; }, true, nullptr},
             {0, "На оружии и руках|On weapon and hands", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.weapon ? 1 : 0; },

@@ -1634,7 +1634,9 @@ void gtao(uint3 id : SV_DispatchThreadID)
     const float leafShade = (leafBits & 127) / 100.0, leafFar = ((leafBits >> 7) & 127) / 100.0;
     const float foliage = srcTex.Load(int3(px, 0)).x; // 1 leaves, 0.6 grass
     const bool leafPx = foliage > 0.5;
-    const float zf = foliage >= 0.8 ? max(P.z - (float)(leafBits >> 14), 0) : P.z;
+    // (>> 14 & 127: the grass's quarters sit above at 2^21; read with them, 9929ff4 to 2026-11-26, the leaves' far weakenings
+    // started at 286 m with the grass at 50 % - never -, and grass at 0 lightened the far crowns: the user saw it.)
+    const float zf = foliage >= 0.8 ? max(P.z - (float)((leafBits >> 14) & 127), 0) : P.z;
     // Leaves: the crown's depth as the engine's SSAO gives it (motionParams.w >> 19: its radius, x 0.1 GTAO's; 0 GTAO's own):
     // the part of a disc around the pixel that something nearer the camera covers, no normals - dark toward the trunk, open
     // on the crown's outside. GTAO's horizons over leaf cards (their normals from depth) shaded crowns evenly and speckled
