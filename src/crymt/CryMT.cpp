@@ -45,6 +45,7 @@ void D3DLayerOnDll(const wchar_t* name, size_t chars, uintptr_t base);
 void D3DLayerFrame(void* device);
 void D3DLayerWriteStats();
 void D3DLayerResetStats();
+void D3DLayerSetHoldKeep(int v);
 bool D3DLayerPacketsAvailable(); // the renderer's device is on the D3D12 back end
 void D3DLayerSceneDone(const DlssSceneInfo* info);
 void D3DLayerCamera(const DlssSceneInfo* info);
@@ -11472,6 +11473,8 @@ void RunTestCommands()
                 g_giControl.geometry = v;
             else if (_stricmp(name, "voxcull") == 0) // the voxel replays of objects outside a level: 1 left out, 0 all, -1 default
                 g_giControl.voxCull = v, keepGi = true;
+            else if (_stricmp(name, "holdkeep") == 0) // objects of recorded commands held across frames: 1, 0 no, -1 default
+                D3DLayerSetHoldKeep(v), keepGi = true;
             else if (_stricmp(name, "env") == 0)
                 g_giControl.env = v;
             else if (_stricmp(name, "envall") == 0)

@@ -518,31 +518,103 @@ struct HeldObject
     IUnknown* object;
     uint32_t slot;
 };
-constexpr size_t kHeldSlots = 1u << 15;
+constexpr int kHeldBits = 16;
+constexpr size_t kHeldSlots = size_t{1} << kHeldBits;
 constexpr size_t kMaxHeld = kHeldSlots / 2;
+const void* const kHeldGone = reinterpret_cast<const void*>(1); // a slot whose object was let go while others stayed held
 const void* g_heldSet[kHeldSlots];
+uint32_t g_heldSlotEpoch[kHeldSlots]; // the hold epoch an object was last held in, by its slot
 std::vector<HeldObject> g_held;
-uint64_t g_heldTotal, g_holds;
+size_t g_heldGone; // kHeldGone slots in the set
+uint32_t g_holdEpoch = 1;
+uint64_t g_heldTotal, g_holds, g_heldKept;
 // A small direct-mapped look in front of the set (2026-11-27, miami: ~180k holds a frame of ~10k objects, the set's probes
-// cost 1.4 ms a frame of the render thread in cache misses): only objects held now, emptied with the set.
+// cost 1.4 ms a frame of the render thread in cache misses): only objects held now (and their slots), emptied with every
+// release.
 constexpr size_t kHeldRecent = 256;
-const void* g_heldRecent[kHeldRecent];
+struct HeldRecent
+{
+    const void* object;
+    uint32_t slot;
+};
+HeldRecent g_heldRecent[kHeldRecent];
+// Objects held across frames (2026-11-27): at the frame's own sync (the event query's GetData) the objects of the frame
+// just recorded stay held and only those it did not use are let go, so the same ~10k objects are not AddRef'd (a cache
+// miss each: ~1 ms a frame of the render thread on miami) and released again every frame. Every other sync (resize, full
+// screen, maps, a full list) lets everything go as before. CRYMT_HOLDKEEP=0 / crymt_gictl holdkeep 0: always everything.
+std::atomic<int> g_holdKeepLive{-1};
+bool HoldKeepOn()
+{
+    static const bool env = [] {
+        wchar_t v[8] = {};
+        return !(GetEnvironmentVariableW(L"CRYMT_HOLDKEEP", v, 8) && wcscmp(v, L"0") == 0);
+    }();
+    const int live = g_holdKeepLive.load(std::memory_order_relaxed);
+    return live >= 0 ? live != 0 : env;
+}
 
 size_t HeldRecentSlot(const void* object)
 {
     return static_cast<size_t>((reinterpret_cast<uintptr_t>(object) >> 4) * 0x9E3779B97F4A7C15ull >> (64 - 8));
 }
 
-void ReleaseHeld()
+size_t HeldSlot(const void* object)
 {
+    return static_cast<size_t>((reinterpret_cast<uintptr_t>(object) >> 4) * 0x9E3779B97F4A7C15ull >> (64 - kHeldBits));
+}
+
+void ReleaseHeld(bool keepRecent)
+{
+    memset(g_heldRecent, 0, sizeof(g_heldRecent));
+    if (!keepRecent)
+    {
+        for (const HeldObject& h : g_held)
+        {
+            g_heldSet[h.slot] = nullptr;
+            h.object->Release();
+        }
+        g_heldTotal += g_held.size();
+        g_held.clear();
+        if (g_heldGone)
+        {
+            memset(g_heldSet, 0, sizeof(g_heldSet));
+            g_heldGone = 0;
+        }
+        g_holdEpoch++;
+        return;
+    }
+    // Keep what this epoch held; the rest goes, its slot marked gone (the probes pass over it).
+    size_t kept = 0;
     for (const HeldObject& h : g_held)
     {
-        g_heldSet[h.slot] = nullptr;
+        if (g_heldSlotEpoch[h.slot] == g_holdEpoch)
+        {
+            g_held[kept++] = h;
+            continue;
+        }
+        g_heldSet[h.slot] = kHeldGone;
+        g_heldGone++;
         h.object->Release();
+        g_heldTotal++;
     }
-    g_heldTotal += g_held.size();
-    g_held.clear();
-    memset(g_heldRecent, 0, sizeof(g_heldRecent));
+    g_held.resize(kept);
+    g_heldKept += kept;
+    g_holdEpoch++;
+    // Too many gone slots: the set anew with the kept objects (their epoch carried over).
+    if (g_held.size() + g_heldGone > kMaxHeld)
+    {
+        memset(g_heldSet, 0, sizeof(g_heldSet));
+        g_heldGone = 0;
+        for (HeldObject& h : g_held)
+        {
+            size_t i = HeldSlot(h.object);
+            while (g_heldSet[i])
+                i = (i + 1) & (kHeldSlots - 1);
+            g_heldSet[i] = h.object;
+            g_heldSlotEpoch[i] = g_holdEpoch - 1;
+            h.slot = static_cast<uint32_t>(i);
+        }
+    }
 }
 
 // Waits until the stream thread has executed everything recorded so far.
@@ -564,7 +636,7 @@ void StreamSync(int reason)
         g_syncWaitTicks[reason] += t1.QuadPart - t0.QuadPart;
     }
     if (GetCurrentThreadId() == g_recorderThread)
-        ReleaseHeld();
+        ReleaseHeld(reason == kSyncAsyncGetData && HoldKeepOn());
 }
 
 // Recording: a command is a header, then 8-byte argument words, then copied arrays.
@@ -619,18 +691,23 @@ void Hold(const void* object)
     if (!object)
         return;
     g_holds++;
-    const void*& recent = g_heldRecent[HeldRecentSlot(object)];
-    if (recent == object)
+    HeldRecent& recent = g_heldRecent[HeldRecentSlot(object)];
+    if (recent.object == object)
+    {
+        g_heldSlotEpoch[recent.slot] = g_holdEpoch;
         return;
-    size_t i = (reinterpret_cast<uintptr_t>(object) >> 4) * 0x9E3779B97F4A7C15ull >> (64 - 15);
+    }
+    size_t i = HeldSlot(object);
     for (; g_heldSet[i]; i = (i + 1) & (kHeldSlots - 1))
         if (g_heldSet[i] == object)
         {
-            recent = object;
+            g_heldSlotEpoch[i] = g_holdEpoch;
+            recent = {object, static_cast<uint32_t>(i)};
             return;
         }
-    recent = object;
+    recent = {object, static_cast<uint32_t>(i)};
     g_heldSet[i] = object;
+    g_heldSlotEpoch[i] = g_holdEpoch;
     auto* unknown = static_cast<IUnknown*>(const_cast<void*>(object));
     unknown->AddRef();
     g_held.push_back({unknown, static_cast<uint32_t>(i)});
@@ -2750,6 +2827,12 @@ void D3DLayerFrame(void* device)
     g_censusFrames++;
 }
 
+// crymt_gictl holdkeep 0 / 1 / -1 (the default: CRYMT_HOLDKEEP).
+void D3DLayerSetHoldKeep(int v)
+{
+    g_holdKeepLive.store(v, std::memory_order_relaxed);
+}
+
 // Test command crymt_statsreset: the census per frame from here on (the place a test moved to, not the whole session).
 // Counters of other threads are plain: a few counts around the reset may land on either side.
 void D3DLayerResetStats()
@@ -2787,8 +2870,9 @@ void D3DLayerWriteStats()
         const double ms = 1000.0 / static_cast<double>(freq.QuadPart);
         fprintf(f, "command stream: %.1f commands/frame, stream thread busy %.3f ms/frame, recorder thread changes %.2f/frame\n",
                 g_streamCommands / frames, g_streamBusyTicks * ms / frames, g_recorderSwitches / frames);
-        fprintf(f, "data ring: %.1f uploads/frame, %.1f KB/frame; publishes %.1f/frame; holds %.1f/frame, objects held and released %.1f/frame\n",
-                g_ringUploads / frames, g_ringBytes / 1024.0 / frames, g_streamPublishes / frames, g_holds / frames, g_heldTotal / frames);
+        fprintf(f, "data ring: %.1f uploads/frame, %.1f KB/frame; publishes %.1f/frame; holds %.1f/frame, objects held and released %.1f/frame, kept held at a frame's sync %.1f/frame (keep %s)\n",
+                g_ringUploads / frames, g_ringBytes / 1024.0 / frames, g_streamPublishes / frames, g_holds / frames, g_heldTotal / frames,
+                g_heldKept / frames, HoldKeepOn() ? "on" : "off");
         uint64_t directDiscards = 0, directBytes = 0;
         if (g_directMaps)
             Dx12DirectMapStats(&directDiscards, &directBytes);
