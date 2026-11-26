@@ -300,6 +300,7 @@
         m_mvPrevTime = info.time;
         m_mvHavePrevTime = info.time > 0;
         c[34] = std::min(std::max(dt, 0.0f), 0.1f) * 60.0f;
+        m_bendScale = c[34];
         c[35] = bend ? 1.0f : 0.0f;
         memcpy(m_mvPrevView, info.view, sizeof(m_mvPrevView));
         memcpy(m_mvPrevProj, info.proj, sizeof(m_mvPrevProj));

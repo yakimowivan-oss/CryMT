@@ -997,7 +997,8 @@ std::mutex g_engineCubeLock;
 int g_cubeSliceOfMark[6] = {-1, -1, -1, -1, -1, -1};
 uint64_t g_cubeSliceLearned;
 ID3D10Resource* g_engineCubePending;
-std::atomic<bool> g_cubeDumpWanted; // Dx12DumpEngineCube (Num0 with the in-game keys): the cube as one picture at the next present
+std::atomic<bool> g_cubeDumpWanted;
+std::string AoStreamPath(); // present.inc: logs\play\<capture tag>_aostream.raw (GTAO's occlusion stream) // Dx12DumpEngineCube (Num0 with the in-game keys): the cube as one picture at the next present
 std::atomic<bool> g_voxSnapWanted;  // Dx12VoxSnap (crymt_voxsnap <name>): the voxel grid's geometry levels to a file
 std::mutex g_voxSnapLock;
 std::string g_voxSnapName;

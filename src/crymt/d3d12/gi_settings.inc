@@ -188,8 +188,12 @@
         float particleTint = 0.5f;         // CRYMT_GI_PARTICLETINT: their ambient takes this much of the voxels' light hue
         bool gtaoFoliageShade = true;      // CRYMT_GI_GTAOFOLIAGESHADE=0: GTAO at full strength also on foliage in the sun's
                                            // shadow (the user: there it was too strong; in sunlight fine): 0.2 there
-        bool gtaoHistory = false;          // CRYMT_GI_GTAOHISTORY=1: its own history (0.9, reprojected): it swam on camera
-                                           // turns; without, the slice turns move per frame and DLAA accumulates them
+        bool gtaoHistory = true;           // CRYMT_GI_GTAOHISTORY=0: none. Its own history (0.9): the slice turns move each frame and it
+                                           // averages them, reprojected by the camera and the bent vegetation's move, 2x2 bilinear,
+                                           // kept where its distance is among those around (the DLAA jitter's edges). Off until
+                                           // 2026-11-26 (it swam: point samples, a fixed pattern); on: GTAO's own change a frame
+                                           // 10 -> 4 / 255 in a still view, 11.5 -> 5.4 walking, the final picture's boiling at the
+                                           // game's SSAO's (grass 9.10 -> 8.74, SSAO 8.76; village, the user's place)
         float gtaoHistoryWeight = 0.9f;    // ... the history's weight: CRYMT_GI_GTAOHISTORY=<under 1> or the AO page's
                                            // "Накопление GTAO" (the user, 2026-11-14: GTAO noisy on small objects and
                                            // leaves while moving; 0.9 swam)
@@ -323,8 +327,9 @@
             }
             read(L"CRYMT_GI_TERRAINAONEAR", v.terrainAoNear);
             v.gtaoFull = GetEnvironmentVariableW(L"CRYMT_GI_GTAOFULL", text, 32) && wcscmp(text, L"0") != 0;
-            v.gtaoHistory = GetEnvironmentVariableW(L"CRYMT_GI_GTAOHISTORY", text, 32) && wcscmp(text, L"0") != 0;
-            if (v.gtaoHistory)
+            if (GetEnvironmentVariableW(L"CRYMT_GI_GTAOHISTORY", text, 32))
+                v.gtaoHistory = wcscmp(text, L"0") != 0;
+            if (v.gtaoHistory && GetEnvironmentVariableW(L"CRYMT_GI_GTAOHISTORY", text, 32))
             {
                 const float w = static_cast<float>(_wtof(text));
                 v.gtaoHistoryWeight = w > 0.0f && w < 1.0f ? w : 0.9f; // "1": the old 0.9
@@ -453,8 +458,8 @@
         g.gtaoFull = g_giControl.gtaoFull >= 0 ? g_giControl.gtaoFull != 0 : b.gtaoFull;
         if (g_giControl.gtaoHistory >= 0) // the AO page's "Накопление GTAO": off, 0.5, 0.7, 0.9
         {
-            static constexpr float kWeights[4] = {0.0f, 0.5f, 0.7f, 0.9f};
-            const int i = std::min(g_giControl.gtaoHistory.load(), 3);
+            static constexpr float kWeights[5] = {0.0f, 0.5f, 0.7f, 0.9f, 0.95f};
+            const int i = std::min(g_giControl.gtaoHistory.load(), 4);
             g.gtaoHistory = i > 0;
             g.gtaoHistoryWeight = i > 0 ? kWeights[i] : b.gtaoHistoryWeight;
         }

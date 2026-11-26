@@ -11100,7 +11100,11 @@ void RunTestCommands()
             else if (_stricmp(name, "gtaofull") == 0) // GTAO at full size 1 / half 0
                 g_giControl.gtaoFull = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "gtaohistory") == 0) // GTAO's own history: 0 off, 1 0.5, 2 0.7, 3 0.9 (the AO page's row)
-                g_giControl.gtaoHistory = std::min(std::max(v, 0), 3), keepGi = true;
+                g_giControl.gtaoHistory = std::min(std::max(v, 0), 4), keepGi = true; // 4: 0.95 (tests)
+            else if (_stricmp(name, "gtaorange") == 0) // GTAO's history by the distances around 1 / its own point's 0
+                g_giControl.gtaoRange = v ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "gtaoclamp") == 0) // GTAO's history clamp: the spread x 0.1
+                g_giControl.gtaoClamp = std::min(std::max(v, 1), 200), keepGi = true;
             else if (_stricmp(name, "aopreset") == 0) // the vegetation's AO: 0 the defaults, 1 as 1a94729 (GiControl.h ApplyAoPreset)
                 ApplyAoPreset(v), keepGi = true;
             else if (_stricmp(name, "leafcrown") == 0) // leaves' occlusion as the SSAO's: radius x 0.1 GTAO's, 0 GTAO's horizons

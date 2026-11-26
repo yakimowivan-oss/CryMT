@@ -19,6 +19,11 @@ struct Capture
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
 };
 Capture g_capture;
+
+std::string AoStreamPath()
+{
+    return CryMTCapture("") + g_capture.tag + "_aostream.raw";
+}
 // The capture key (CryMT.cpp, PgUp with CRYMT_RECORDKEYS=auto): main asks for that many frames from the next present;
 // they go to logs\play\key_MMDD_HHMMSS_w1_c<n>.ppm. Ignored while a capture runs.
 std::atomic<int> g_captureKeyFrames{0};

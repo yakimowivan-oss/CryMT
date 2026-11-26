@@ -63,6 +63,7 @@ Texture3D<float3> sixTex[24] : register(t17);
 Texture2D<float4> probeTex : register(t41);
 Texture2D<float4> probeDepthTex : register(t42);
 Texture2D<float> giFoliageTex : register(t43); // the z-prepass's foliage mask (1 leaves, 0.6 grass; null: none), for upsample
+Texture2D<float2> giBendTex : register(t44);   // the bent vegetation's screen move (before minus now per 1/60 s; null: none), GTAO's history
 RWTexture2D<float4> probeDepthOut : register(u1);
 // The cones' light matched to the probes' past the probe grid (the user, 2026-11-14: near the probes lit, the cones
 // beyond were darker, a band in the picture). In the second table after the textures (u3). [0..2] / [3..5]: the sums of
@@ -1530,6 +1531,10 @@ void gtao(uint3 id : SV_DispatchThreadID)
     // A fixed pattern (the 4x4 blur averages it away), the same every frame: turns that moved per frame for DLAA to
     // accumulate made a still view shimmer (DLAA saw the picture change while nothing moved).
     float rot = (kBayer4[(id.x & 3) + (id.y & 3) * 4] + 0.5) / 16;
+    // With its own history (AoHistory) the turns move on each frame (16 phases, golden ratio): the history averages them, 8-16
+    // times the directions; fixed, a history only averaged the same samples again (the user saw it change nothing).
+    if (AoHistory())
+        rot = frac(rot + ((uint)frame & 15) * 0.618034);
     float stepNoise = frac(rot * 7 + 0.37);
     float3 Vv = normalize(-P);
     float minS = 1.0 / radiusPx;
@@ -1654,6 +1659,7 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
     }
     float zc = ZAt(pc);
     float sum = 0, sum2 = 0, weights = 0;
+    float zmin = zc, zmax = zc; // the 3x3 around: the distances a jittered frame shows here (a leaf's edge, its background)
     [unroll] for (int y = -2; y <= 1; y++)
         [unroll] for (int x = -2; x <= 1; x++)
         {
@@ -1662,7 +1668,13 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
             float d = depthTex.Load(int3(p, 0));
             if (d < kWeaponDepth || d >= 0.99999)
                 continue;
-            float w = exp(-abs(ZAt(p) - zc) / (0.02 * zc + 0.05));
+            const float zp = ZAt(p);
+            if (x >= -1 && y >= -1)
+            {
+                zmin = min(zmin, zp);
+                zmax = max(zmax, zp);
+            }
+            float w = exp(-abs(zp - zc) / (0.02 * zc + 0.05));
             float v = srcTex.Load(int3(t, 0)).x;
             sum += v * w;
             sum2 += v * v * w;
@@ -1676,13 +1688,41 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
         float3 V = ViewPosAt((pc + 0.5) / fullSize, dc);
         float4 prevClip = mul(float4(V.xy, -V.z, 1), reproj);
         float2 prevUv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5;
+        // Wind-bent vegetation by its own move (t44, motionParams.w 1; z: per 1/60 s to this frame), as the DLSS vectors have it.
+        if (motionParams.w > 0.5)
+        {
+            const float2 bent = giBendTex.Load(int3(pc, 0)).xy * motionParams.z;
+            if (all(abs(bent) < 0.1) && all(bent == bent))
+                prevUv += bent;
+        }
         if (prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
         {
-            float2 prev = historyTex.SampleLevel(pointClamp, prevUv, 0).xy;
+            // Bilinear over the 2x2 texels around, each only where its stored distance matches (a point sample at half size
+            // moved in texel steps: the history swam); none matching: a disocclusion, this frame's alone.
+            const float2 tp = prevUv * aoSize - 0.5;
+            const int2 t0 = int2(floor(tp));
+            const float2 fr = tp - t0;
+            float hsum = 0, hw = 0;
+            [unroll] for (int j = 0; j < 4; j++)
+            {
+                const int2 o = int2(j & 1, j >> 1);
+                const int2 t = clamp(t0 + o, 0, aoSize - 1);
+                const float2 h = historyTex.Load(int3(t, 0)).xy;
+                // its stored distance as this point's, or within the distances around it (motionParams.x > 0.5): the DLAA jitter shows a
+                // leaf's edge and its background in turn, and a test on this point alone threw the history away there every frame
+                // (a still view's occlusion changed 10 / 255 a frame; 0 without the jitter)
+                const float tol = 0.04 * prevClip.w + 0.05;
+                const bool same = abs(h.y - prevClip.w) < tol || (motionParams.x > 0.5 && h.y > zmin - tol && h.y < zmax + tol);
+                const float bw = (o.x ? fr.x : 1 - fr.x) * (o.y ? fr.y : 1 - fr.y) * (same ? 1.0 : 0.0);
+                hsum += h.x * bw;
+                hw += bw;
+            }
             // the weight: visAreas[kProbeOptions].w (CRYMT_GI_GTAOHISTORY / the AO page's "Накопление GTAO"; was 0.9)
             const float w = visAreas[kProbeOptions].w > 0 ? visAreas[kProbeOptions].w : 0.9;
-            if (abs(prev.y - prevClip.w) < 0.04 * prevClip.w + 0.05)
-                result = lerp(current, clamp(prev.x, current - 1.5 * sigma - 0.03, current + 1.5 * sigma + 0.03), w);
+            // the clamp: this frame's spread x motionParams.y (1.5 until 2026-11-26)
+            const float spread = motionParams.y * sigma + 0.03;
+            if (hw > 0.05)
+                result = lerp(current, clamp(hsum / hw, current - spread, current + spread), w * saturate(hw * 2));
         }
     }
     outTex[id.xy] = float4(result, zc, 0, 0);

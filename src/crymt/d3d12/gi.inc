@@ -19,6 +19,112 @@
         }();
         return env;
     }
+    // GTAO's occlusion stream (CRYMT_CAPTURE_STREAM_AO=1 with the frame stream on, crymt_gictl stream 1): per GTAO pass its
+    // accumulated occlusion (half or full size, x 255) appended to logs\play\<tag>_aostream.raw: per frame the world frame,
+    // width and height (uint32) and the bytes. For measuring its boiling in motion without the scene's textures.
+    struct AoStream
+    {
+        int on = -1;
+        FILE* file = nullptr;
+        UINT width = 0, height = 0;
+        ID3D12Resource* buffers[kFramesInFlight] = {};
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[kFramesInFlight] = {};
+        UINT sizes[kFramesInFlight][2] = {};
+        uint32_t worldFrames[kFramesInFlight] = {};
+        bool filled[kFramesInFlight] = {};
+    } m_aoStream;
+    static float HalfToFloat(uint16_t h)
+    {
+        const uint32_t sign = (h & 0x8000u) << 16, exp = (h >> 10) & 31, mant = h & 1023;
+        uint32_t bits;
+        if (exp == 0)
+            return (sign ? -1.0f : 1.0f) * std::ldexp(static_cast<float>(mant), -24);
+        if (exp == 31)
+            bits = sign | 0x7F800000u | (mant << 13);
+        else
+            bits = sign | ((exp + 112) << 23) | (mant << 13);
+        float v;
+        memcpy(&v, &bits, 4);
+        return v;
+    }
+    void StreamAoWrite(size_t slot)
+    {
+        AoStream& s = m_aoStream;
+        s.filled[slot] = false;
+        const UINT w = s.sizes[slot][0], h = s.sizes[slot][1];
+        if (!s.file)
+        {
+            if (fopen_s(&s.file, AoStreamPath().c_str(), "wb") != 0 || !s.file)
+            {
+                s.on = 0;
+                return;
+            }
+        }
+        void* p = nullptr;
+        if (FAILED(s.buffers[slot]->Map(0, nullptr, &p)) || !p)
+            return;
+        std::vector<uint8_t> out(static_cast<size_t>(w) * h);
+        for (UINT y = 0; y < h; y++)
+        {
+            const auto* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(p) + static_cast<size_t>(y) * s.footprints[slot].Footprint.RowPitch);
+            for (UINT x = 0; x < w; x++)
+                out[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(std::min(std::max(HalfToFloat(row[x * 2]), 0.0f), 1.0f) * 255.0f + 0.5f);
+        }
+        s.buffers[slot]->Unmap(0, nullptr);
+        const uint32_t head[3] = {s.worldFrames[slot], w, h};
+        fwrite(head, 4, 3, s.file);
+        fwrite(out.data(), 1, out.size(), s.file);
+        fflush(s.file);
+    }
+    // After GTAO's passes: `ao` (R16G16F, x the occlusion) in NON_PIXEL_SHADER_RESOURCE, its top-left w x h.
+    void StreamAo(ID3D12Resource* ao, UINT w, UINT h)
+    {
+        AoStream& s = m_aoStream;
+        if (s.on < 0)
+        {
+            wchar_t v[8] = {};
+            s.on = GetEnvironmentVariableW(L"CRYMT_CAPTURE_STREAM_AO", v, 8) && wcscmp(v, L"0") != 0 ? 1 : 0;
+        }
+        if (s.on != 1 || g_giControl.stream == 0)
+            return;
+        const size_t slot = m_frame % kFramesInFlight; // done by now: the wait at the end of the present kFramesInFlight - 1 frames ago
+        if (s.filled[slot])
+            StreamAoWrite(slot);
+        D3D12_RESOURCE_DESC rd = ao->GetDesc();
+        rd.Width = w;
+        rd.Height = h;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT64 total = 0;
+        g.dev->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
+        if (s.buffers[slot] && s.buffers[slot]->GetDesc().Width < total)
+        {
+            s.buffers[slot]->Release();
+            s.buffers[slot] = nullptr;
+        }
+        if (!s.buffers[slot])
+            s.buffers[slot] = CreateBufferResource(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!s.buffers[slot])
+            return;
+        s.footprints[slot] = fp;
+        s.sizes[slot][0] = w;
+        s.sizes[slot][1] = h;
+        D3D12_RESOURCE_BARRIER b = Transition(ao, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        m_list->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = s.buffers[slot];
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = ao;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        const D3D12_BOX box = {0, 0, 0, w, h, 1};
+        m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        m_list->ResourceBarrier(1, &b);
+        s.worldFrames[slot] = static_cast<uint32_t>(::CryMTWorldFrame());
+        s.filled[slot] = true;
+    }
+
     // The level's SSAO amount (time of day's, r_SSAO_amount; NoteSsaoParams) times GTAO's strength (CRYMT_GI_GTAOTOD=0: not).
     float GtaoAmount() const
     {
@@ -235,8 +341,8 @@
             pd.Texture2D.MipLevels = 1;
             D3D12_SHADER_RESOURCE_VIEW_DESC pdd = pd;
             pdd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            g.dev->CreateShaderResourceView(probeCur, &pd, at(24 + kGiVoxTable - 3));
-            g.dev->CreateShaderResourceView(probeDepthCur, &pdd, at(24 + kGiVoxTable - 2));
+            g.dev->CreateShaderResourceView(probeCur, &pd, at(24 + kGiVoxTable - 4));
+            g.dev->CreateShaderResourceView(probeDepthCur, &pdd, at(24 + kGiVoxTable - 3));
             // t43: the foliage mask for the upsample's smoothing on grass and leaves (null: none)
             const bool foliageOk = false && m_foliageSrv && m_foliageFrame == m_frame && m_foliageW == m_giFullW && m_foliageH == m_giFullH;
             if (foliageOk)
@@ -244,7 +350,15 @@
                 m_foliageSrv->Refresh();
                 Require(m_foliageSrv->info, kSrvState);
             }
-            g.dev->CopyDescriptorsSimple(1, at(24 + kGiVoxTable - 1), foliageOk ? m_foliageSrv->cpu : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, at(24 + kGiVoxTable - 2), foliageOk ? m_foliageSrv->cpu : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            // t44: the bent vegetation's screen move of this frame's z-prepass (GTAO's history follows it; null: none)
+            m_giBendOk = m_bendSrv && m_bendSrv->info && m_bendFrame == m_frame && m_bendW == m_giFullW && m_bendH == m_giFullH;
+            if (m_giBendOk)
+            {
+                m_bendSrv->Refresh();
+                Require(m_bendSrv->info, kSrvState);
+            }
+            g.dev->CopyDescriptorsSimple(1, at(24 + kGiVoxTable - 1), m_giBendOk ? m_bendSrv->cpu : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             // u3 after the second table's textures: probeMatch (a null view with probes off)
             D3D12_UNORDERED_ACCESS_VIEW_DESC md{};
             md.Format = DXGI_FORMAT_R32_UINT;
@@ -569,12 +683,17 @@
                 m_list->ResourceBarrier(1, &rawToRead);
                 m_list->SetPipelineState(m_aoBlurPso);
                 m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + (aoTables + 6) * g.srvInc});
+                // motionParams for the blur: z the bent vegetation's move to this frame (t44), w 1 with it
+                const float blurParams[4] = {g_giControl.gtaoRange != 0 ? 1.0f : 0.0f, (g_giControl.gtaoClamp > 0 ? g_giControl.gtaoClamp.load() : 15) * 0.1f, m_bendScale,
+                                             m_giBendOk ? 1.0f : 0.0f};
+                m_list->SetComputeRoot32BitConstants(0, 4, blurParams, 32); // x: the history by the distances around, y: its clamp
                 m_list->Dispatch((aoW + 7) / 8, (aoH + 7) / 8, 1);
                 D3D12_RESOURCE_BARRIER apply[2] = {Transition(m_aoHist[aoCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), {}};
                 apply[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 apply[1].UAV.pResource = m_giFull;
                 m_list->ResourceBarrier(2, apply);
                 m_aoHistState[aoCur] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                m_list->SetComputeRoot32BitConstants(0, 1, &c[33], 33); // the strength again
                 m_list->SetPipelineState(m_aoApplyPso);
                 m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + (aoTables + 12) * g.srvInc});
                 // motionParams.z for this pass: the leaves' factor (< 4) + 4 x floor(the grass's x 100)
@@ -591,6 +710,7 @@
                 PassNameEnd();
                 m_barriers.push_back(Transition(m_aoRaw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 m_aoCur = aoCur;
+                StreamAo(m_aoHist[aoCur], aoW, aoH);
             }
             if (m_giDumpWanted)
             {

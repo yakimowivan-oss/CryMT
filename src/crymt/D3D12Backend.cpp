@@ -323,7 +323,7 @@ constexpr UINT kVoxMips = 5; // 128 .. 8
 constexpr int kVoxLevels = 4;  // cells of voxelSize (0.25 m), 2, 4 and 8 times that: 32, 64, 128 and 256 m around the camera
 // The GI root's second table (kGiShader t3..t41): per level the grid, per-axis opacity, L1 and six directions (9), the
 // VisAreas, the roof, the probes' atlases (t41 light and states, t42 distances).
-constexpr UINT kGiVoxTable = 9 * kVoxLevels + 5; // ... t41, t42 the probes' atlases, t43 the foliage mask
+constexpr UINT kGiVoxTable = 9 * kVoxLevels + 6; // ... t41, t42 the probes' atlases, t43 the foliage mask, t44 the bent vegetation's move
 constexpr UINT kProbeCascades = 5; // GI v2's probe cascades (kGiShader's kProbeCascades: 0.5 .. 8 m apart)
 constexpr UINT kVoxTable = 23; // descriptors per table: t0..t2, u0..u19 (u6/u7 the light direction, u8..u19 the six
                                // directions: CRYMT_GI_DIRLIGHT)
@@ -1062,6 +1062,8 @@ private:
     uint64_t m_objMvFrame = ~0ull;
     float m_mvPrevTime = 0;
     bool m_mvHavePrevTime = false;
+    float m_bendScale = 1.0f; // the bent vegetation's move per 1/60 s to the frame's (the motion pass's, for GTAO's history)
+    bool m_giBendOk = false;  // t44 holds this frame's bent vegetation's move (GTAO's history follows it)
     float m_frameLast[64] = {1e9f};             // the frame texture's last data
     // The water's SSR on the previous frame's scene (WaterPrevFrame): the GI's colour copy and its frame, its view, the
     // previous main camera (view, projection, place, jitter) and its frame.
