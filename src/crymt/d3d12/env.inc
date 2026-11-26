@@ -103,21 +103,24 @@
         const int panel = g_giControl.waterSource;
         return (panel < 0 ? env : panel) == 1;
     }
-    // How often the engine's cube draws a face (CryMT.cpp EnvCubeUpdate reads the panel's value): every frame (the whole
-    // cube in 6 frames) to every 8th (48 frames); CRYMT_ENVCUBE_RATE, the reflections page.
-    static constexpr int kEnvCubeRates[6] = {1, 2, 3, 4, 6, 8};
+    // How often the engine's cube draws a face (CryMT.cpp EnvCubeUpdate reads the panel's value): 0 automatic (the default
+    // since 2026-11-27: every frame while a face is cheap, rarer where it is dear), every frame (the whole cube in 6 frames)
+    // to every 8th (48 frames); CRYMT_ENVCUBE_RATE, the reflections page.
+    static constexpr int kEnvCubeRates[7] = {0, 1, 2, 3, 4, 6, 8};
     static int EnvCubeRateBase()
     {
         static const int env = [] {
             wchar_t v[8] = {};
-            return GetEnvironmentVariableW(L"CRYMT_ENVCUBE_RATE", v, 8) ? std::min(std::max(_wtoi(v), 1), 8) : 1;
+            return GetEnvironmentVariableW(L"CRYMT_ENVCUBE_RATE", v, 8) ? std::min(std::max(_wtoi(v), 0), 8) : 0;
         }();
         return env;
     }
     static int EnvCubeRateIndex(int rate)
     {
-        int i = 0;
-        while (i < 5 && kEnvCubeRates[i + 1] <= rate)
+        if (rate <= 0)
+            return 0;
+        int i = 1;
+        while (i < 6 && kEnvCubeRates[i + 1] <= rate)
             i++;
         return i;
     }

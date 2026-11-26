@@ -1295,6 +1295,7 @@ private:
     Srv12* m_engineCube = nullptr;            // the engine-captured cube (EngineCube), RGBK
     ID3D10Resource* m_engineCubeRes = nullptr; // its texture (the view keeps it)
     uint32_t m_engineCubeSerial = ~0u;          // g_engineCubeSerial when EngineCube last took the lock
+    UINT m_drawsThisFrame = 0, m_drawsLastFrame = 0; // the engine's draws a frame (the automatic submit size)
     std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> m_pbrViews; // g_pbrViews as of m_pbrViewsSerial
     uint32_t m_pbrViewsSerial = ~0u;
     uint64_t m_engineCubeViews = 0;
@@ -1921,6 +1922,13 @@ void Dx12WriteStats(FILE* f, double frames)
             s.depthToSrv / frames, s.rtClears / frames, s.dsClears / frames);
     fprintf(f, "  texture copies with an empty box skipped: %llu; staging-to-staging copies as buffer rows: %llu rows\n",
             static_cast<unsigned long long>(g_emptyCopies), static_cast<unsigned long long>(g_stagingRowCopies));
+    if (!g_zDrawLog.empty())
+        if (FILE* z = fopen(CryMTLog("crymt_zdraws.txt").c_str(), "w"))
+        {
+            for (const auto& [frame, draws] : g_zDrawLog)
+                fprintf(z, "%u %u\n", frame, draws);
+            fclose(z);
+        }
     if (g_device->m_passStampsOn)
     {
         const auto& d = *g_device;

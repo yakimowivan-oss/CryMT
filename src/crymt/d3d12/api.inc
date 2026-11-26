@@ -620,11 +620,17 @@
         // (its event query sync loop at the frame's end): submitting every N draws lets the GPU work while the rest is
         // recorded. CRYMT_SUBMITDRAWS (default 512 since 2026-11-18; was 2048). Harbor DLAA QHD: 2048 97.3 / 95.6 FPS
         // (2.5 submissions a frame, main waits 1.7 ms for the previous flush), 512 104.0 (8.1, 1.26 ms), 256 102.7 (15.8).
+        // 0 (the default since 2026-11-27): about 16 lists a frame, 512 to 4096 draws each by the frame before's draws: a
+        // heavy scene (miami, 33k draws) submitted 66 lists a frame, 3.4 ms of the stream thread; light ones keep 512.
         static const UINT submitDraws = [] {
             char text[16] = {};
-            return static_cast<UINT>(GetEnvironmentVariableA("CRYMT_SUBMITDRAWS", text, sizeof(text)) ? std::max(32, atoi(text)) : 512);
+            return static_cast<UINT>(GetEnvironmentVariableA("CRYMT_SUBMITDRAWS", text, sizeof(text)) ? std::max(0, atoi(text)) : 0);
         }();
-        if (++m_drawsSinceSubmit >= submitDraws && !m_activeQueries)
+        const int live = g_giControl.submitDraws.load(std::memory_order_relaxed); // crymt_gictl submitdraws N (0 automatic)
+        const UINT chosen = live >= 0 ? static_cast<UINT>(live) : submitDraws;
+        const UINT every = chosen ? std::max(32u, chosen) : std::min(4096u, std::max(512u, m_drawsLastFrame / 16));
+        m_drawsThisFrame++;
+        if (++m_drawsSinceSubmit >= every && !m_activeQueries)
             Submit();
     }
 

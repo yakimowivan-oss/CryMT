@@ -828,6 +828,14 @@
         // Where the ocean comes in the z-prepass (decides how the voxels' depth can leave it out), now and then.
         if (m_firstWaterZ > 0 && (m_giFrame % 600) == 0)
             Log("z-prepass at frame %llu: %d draws recorded, the ocean's first is #%d", static_cast<unsigned long long>(m_giFrame), m_zDraws, m_firstWaterZ);
+        // CRYMT_ZDRAWLOG=1: the z-prepass draws of every frame (logs\mt\crymt_zdraws.txt at the stats): objects culled wrongly
+        // for one frame (the coverage buffer's race) show as a one-frame dip on a still camera.
+        static const bool zlog = [] {
+            wchar_t v[4] = {};
+            return GetEnvironmentVariableW(L"CRYMT_ZDRAWLOG", v, 4) && v[0] == L'1';
+        }();
+        if (zlog && g_zDrawLog.size() < 200000)
+            g_zDrawLog.push_back({static_cast<uint32_t>(::CryMTWorldFrame()), static_cast<uint32_t>(m_zDraws)});
         m_zDraws = 0;
         m_firstWaterZ = -1;
         GiStamp(5);

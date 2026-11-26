@@ -599,6 +599,9 @@ uint64_t g_phaseTicks[3], g_phaseFrames;
 uint64_t g_shadowDrawTicks, g_shadowDraws; // nested flushes of PrepareDepthMap (the shadow map draws)
 uint64_t g_preSignals;
 uint64_t g_envCubeFaces, g_envCubeFull, g_envCubeTicks, g_envCubeSkips, g_envCubeSwaps, g_envDepthFreed; // EnvCubeUpdate
+double g_envCubeFaceMs;   // a face's render-thread time, smoothed (the automatic rate)
+int g_envCubeAutoRate = 1; // the automatic rate in use; how many flushes it chose each rate in (crymt_stats)
+uint64_t g_envCubeAutoFlushes[9];
 uint64_t g_envBoxChanges, g_envBoxFacesIn, g_envBoxFacesOut; // EnvBoxUpdate: room changes; faces handed a box / none
 uint64_t g_envCubeRoomFaces; // EnvCubeUpdate: faces drawn in a room with CryMT's objects' view distance (EnvCubeViewDistSet)
 // Main inside its top-level C3DEngine::RenderWorld (WorldPush / WorldPop): the flush is the scene's. The editor's previews
@@ -1338,6 +1341,17 @@ void WriteStats()
                        "loaded by the game %llu (only those get their _ra.dds), registrations %llu\n",
                     PbrMaterialCount(), registered, static_cast<unsigned long long>(binds), static_cast<unsigned long long>(g_pbrLookups),
                     static_cast<unsigned long long>(g_pbrFound), static_cast<unsigned long long>(g_pbrRegistered));
+        }
+        {
+            uint64_t autoAll = 0;
+            for (const uint64_t n : g_envCubeAutoFlushes)
+                autoAll += n;
+            if (autoAll)
+                fprintf(f, "engine env cube, automatic rate: flushes at a face every 1..8 frames %llu %llu %llu %llu %llu %llu %llu %llu; a face %.2f ms (smoothed)\n",
+                        static_cast<unsigned long long>(g_envCubeAutoFlushes[1]), static_cast<unsigned long long>(g_envCubeAutoFlushes[2]),
+                        static_cast<unsigned long long>(g_envCubeAutoFlushes[3]), static_cast<unsigned long long>(g_envCubeAutoFlushes[4]),
+                        static_cast<unsigned long long>(g_envCubeAutoFlushes[5]), static_cast<unsigned long long>(g_envCubeAutoFlushes[6]),
+                        static_cast<unsigned long long>(g_envCubeAutoFlushes[7]), static_cast<unsigned long long>(g_envCubeAutoFlushes[8]), g_envCubeFaceMs);
         }
         if (g_envCubeFaces || g_envCubeSkips || g_envCubeOffScene)
             fprintf(f, "engine env cube: %llu renders (%llu with all faces), %.3f ms a render, %.3f ms/frame; %llu flushes without the pool; "
@@ -6716,8 +6730,23 @@ float* EnvCubeViewDistSet(bool inRoom, float& saved)
 void EnvCubeUpdate()
 {
     static const int flags = EnvCubeSetting("CRYMT_ENVCUBE_FLAGS", 0x89C);
-    static const int rateBase = std::min(std::max(EnvCubeSetting("CRYMT_ENVCUBE_RATE", 1), 1), 8);
-    const int rate = g_giControl.envCubeRate > 0 ? g_giControl.envCubeRate.load() : rateBase; // the reflections page
+    // 0: automatic (2026-11-27): a face every frame while a face costs the render thread less than the budget
+    // (CRYMT_ENVCUBE_BUDGET, ms a frame, default 0.5), else every 2nd..8th frame so it stays near it. Stock levels draw a
+    // face in 0.3-0.4 ms (every frame); the imported city miami in ~2-4 ms (a face every 4th frame was -2.9 ms a frame).
+    static const int rateBase = std::min(std::max(EnvCubeSetting("CRYMT_ENVCUBE_RATE", 0), 0), 8);
+    static const double budget = std::max(EnvCubeSetting("CRYMT_ENVCUBE_BUDGET", 50), 5) / 100.0;
+    const int chosen = g_giControl.envCubeRate >= 0 ? g_giControl.envCubeRate.load() : rateBase; // the reflections page
+    static uint64_t autoFlushes;
+    if (chosen == 0 && autoFlushes++ % 60 == 0 && g_envCubeFaceMs > 0)
+    {
+        // Up at once when over the budget, down only when well under it (no flapping between two rates).
+        const int want = std::min(8, std::max(1, static_cast<int>(std::ceil(g_envCubeFaceMs / budget))));
+        if (want > g_envCubeAutoRate || g_envCubeFaceMs / budget < g_envCubeAutoRate - 1.5)
+            g_envCubeAutoRate = want;
+    }
+    const int rate = chosen == 0 ? g_envCubeAutoRate : std::max(chosen, 1);
+    if (chosen == 0)
+        g_envCubeAutoFlushes[std::min(rate, 8)]++;
     static const float jump = static_cast<float>(std::max(EnvCubeSetting("CRYMT_ENVCUBE_JUMP", 25), 1));
     static uint64_t flushes;
     // CryMT's water reflection on (the default): the engine's planar pass off, kept so where the game sets the cvar again
@@ -7306,8 +7335,10 @@ void EnvCubeUpdate()
                          static_cast<uint32_t>(lightsBefore[l][1]), static_cast<uint32_t>(now[1]));
         }
     }
-    g_envCubeTicks += Now() - t0;
+    const int64_t faceTicks = Now() - t0;
+    g_envCubeTicks += faceTicks;
     g_envCubeFaces++;
+    g_envCubeFaceMs = g_envCubeFaceMs <= 0 ? faceTicks * g_qpcToMs : g_envCubeFaceMs * 0.9 + faceTicks * g_qpcToMs * 0.1;
     entry[0] = 1;
     element = savedElement;
     // The D3D texture: SDynTexture +0x98 the CTexture (made by the first render), its +0x28. Asked again only when it
@@ -11388,7 +11419,7 @@ void RunTestCommands()
     }
     if (_strnicmp(command, "crymt_envcuberate ", 18) == 0) // the engine's cube: frames per face (1..8)
     {
-        g_giControl.envCubeRate = std::min(std::max(atoi(command + 18), 1), 8);
+        g_giControl.envCubeRate = std::min(std::max(atoi(command + 18), 0), 8); // 0 automatic
         g_giControl.active = true;
         FocusLog("frame %llu: engine cube a face every %d frames", static_cast<unsigned long long>(g_frame), g_giControl.envCubeRate.load());
         return;
@@ -11475,6 +11506,8 @@ void RunTestCommands()
                 g_giControl.voxCull = v, keepGi = true;
             else if (_stricmp(name, "holdkeep") == 0) // objects of recorded commands held across frames: 1, 0 no, -1 default
                 D3DLayerSetHoldKeep(v), keepGi = true;
+            else if (_stricmp(name, "submitdraws") == 0) // draws a command list: N, 0 automatic, -1 default
+                g_giControl.submitDraws = v, keepGi = true;
             else if (_stricmp(name, "env") == 0)
                 g_giControl.env = v;
             else if (_stricmp(name, "envall") == 0)

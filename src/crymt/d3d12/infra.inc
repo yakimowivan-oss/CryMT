@@ -1051,6 +1051,8 @@ ID3D10Resource* g_engineCubePending;
 // Bumped under g_engineCubeLock whenever g_engineCubePending changes: Device::EngineCube looks at it without the lock (it was
 // asked at every draw through WaterEnvCube; the lock cost 2.9 ms a frame of the stream thread on miami, 2026-11-27).
 std::atomic<uint32_t> g_engineCubeSerial{0};
+// CRYMT_ZDRAWLOG=1: (world frame, z-prepass draws) per GI frame, written to logs\mt\crymt_zdraws.txt with the stats.
+std::vector<std::pair<uint32_t, uint32_t>> g_zDrawLog;
 std::atomic<bool> g_cubeDumpWanted;
 std::string AoStreamPath(const char* suffix = "_aostream.raw"); // present.inc: logs\play\<capture tag>_aostream.raw (GTAO's occlusion stream) // Dx12DumpEngineCube (Num0 with the in-game keys): the cube as one picture at the next present
 std::atomic<bool> g_voxSnapWanted;  // Dx12VoxSnap (crymt_voxsnap <name>): the voxel grid's geometry levels to a file

@@ -635,6 +635,8 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         WriteVoxSnap();
     }
     m_frameFences[m_frame % kFramesInFlight] = g.signaled;
+    m_drawsLastFrame = m_drawsThisFrame;
+    m_drawsThisFrame = 0;
     m_frame++;
     m_stats.frames++;
     g_presented++;
