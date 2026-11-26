@@ -430,6 +430,30 @@ struct SliceHeap
     uint64_t pages = 0, dedicated = 0;
     std::mutex m;
 
+    // Small slices (constant buffers: 256 B to 4 KB) move between a thread's own magazines and the shared lists kBatch at
+    // a time: the render thread takes ~18k a frame at Map(DISCARD) and the stream thread gives as many back, and a lock
+    // per slice made them fight over it (miami, 2026-11-27: 4.7 ms a frame of the render thread in Alloc and its lock).
+    // A thread's magazines are its own (made at its first use, kept for its life): at most kBatch x 2 slices of each
+    // small class sit there unused.
+    static constexpr int kBatchClasses = 5;
+    static constexpr int kBatch = 32;
+    struct Magazine
+    {
+        Slice s[kBatch];
+        int n = 0;
+    };
+    struct Magazines
+    {
+        Magazine take[kBatchClasses], give[kBatchClasses];
+    };
+    static Magazines& Mine()
+    {
+        static thread_local Magazines* mine = nullptr;
+        if (!mine)
+            mine = new Magazines();
+        return *mine;
+    }
+
     Slice Alloc(uint64_t bytes)
     {
         const int c = SizeClass(bytes, kClasses);
@@ -445,7 +469,21 @@ struct SliceHeap
             dedicated++;
             return s;
         }
+        Magazine* take = c < kBatchClasses ? &Mine().take[c] : nullptr;
+        if (take && take->n > 0)
+            return take->s[--take->n];
         std::lock_guard<std::mutex> guard(m);
+        if (take && !free[c].empty())
+        {
+            // Refill the magazine from the shared list (its newest slices), hand out one of them.
+            const int n = static_cast<int>(std::min<size_t>(free[c].size(), kBatch));
+            for (int i = 0; i < n; i++)
+            {
+                take->s[take->n++] = free[c].back();
+                free[c].pop_back();
+            }
+            return take->s[--take->n];
+        }
         if (!free[c].empty())
         {
             s = free[c].back();
@@ -494,8 +532,21 @@ struct SliceHeap
             return;
         }
         Done(s);
+        const int c = s.Class();
+        if (c < kBatchClasses)
+        {
+            // Into the thread's magazine; a full one goes to the shared list in one lock.
+            Magazine& give = Mine().give[c];
+            give.s[give.n++] = s;
+            if (give.n < kBatch)
+                return;
+            std::lock_guard<std::mutex> guard(m);
+            free[c].insert(free[c].end(), give.s, give.s + give.n);
+            give.n = 0;
+            return;
+        }
         std::lock_guard<std::mutex> guard(m);
-        free[s.Class()].push_back(s);
+        free[c].push_back(s);
     }
 
     uint64_t FreeBytes()

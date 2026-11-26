@@ -523,6 +523,15 @@ constexpr size_t kMaxHeld = kHeldSlots / 2;
 const void* g_heldSet[kHeldSlots];
 std::vector<HeldObject> g_held;
 uint64_t g_heldTotal, g_holds;
+// A small direct-mapped look in front of the set (2026-11-27, miami: ~180k holds a frame of ~10k objects, the set's probes
+// cost 1.4 ms a frame of the render thread in cache misses): only objects held now, emptied with the set.
+constexpr size_t kHeldRecent = 256;
+const void* g_heldRecent[kHeldRecent];
+
+size_t HeldRecentSlot(const void* object)
+{
+    return static_cast<size_t>((reinterpret_cast<uintptr_t>(object) >> 4) * 0x9E3779B97F4A7C15ull >> (64 - 8));
+}
 
 void ReleaseHeld()
 {
@@ -533,6 +542,7 @@ void ReleaseHeld()
     }
     g_heldTotal += g_held.size();
     g_held.clear();
+    memset(g_heldRecent, 0, sizeof(g_heldRecent));
 }
 
 // Waits until the stream thread has executed everything recorded so far.
@@ -609,10 +619,17 @@ void Hold(const void* object)
     if (!object)
         return;
     g_holds++;
+    const void*& recent = g_heldRecent[HeldRecentSlot(object)];
+    if (recent == object)
+        return;
     size_t i = (reinterpret_cast<uintptr_t>(object) >> 4) * 0x9E3779B97F4A7C15ull >> (64 - 15);
     for (; g_heldSet[i]; i = (i + 1) & (kHeldSlots - 1))
         if (g_heldSet[i] == object)
+        {
+            recent = object;
             return;
+        }
+    recent = object;
     g_heldSet[i] = object;
     auto* unknown = static_cast<IUnknown*>(const_cast<void*>(object));
     unknown->AddRef();
