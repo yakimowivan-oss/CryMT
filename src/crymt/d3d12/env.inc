@@ -266,10 +266,14 @@
     // made when the render thread hands over another texture; null until it has all six faces.
     Srv12* EngineCube()
     {
+        // Nothing handed over since the last look: no lock (the serial changes only under it, with the pointer).
+        if (g_engineCubeSerial.load(std::memory_order_acquire) == m_engineCubeSerial)
+            return m_engineCube;
         ID3D10Resource* res = nullptr;
         {
             std::lock_guard<std::mutex> guard(g_engineCubeLock);
             res = g_engineCubePending;
+            m_engineCubeSerial = g_engineCubeSerial.load(std::memory_order_relaxed);
         }
         if (res == m_engineCubeRes)
             return m_engineCube;

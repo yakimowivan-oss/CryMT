@@ -1,5 +1,7 @@
 // Timestamped sampling of the busiest threads of a process.
-// Usage: CrySampler2 <pid> <seconds> <hz> <outPrefix> [threadCount]
+// Usage: CrySampler2 <pid> <seconds> <hz> <outPrefix> [threadCount] [exact]
+// exact: frames are the sampled addresses themselves (the leaf's instruction, the callers' return addresses) instead of
+// their functions' starts, for naming by source line (tools\prof lines.py with a -g build of the same source).
 // Writes <out>.threads.txt (index, tid, start module, cpu) and <out>.samples.txt
 // (thread index, QPC timestamp, frames root-first as module!+0xRVA joined by ';').
 using System;
@@ -31,12 +33,15 @@ static class CrySampler2
     class Mod { public string Name; public ulong Base, End; }
     static List<Mod> mods = new List<Mod>();
     static IntPtr hProc;
+    static bool exact;
 
     static string Key(ulong addr)
     {
         foreach (var m in mods)
             if (addr >= m.Base && addr < m.End)
             {
+                if (exact)
+                    return m.Name + "!+0x" + (addr - m.Base).ToString("X");
                 IntPtr rf = SymFunctionTableAccess64(hProc, addr);
                 ulong rva = rf != IntPtr.Zero ? (ulong)(uint)Marshal.ReadInt32(rf) : addr - m.Base;
                 return m.Name + "!+0x" + rva.ToString("X");
@@ -49,6 +54,7 @@ static class CrySampler2
         int pid = int.Parse(a[0]), seconds = int.Parse(a[1]), hz = int.Parse(a[2]);
         string prefix = a[3];
         int count = a.Length > 4 ? int.Parse(a[4]) : 4;
+        exact = a.Length > 5 && a[5] == "exact";
         var proc = Process.GetProcessById(pid);
         foreach (ProcessModule pm in proc.Modules)
         {

@@ -198,6 +198,9 @@ const ResourceInfo* g_pbrPlaceholder;
 const void* g_texture2DVtable; // our ID3D10Texture2D's vtable (the placeholder's): what Dx12PbrRegister checks a pointer by
 std::mutex g_pbrLock;
 std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> g_pbrViews;
+// Bumped under g_pbrLock when g_pbrViews changes: the stream thread copies the map then and looks up its copy without the
+// lock (a lock per new texture table cost ~0.8 ms a frame on miami, 2026-11-27).
+std::atomic<uint32_t> g_pbrSerial{0};
 ID3D10ShaderResourceView* g_pbrDebugView; // 4x4 RGBA8 (R 10 = roughness 0.04, G 0 = AO 0, A 255): pbrfiles 2
 std::atomic<int> g_pbrCount{0};
 uint64_t g_pbrBinds = 0; // draws that took a material's _ra.dds (stream thread)
@@ -1291,6 +1294,9 @@ private:
     Srv12* m_envCubeAll = nullptr;            // the cube for fragLib's reflection on every material
     Srv12* m_engineCube = nullptr;            // the engine-captured cube (EngineCube), RGBK
     ID3D10Resource* m_engineCubeRes = nullptr; // its texture (the view keeps it)
+    uint32_t m_engineCubeSerial = ~0u;          // g_engineCubeSerial when EngineCube last took the lock
+    std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> m_pbrViews; // g_pbrViews as of m_pbrViewsSerial
+    uint32_t m_pbrViewsSerial = ~0u;
     uint64_t m_engineCubeViews = 0;
     // The engine's cube kept in HDR with its mips (RunCubeUpdate, kCubeShader): what the water reads once all six faces
     // came; each face is decoded, turned to D3D's layout and mixed in when the engine has drawn it.
@@ -1635,6 +1641,7 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view)
         if (slot)
             slot->Release();
         slot = view;
+        g_pbrSerial.fetch_add(1, std::memory_order_release);
     }
     g_pbrCount.store(static_cast<int>(g_pbrViews.size()));
     return true;
@@ -1746,6 +1753,7 @@ void Dx12EngineEnvCube(ID3D10Resource* cube)
     if (dx12::g_engineCubePending)
         dx12::g_engineCubePending->Release();
     dx12::g_engineCubePending = cube;
+    dx12::g_engineCubeSerial.fetch_add(1, std::memory_order_release);
 }
 
 // The GI is on with GTAO in place of the engine's SSAO (by the settings: an editor draws no frames while idle, a load none

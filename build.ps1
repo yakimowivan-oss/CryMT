@@ -5,7 +5,9 @@
 # Inject (Inject.exe: development launches).
 # Every source file is its own compiler process, as many at once as the PC has threads (one call for all files took 22 s a
 # DLL); the objects go to <Out>\obj\<part>.
-param([string[]]$Only = @(), [string]$Out = "$PSScriptRoot\build")
+#   -Symbols: with debug info (-g), for naming profiler addresses by source line (llvm-symbolizer); build it into another
+#   -Out (e.g. build\sym) from the same source as the DLL that was profiled.
+param([string[]]$Only = @(), [string]$Out = "$PSScriptRoot\build", [switch]$Symbols)
 $ErrorActionPreference = 'Stop'
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $root = $PSScriptRoot
@@ -13,6 +15,7 @@ $cxx = "$root\tools\llvm\bin\x86_64-w64-mingw32-clang++.exe"
 if (-not (Test-Path $cxx)) { throw "llvm-mingw not found at $cxx (BUILDING.md)" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $common = @('-std=c++17', '-O2', '-Wall', '-Wno-unknown-pragmas', '-static')
+if ($Symbols) { $common += '-g' }
 $crymt = "$root\src\crymt"
 $launcher = "$root\src\launcher"
 $dllArgs = @('-Wno-unused-but-set-global', '-Wno-unused-function', "-I$root\sdk\streamline-v2.14.16\include", "-I$root\sdk\renderdoc")

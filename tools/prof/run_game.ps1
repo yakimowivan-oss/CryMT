@@ -51,6 +51,9 @@ function Invoke-GameRun {
     param([string]$Mode = 'dlaa', [string]$Gi = '', [string]$Map = 'village', [string]$Commands = 'crymt_waitlevel;crymt_wait 5;quit', [string]$Out = '',
           [hashtable]$Env = @{}, [string]$GameArgs = '', [switch]$Wars, [string]$Dll = '', [string]$Pak = $env:CRYMT_TESTPAK, [int]$Limit = 300, [switch]$Show,
           [int]$Width = 2560, [int]$Height = 1440)
+    # The loader knows off / mt / dx12 / dlaa only; anything else (2026-11-27: 'full') starts the game WITHOUT CryMT, silently.
+    # Full = -Mode dlaa -Gi 1.
+    if ($Mode -notin 'off', 'mt', 'dx12', 'dlaa') { throw "unknown -Mode '$Mode' (off, mt, dx12, dlaa; Full = -Mode dlaa -Gi 1)" }
     $g = if ($Wars) { 'D:\Games\Crysis Wars' } else { 'D:\Games\Crysis' }
     if (Get-Process Crysis, SandboxX, Editor, EditorLauncher -ErrorAction SilentlyContinue) { throw 'the game or an editor is running' }
     if (-not (Test-Path "$g\Bin64\dbghelp.dll")) { throw "no $g\Bin64\dbghelp.dll (the CryMT loader)" }

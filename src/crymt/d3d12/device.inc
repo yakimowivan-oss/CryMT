@@ -916,7 +916,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     if (envAll.info && st.srvDirty)
         Require(envAll.info, kSrvState);
     // The ocean's reflection cube (Water.cfx reads it in place of its placeholder; water is "refractive", so not envAll).
-    const EnvView waterEnv = s == kPS ? WaterEnvCube() : EnvView{};
+    // Only where it is used: a new table (its slot) or the water's own sampler slot (2026-11-27: asked at every draw).
+    const EnvView waterEnv = s == kPS && m_ps && (st.srvDirty || m_ps->waterEnvSamplerSlot >= 0) ? WaterEnvCube() : EnvView{};
     if (waterEnv.info && st.srvDirty)
         Require(waterEnv.info, kSrvState);
     if (s == kPS && m_ps && st.srvDirty)
@@ -935,9 +936,15 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     if (s == kPS && st.srvDirty && g_pbrPlaceholder && g_pbrCount.load(std::memory_order_relaxed) && m_ps && m_ps->diffuseSlot >= 0 &&
         m_ps->diffuseSlot < static_cast<int>(kTableSrvs) && st.srv[m_ps->diffuseSlot] && PbrFilesOn())
     {
-        std::lock_guard<std::mutex> guard(g_pbrLock);
-        const auto it = g_pbrViews.find(st.srv[m_ps->diffuseSlot]->info);
-        if (it != g_pbrViews.end())
+        // Main's registrations copied when they change (the lock once then, not at every table).
+        if (g_pbrSerial.load(std::memory_order_acquire) != m_pbrViewsSerial)
+        {
+            std::lock_guard<std::mutex> guard(g_pbrLock);
+            m_pbrViews = g_pbrViews;
+            m_pbrViewsSerial = g_pbrSerial.load(std::memory_order_relaxed);
+        }
+        const auto it = m_pbrViews.find(st.srv[m_ps->diffuseSlot]->info);
+        if (it != m_pbrViews.end())
             pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : it->second));
     }
     if (pbrView)
