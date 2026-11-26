@@ -11470,6 +11470,8 @@ void RunTestCommands()
                 g_giControl.memCheck = v, keepGi = true;
             else if (_stricmp(name, "geometry") == 0)
                 g_giControl.geometry = v;
+            else if (_stricmp(name, "voxcull") == 0) // the voxel replays of objects outside a level: 1 left out, 0 all, -1 default
+                g_giControl.voxCull = v, keepGi = true;
             else if (_stricmp(name, "env") == 0)
                 g_giControl.env = v;
             else if (_stricmp(name, "envall") == 0)

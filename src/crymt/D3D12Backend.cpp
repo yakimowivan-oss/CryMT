@@ -1709,6 +1709,12 @@ void Dx12DrawPacket(const uint8_t* packet)
         dx12::g_device->DrawIndexedWithConstants(packet);
 }
 
+void Dx12VoxBounds(const float* box)
+{
+    if (dx12::g_device)
+        dx12::g_device->SetVoxBounds(box);
+}
+
 void Dx12EngineEnvCubeFov(float tanHalf)
 {
     dx12::g_engineCubeTanHalf = tanHalf;
@@ -1980,6 +1986,9 @@ void Dx12WriteStats(FILE* f, double frames)
             s.voxAnimatedWhy[0] / frames, s.voxAnimatedWhy[1] / frames, s.voxAnimatedWhy[2] / frames, s.voxAnimatedWhy[3] / frames);
     fprintf(f, "  GI geometry, solid z-prepass draws by their camera matrix: none %.1f, absolute %.1f, absolute transposed %.1f, relative %.1f, relative transposed %.1f per frame\n",
             s.voxPatch[0] / frames, s.voxPatch[1] / frames, s.voxPatch[2] / frames, s.voxPatch[3] / frames, s.voxPatch[4] / frames);
+    fprintf(f, "  GI geometry replays per frame by level (32/64/128 m): drawn %.1f / %.1f / %.1f; with a world box %.1f / %.1f / %.1f, of them outside the level %.1f / %.1f / %.1f (left out: %s)\n",
+            s.voxReplays[0] / frames, s.voxReplays[1] / frames, s.voxReplays[2] / frames, s.voxBoxed[0] / frames, s.voxBoxed[1] / frames,
+            s.voxBoxed[2] / frames, s.voxCulled[0] / frames, s.voxCulled[1] / frames, s.voxCulled[2] / frames, dx12::Device::VoxCullOn() ? "yes" : "no");
     fprintf(f, "  drawn: %.2f M vertices/indices per frame (all passes; triangle lists: / 3)\n", s.vertices / frames / 1e6);
     fprintf(f, "  foliage mask: written in %llu frames; R32F draws with depth %.1f per frame, with SV_Target1 %.1f\n", static_cast<unsigned long long>(s.foliageFrames),
             s.zpassDraws / frames, s.zpassTarget1 / frames);

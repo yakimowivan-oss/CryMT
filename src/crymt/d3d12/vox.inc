@@ -271,7 +271,28 @@
         MemRef refs[12];            // its buffers' memory then (memcheck.inc), of the draws looked at
         UINT refCount;
         uint64_t geometryWrites; // g_geometryWriteCount when it was recorded
+        bool hasBounds;          // our own z-prepass's objects: their world box (ZPass ExpandGroup, Dx12VoxBounds)
+        float bounds[6];         // min xyz, max xyz
     };
+    // The object being drawn by our z-prepass's packets (set just before each, cleared after the group).
+    bool m_voxBoundsOn = false;
+    float m_voxBounds[6] = {};
+    void SetVoxBounds(const float* box)
+    {
+        m_voxBoundsOn = box != nullptr;
+        if (box)
+            memcpy(m_voxBounds, box, sizeof(m_voxBounds));
+    }
+    // Replays whose object misses a level's box are left out (CRYMT_GI_VOXCULL=0 / crymt_gictl voxcull 0: all replayed).
+    static bool VoxCullOn()
+    {
+        static const int env = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_GI_VOXCULL", v, 8) && wcscmp(v, L"0") == 0 ? 0 : 1;
+        }();
+        const int live = g_giControl.voxCull;
+        return (live >= 0 ? live : env) != 0;
+    }
     // Its first vertex or index was written in place since it was recorded (how many vertices it reads is not known).
     static bool ReplayRewritten(const VoxDraw& d)
     {
@@ -591,6 +612,9 @@
         d.startInstance = startInstance;
         d.foliage = foliage;
         d.dissolve = m_ps && m_ps->discards && !foliage;
+        d.hasBounds = kind == 0 && m_voxBoundsOn;
+        if (d.hasBounds)
+            memcpy(d.bounds, m_voxBounds, sizeof(d.bounds));
         d.vs = m_vs;
         // The material's colour from its diffuse map (the dissolve variant reads only its noise texture: none then).
         d.texture = m_ps && m_ps->diffuseSlot >= 0 && m_stage[kPS].srvTable.ptr ? m_ps->diffuseSlot : -1;
@@ -1244,6 +1268,7 @@
             int first[3];
             std::unordered_map<D3D12_GPU_VIRTUAL_ADDRESS, D3D12_GPU_VIRTUAL_ADDRESS> patched;
             bool cube = false;
+            float box[6] = {}; // the level's cells in the world, a cell wider on every side (min xyz, max xyz)
         };
         std::vector<Job> jobs;
         if (!cubeOnly && !m_voxDraws.empty())
@@ -1280,6 +1305,8 @@
                 const float q = toWorld[12 + i] / cell;
                 job.first[i] = static_cast<int>(q) - (static_cast<float>(static_cast<int>(q)) > q ? 1 : 0) - kVoxN / 2; // as RunVoxelUpdate
                 corner[i] = static_cast<float>(job.first[i]) * cell;
+                job.box[i] = corner[i] - cell;
+                job.box[3 + i] = corner[i] + span + cell;
             }
             float ortho[16] = {}, orthoZero[16];
             ortho[u * 4 + 0] = 2 / span;
@@ -1360,6 +1387,20 @@
                 const VoxDraw& d = (*job.draws)[di];
                 if (d.foliage != (part == 1))
                     continue;
+                // An object of our z-prepass wholly outside this level's cells writes none of them (2026-11-27: on miami
+                // most of the ~18k replays a frame).
+                if (d.hasBounds && !job.shadow && !job.cube && l < kVoxGeomLevels)
+                {
+                    m_stats.voxBoxed[l]++;
+                    if (VoxCullOn() && (d.bounds[3] < job.box[0] || d.bounds[0] > job.box[3] || d.bounds[4] < job.box[1] || d.bounds[1] > job.box[4] ||
+                                        d.bounds[5] < job.box[2] || d.bounds[2] > job.box[5]))
+                    {
+                        m_stats.voxCulled[l]++;
+                        continue;
+                    }
+                }
+                if (!job.shadow && !job.cube && l < kVoxGeomLevels)
+                    m_stats.voxReplays[l]++;
                 // Its data in a ring that went round since (a burst of uploads): may be overwritten before this list runs.
                 if (m_frameRing.head - d.ringHead > m_frameRing.size / 2 || m_srvRing.head - d.srvHead > m_srvRing.size / 2)
                 {

@@ -33,6 +33,7 @@ const char* D3DLayerOpName(uint32_t op);
 bool D3DLayerPacketsAvailable();
 void D3DLayerDrawPacket(const uint8_t* packet, uint32_t bytes, void* const* objects, int count);
 void Dx12DrawPacket(const uint8_t* packet);
+void Dx12VoxBounds(const float* box); // the next packets' object in the world (min xyz, max xyz) for the GI voxel replays; null: none
 
 // CryMT.cpp: pass names for frame debuggers (RenderDoc, PIX).
 void PassNameBegin(uintptr_t renderer, uint32_t filter, const char* tag);
@@ -2663,7 +2664,28 @@ struct GroupHeader
     uint8_t values, pad[3]; // values: the payload carries the computed constants instead of the object pointers
     GroupStage st[3];
     PiShared shared;
+    // The render mesh's object-space box (CREMesh vf11 mfGetBBox, 0x38126690: the mesh at +0x48, its container at +0x80
+    // if any, min at +0x130, max at +0x13C), for the GI voxel replays: each object's world box (ExpandGroup) lets
+    // RunVoxelGeometry skip draws outside a grid level (2026-11-27: miami replayed ~18k draws a frame, mostly far away).
+    float meshBox[6];
+    uint32_t hasMeshBox;
 };
+
+bool MeshBox(uintptr_t re, float* box)
+{
+    if (!re || *reinterpret_cast<const uintptr_t*>(re) != kCREMeshVtable)
+        return false;
+    uintptr_t mesh = *reinterpret_cast<const uintptr_t*>(re + 0x48);
+    if (!mesh)
+        return false;
+    if (const uintptr_t container = *reinterpret_cast<const uintptr_t*>(mesh + 0x80))
+        mesh = container;
+    memcpy(box, reinterpret_cast<const void*>(mesh + 0x130), 6 * sizeof(float));
+    for (int i = 0; i < 3; i++)
+        if (!(box[i] <= box[3 + i]) || !(box[i] > -1e5f) || !(box[3 + i] < 1e5f)) // also NaN
+            return false;
+    return true;
+}
 bool g_zGroups, g_zGroupVerify, g_zGroupsAll; // all: also groups the engine would instance (drawn one by one by us)
 // The payload carries the object pointers and the stream thread computes the values (CRYMT_ZGROUPVERIFY compares them
 // with the render thread's: 0 of 7409 differed on mine). CRYMT_ZGROUPVALUES=1: the render thread computes them and the
@@ -2873,6 +2895,7 @@ int DrawGroupOnce(uintptr_t r, int first, int last, uint32_t filter, uintptr_t i
     GroupHeader h{};
     h.indexCount = static_cast<uint32_t>(indexCount);
     h.start = static_cast<uint32_t>(*reinterpret_cast<const int*>(r + kRdIndexBase) + *reinterpret_cast<const int*>(r + kRdFirstIndex));
+    h.hasMeshBox = MeshBox(*reinterpret_cast<const uintptr_t*>(at(first) + 8), h.meshBox) ? 1 : 0;
     uint32_t packetBytes = sizeof(DrawPacketHeader);
     for (const uintptr_t sh : run.stageShader)
     {
@@ -3085,6 +3108,7 @@ bool LoopGroup(uintptr_t r, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d)
     }
     h.indexCount = static_cast<uint32_t>(indexCount);
     h.start = static_cast<uint32_t>(*reinterpret_cast<const int*>(r + kRdIndexBase) + *reinterpret_cast<const int*>(r + kRdFirstIndex));
+    h.hasMeshBox = MeshBox(re, h.meshBox) ? 1 : 0;
     CaptureShared(r, h.shared);
     h.verify = 0;
     const int n = count - 1;
@@ -3206,12 +3230,33 @@ void ExpandGroup(const uint8_t* payload)
         memcpy(packet, &ph, sizeof(ph));
         if (ok)
         {
+            // The object's world box for the GI voxel replay of this draw: the mesh's box through its 3x4 matrix (rows,
+            // translation in the 4th column), as centre and half extents.
+            if (!h.values && h.hasMeshBox && objects[m].matrix)
+            {
+                const auto* mx = reinterpret_cast<const float*>(objects[m].matrix);
+                const float c[3] = {(h.meshBox[0] + h.meshBox[3]) * 0.5f, (h.meshBox[1] + h.meshBox[4]) * 0.5f, (h.meshBox[2] + h.meshBox[5]) * 0.5f};
+                const float e[3] = {(h.meshBox[3] - h.meshBox[0]) * 0.5f, (h.meshBox[4] - h.meshBox[1]) * 0.5f, (h.meshBox[5] - h.meshBox[2]) * 0.5f};
+                float box[6];
+                for (int i = 0; i < 3; i++)
+                {
+                    const float* row = mx + i * 4;
+                    const float wc = row[0] * c[0] + row[1] * c[1] + row[2] * c[2] + row[3];
+                    const float we = std::fabs(row[0]) * e[0] + std::fabs(row[1]) * e[1] + std::fabs(row[2]) * e[2];
+                    box[i] = wc - we;
+                    box[3 + i] = wc + we;
+                }
+                Dx12VoxBounds(box);
+            }
+            else
+                Dx12VoxBounds(nullptr);
             Dx12DrawPacket(packet);
             g_zgDrawn++;
         }
         else
             g_zgResolveFailed++;
     }
+    Dx12VoxBounds(nullptr);
 }
 
 // Bucketed own z-prepass (CRYMT_ZBUCKET=1 with CRYMT_ZOWN): a depth-only pass leaves the same depth for any draw order,

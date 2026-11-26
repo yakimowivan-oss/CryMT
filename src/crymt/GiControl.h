@@ -51,6 +51,7 @@ struct GiControl
     std::atomic<int> view{0}; // voxel debug view: 0 off, 1 wire, 2 solid
     std::atomic<int> memCheck{1};  // replayed draws' memory looked at (d3d12/memcheck.inc): 0 none, 1 every 8th draw, 2 all
     std::atomic<int> geometry{-1}; // voxel geometry: 0 off, 1 on, 2 with foliage as partly open
+    std::atomic<int> voxCull{-1};  // voxel replays of objects outside a level's cells left out: 0 no, 1 yes; -1 CRYMT_GI_VOXCULL (on)
     std::atomic<int> gtao{-1};     // GTAO in place of the engine's SSAO 1, the SSAO 0
     std::atomic<int> gtaoFar{-1};  // GTAO's radius grows by itself every this many metres, 0 not; -1 as CRYMT_GI_GTAOFAR
     std::atomic<int> leafAo{-1}, grassAo{-1}, gtaoFarStrength{-1}, leafShade{-1}, leafFar{-1}, gtaoFarFrom{-1}, leafBoost{-1}, leafCrown{-1}; // GTAO on leaves 0..3, grass as an occluder %, far strength %; -1 as set
