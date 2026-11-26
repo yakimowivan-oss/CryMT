@@ -53,7 +53,7 @@ bool D3DLayerDlssScreen(uint32_t* width, uint32_t* height);
 void Dx12CaptureNow(int frames, int flags); // D3D12Backend.cpp: the capture key
 void Dx12SetObjectMotion(bool on);           // D3D12Backend.cpp: object velocities in DLSS's motion vectors
 bool Dx12DlssActive();                       // D3D12Backend.cpp: DLSS runs (Streamline started on an RTX card)
-bool Dx12GtaoRunning(uint32_t ms);           // D3D12Backend.cpp: GTAO ran within that many milliseconds
+bool Dx12GtaoConfigured();                    // D3D12Backend.cpp: the GI on with GTAO in place of the engine's SSAO
 int Dx12AaMode();                            // D3D12Backend.cpp: the anti-aliasing mode now (GiControl.h kAa*)
 bool D3DLayerScreen(uint32_t* width, uint32_t* height);
 extern uint64_t g_gcDeferred;
@@ -10174,10 +10174,11 @@ float TodSsaoMultiplier()
 }
 
 // Vegetation's AO "GTAO alone" (GiControl.h kLeafAoDefault 3) turns the engine's SSAO pass off (r_SSAO 0: 0.25 ms at 2560x1440;
-// the AO target with TerrainAO and the fill lights stays: counted, 2026-11-26) while GTAO runs (a pass within 0.5 s); on again
-// when it has not run for 3 s (GI off, GTAO off, a load) or in another mode. Main, once a frame; only what CryMT turned off is
+// the AO target with TerrainAO and the fill lights stays: counted, 2026-11-26) while the GI is on with GTAO (its settings:
+// Dx12GtaoConfigured); on again with the GI or GTAO off, or in another mode. Main, once a frame; only what CryMT turned off is
 // turned on again. GiControl::active is no test of that (any crymt_gictl sets it): with it the GI-less DLAA preset lost every AO
-// (that golden run also crashed at its first frame after the load, cause not proven, 2026-11-26).
+// (that golden run also crashed at its first frame after the load, cause not proven, 2026-11-26); a test on GTAO's last pass
+// (within 0.5 s / 3 s) turned it over and over in Sandbox X, which draws no frames while idle.
 void ApplySsaoOff()
 {
     g_giControl.todSsao = TodSsaoMultiplier();
@@ -10188,7 +10189,7 @@ void ApplySsaoOff()
     }();
     const int mode = g_giControl.leafAo >= 0 ? g_giControl.leafAo.load() : base;
     const bool want = mode == 3 && g_giControl.enabled && g_giControl.gtao != 0;
-    const bool off = want && Dx12GtaoRunning(applied == 0 ? 3000 : 500);
+    const bool off = want && Dx12GtaoConfigured();
     if (off && applied != 0)
     {
         ConsoleCommand("r_SSAO 0");

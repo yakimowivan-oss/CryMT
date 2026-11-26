@@ -131,7 +131,8 @@
         int leafBoost = 100;               // CRYMT_GI_LEAFBOOST: GTAO's occlusion on leaves, percent
         int leafCrown = 15;                // CRYMT_GI_LEAFCROWN: leaves' occlusion as the SSAO's (covered part of a disc), its
                                            // radius x 0.1 GTAO's (1..31); 0 GTAO's horizons (until 2026-11-26)
-        bool grassOccludes = false;        // CRYMT_GI_GRASSAO=1: grass blades occlude the ground in GTAO (a dark band at their foot)
+        bool grassOccludes = true;         // CRYMT_GI_GRASSAO=0: grass blades occlude nothing in GTAO (off 2026-11-26 morning for the
+                                           // dark band at their foot, the user; on again the same day, the user)
         int gtaoFarStrength = 60;          // CRYMT_GI_GTAOFARSTR: percent of GTAO's strength in the part its radius grows by distance
         float sssFacet = 0.08f;            // CRYMT_SSS_FACET: no shadow on surfaces the sun grazes (its cosine to their geometry
                                            // under this, fading; 0: as Bend's)
@@ -294,7 +295,8 @@
             read(L"CRYMT_SSS_FACET", v.sssFacet);
             if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFAO", text, 32))
                 v.leafAo = std::min(std::max(_wtoi(text), 0), 3);
-            v.grassOccludes = GetEnvironmentVariableW(L"CRYMT_GI_GRASSAO", text, 32) && wcscmp(text, L"0") != 0;
+            if (GetEnvironmentVariableW(L"CRYMT_GI_GRASSAO", text, 32))
+                v.grassOccludes = wcscmp(text, L"0") != 0;
             if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFSHADE", text, 32))
                 v.leafShade = std::min(std::max(_wtoi(text), 0), 100);
             if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFFAR", text, 32))

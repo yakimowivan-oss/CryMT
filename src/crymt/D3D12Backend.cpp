@@ -1742,10 +1742,14 @@ void Dx12EngineEnvCube(ID3D10Resource* cube)
     dx12::g_engineCubePending = cube;
 }
 
-// GTAO ran within the last `ms` milliseconds (the GI on, GTAO in place of the engine's SSAO).
-bool Dx12GtaoRunning(uint32_t ms)
+// The GI is on with GTAO in place of the engine's SSAO (by the settings: an editor draws no frames while idle, a load none
+// for seconds; a test on GTAO's last pass turned r_SSAO over and over there, 141 times in one Sandbox X session).
+bool Dx12GtaoConfigured()
 {
-    return dx12::g_device && GetTickCount64() - dx12::g_gtaoTick.load() < ms;
+    if (!dx12::g_device)
+        return false;
+    const auto& s = dx12::Device::Gi();
+    return s.on && s.replaceSsao && s.gtao > 0;
 }
 
 bool Dx12DlssActive()

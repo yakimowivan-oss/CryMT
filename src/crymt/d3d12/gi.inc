@@ -525,7 +525,6 @@
             {
                 // GTAO: half-size occlusion; its blur blended with the previous frame's (the history, reprojected);
                 // then the factor on the full-size GI just written.
-                g_gtaoTick = GetTickCount64();
                 const UINT aoScale = s.gtaoFull ? 1 : 2;
                 const UINT aoW = (m_giFullW + aoScale - 1) / aoScale, aoH = (m_giFullH + aoScale - 1) / aoScale;
                 if (m_foliageSrv && m_foliageW == m_giFullW && m_foliageH == m_giFullH)
