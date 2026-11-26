@@ -1227,12 +1227,14 @@ std::string Crlf(const std::string& s)
 // CryMT box projection of the environment (CryMT.cpp EnvBoxUpdate; 2026-11-26): the engine's cube is drawn at the camera, a
 // face a flush; a surface reads it towards where its reflected ray leaves the camera's room (its VisArea as a box: Lagarde
 // & Zanuttini's parallax-corrected cube maps), so walls, floor and lamps reflect where they are and stand still while the
-// camera walks. The back end writes the box into the materials' cubes' last level (1 x 1 a face, never read for colour):
-// +X the box centre's whole part (world, multiples of 8 m) and the mark -1024; -X the rest, the yaw's cosine; +Y the half
-// extents along the box's x, y, z, the yaw's sine; -Y the cube centre's whole part, the strength (0..1, the fades between
-// rooms); +Z the rest, the margin (m) over which points outside the box (another room seen through a portal) fade to the
-// plain lookup. Without the mark (another cube: the game's own maps, the voxels', the placeholder; the switch off) the
-// direction stays as it was. The materials' SSR (matssr.hlsl) projects its cube read the same way.
+// camera walks. The back end writes the box, against this frame's camera (the cube's centre), into the ALPHA of the
+// materials' cubes' last two levels (their colour stays: shaders reading the cube at the hardware's own level reach them on
+// bumpy edges; the green glints of 2026-11-26 had the data in the colour): the last level's faces +X the mark -(L + 0.99
+// strength) (L that level's index; strength 0..1, the fades between rooms), -X the yaw (radians), +Y, -Y, +Z the half
+// extents along the box's x, y, z; the level before's +X face (2 x 2), texels (0,0) (1,0) (0,1), the box centre minus the
+// camera. Points outside the box (another room seen through a portal) fade to the plain lookup within 1 m. Without the mark
+// (another cube: the game's own maps, the voxels', the placeholder; the switch off) the direction stays as it was. The
+// materials' SSR (matssr.hlsl) projects its cube read the same way.
 const char* const kEnvBoxDecl = R"(
 #if D3D10
 float3 CryMT_BoxProject(float3 R, float3 P, float3 B, float2 cs, float3 h, float3 C, float strength, float margin)
@@ -1252,14 +1254,16 @@ float3 CryMT_BoxProject(float3 R, float3 P, float3 B, float2 cs, float3 h, float
 // The lookup direction for reflection vector R at the point toPoint from the camera (IN.vView), from cube s's data.
 float3 CryMT_BoxDir(samplerCUBE s, float3 R, float3 toPoint)
 {
-  float4 b0 = texCUBElod(s, float4(1, 0, 0, 16));
-  if (b0.w > -1000)
+  float m = texCUBElod(s, float4(1, 0, 0, 16)).a;
+  float L = floor(-m);
+  float strength = (-m - L) / 0.99;
+  if (m > -7.5 || strength < 0.002)
     return R;
-  float4 b1 = texCUBElod(s, float4(-1, 0, 0, 16));
-  float4 b2 = texCUBElod(s, float4(0, 1, 0, 16));
-  float4 b3 = texCUBElod(s, float4(0, -1, 0, 16));
-  float4 b4 = texCUBElod(s, float4(0, 0, 1, 16));
-  return CryMT_BoxProject(R, PS_WorldViewPos.xyz + toPoint, b0.xyz + b1.xyz, float2(b1.w, b2.w), b2.xyz, b3.xyz + b4.xyz, b3.w, b4.w);
+  float yaw = texCUBElod(s, float4(-1, 0, 0, 16)).a;
+  float3 h = float3(texCUBElod(s, float4(0, 1, 0, 16)).a, texCUBElod(s, float4(0, -1, 0, 16)).a, texCUBElod(s, float4(0, 0, 1, 16)).a);
+  float3 B = float3(texCUBElod(s, float4(1, 0.5, 0.5, L - 1)).a, texCUBElod(s, float4(1, 0.5, -0.5, L - 1)).a,
+                    texCUBElod(s, float4(1, -0.5, 0.5, L - 1)).a);
+  return CryMT_BoxProject(R, toPoint, B, float2(cos(yaw), sin(yaw)), h, 0, saturate(strength), 1);
 }
 #endif
 )";

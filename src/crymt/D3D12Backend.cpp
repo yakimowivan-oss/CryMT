@@ -1305,6 +1305,7 @@ private:
     ID3D12PipelineState* m_cubeDecodePso = nullptr;
     ID3D12PipelineState* m_cubeDownPso = nullptr;
     ID3D12PipelineState* m_cubeEncodePso = nullptr;
+    ID3D12PipelineState* m_cubeDataPso = nullptr; // the box projection's data in the materials' cubes' last levels (RunCubeBoxData)
     // The materials' copies of it (cubePrefilter: GGX by level, encoded as the voxel cube, 1 - exp(-0.5 x)): every
     // material's (fragLib's CryMT_EnvSampler; the panel's "every material" scale) and their own maps' (its "own map" scale).
     TextureCore m_ldrCube{}, m_ldrCubeOwn{};

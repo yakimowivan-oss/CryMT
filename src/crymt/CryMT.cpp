@@ -1362,7 +1362,7 @@ void WriteStats()
         }
         fprintf(f, "engine cube: own frame id %d, main's frame id caught up %llu times\n", EnvCubeOwnFrame(),
                 static_cast<unsigned long long>(g_frameIdCaughtUp));
-        fprintf(f, "engine cube: box projection: faces with a room %llu, without %llu, room changes %llu; faces drawn with the room's view distance %llu\n",
+        fprintf(f, "engine cube: box projection: flushes with a room %llu, without %llu, room changes %llu; faces drawn with the room's view distance %llu\n",
                 static_cast<unsigned long long>(g_envBoxFacesIn), static_cast<unsigned long long>(g_envBoxFacesOut),
                 static_cast<unsigned long long>(g_envBoxChanges), static_cast<unsigned long long>(g_envCubeRoomFaces));
         fprintf(f, "engine cube: light ids put back after its EF_ADDDlight %llu (lights outside the 3D engine's list %llu, overflow %llu)\n",
@@ -6463,8 +6463,10 @@ void EnvCubeShowPlayer(const CubeHiddenNode* nodes, int n)
 // areas, g_visSnap; the smallest that holds it), as its outline's smallest enclosing rectangle (a yaw) over its height
 // range. Another area: the box morphs to it over 0.5 s; out of every area the projection fades out over 0.3 s. Points
 // outside the box (another room seen through a portal) fade to the plain lookup within 1 m of it. Handed to the back end
-// with each face (the mark "CryMT env box <n>", entry n of a ring), which writes it into the materials' cubes' last level
-// (1 x 1 a face, never read for colour: the shaders' levels end at 6; needs a cube of 128 or more).
+// every flush (the mark "CryMT env box <n>", entry n of a ring), the box against this frame's camera, which writes it into
+// the ALPHA of the materials' cubes' last two levels (RunCubeBoxData; their colour stays: shaders reading the cube by the
+// hardware's own level reach them on bumpy edges - the green glints of 2026-11-26 when the data was the colour there; a
+// cube of 256 or more).
 struct EnvBoxShape
 {
     float c[3]; // the centre, world
@@ -6573,10 +6575,9 @@ bool EnvBoxRoom(const float p[3], EnvBoxShape& out)
     return found;
 }
 
-// Each face (EnvCubeUpdate on the render thread, main held), before its start mark: the box for it and its mark.
-// The data (6 texels, one a face of the last level): +X the box centre's whole part (multiples of 8 m: exact in the cube's
-// half floats) and the mark -1024; -X the rest of it, the yaw's cosine; +Y the half extents, the yaw's sine; -Y the cube
-// centre's whole part, the strength; +Z the rest of it, the fade margin (m); -Z unused.
+// Each flush (EnvCubeUpdate on the render thread, main held): the box against this frame's camera (the cube's centre; the
+// materials' points are camera-relative too, so half floats hold it to a centimetre) and its mark. The data (8 floats):
+// the strength (0 none), the yaw (radians), the half extents x y z, the box centre minus the camera x y z.
 // Returns whether the camera stands in a room (a VisArea), with the switch on or off (the cube's view distance there).
 bool EnvBoxUpdate(const float cam[3])
 {
@@ -6646,20 +6647,13 @@ bool EnvBoxUpdate(const float cam[3])
     float d[24] = {};
     if (have && strength > 0.001f)
     {
-        const auto whole = [](float x) { return floorf(x / 8.0f) * 8.0f; };
+        d[0] = std::min(strength, 1.0f);
+        d[1] = cur.yaw;
         for (int k = 0; k < 3; k++)
         {
-            d[k] = whole(cur.c[k]);
-            d[4 + k] = cur.c[k] - d[k];
-            d[8 + k] = cur.h[k];
-            d[12 + k] = whole(cam[k]);
-            d[16 + k] = cam[k] - d[12 + k];
+            d[2 + k] = cur.h[k];
+            d[5 + k] = cur.c[k] - cam[k];
         }
-        d[3] = -1024.0f;
-        d[7] = cosf(cur.yaw);
-        d[11] = sinf(cur.yaw);
-        d[15] = strength;
-        d[19] = 1.0f;
         g_envBoxFacesIn++;
     }
     else
@@ -6751,10 +6745,12 @@ void EnvCubeUpdate()
             FocusLog("frame %llu: engine env cube: an editor flush outside the scene passed over (a preview)", static_cast<unsigned long long>(g_frame));
         return;
     }
-    if (flushes++ % rate != 0)
-        return;
     const float cam[3] = {*reinterpret_cast<const float*>(renderer + kRdCameraX), *reinterpret_cast<const float*>(renderer + kRdCameraX + 0x10),
                           *reinterpret_cast<const float*>(renderer + kRdCameraX + 0x20)};
+    // The box projection every flush (its data is the room's box against this frame's camera), a face drawn or not.
+    const bool inRoom = EnvBoxUpdate(cam);
+    if (flushes++ % rate != 0)
+        return;
     // One face a call, always (entry +1 set, the face at +8 cycles): the engine's six-face pass would draw them all into
     // one slice (kTextureRtv). After a jump the faces start again from 0; the water reads the cube once it has six.
     static int facesDrawn;
@@ -6950,7 +6946,6 @@ void EnvCubeUpdate()
     // The back end lets the encode pass read its source (Device::ReleaseOutput) and takes the face into its HDR copy at the
     // end, replacing the old one while the cube is new here (fresh). " f<n>": the engine's face this render draws (entry +8),
     // for the back end's culling per face.
-    const bool inRoom = EnvBoxUpdate(cam); // the materials' box projection for this face (its mark before the face's)
     char cubeMark[48];
     snprintf(cubeMark, sizeof(cubeMark), "%s f%d", facesDrawn < 6 ? "CryMT engine cube fresh" : "CryMT engine cube",
              std::min(std::max(*reinterpret_cast<const int*>(entry + 8), 0), 5));

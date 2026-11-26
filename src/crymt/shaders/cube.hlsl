@@ -16,7 +16,7 @@ cbuffer C : register(b0)
   float scaleAll; // ... the materials' copies: every material's (dst), those with their own map (dst2)
   float scaleOwn;
   uint size0;     // ... the HDR copy's level-0 size
-  float4 box[6];  // cubePrefilter with face 1 (the materials' copies' last level): the box projection's data, a texel a face
+  float4 box[6];  // cubeData: the alphas to write (box[0], box[1].xy the last level's faces; box[2].xyz the level before's)
 };
 
 // The direction of a D3D cube face's point (s, t in -1..1, t down).
@@ -95,12 +95,6 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
 {
   if (id.x >= size || id.y >= size)
     return;
-  if (face == 1) // the last level (1 x 1): the box projection's data (CryMT.cpp EnvBoxUpdate; fragLib's CryMT_BoxDir reads it)
-  {
-    dst[id] = box[id.z];
-    dst2[id] = box[id.z];
-    return;
-  }
   float2 st = (id.xy + 0.5) / size * 2 - 1;
   float3 n = normalize(CubeDir(id.z, st.x, st.y));
   float3 c;
@@ -170,6 +164,30 @@ void cubeGi(uint3 id : SV_DispatchThreadID)
 {
   float4 v = dst2[uint3(0, 0, 0)];
   dst[uint3(id.xy, 0)] = all(id.xy == 0) ? 0 : max(v, 0);
+}
+
+// The materials' copies' data for their shaders (RunCubeBoxData): in the ALPHA of the last two levels, their colour kept
+// (shaders reading the cube at the hardware's own level reach those levels on bumpy edges). face 0: the last level (1 x 1),
+// a value a face (box[0].xyzw faces 0..3, box[1].xy faces 4, 5); face 1: the level before (2 x 2), face +X's texels (0,0),
+// (1,0), (0,1) (box[2].xyz). fragLib's CryMT_CubeData and matssr.hlsl read them.
+[numthreads(2, 2, 1)]
+void cubeData(uint3 id : SV_DispatchThreadID)
+{
+  float v;
+  if (face == 0)
+  {
+    if (any(id.xy != 0))
+      return;
+    v = id.z == 0 ? box[0].x : id.z == 1 ? box[0].y : id.z == 2 ? box[0].z : id.z == 3 ? box[0].w : id.z == 4 ? box[1].x : box[1].y;
+  }
+  else
+  {
+    if (id.z != 0 || all(id.xy == 1))
+      return;
+    v = id.y == 1 ? box[2].z : id.x == 1 ? box[2].y : box[2].x;
+  }
+  dst[id] = float4(dst[id].rgb, v);
+  dst2[id] = float4(dst2[id].rgb, v);
 }
 
 [numthreads(8, 8, 1)]

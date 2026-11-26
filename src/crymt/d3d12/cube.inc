@@ -17,9 +17,9 @@
         auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
         if (!compile || !g_serializeRoot)
             return false;
-        ID3DBlob* code[5] = {};
-        const char* entries[5] = {"cubeDecode", "cubeDown", "cubePrefilter", "cubeGiMean", "cubeGi"};
-        for (int i = 0; i < 5; i++)
+        ID3DBlob* code[6] = {};
+        const char* entries[6] = {"cubeDecode", "cubeDown", "cubePrefilter", "cubeGiMean", "cubeGi", "cubeData"};
+        for (int i = 0; i < 6; i++)
         {
             ID3DBlob* errors = nullptr;
             if (FAILED(compile(kCubeShader, strlen(kCubeShader), "CryMT_Cube", nullptr, nullptr, entries[i], "cs_5_0", 1 << 15, 0, &code[i], &errors)))
@@ -60,8 +60,8 @@
             blob->Release();
         if (rootErrors)
             rootErrors->Release();
-        ID3D12PipelineState** psos[5] = {&m_cubeDecodePso, &m_cubeDownPso, &m_cubeEncodePso, &m_cubeGiPso[0], &m_cubeGiPso[1]};
-        for (int i = 0; i < 5; i++)
+        ID3D12PipelineState** psos[6] = {&m_cubeDecodePso, &m_cubeDownPso, &m_cubeEncodePso, &m_cubeGiPso[0], &m_cubeGiPso[1], &m_cubeDataPso};
+        for (int i = 0; i < 6; i++)
         {
             if (SUCCEEDED(hr))
             {
@@ -409,21 +409,13 @@
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, m_ldrCubeUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, m_ldrCubeOwnUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             const float r = std::min(m / 6.0f, 1.0f), alpha = r * r;
-            // The last level (1 x 1 a face) holds the box projection's data (CryMT.cpp EnvBoxUpdate) when the levels the
-            // shaders read for colour (up to 6, fragLib and matssr) end before it: a cube of 128 or more.
-            const bool boxLevel = m + 1 == mips && m >= 7;
-            uint32_t k[32] = {dsize, boxLevel ? 1u : 0u, 0, 0, 0, 0, 0, size};
+            uint32_t k[8] = {dsize, 0, 0, 0, 0, 0, 0, size};
             const float mark = GlossEnv() ? 2.0f : 1.0f;
             memcpy(&k[2], &mark, sizeof(float));
             memcpy(&k[4], &alpha, sizeof(float));
             memcpy(&k[5], &scaleAll, sizeof(float));
             memcpy(&k[6], &scaleOwn, sizeof(float));
-            memcpy(&k[8], m_envBox, sizeof(m_envBox));
-            if (boxLevel)
-                m_stats.envBoxWrites++;
-            else if (m + 1 == mips)
-                m_stats.envBoxNoLevel++;
-            m_list->SetComputeRoot32BitConstants(0, 32, k, 0);
+            m_list->SetComputeRoot32BitConstants(0, 8, k, 0);
             m_list->SetComputeRootDescriptorTable(1, gpu);
             m_list->Dispatch((dsize + 7) / 8, (dsize + 7) / 8, 6);
         }
@@ -431,7 +423,67 @@
         Require(&m_ldrCubeOwn, kSrvState);
         FlushBarriers();
         m_ldrCubeReady = true;
+        RunCubeBoxData(); // the encode wrote the last levels' alpha anew
         RunEnv2D(mips);
+    }
+
+    // The box projection's data (CryMT.cpp EnvBoxUpdate, every flush; m_envBox: strength, yaw, half extents, the box centre
+    // minus the camera) in the ALPHA of the materials' cubes' last two levels (cube.hlsl cubeData), their colour kept: the
+    // last level's six faces hold the mark -(L + 0.99 strength) (L that level's index: the shaders find the level before by
+    // it), the yaw, the half extents x y z, 0; the level before's +X face the box centre's x y z. Only with L 8 or more (a
+    // cube of 256 or more): the level before must lie past the 6 the shaders read for colour and the A mark (alpha).
+    void RunCubeBoxData()
+    {
+        if (!m_ldrCubeReady || !m_cubeDataPso || !m_ldrCube.res || !m_ldrCubeOwn.res || m_ldrCube.mips != m_ldrCubeOwn.mips)
+            return;
+        const UINT mips = m_ldrCube.mips;
+        if (mips < 9)
+        {
+            m_stats.envBoxNoLevel++;
+            return;
+        }
+        const float last = static_cast<float>(mips - 1);
+        const float strength = std::min(std::max(m_envBox[0], 0.0f), 1.0f);
+        const float glossMark = GlossEnv() ? 2.0f : 1.0f;
+        // Box off: the levels' own alpha (the A mark), as the encode leaves it.
+        const float mark = strength > 0 ? -(last + 0.99f * strength) : glossMark;
+        const float face[6] = {mark, m_envBox[1], m_envBox[2], m_envBox[3], m_envBox[4], 0.0f};
+        const float before[3] = {strength > 0 ? m_envBox[5] : glossMark, strength > 0 ? m_envBox[6] : glossMark, strength > 0 ? m_envBox[7] : glossMark};
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu0;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu0;
+        while (!m_srvRing.TryAlloc(8, cpu0, gpu0))
+        {
+            Submit();
+            WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+            PollFence();
+            m_srvRing.Reclaim();
+        }
+        Require(&m_ldrCube, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        Require(&m_ldrCubeOwn, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        FlushBarriers();
+        m_list->SetComputeRootSignature(m_cubeRoot);
+        m_list->SetPipelineState(m_cubeDataPso);
+        for (UINT pass = 0; pass < 2; pass++)
+        {
+            const UINT m = pass == 0 ? mips - 1 : mips - 2;
+            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 4 * pass * g.srvInc};
+            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 4 * pass * g.srvInc};
+            g.dev->CopyDescriptorsSimple(1, cpu, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, m_ldrCubeUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, m_ldrCubeOwnUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            uint32_t k[20] = {1, pass, 0, 0, 0, 0, 0, 1};
+            memcpy(&k[8], face, sizeof(face));
+            memcpy(&k[16], before, sizeof(before));
+            m_list->SetComputeRoot32BitConstants(0, 20, k, 0); // two levels: two subresources, no barrier between
+            m_list->SetComputeRootDescriptorTable(1, gpu);
+            m_list->Dispatch(1, 1, 6);
+        }
+        Require(&m_ldrCube, kSrvState);
+        Require(&m_ldrCubeOwn, kSrvState);
+        FlushBarriers();
+        RestoreListState();
+        m_stats.envBoxWrites++;
     }
 
     // The weapons' 2D environment map from the materials' cube (kEnv2DShader), after each update of the cube.

@@ -148,14 +148,18 @@ void Device::PassName(const char* text)
         RunSmaa(m_sceneBackbuffer, true);
         return;
     }
-    // CryMT.cpp EnvBoxUpdate before each face of the engine's cube: the box projection's data the face's encode writes into
-    // the materials' cubes (EncodeMaterialsCube).
+    // CryMT.cpp EnvBoxUpdate every flush, before the scene: the box projection's data against this frame's camera, written
+    // at once into the materials' cubes' last levels' alpha (RunCubeBoxData; again after each encode).
     if (!strncmp(text, "CryMT env box ", 14))
     {
         float data[24];
         m_stats.envBoxMarks++;
         if (CryMTEnvBox(static_cast<uint32_t>(strtoul(text + 14, nullptr, 10)), data))
+        {
             memcpy(m_envBox, data, sizeof(data));
+            if (EnvEngineOn())
+                RunCubeBoxData();
+        }
         else
             m_stats.envBoxLost++;
         return;
