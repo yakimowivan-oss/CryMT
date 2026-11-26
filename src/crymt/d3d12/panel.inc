@@ -119,6 +119,8 @@
         static const int crowns[5] = {0, 10, 15, 20, 25};
         static const char* const leafBoost[] = {"70%", "85%", "100%", "115%", "130%"};
         static const int leafBoosts[5] = {70, 85, 100, 115, 130};
+        static const char* const grassOcc[] = {"ВЫКЛ|OFF", "25%", "50%", "75%", "100%"};
+        static const int grassOccs[5] = {0, 25, 50, 75, 100};
         static const char* const aoPreset[] = {"НОВЫЙ (ПО УМОЛЧАНИЮ)|NEW (DEFAULT)", "КАК В 1a94729|AS IN 1a94729"};
         static const int leafScatters[4] = {0, 30, 60, 80};
         static const char* const gtaoAcc[] = {"ВЫКЛ|OFF", "0.5", "0.7", "0.9"};
@@ -208,7 +210,7 @@
             {1, "Набор AO растительности|Vegetation's AO set", 0, 1, 1, true, aoPreset, 0, nullptr,
              [] {
                  const int scatter = g_giControl.foliageScatter.load();
-                 return LeafAo() == 0 && LeafShade() == 20 && LeafFar() == 35 && GrassOccludes() && GtaoFarStrength() == 100 && scatter == 60 &&
+                 return LeafAo() == 0 && LeafShade() == 20 && LeafFar() == 35 && GrassOcclusion() == 100 && GtaoFarStrength() == 100 && scatter == 60 &&
                                 GtaoFarFrom() == 0 && LeafCrown() == 0 && LeafBoost() == 100
                             ? 1
                             : 0;
@@ -226,8 +228,9 @@
              [] { return PanelNearest(leafBoosts, 5, LeafBoost()); }, [] { return PanelNearest(leafBoosts, 5, Gi().leafBoost); },
              [](int v) { g_giControl.leafBoost = leafBoosts[v]; }, true, nullptr},
             // Grass blades as occluders of the ground (CRYMT_GI_GRASSAO; the user: a dark band at the grass's foot).
-            {1, "Трава затеняет землю (GTAO)|Grass occludes the ground (GTAO)", 0, 1, 1, true, onOff, 0, nullptr, [] { return GrassOccludes() ? 1 : 0; },
-             [] { return Gi().grassOccludes ? 1 : 0; }, [](int v) { g_giControl.grassAo = v; }, true, nullptr},
+            {1, "Трава затеняет землю (GTAO)|Grass occludes the ground (GTAO)", 0, 4, 1, false, grassOcc, 0, nullptr,
+             [] { return PanelNearest(grassOccs, 5, GrassOcclusion()); }, [] { return PanelNearest(grassOccs, 5, Gi().grassOcclusion); },
+             [](int v) { g_giControl.grassAo = grassOccs[v]; }, true, nullptr},
             // The light among leaves (CRYMT_GI_FOLIAGESCATTER): trees and bushes in the shade went black under the GI.
             {1, "Рассеяние света в листве|Light scattered in leaves", 0, 3, 1, false, leafScatter, 0, nullptr,
              [] {

@@ -1534,6 +1534,8 @@ void gtao(uint3 id : SV_DispatchThreadID)
     float3 Vv = normalize(-P);
     float minS = 1.0 / radiusPx;
     float falloffMul = -1 / (gR * 0.615), falloffAdd = 0.385 / 0.615 + 1;
+    // motionParams.y for this pass (below): >> 21, the grass blades as occluders in quarters (they let light through).
+    const float grassOpacity = (float)(((uint)motionParams.y >> 21) & 7) * 0.25;
     const int slices = 2, gsteps = 6;
     float vis = 0;
     [unroll] for (int k = 0; k < slices; k++)
@@ -1563,15 +1565,13 @@ void gtao(uint3 id : SV_DispatchThreadID)
                 float sd = depthTex.Load(int3(spx, 0));
                 if (sd < kWeaponDepth)
                     continue;
-                if ((uint)options & 4194304 || !((uint)motionParams.w & 1)) // foliage, or grass alone (a dark band at its foot)
-                {
-                    float m = srcTex.Load(int3(spx, 0)).x;
-                    if (((uint)options & 4194304) ? m > 0.5 : (m > 0.5 && m < 0.8))
-                        continue;
-                }
+                // Foliage occludes nothing (options 2^22), or grass in part (grassOpacity: a dark band at its foot whole, none flat).
+                float m = srcTex.Load(int3(spx, 0)).x;
+                if (((uint)options & 4194304) ? m > 0.5 : (m > 0.5 && m < 0.8 && grassOpacity <= 0))
+                    continue;
                 float3 dv = ViewPosAt((spx + 0.5) / fullSize, sd) - P;
                 float dist = length(dv);
-                float wgt = saturate(dist * falloffMul + falloffAdd);
+                float wgt = saturate(dist * falloffMul + falloffAdd) * (m > 0.5 && m < 0.8 ? grassOpacity : 1);
                 float shc = lerp(side == 0 ? low0 : low1, dot(dv / max(dist, 1e-5), Vv), wgt);
                 if (side == 0)
                     hc0 = max(hc0, shc);

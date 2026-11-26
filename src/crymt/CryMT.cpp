@@ -11097,12 +11097,16 @@ void RunTestCommands()
                 g_giControl.gtaoFarFrom = std::min(std::max(v, 0), 255), keepGi = true;
             else if (_stricmp(name, "leafboost") == 0) // GTAO's occlusion on leaves, percent
                 g_giControl.leafBoost = std::min(std::max(v, 0), 250), keepGi = true;
+            else if (_stricmp(name, "gtaofull") == 0) // GTAO at full size 1 / half 0
+                g_giControl.gtaoFull = v ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "gtaohistory") == 0) // GTAO's own history: 0 off, 1 0.5, 2 0.7, 3 0.9 (the AO page's row)
+                g_giControl.gtaoHistory = std::min(std::max(v, 0), 3), keepGi = true;
             else if (_stricmp(name, "aopreset") == 0) // the vegetation's AO: 0 the defaults, 1 as 1a94729 (GiControl.h ApplyAoPreset)
                 ApplyAoPreset(v), keepGi = true;
             else if (_stricmp(name, "leafcrown") == 0) // leaves' occlusion as the SSAO's: radius x 0.1 GTAO's, 0 GTAO's horizons
                 g_giControl.leafCrown = std::min(std::max(v, 0), 31), keepGi = true;
             else if (_stricmp(name, "grassao") == 0) // grass occludes the ground in GTAO 1 / 0
-                g_giControl.grassAo = v ? 1 : 0, keepGi = true;
+                g_giControl.grassAo = v == 1 ? 100 : std::min(std::max(v, 0), 100), keepGi = true; // percent (1 = 100)
             else if (_stricmp(name, "gtaofarstr") == 0) // GTAO's strength in its far part, percent
                 g_giControl.gtaoFarStrength = std::min(std::max(v, 0), 100), keepGi = true;
             else if (_stricmp(name, "gtaotod") == 0) // ... times the level's SSAO amount 1 / 0

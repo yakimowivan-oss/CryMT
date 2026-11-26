@@ -131,8 +131,9 @@
         int leafBoost = 100;               // CRYMT_GI_LEAFBOOST: GTAO's occlusion on leaves, percent
         int leafCrown = 15;                // CRYMT_GI_LEAFCROWN: leaves' occlusion as the SSAO's (covered part of a disc), its
                                            // radius x 0.1 GTAO's (1..31); 0 GTAO's horizons (until 2026-11-26)
-        bool grassOccludes = true;         // CRYMT_GI_GRASSAO=0: grass blades occlude nothing in GTAO (off 2026-11-26 morning for the
-                                           // dark band at their foot, the user; on again the same day, the user)
+        int grassOcclusion = 50;           // CRYMT_GI_GRASSAO: grass blades as GTAO's occluders, percent (0 none, 1 = 100; they let light
+                                           // through: the user 2026-11-26, more depth with them but dark at 100; 50: the grass as bright
+                                           // as with the game's SSAO, 56 vs 55, village 15:00 in shade; off that morning for the band)
         int gtaoFarStrength = 60;          // CRYMT_GI_GTAOFARSTR: percent of GTAO's strength in the part its radius grows by distance
         float sssFacet = 0.08f;            // CRYMT_SSS_FACET: no shadow on surfaces the sun grazes (its cosine to their geometry
                                            // under this, fading; 0: as Bend's)
@@ -296,7 +297,10 @@
             if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFAO", text, 32))
                 v.leafAo = std::min(std::max(_wtoi(text), 0), 3);
             if (GetEnvironmentVariableW(L"CRYMT_GI_GRASSAO", text, 32))
-                v.grassOccludes = wcscmp(text, L"0") != 0;
+            {
+                const int g = _wtoi(text);
+                v.grassOcclusion = g == 1 ? 100 : std::min(std::max(g, 0), 100);
+            }
             if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFSHADE", text, 32))
                 v.leafShade = std::min(std::max(_wtoi(text), 0), 100);
             if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFFAR", text, 32))
@@ -446,6 +450,7 @@
         g.pbrLightFresnel = g_giControl.pbrLightFresnel >= 0 ? g_giControl.pbrLightFresnel != 0 : b.pbrLightFresnel;
         g.envShape = g_giControl.envShape >= 0 ? g_giControl.envShape.load() : b.envShape;
         g.suitEnv = g_giControl.suitEnv >= 0 ? std::min(g_giControl.suitEnv.load(), 3) : b.suitEnv;
+        g.gtaoFull = g_giControl.gtaoFull >= 0 ? g_giControl.gtaoFull != 0 : b.gtaoFull;
         if (g_giControl.gtaoHistory >= 0) // the AO page's "Накопление GTAO": off, 0.5, 0.7, 0.9
         {
             static constexpr float kWeights[4] = {0.0f, 0.5f, 0.7f, 0.9f};

@@ -53,7 +53,8 @@ struct GiControl
     std::atomic<int> geometry{-1}; // voxel geometry: 0 off, 1 on, 2 with foliage as partly open
     std::atomic<int> gtao{-1};     // GTAO in place of the engine's SSAO 1, the SSAO 0
     std::atomic<int> gtaoFar{-1};  // GTAO's radius grows by itself every this many metres, 0 not; -1 as CRYMT_GI_GTAOFAR
-    std::atomic<int> leafAo{-1}, grassAo{-1}, gtaoFarStrength{-1}, leafShade{-1}, leafFar{-1}, gtaoFarFrom{-1}, leafBoost{-1}, leafCrown{-1}; // GTAO on leaves 0..2, grass occluding 0/1, far strength %; -1 as set
+    std::atomic<int> leafAo{-1}, grassAo{-1}, gtaoFarStrength{-1}, leafShade{-1}, leafFar{-1}, gtaoFarFrom{-1}, leafBoost{-1}, leafCrown{-1}; // GTAO on leaves 0..3, grass as an occluder %, far strength %; -1 as set
+    std::atomic<int> gtaoFull{-1};    // GTAO at full size 1 / half 0 (crymt_gictl gtaofull); -1 as set
     std::atomic<int> gtaoTod{1};   // ... its strength times the level's SSAO amount 1 / 0 (A/B)
     std::atomic<float> todSsao{-1.0f}; // the time of day's "SSAO amount multiplier" now (main, TodSsaoMultiplier), -1 unknown
     std::atomic<int> foliageGi{-1}, foliageBounce{-1}, foliageScatter{-1}; // leaves: the GI's occlusion / bounce / scattering x 100; -1 as set
@@ -175,7 +176,7 @@ inline void ApplyAoPreset(int preset)
     g_giControl.leafAo = old ? 0 : -1;
     g_giControl.leafShade = old ? 20 : -1;
     g_giControl.leafFar = old ? 35 : -1;
-    g_giControl.grassAo = old ? 1 : -1;
+    g_giControl.grassAo = old ? 100 : -1;
     g_giControl.gtaoFarStrength = old ? 100 : -1;
     g_giControl.foliageScatter = old ? 60 : -1;
     g_giControl.gtaoFarFrom = old ? 0 : -1;

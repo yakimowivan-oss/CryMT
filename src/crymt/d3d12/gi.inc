@@ -44,7 +44,9 @@
     static int GtaoFarFrom() { return g_giControl.gtaoFarFrom >= 0 ? g_giControl.gtaoFarFrom.load() : Gi().gtaoFarFrom; }
     static int LeafBoost() { return g_giControl.leafBoost >= 0 ? g_giControl.leafBoost.load() : Gi().leafBoost; }
     static int LeafCrown() { return g_giControl.leafCrown >= 0 ? g_giControl.leafCrown.load() : Gi().leafCrown; }
-    static bool GrassOccludes() { return g_giControl.grassAo >= 0 ? g_giControl.grassAo != 0 : Gi().grassOccludes; }
+    // Grass blades as GTAO's occluders, percent (CRYMT_GI_GRASSAO; the panel 0, 25, 50, 75, 100).
+    static int GrassOcclusion() { return g_giControl.grassAo >= 0 ? std::min(g_giControl.grassAo.load(), 100) : Gi().grassOcclusion; }
+    static bool GrassOccludes() { return GrassOcclusion() > 0; }
     static int GtaoFarStrength() { return g_giControl.gtaoFarStrength >= 0 ? g_giControl.gtaoFarStrength.load() : Gi().gtaoFarStrength; }
     static int GtaoFar() { return g_giControl.gtaoFar >= 0 ? g_giControl.gtaoFar.load() : GtaoFarBase(); }
 
@@ -557,8 +559,9 @@
                 // GTAO in full on leaves (2): none; GTAO alone (3): none in the shade, the far one kept (a far forest 13 % darker than
                 // the SSAO's with none, village 2026-11-26).
                 const int mode = LeafAo();
-                // + 16384 x the metres from which the far weakenings count
-                const float leafBits = static_cast<float>((mode >= 2 ? 100 : LeafShade()) + 128 * (mode == 2 ? 100 : LeafFar()) + 16384 * GtaoFarFrom());
+                // + 16384 x the metres from which the far weakenings count (0..127) + 2^21 x the grass's occlusion in quarters (0..4)
+                const float leafBits = static_cast<float>((mode >= 2 ? 100 : LeafShade()) + 128 * (mode == 2 ? 100 : LeafFar()) + 16384 * std::min(GtaoFarFrom(), 127) +
+                                                          2097152 * ((GrassOcclusion() + 12) / 25));
                 m_list->SetComputeRoot32BitConstants(0, 1, &leafBits, 33);
                 m_list->Dispatch((aoW + 7) / 8, (aoH + 7) / 8, 1);
                 m_list->SetComputeRoot32BitConstants(0, 1, &c[33], 33); // the strength again for the passes after
