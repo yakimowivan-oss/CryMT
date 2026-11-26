@@ -6456,7 +6456,7 @@ void EnvCubeShowPlayer(const CubeHiddenNode* nodes, int n)
 }
 
 // Box projection of the materials' reflections (2026-11-26, the user's stand: level 123; the reflections page's "Проекция по
-// комнате", crymt_gictl envbox, CRYMT_ENVBOX; off by default until the user has looked). The engine's cube stays at the
+// комнате", crymt_gictl envbox, CRYMT_ENVBOX; on by default, the user 2026-11-26). The engine's cube stays at the
 // camera, a face a flush; a surface reads it in the direction from the cube's centre to where its reflected ray leaves the
 // camera's room (Lagarde & Zanuttini's parallax-corrected cube maps, 2012), so walls, floor and lamps reflect where they
 // are and stand still while the camera walks. The room: the VisArea the camera stands in (CryMT's snapshot of the level's
@@ -6580,7 +6580,7 @@ bool EnvBoxRoom(const float p[3], EnvBoxShape& out)
 // Returns whether the camera stands in a room (a VisArea), with the switch on or off (the cube's view distance there).
 bool EnvBoxUpdate(const float cam[3])
 {
-    static const int base = EnvCubeSetting("CRYMT_ENVBOX", 0) != 0 ? 1 : 0;
+    static const int base = EnvCubeSetting("CRYMT_ENVBOX", 1) != 0 ? 1 : 0;
     const int setting = g_giControl.envBox.load();
     const bool on = (setting >= 0 ? setting : base) != 0;
     static EnvBoxShape cur, from, to, target; // target: the room as found (canonical), to: its form nearest the morph's start

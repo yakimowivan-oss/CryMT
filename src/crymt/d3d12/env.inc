@@ -222,13 +222,13 @@
         }();
         return env;
     }
-    // The materials' reflections projected on the camera's room (CryMT.cpp EnvBoxUpdate): CRYMT_ENVBOX, default 0 until the
-    // user has looked (2026-11-26).
+    // The materials' reflections projected on the camera's room (CryMT.cpp EnvBoxUpdate): CRYMT_ENVBOX, default 1 (the user,
+    // 2026-11-26).
     static int EnvBoxBase()
     {
         static const int env = [] {
             wchar_t v[8] = {};
-            return GetEnvironmentVariableW(L"CRYMT_ENVBOX", v, 8) ? (_wtoi(v) != 0 ? 1 : 0) : 0;
+            return GetEnvironmentVariableW(L"CRYMT_ENVBOX", v, 8) ? (_wtoi(v) != 0 ? 1 : 0) : 1;
         }();
         return env;
     }
