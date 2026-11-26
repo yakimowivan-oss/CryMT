@@ -1296,7 +1296,8 @@ void upsample(uint3 id : SV_DispatchThreadID)
     {
         // 32: the particles' GI (options 2^21); 64 x half TerrainAO's distance (options >> 16, 5 bits): a / 2 < 2048.
         uint control = mask | ((((uint)options >> 21) & 1u) << 5) | ((((uint)options >> 16) & 31u) << 6);
-        outTex[id.xy] = float4((float)(((uint)frame >> 16) & 7) * 0.25 + 2 * (float)(((uint)frame >> 19) & 3), ((uint)options & 32) ? 1 : 0,
+        outTex[id.xy] = float4((float)(((uint)frame >> 16) & 7) * 0.25 + 2 * (float)(((uint)frame >> 19) & 3),
+                               (((uint)options & 32) ? 1 : 0) + 2 * (float)(((uint)frame >> 10) & 1), // + 2: leaves keep the engine's SSAO
                                (float)((((uint)frame >> 11) & 31) | ((((uint)frame >> 21) & 7) << 5)),
                                2.0 * control); // red: PBR-lite's environment BRDF taken back (frame + 65536 x (4 - its level 0..4))
                                                // + 2 x the nanosuit's reflection level (frame + 524288 x level);
@@ -1560,8 +1561,14 @@ void gtao(uint3 id : SV_DispatchThreadID)
                     continue;
                 int2 spx = min(int2(suv * fullSize), lim);
                 float sd = depthTex.Load(int3(spx, 0));
-                if (sd < kWeaponDepth || (((uint)options & 4194304) && srcTex.Load(int3(spx, 0)).x > 0.5))
+                if (sd < kWeaponDepth)
                     continue;
+                if ((uint)options & 4194304 || !((uint)motionParams.w & 1)) // foliage, or grass alone (a dark band at its foot)
+                {
+                    float m = srcTex.Load(int3(spx, 0)).x;
+                    if (((uint)options & 4194304) ? m > 0.5 : (m > 0.5 && m < 0.8))
+                        continue;
+                }
                 float3 dv = ViewPosAt((spx + 0.5) / fullSize, sd) - P;
                 float dist = length(dv);
                 float wgt = saturate(dist * falloffMul + falloffAdd);
@@ -1579,12 +1586,51 @@ void gtao(uint3 id : SV_DispatchThreadID)
         vis += pnLen * ((cosN + 2 * h0 * sinN - cos(2 * h0 - n)) + (cosN + 2 * h1 * sinN - cos(2 * h1 - n))) * 0.25;
     }
     float occlusion = saturate(1 - vis / slices);
+    // motionParams.w: 1 grass occludes, 2 x the far part's strength (percent), 512 x the leaves' mode (2: GTAO in full).
+    const uint bits = (uint)motionParams.w;
+    // motionParams.y for this pass: the leaves' factors, percent: in the sun's shadow + 128 x far away (GTAO in full: 100, 100)
+    // + 16384 x the metres from which the far weakenings count on leaves (CRYMT_GI_GTAOFARFROM; from the camera on they took
+    // the depth out of tree crowns at 20-30 m, the user 2026-11-26; grass and the rest as they were: grass darker else).
+    const uint leafBits = (uint)motionParams.y;
+    const float leafShade = (leafBits & 127) / 100.0, leafFar = ((leafBits >> 7) & 127) / 100.0;
+    const float foliage = srcTex.Load(int3(px, 0)).x; // 1 leaves, 0.6 grass
+    const bool leafPx = foliage > 0.5;
+    const float zf = foliage >= 0.8 ? max(P.z - (float)(leafBits >> 14), 0) : P.z;
+    // Leaves: the crown's depth as the engine's SSAO gives it (motionParams.w >> 19: its radius, x 0.1 GTAO's; 0 GTAO's own):
+    // the part of a disc around the pixel that something nearer the camera covers, no normals - dark toward the trunk, open
+    // on the crown's outside. GTAO's horizons over leaf cards (their normals from depth) shaded crowns evenly and speckled
+    // (the user, 2026-11-26). Only leaves cover: the road in front of a bush took it dark, a car would leave a halo.
+    const uint crown = (bits >> 19) & 31;
+    if (crown && foliage >= 0.8)
+    {
+        const float cR = gR * crown * 0.1;
+        const float2 cRUv = min(cR / (P.z * invProj) * 0.5, 0.2);
+        float covered = 0;
+        [unroll] for (int ci = 0; ci < 12; ci++)
+        {
+            const float ca = ci * 2.3999632 + rot * 6.2831853;
+            const int2 spx = clamp(int2((uv + float2(cos(ca), sin(ca)) * sqrt((ci + 0.5) / 12) * cRUv) * fullSize), 0, lim);
+            const float sd = depthTex.Load(int3(spx, 0));
+            if (sd < kWeaponDepth || srcTex.Load(int3(spx, 0)).x < 0.8)
+                continue;
+            const float dz = P.z - depthParams.y / (sd + depthParams.x); // > 0: leaves nearer there
+            covered += saturate(dz / (0.15 * cR)) * saturate(2 - dz / (2 * cR));
+        }
+        occlusion = covered / 12;
+    }
+    // The part of the radius the distance gave (CRYMT_GI_GTAOFAR) at its own strength (CRYMT_GI_GTAOFARSTR; the user,
+    // 2026-11-26: far away a little dark).
+    const float farPart = zf * motionParams.z / (1 + zf * motionParams.z);
+    occlusion *= lerp(1, ((bits >> 1) & 255) / 100.0, farPart);
     // Leaves and grass let light through: their cards taken as solid closed a far forest (0.81 of its light against the
     // SSAO's 0.95, village, 2026-11-25): the more of the radius is the distance's, the less.
-    if (motionParams.z > 0 && srcTex.Load(int3(px, 0)).x > 0.5)
-        occlusion *= lerp(1, 0.35, saturate(P.z * motionParams.z / 4));
-    if (((uint)options & 8388608) && srcTex.Load(int3(px, 0)).x > 0.5)
-        occlusion *= lerp(1, 0.2, saturate(historyTex.Load(int3(px, 0)).x));
+    if (motionParams.z > 0 && leafPx)
+        occlusion *= lerp(1, leafFar, saturate(zf * motionParams.z / 4));
+    // The leaves' own strength (motionParams.w >> 11, percent; CRYMT_GI_LEAFBOOST): the depth inside crowns. Not grass.
+    if (foliage >= 0.8)
+        occlusion = saturate(occlusion * ((bits >> 11) & 255) / 100.0);
+    if (((uint)options & 8388608) && leafPx)
+        occlusion *= lerp(1, leafShade, saturate(historyTex.Load(int3(px, 0)).x));
     distOut[id.xy] = occlusion;
 }
 
@@ -1686,7 +1732,9 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
         float rest = motionParams.z - b100 * 4096;
         float packed = floor(rest / 4);
         float k = mask < 0.8 ? packed / 100 : rest - packed * 4;
-        if (mask < 0.8)
+        // Grass keeps the engine's SSAO (fragLib), and leaves too in their SSAO mode (motionParams.w 1 for this pass); in mode 3
+        // (GTAO alone, the engine's SSAO off) both take GTAO.
+        if ((mask < 0.8 && abs(motionParams.w - 3) > 0.5) || abs(motionParams.w - 1) < 0.5)
             ao = 0;
         g.rgb *= mask < 0.8 ? k : b100 / 100;
         share = min(share * k, max(share, 0.9));

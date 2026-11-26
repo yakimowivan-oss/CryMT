@@ -108,7 +108,12 @@ function Invoke-GameRun {
         Get-Process CryMTReport -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -ge $t0 } | Stop-Process -Force
     } finally {
         foreach ($e in $vars.Keys) { Remove-Item "Env:$e" -ErrorAction SilentlyContinue }
-        if ($Dll -and (Test-Path $kept)) { Copy-Item $kept $installed -Force; Remove-Item $kept }
+        # The installed DLL back; its copy is removed only once it is back (2026-11-26: an editor the user opened mid-run held the
+        # file, the copy failed and the old line still deleted the only copy of the installed build).
+        if ($Dll -and (Test-Path $kept)) {
+            try { Copy-Item $kept $installed -Force -ErrorAction Stop; Remove-Item $kept }
+            catch { Write-Warning "the installed DLL could not be put back (in use?); it is kept as $kept" }
+        }
         Remove-Item $testPak -Force -ErrorAction SilentlyContinue
         [CryMTTest.Desk]::Close()
     }

@@ -577,8 +577,7 @@ half4 CryMT_WaterReflection(half4 planar, half3 viewVec, half3 normal, float4 sc
   half4 c = hz.y > 2.5 ? cLevel : cAuto;
   half3 cubeHdr = hz.y > 1.5 ? c.rgb : hz.y > 0.5 ? c.rgb * c.a * 16 : -2 * log(max(1 - c.rgb, 0.001));
   half4 base = hz.y > 0.5 || c.a > 0.5 ? half4(cubeHdr * (hz.x > 0 ? hz.x : 1), planar.a) : planar;
-  if (hz.w < 1.5)
-    return base;
+  // Without SSR (hz.w < 1.5) only the check of what stands in front of the water below, then the cube as it is.
   float4 f0 = CryMT_WaterFrame(0), c0 = CryMT_WaterFrame(2), c1 = CryMT_WaterFrame(3), c3 = CryMT_WaterFrame(5);
   // The ray's direction as a homogeneous screen point (u w, v w, w) with the jitter; its far end where it stays in front.
   float xR = dot(r, c0.xyz), yR = dot(r, c1.xyz), wR = dot(r, c3.xyz);
@@ -604,7 +603,41 @@ half4 CryMT_WaterReflection(half4 planar, half3 viewVec, half3 normal, float4 sc
       float pixelAngle = 2 / max(length(c1.xyz) * screenSize.y, 1);
       wSky *= 1 - smoothstep(0.5, 4, wP * pixelAngle / max(viewVec.z, 0.002));
     }
-    if (wSky > 0 && tex2Dlod(CryMT_WaterDepthSampler, float4(uvSky, 0, 0)).r >= 0.999)
+    float skyDepth = wSky > 0 ? tex2Dlod(CryMT_WaterDepthSampler, float4(uvSky, 0, 0)).r : 1;
+    // The cube is taken where the camera is: what stands near the camera (palms over the shore) shows in it in every
+    // direction it covers, and far water mirrored it (the user, village 2026-11-26) though it stands in front of that
+    // water, between it and the camera. Where the screen shows such a thing in the mirrored direction (nearer than the
+    // water point), the sky above it in place of the cube: the screen's, searched upwards, or the cube's towards the
+    // zenith. (crymt_gictl watertest 2: not.)
+    if (wSky > 0 && skyDepth < 0.999 && abs(wf.y - 2) > 0.5)
+    {
+      float metres = skyDepth * PS_NearFarClipDist.y;
+      float inFront = 1 - smoothstep(0.5, 0.8, metres / max(wP, 1e-3));
+      if (inFront > 0)
+      {
+        half3 skyAbove = 0;
+        float found = 0;
+        [loop] for (int k = 1; k <= 6 && found < 0.5; k++)
+        {
+          float2 up = uvSky - float2(0, 0.04 * k);
+          if (up.y > 0 && tex2Dlod(CryMT_WaterDepthSampler, float4(up, 0, 0)).r >= 0.999)
+          {
+            skyAbove = tex2Dlod(sceneMap, float4(up, 0, 0)).rgb;
+            found = 1;
+          }
+        }
+        if (found < 0.5)
+        {
+          float3 zenith = normalize(float3(rc.xy * 0.3, abs(rc.z) + 0.8));
+          half4 z4 = texCUBElod(CryMT_WaterEnvSampler, float4(zenith, 3));
+          skyAbove = hz.y > 1.5 ? z4.rgb : hz.y > 0.5 ? z4.rgb * z4.a * 16 : -2 * log(max(1 - z4.rgb, 0.001));
+          skyAbove *= hz.x > 0 ? hz.x : 1;
+        }
+        skyAbove = (skyAbove >= 0 && skyAbove < 1000) ? skyAbove : base.rgb;
+        base.rgb = lerp(base.rgb, skyAbove, inFront * wSky);
+      }
+    }
+    if (hz.w >= 1.5 && wSky > 0 && skyDepth >= 0.999)
     {
       half3 sky = tex2Dlod(sceneMap, float4(uvSky, 0, 0)).rgb;
       if (prevOn && CryMT_PrevUv(float4(Rh, 0), uvPrev))
@@ -613,6 +646,8 @@ half4 CryMT_WaterReflection(half4 planar, half3 viewVec, half3 normal, float4 sc
       base.rgb = lerp(base.rgb, sky, wSky);
     }
   }
+  if (hz.w < 1.5)
+    return base;
   float3 Eh = float3(uvP * wP, wP) + t0 * Rh;
   float3 origin = float3(uvP, hz.z / wP);
   float3 endPoint = float3(Eh.xy / Eh.z, hz.z / Eh.z);
@@ -776,6 +811,13 @@ half CryMT_GISSAOMix(float4 screenProj, half ssao)
   return CryMT_GIReplaces(screenProj, 1) ? 1 : ssao;
 }
 
+// Leaves keep the engine's SSAO (the top-left texel's green + 2; the panel's "Затенение листвы", default: GTAO left out on
+// them, the user 2026-11-26: flat in leaves against the SSAO).
+half CryMT_LeavesSSAOMix(float4 screenProj, half ssao)
+{
+  return tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).g > 1.5 ? ssao : CryMT_GISSAOMix(screenProj, ssao);
+}
+
 // A baked occlusion factor (bit: 2 RAM, 4 sky amount, 8 TerrainAO, 16 the terrain's vertex AO), or 1 where the GI
 // replaces it.
 half CryMT_GIBakedMix(float4 screenProj, half baked, half bit)
@@ -819,6 +861,11 @@ half CryMT_GISpecular(float4 screenProj)
 }
 
 half CryMT_GISSAOMix(float4 screenProj, half ssao)
+{
+  return ssao;
+}
+
+half CryMT_LeavesSSAOMix(float4 screenProj, half ssao)
 {
   return ssao;
 }
@@ -1494,8 +1541,10 @@ const char* const kPom = R"(// CryMT: parallax occlusion mapping for the terrain
 #if D3D10
 bool CryMT_POMOld()
 {
-  return tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).g < 0.5;
+  return fmod(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).g, 2) < 0.5;
 }
+
+
 #else
 bool CryMT_POMOld()
 {
@@ -2486,7 +2535,7 @@ std::wstring InstallGi()
                     Replace(frag, "    amb.xyz *= GetSkyAmount(", "    amb.xyz *= CryMT_GIBakedMix(pPass.IN.screenProj, GetSkyAmount(") &&
                     Replace(frag, "    pPass.IN.screenProj.xyzw);\n #else", "    pPass.IN.screenProj.xyzw), 4);\n #else") &&
                     Replace(frag, "    pPass.cAOMapVal = vAO.x*vAO.y*vAO.w;",
-                            "  #if %GRASS\n    pPass.cAOMapVal = vAO.x * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: grass keeps the engine's SSAO\n  #else\n    pPass.cAOMapVal = CryMT_GISSAOMix(pPass.IN.screenProj, vAO.x) * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI\n  #endif") &&
+                            "  #if %GRASS\n    pPass.cAOMapVal = vAO.x * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: grass keeps the engine's SSAO\n  #elif %LEAVES\n    pPass.cAOMapVal = CryMT_LeavesSSAOMix(pPass.IN.screenProj, vAO.x) * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: leaves by the panel's mode\n  #else\n    pPass.cAOMapVal = CryMT_GISSAOMix(pPass.IN.screenProj, vAO.x) * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI\n  #endif") &&
                     Replace(terrain, "AmbientOp.xyz * IN.Color.a * (vAO.x * vAO.y * vAO.w)); // ambient",
                             "CryMT_GIAmbient(AmbientOp.xyz * CryMT_GIBakedMix(IN.screenProj, IN.Color.a, 16), IN.screenProj) * "
                             "(CryMT_GISSAOMix(IN.screenProj, vAO.x) * CryMT_GITerrainAOMix(IN.screenProj, vAO.y) * vAO.w)); // ambient (CryMT GI)") &&

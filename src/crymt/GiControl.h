@@ -38,6 +38,11 @@ inline bool AaEdge(int mode)
     return mode == kAaEdge || mode == kAaSmaaEdge;
 }
 
+// Vegetation's AO (CRYMT_GI_LEAFAO, the panel's "Затенение растительности"): 0 GTAO weakened on leaves (grass the engine's SSAO),
+// 1 the engine's SSAO on leaves and grass, 2 GTAO in full on leaves (grass the SSAO), 3 GTAO alone: grass too, the engine's SSAO
+// off (r_SSAO 0, 0.25 ms; the user 2026-11-26: as the original or better without paying for both).
+constexpr int kLeafAoDefault = 3;
+
 struct GiControl
 {
     std::atomic<bool> active{false};
@@ -48,7 +53,9 @@ struct GiControl
     std::atomic<int> geometry{-1}; // voxel geometry: 0 off, 1 on, 2 with foliage as partly open
     std::atomic<int> gtao{-1};     // GTAO in place of the engine's SSAO 1, the SSAO 0
     std::atomic<int> gtaoFar{-1};  // GTAO's radius grows by itself every this many metres, 0 not; -1 as CRYMT_GI_GTAOFAR
+    std::atomic<int> leafAo{-1}, grassAo{-1}, gtaoFarStrength{-1}, leafShade{-1}, leafFar{-1}, gtaoFarFrom{-1}, leafBoost{-1}, leafCrown{-1}; // GTAO on leaves 0..2, grass occluding 0/1, far strength %; -1 as set
     std::atomic<int> gtaoTod{1};   // ... its strength times the level's SSAO amount 1 / 0 (A/B)
+    std::atomic<float> todSsao{-1.0f}; // the time of day's "SSAO amount multiplier" now (main, TodSsaoMultiplier), -1 unknown
     std::atomic<int> foliageGi{-1}, foliageBounce{-1}, foliageScatter{-1}; // leaves: the GI's occlusion / bounce / scattering x 100; -1 as set
     std::atomic<int> gtaoHistory{-1}; // GTAO's own history weight, the panel's index: 0 off, 1 0.5, 2 0.7, 3 0.9; -1 as
                                       // CRYMT_GI_GTAOHISTORY says
@@ -157,6 +164,24 @@ struct GiControl
     std::atomic<float> envOwnScale{1.0f}, envAllScale{1.0f}; // their strengths
 };
 extern GiControl g_giControl;
+
+// The vegetation's AO as a whole (the panel's "Набор AO растительности", crymt_gictl aopreset; the user, 2026-11-26: to compare
+// in the game): 0 the defaults (GTAO alone, the engine's SSAO off, crowns as the SSAO's), 1 as 1a94729 had it (GTAO weaker on
+// leaves - 20 % in the sun's shadow, 35 % far away -, grass with the engine's SSAO and occluding, no far strength, scattering
+// 0.6, GTAO's horizons on leaves).
+inline void ApplyAoPreset(int preset)
+{
+    const bool old = preset == 1;
+    g_giControl.leafAo = old ? 0 : -1;
+    g_giControl.leafShade = old ? 20 : -1;
+    g_giControl.leafFar = old ? 35 : -1;
+    g_giControl.grassAo = old ? 1 : -1;
+    g_giControl.gtaoFarStrength = old ? 100 : -1;
+    g_giControl.foliageScatter = old ? 60 : -1;
+    g_giControl.gtaoFarFrom = old ? 0 : -1;
+    g_giControl.leafCrown = old ? 0 : -1;
+    g_giControl.leafBoost = old ? 100 : -1;
+}
 
 // The panel's keys (main thread, Device::PanelKey).
 enum PanelAction

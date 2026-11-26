@@ -253,7 +253,7 @@
     {
         static const int env = [] {
             wchar_t v[8] = {};
-            return GetEnvironmentVariableW(L"CRYMT_TONEMAP", v, 8) ? std::min(std::max(_wtoi(v), 0), 3) : 0;
+            return GetEnvironmentVariableW(L"CRYMT_TONEMAP", v, 8) ? std::min(std::max(_wtoi(v), 0), 3) : 3; // AgX punchy (the user, 2026-11-26)
         }();
         return env;
     }

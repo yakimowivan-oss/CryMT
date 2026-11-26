@@ -124,6 +124,15 @@
         float sssReach = 4000.0f;          // CRYMT_SSS_REACH: metres from the camera; faded over the last quarter (the
                                            // materials take them beyond the shadow maps too: fragLib, Terrain). 4000 m
                                            // since 2026-11-12 (the user; 0.235 ms at 5120x1440 against 0.231 at 1000 m)
+        int leafAo = kLeafAoDefault;       // CRYMT_GI_LEAFAO: vegetation's ambient occlusion (GiControl.h kLeafAoDefault)
+        int leafShade = 20, leafFar = 50;  // CRYMT_GI_LEAFSHADE / CRYMT_GI_LEAFFAR: GTAO on leaves in the sun's shadow / far away, percent
+        int gtaoFarFrom = 30;              // CRYMT_GI_GTAOFARFROM: metres from which the far weakenings count on leaves (0 until
+                                           // 2026-11-26: crowns at 20-30 m lost their depth)
+        int leafBoost = 100;               // CRYMT_GI_LEAFBOOST: GTAO's occlusion on leaves, percent
+        int leafCrown = 15;                // CRYMT_GI_LEAFCROWN: leaves' occlusion as the SSAO's (covered part of a disc), its
+                                           // radius x 0.1 GTAO's (1..31); 0 GTAO's horizons (until 2026-11-26)
+        bool grassOccludes = false;        // CRYMT_GI_GRASSAO=1: grass blades occlude the ground in GTAO (a dark band at their foot)
+        int gtaoFarStrength = 60;          // CRYMT_GI_GTAOFARSTR: percent of GTAO's strength in the part its radius grows by distance
         float sssFacet = 0.08f;            // CRYMT_SSS_FACET: no shadow on surfaces the sun grazes (its cosine to their geometry
                                            // under this, fading; 0: as Bend's)
         float sssNear = 0.0f;              // CRYMT_SSS_NEAR: metres; nearer pixels get none
@@ -147,9 +156,9 @@
         float foliageBounce = 0.5f;        // CRYMT_GI_FOLIAGEBOUNCE: the bounce light on leaves times this (their occlusion
                                            // keeps CRYMT_GI_FOLIAGEGI); 0.5 with the bounce +50% overall = half of before
                                            // (the user, 2026-11-14)
-        float foliageScatter = 0.6f;       // CRYMT_GI_FOLIAGESCATTER: the share of the light leaves stop that goes on among them
+        float foliageScatter = 0.8f;       // CRYMT_GI_FOLIAGESCATTER: the share of the light leaves stop that goes on among them
                                            // (0 .. 0.95): canopies and bushes in the shade less black (trees at dawn were black,
-                                           // village 2026-11-25; 0: as before)
+                                           // village 2026-11-25; 0: as before; 0.8 the user's pick 2026-11-26)
         float grassGi = 1.0f;              // CRYMT_GI_GRASSGI: the same for grass (marked apart by the z-prepass), which keeps
                                            // the engine's SSAO in place of GTAO (2026-11-10, the user: grass flat, too bright)
         float foliageGi = 1.5f;            // CRYMT_GI_FOLIAGEGI: the GI's occlusion and bounce on grass and leaves (the foliage
@@ -283,6 +292,21 @@
             read(L"CRYMT_SSS_REACH", v.sssReach);
             read(L"CRYMT_SSS_NEAR", v.sssNear);
             read(L"CRYMT_SSS_FACET", v.sssFacet);
+            if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFAO", text, 32))
+                v.leafAo = std::min(std::max(_wtoi(text), 0), 3);
+            v.grassOccludes = GetEnvironmentVariableW(L"CRYMT_GI_GRASSAO", text, 32) && wcscmp(text, L"0") != 0;
+            if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFSHADE", text, 32))
+                v.leafShade = std::min(std::max(_wtoi(text), 0), 100);
+            if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFFAR", text, 32))
+                v.leafFar = std::min(std::max(_wtoi(text), 0), 100);
+            if (GetEnvironmentVariableW(L"CRYMT_GI_GTAOFARFROM", text, 32))
+                v.gtaoFarFrom = std::min(std::max(_wtoi(text), 0), 255);
+            if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFBOOST", text, 32))
+                v.leafBoost = std::min(std::max(_wtoi(text), 0), 250);
+            if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFCROWN", text, 32))
+                v.leafCrown = std::min(std::max(_wtoi(text), 0), 31);
+            if (GetEnvironmentVariableW(L"CRYMT_GI_GTAOFARSTR", text, 32))
+                v.gtaoFarStrength = std::min(std::max(_wtoi(text), 0), 100);
             read(L"CRYMT_SSS_WEAPONTHICK", v.sssWeaponThickness);
             if (GetEnvironmentVariableW(L"CRYMT_GI_BAKED", text, 32))
             {

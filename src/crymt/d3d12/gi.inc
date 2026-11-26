@@ -26,8 +26,26 @@
             wchar_t v[8] = {};
             return !(GetEnvironmentVariableW(L"CRYMT_GI_GTAOTOD", v, 8) && wcscmp(v, L"0") == 0);
         }();
-        return on && g_giControl.gtaoTod && m_ssaoFrame != ~0ull && m_ssaoFrame + 60 >= m_frame ? std::min(std::max(m_ssaoParams[0], 0.0f), 4.0f) : 1.0f;
+        if (!on || !g_giControl.gtaoTod)
+            return 1.0f;
+        if (m_ssaoFrame != ~0ull && m_ssaoFrame + 60 >= m_frame)
+            return std::min(std::max(m_ssaoParams[0], 0.0f), 4.0f);
+        // The engine's SSAO pass off (the vegetation's "GTAO alone"): the time of day's multiplier (r_SSAO_amount taken as 1).
+        const float tod = g_giControl.todSsao;
+        return tod >= 0 ? std::min(tod, 4.0f) : 1.0f;
     }
+    // Leaves' ambient occlusion (the panel's "Затенение листвы"): 0 GTAO, 1 the engine's SSAO (default: the game's look in
+    // foliage, the user 2026-11-26: GTAO flat in leaves against the SSAO), 2 GTAO without its weakening there.
+    static int LeafAo() { return g_giControl.leafAo >= 0 ? std::min(g_giControl.leafAo.load(), 3) : Gi().leafAo; }
+    // GTAO's weakening on leaves (GTAO mode): in the sun's shadow (CRYMT_GI_LEAFSHADE, percent; 20 until 2026-11-26) and far away
+    // (CRYMT_GI_LEAFFAR, percent at the far end; 35).
+    static int LeafShade() { return g_giControl.leafShade >= 0 ? g_giControl.leafShade.load() : Gi().leafShade; }
+    static int LeafFar() { return g_giControl.leafFar >= 0 ? g_giControl.leafFar.load() : Gi().leafFar; }
+    static int GtaoFarFrom() { return g_giControl.gtaoFarFrom >= 0 ? g_giControl.gtaoFarFrom.load() : Gi().gtaoFarFrom; }
+    static int LeafBoost() { return g_giControl.leafBoost >= 0 ? g_giControl.leafBoost.load() : Gi().leafBoost; }
+    static int LeafCrown() { return g_giControl.leafCrown >= 0 ? g_giControl.leafCrown.load() : Gi().leafCrown; }
+    static bool GrassOccludes() { return g_giControl.grassAo >= 0 ? g_giControl.grassAo != 0 : Gi().grassOccludes; }
+    static int GtaoFarStrength() { return g_giControl.gtaoFarStrength >= 0 ? g_giControl.gtaoFarStrength.load() : Gi().gtaoFarStrength; }
     static int GtaoFar() { return g_giControl.gtaoFar >= 0 ? g_giControl.gtaoFar.load() : GtaoFarBase(); }
 
     bool PsUsesGiPlaceholder() const
@@ -335,7 +353,7 @@
         float c[kGiConstants] = {static_cast<float>(m_giFullW), static_cast<float>(m_giFullH), static_cast<float>(m_giW), static_cast<float>(m_giH),
                                  1.0f / m_giProj[0], 1.0f / m_giProj[5], m_giProj[10], m_giProj[14],
                                  0.0f, 0.0f, 0.0f, m_giReset ? 0.0f : s.temporal,
-                                 s.maxDistance, static_cast<float>((g_giControl.giTest & 2 ? 5 : m_giFrame & 1023) + 2048 * ((s.pbrLite ? 1 : 0) + (s.pbrEnv ? 0 : 2) + (s.specShadow ? 4 : 0) + (s.envSun ? 8 : 0) +
+                                 s.maxDistance, static_cast<float>((g_giControl.giTest & 2 ? 5 : m_giFrame & 1023) + (LeafAo() == 1 ? 1024 : 0) + 2048 * ((s.pbrLite ? 1 : 0) + (s.pbrEnv ? 0 : 2) + (s.specShadow ? 4 : 0) + (s.envSun ? 8 : 0) +
                                                              (EnvEngineOn() && m_ldrCubeReady && (!g_giControl.active || g_giControl.envAll) ? 16 : 0)) +
                                                      65536 * (4 - std::min(std::max((s.envShape + 12) / 25, 0), 4)) + 524288 * (s.suitEnv & 3) +
                                                      2097152 * ((s.pbrEnergy ? 0 : 1) + (s.pbrSmith ? 0 : 2) + (s.pbrLightFresnel ? 0 : 4))), s.debug, (s.fixedNoise ? 1.0f : 0.0f) + (s.nearest ? 2.0f : 0.0f) + (s.farProbes && s.probes > 0 ? 4.0f : 0.0f) + (s.narrowNormals ? 8.0f : 0.0f) +
@@ -507,6 +525,7 @@
             {
                 // GTAO: half-size occlusion; its blur blended with the previous frame's (the history, reprojected);
                 // then the factor on the full-size GI just written.
+                g_gtaoTick = GetTickCount64();
                 const UINT aoScale = s.gtaoFull ? 1 : 2;
                 const UINT aoW = (m_giFullW + aoScale - 1) / aoScale, aoH = (m_giFullH + aoScale - 1) / aoScale;
                 if (m_foliageSrv && m_foliageW == m_giFullW && m_foliageH == m_giFullH)
@@ -530,7 +549,20 @@
                 // motionParams.z for this pass: the radius' growth per metre (CRYMT_GI_GTAOFAR)
                 const float gtaoFar = GtaoFar() > 0 ? 1.0f / static_cast<float>(GtaoFar()) : 0.0f;
                 m_list->SetComputeRoot32BitConstants(0, 1, &gtaoFar, 34);
+                // motionParams.w for this pass: 1 grass occludes, + 2 x the far part's strength (percent), + 512 the leaves' mode x 1,
+                // + 2048 x the leaves' occlusion (percent), + 2^19 x the leaves' crown radius (x 0.1 GTAO's; 0 GTAO's horizons)
+                const float gtaoBits = (GrassOccludes() ? 1.0f : 0.0f) + 2.0f * static_cast<float>(GtaoFarStrength()) + 512.0f * static_cast<float>(LeafAo()) +
+                                       2048.0f * static_cast<float>(LeafBoost()) + 524288.0f * static_cast<float>(LeafCrown());
+                m_list->SetComputeRoot32BitConstants(0, 1, &gtaoBits, 35);
+                // motionParams.y for this pass: the leaves' factors (percent) in the sun's shadow + 128 x far away; GTAO in full: none
+                // GTAO in full on leaves (2): none; GTAO alone (3): none in the shade, the far one kept (a far forest 13 % darker than
+                // the SSAO's with none, village 2026-11-26).
+                const int mode = LeafAo();
+                // + 16384 x the metres from which the far weakenings count
+                const float leafBits = static_cast<float>((mode >= 2 ? 100 : LeafShade()) + 128 * (mode == 2 ? 100 : LeafFar()) + 16384 * GtaoFarFrom());
+                m_list->SetComputeRoot32BitConstants(0, 1, &leafBits, 33);
                 m_list->Dispatch((aoW + 7) / 8, (aoH + 7) / 8, 1);
+                m_list->SetComputeRoot32BitConstants(0, 1, &c[33], 33); // the strength again for the passes after
                 D3D12_RESOURCE_BARRIER rawToRead = Transition(m_aoRaw, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 m_list->ResourceBarrier(1, &rawToRead);
                 m_list->SetPipelineState(m_aoBlurPso);
@@ -551,6 +583,8 @@
                 const float scatter = std::min(std::max(g_giControl.foliageScatter >= 0 ? g_giControl.foliageScatter / 100.0f : s.foliageScatter, 0.0f), 0.95f);
                 m_list->SetComputeRoot32BitConstants(0, 1, &scatter, 32);
                 m_list->SetComputeRoot32BitConstants(0, 1, &foliageGi, 34);
+                const float leafMode = static_cast<float>(LeafAo());
+                m_list->SetComputeRoot32BitConstants(0, 1, &leafMode, 35); // motionParams.w: the leaves' AO mode
                 m_list->Dispatch((m_giFullW + 7) / 8, (m_giFullH + 7) / 8, 1);
                 PassNameEnd();
                 m_barriers.push_back(Transition(m_aoRaw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));

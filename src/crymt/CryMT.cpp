@@ -53,6 +53,7 @@ bool D3DLayerDlssScreen(uint32_t* width, uint32_t* height);
 void Dx12CaptureNow(int frames, int flags); // D3D12Backend.cpp: the capture key
 void Dx12SetObjectMotion(bool on);           // D3D12Backend.cpp: object velocities in DLSS's motion vectors
 bool Dx12DlssActive();                       // D3D12Backend.cpp: DLSS runs (Streamline started on an RTX card)
+bool Dx12GtaoRunning(uint32_t ms);           // D3D12Backend.cpp: GTAO ran within that many milliseconds
 int Dx12AaMode();                            // D3D12Backend.cpp: the anti-aliasing mode now (GiControl.h kAa*)
 bool D3DLayerScreen(uint32_t* width, uint32_t* height);
 extern uint64_t g_gcDeferred;
@@ -10131,6 +10132,75 @@ int LightAreasBase()
     return base;
 }
 
+void ConsoleCommand(const char* command); // below
+void* TimeOfDayObject();                  // below
+
+// The time of day's "SSAO amount multiplier" (ITimeOfDay GetVariableCount slot 0, GetVariableInfo slot 1, Mod SDK order; the
+// info: the name's pointer at 0, the parameter's id and type, the value at byte 16 - then its min and max), -1 not found.
+// The engine's SSAO pass carries it in its amount (seen 2026-11-26: Core 2.5 = SSAO_params.x 2.5, Island 9:00 0.994 =
+// 0.994); with that pass off GTAO takes it from here (GiControl::todSsao). Main, once a frame.
+float TodSsaoMultiplier()
+{
+    void* tod = TimeOfDayObject();
+    if (!tod)
+        return -1.0f;
+    const auto* vt = *reinterpret_cast<void* const* const*>(tod);
+    const auto count = reinterpret_cast<int (*)(void*)>(vt[0]);
+    const auto info = reinterpret_cast<bool (*)(void*, int, void*)>(vt[1]);
+    static int index = -1;   // the variable's
+    alignas(8) uint8_t buf[256]; // the info is 40 bytes
+    auto named = [&](int i) {
+        memset(buf, 0, sizeof(buf));
+        if (!info(tod, i, buf))
+            return false;
+        const char* name = *reinterpret_cast<const char* const*>(buf);
+        return name && strcmp(name, "SSAO amount multiplier") == 0;
+    };
+    const int n = count(tod);
+    if (n <= 0 || n > 512)
+        return -1.0f;
+    if (index < 0 || index >= n || !named(index))
+    {
+        index = -1;
+        for (int i = 0; i < n && index < 0; ++i)
+            if (named(i))
+                index = i;
+        if (index < 0)
+            return -1.0f;
+        FocusLog("time of day: 'SSAO amount multiplier' variable %d of %d, %.3f", index, n, reinterpret_cast<const float*>(buf)[4]);
+    }
+    const float v = reinterpret_cast<const float*>(buf)[4];
+    return std::isfinite(v) && v >= 0.0f && v <= 16.0f ? v : -1.0f;
+}
+
+// Vegetation's AO "GTAO alone" (GiControl.h kLeafAoDefault 3) turns the engine's SSAO pass off (r_SSAO 0: 0.25 ms at 2560x1440;
+// the AO target with TerrainAO and the fill lights stays: counted, 2026-11-26) while GTAO runs (a pass within 0.5 s); on again
+// when it has not run for 3 s (GI off, GTAO off, a load) or in another mode. Main, once a frame; only what CryMT turned off is
+// turned on again. GiControl::active is no test of that (any crymt_gictl sets it): with it the GI-less DLAA preset lost every AO
+// (that golden run also crashed at its first frame after the load, cause not proven, 2026-11-26).
+void ApplySsaoOff()
+{
+    g_giControl.todSsao = TodSsaoMultiplier();
+    static int applied = -1; // 0: CryMT turned it off
+    static const int base = [] {
+        wchar_t v[8] = {};
+        return GetEnvironmentVariableW(L"CRYMT_GI_LEAFAO", v, 8) ? std::min(std::max(_wtoi(v), 0), 3) : kLeafAoDefault;
+    }();
+    const int mode = g_giControl.leafAo >= 0 ? g_giControl.leafAo.load() : base;
+    const bool want = mode == 3 && g_giControl.enabled && g_giControl.gtao != 0;
+    const bool off = want && Dx12GtaoRunning(applied == 0 ? 3000 : 500);
+    if (off && applied != 0)
+    {
+        ConsoleCommand("r_SSAO 0");
+        applied = 0;
+    }
+    else if (!off && applied == 0)
+    {
+        ConsoleCommand("r_SSAO 1");
+        applied = 1;
+    }
+}
+
 // Once a frame on main, as ApplyFullOpacity; false at a site that is not the engine's.
 bool ApplyLightAreas()
 {
@@ -11016,6 +11086,24 @@ void RunTestCommands()
                 g_giControl.foliageBounce = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 300), keepGi = true;
             else if (_stricmp(name, "foliagescatter") == 0) // ... the light scattered among them
                 g_giControl.foliageScatter = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 95), keepGi = true;
+            else if (_stricmp(name, "leafao") == 0) // leaves' AO: 0 GTAO, 1 the engine's SSAO, 2 GTAO in full
+                g_giControl.leafAo = std::min(std::max(v, 0), 3), keepGi = true;
+            else if (_stricmp(name, "leafshade") == 0) // GTAO on leaves in the sun's shadow, percent
+                g_giControl.leafShade = std::min(std::max(v, 0), 100), keepGi = true;
+            else if (_stricmp(name, "leaffar") == 0) // ... far away, percent
+                g_giControl.leafFar = std::min(std::max(v, 0), 100), keepGi = true;
+            else if (_stricmp(name, "gtaofarfrom") == 0) // metres from which GTAO's far weakenings count
+                g_giControl.gtaoFarFrom = std::min(std::max(v, 0), 255), keepGi = true;
+            else if (_stricmp(name, "leafboost") == 0) // GTAO's occlusion on leaves, percent
+                g_giControl.leafBoost = std::min(std::max(v, 0), 250), keepGi = true;
+            else if (_stricmp(name, "aopreset") == 0) // the vegetation's AO: 0 the defaults, 1 as 1a94729 (GiControl.h ApplyAoPreset)
+                ApplyAoPreset(v), keepGi = true;
+            else if (_stricmp(name, "leafcrown") == 0) // leaves' occlusion as the SSAO's: radius x 0.1 GTAO's, 0 GTAO's horizons
+                g_giControl.leafCrown = std::min(std::max(v, 0), 31), keepGi = true;
+            else if (_stricmp(name, "grassao") == 0) // grass occludes the ground in GTAO 1 / 0
+                g_giControl.grassAo = v ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "gtaofarstr") == 0) // GTAO's strength in its far part, percent
+                g_giControl.gtaoFarStrength = std::min(std::max(v, 0), 100), keepGi = true;
             else if (_stricmp(name, "gtaotod") == 0) // ... times the level's SSAO amount 1 / 0
                 g_giControl.gtaoTod = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "gtaofar") == 0) // GTAO's radius grows by itself every this many metres (0 not)
@@ -11272,6 +11360,7 @@ void GiHotkeys()
 {
     ApplyFullOpacity(); // the panel's "decals, glass under >4 lights" (main, once a frame)
     ApplyLightAreas();
+    ApplySsaoOff();
     if (!g_giKeys)
         return;
     LARGE_INTEGER now, freq;

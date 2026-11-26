@@ -1742,6 +1742,12 @@ void Dx12EngineEnvCube(ID3D10Resource* cube)
     dx12::g_engineCubePending = cube;
 }
 
+// GTAO ran within the last `ms` milliseconds (the GI on, GTAO in place of the engine's SSAO).
+bool Dx12GtaoRunning(uint32_t ms)
+{
+    return dx12::g_device && GetTickCount64() - dx12::g_gtaoTick.load() < ms;
+}
+
 bool Dx12DlssActive()
 {
     return dx12::g_device && dx12::g_screenWidth.load() != 0 && AaTemporal(Dx12AaMode());

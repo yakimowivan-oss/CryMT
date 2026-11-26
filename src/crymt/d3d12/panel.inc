@@ -29,6 +29,15 @@
         const char* bar = strchr(s, '|');
         return !bar ? std::string(s) : ru ? std::string(s, bar - s) : std::string(bar + 1);
     }
+    // The index of the value nearest v in a row's list of values.
+    static int PanelNearest(const int* values, int count, int v)
+    {
+        int best = 0;
+        for (int i = 1; i < count; i++)
+            if (abs(values[i] - v) < abs(values[best] - v))
+                best = i;
+        return best;
+    }
     static bool PanelRussian()
     {
         static const bool ru = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
@@ -101,7 +110,16 @@
         static const char* const fullOpacity[] = {"КАК В ИГРЕ (БЛЕДНЕЮТ)|AS THE GAME (PALE)", "ИСПРАВЛЕНО|FIXED"};
         static const char* const onOff[] = {"ВЫКЛ|OFF", "ВКЛ|ON"};
         static const char* const ao[] = {"SSAO ИГРЫ|GAME'S SSAO", "GTAO"};
+        static const char* const leafAo[] = {"GTAO, СЛАБЕЕ НА ЛИСТВЕ|GTAO, WEAKER ON LEAVES", "SSAO ИГРЫ|GAME'S SSAO", "GTAO ЦЕЛИКОМ НА ЛИСТВЕ|GTAO IN FULL ON LEAVES",
+                                             "ТОЛЬКО GTAO (SSAO ВЫКЛ)|GTAO ALONE (SSAO OFF)"};
+        static const char* const farStr[] = {"50%", "60%", "75%", "100%"};
+        static const int farStrs[4] = {50, 60, 75, 100};
         static const char* const leafScatter[] = {"ВЫКЛ|OFF", "0.3", "0.6", "0.8"};
+        static const char* const crown[] = {"ВЫКЛ (ГОРИЗОНТЫ GTAO)|OFF (GTAO'S HORIZONS)", "РАДИУС 1.0|RADIUS 1.0", "РАДИУС 1.5|RADIUS 1.5", "РАДИУС 2.0|RADIUS 2.0", "РАДИУС 2.5|RADIUS 2.5"};
+        static const int crowns[5] = {0, 10, 15, 20, 25};
+        static const char* const leafBoost[] = {"70%", "85%", "100%", "115%", "130%"};
+        static const int leafBoosts[5] = {70, 85, 100, 115, 130};
+        static const char* const aoPreset[] = {"НОВЫЙ (ПО УМОЛЧАНИЮ)|NEW (DEFAULT)", "КАК В 1a94729|AS IN 1a94729"};
         static const int leafScatters[4] = {0, 30, 60, 80};
         static const char* const gtaoAcc[] = {"ВЫКЛ|OFF", "0.5", "0.7", "0.9"};
         static const char* const contact[] = {"ВЫКЛ|OFF", "СТАРЫЕ, 12 ШАГОВ|OLD, 12 STEPS", "SSS (BEND)"};
@@ -183,6 +201,33 @@
             // The radius' growth with the distance (GtaoFar; the user, 2026-11-25: the SSAO shades recesses of far mountains).
             {1, "GTAO вдали (как SSAO)|GTAO far away (as the SSAO)", 0, 1, 1, true, onOff, 0, nullptr, [] { return GtaoFar() > 0 ? 1 : 0; },
              [] { return GtaoFarBase() > 0 ? 1 : 0; }, [](int v) { g_giControl.gtaoFar = v ? (GtaoFarBase() > 0 ? GtaoFarBase() : 8) : 0; }, true, nullptr},
+            {1, "Сила GTAO вдали|GTAO far away, strength", 0, 3, 1, false, farStr, 0, nullptr,
+             [] { const int v = GtaoFarStrength(); return v <= 55 ? 0 : v <= 67 ? 1 : v <= 87 ? 2 : 3; },
+             [] { const int v = Gi().gtaoFarStrength; return v <= 55 ? 0 : v <= 67 ? 1 : v <= 87 ? 2 : 3; }, [](int v) { g_giControl.gtaoFarStrength = farStrs[v]; }, true, nullptr},
+            // The vegetation's AO as a whole: the defaults or as 1a94729 had it (GiControl.h ApplyAoPreset; the user, 2026-11-26).
+            {1, "Набор AO растительности|Vegetation's AO set", 0, 1, 1, true, aoPreset, 0, nullptr,
+             [] {
+                 const int scatter = g_giControl.foliageScatter.load();
+                 return LeafAo() == 0 && LeafShade() == 20 && LeafFar() == 35 && GrassOccludes() && GtaoFarStrength() == 100 && scatter == 60 &&
+                                GtaoFarFrom() == 0 && LeafCrown() == 0 && LeafBoost() == 100
+                            ? 1
+                            : 0;
+             },
+             [] { return 0; }, [](int v) { ApplyAoPreset(v); }, true, nullptr},
+            // Leaves' AO (CRYMT_GI_LEAFAO; the user, 2026-11-26: GTAO flat in leaves against the SSAO).
+            {1, "Затенение растительности|Vegetation's occlusion", 0, 3, 1, true, leafAo, 0, nullptr, [] { return LeafAo(); },
+             [] { return Gi().leafAo; }, [](int v) { g_giControl.leafAo = v; }, true, nullptr},
+            // Leaves' occlusion as the engine's SSAO gives it, dark toward the trunk (CRYMT_GI_LEAFCROWN; the user, 2026-11-26:
+            // GTAO shaded the crowns evenly, speckled), and its strength (CRYMT_GI_LEAFBOOST).
+            {1, "Объём крон (как SSAO)|Crown depth (as the SSAO)", 0, 4, 1, false, crown, 0, nullptr,
+             [] { return PanelNearest(crowns, 5, LeafCrown()); }, [] { return PanelNearest(crowns, 5, Gi().leafCrown); },
+             [](int v) { g_giControl.leafCrown = crowns[v]; }, true, nullptr},
+            {1, "Сила затенения листвы|Leaves' occlusion strength", 0, 4, 1, false, leafBoost, 0, nullptr,
+             [] { return PanelNearest(leafBoosts, 5, LeafBoost()); }, [] { return PanelNearest(leafBoosts, 5, Gi().leafBoost); },
+             [](int v) { g_giControl.leafBoost = leafBoosts[v]; }, true, nullptr},
+            // Grass blades as occluders of the ground (CRYMT_GI_GRASSAO; the user: a dark band at the grass's foot).
+            {1, "Трава затеняет землю (GTAO)|Grass occludes the ground (GTAO)", 0, 1, 1, true, onOff, 0, nullptr, [] { return GrassOccludes() ? 1 : 0; },
+             [] { return Gi().grassOccludes ? 1 : 0; }, [](int v) { g_giControl.grassAo = v; }, true, nullptr},
             // The light among leaves (CRYMT_GI_FOLIAGESCATTER): trees and bushes in the shade went black under the GI.
             {1, "Рассеяние света в листве|Light scattered in leaves", 0, 3, 1, false, leafScatter, 0, nullptr,
              [] {
