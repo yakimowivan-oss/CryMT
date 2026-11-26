@@ -222,6 +222,16 @@
         }();
         return env;
     }
+    // The materials' reflections projected on the camera's room (CryMT.cpp EnvBoxUpdate): CRYMT_ENVBOX, default 0 until the
+    // user has looked (2026-11-26).
+    static int EnvBoxBase()
+    {
+        static const int env = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_ENVBOX", v, 8) ? (_wtoi(v) != 0 ? 1 : 0) : 0;
+        }();
+        return env;
+    }
     // Its brightness on the water (CRYMT_ENVCUBE_SCALE, default 1: the engine drew it as it draws the planar reflection).
     static float EngineCubeScale()
     {

@@ -37,7 +37,7 @@
         D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 2}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.Num32BitValues = 8;
+        params[0].Constants.Num32BitValues = 32; // 8 for every entry, then the box projection's 24 (cubePrefilter's last level)
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {2, ranges};
         D3D12_STATIC_SAMPLER_DESC linear{};
@@ -409,13 +409,21 @@
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, m_ldrCubeUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, m_ldrCubeOwnUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             const float r = std::min(m / 6.0f, 1.0f), alpha = r * r;
-            uint32_t k[8] = {dsize, 0, 0, 0, 0, 0, 0, size};
+            // The last level (1 x 1 a face) holds the box projection's data (CryMT.cpp EnvBoxUpdate) when the levels the
+            // shaders read for colour (up to 6, fragLib and matssr) end before it: a cube of 128 or more.
+            const bool boxLevel = m + 1 == mips && m >= 7;
+            uint32_t k[32] = {dsize, boxLevel ? 1u : 0u, 0, 0, 0, 0, 0, size};
             const float mark = GlossEnv() ? 2.0f : 1.0f;
             memcpy(&k[2], &mark, sizeof(float));
             memcpy(&k[4], &alpha, sizeof(float));
             memcpy(&k[5], &scaleAll, sizeof(float));
             memcpy(&k[6], &scaleOwn, sizeof(float));
-            m_list->SetComputeRoot32BitConstants(0, 8, k, 0);
+            memcpy(&k[8], m_envBox, sizeof(m_envBox));
+            if (boxLevel)
+                m_stats.envBoxWrites++;
+            else if (m + 1 == mips)
+                m_stats.envBoxNoLevel++;
+            m_list->SetComputeRoot32BitConstants(0, 32, k, 0);
             m_list->SetComputeRootDescriptorTable(1, gpu);
             m_list->Dispatch((dsize + 7) / 8, (dsize + 7) / 8, 6);
         }

@@ -37,7 +37,26 @@ cbuffer Constants : register(b0)
     float encWorld;    // 1: the scene taken as the cube holds it (without B)
     float firstMode;   // the first-person view's stock materials: 0 the engine's way, the scene as on the screen; 1 the same, as
                        // the cube holds it; 2 as B; 3 as B, low reflectances lifted
+    float2 boxPad;
+    float4 boxH[4];    // ps, the box projection: a pixel's point from s = (u w, v w, w): its offset from the camera (world) is
+                       // s.x boxH[0] + s.y boxH[1] + s.z boxH[2] + boxH[3] (xyz); w of 0..2 the camera's place
 };
+
+// The box projection (Settings.cpp kEnvBoxDecl, CryMT_BoxProject; the cube's last level holds the camera room's box): the
+// cube read in the direction fragLib read it, so the part the material took is the part taken away.
+float3 BoxProject(float3 R, float3 P, float3 B, float2 cs, float3 h, float3 C, float strength, float margin)
+{
+    const float3 r = normalize(R);
+    float3 q = P - B;
+    q.xy = float2(cs.x * q.x + cs.y * q.y, cs.x * q.y - cs.y * q.x);
+    const float3 rb = float3(cs.x * r.x + cs.y * r.y, cs.x * r.y - cs.y * r.x, r.z);
+    const float w = strength * saturate(1 - length(max(abs(q) - h, 0)) / max(margin, 0.01));
+    const float3 sg = rb >= 0 ? float3(1, 1, 1) : float3(-1, -1, -1);
+    const float3 tExit = (h - sg * q) / max(abs(rb), 1e-5);
+    const float t = max(min(min(tExit.x, tExit.y), tExit.z), 0);
+    const float3 d = normalize(P + r * t - C);
+    return w > 0 ? normalize(lerp(r, d, w)) : R;
+}
 
 void vs(uint id : SV_VertexID, out float4 pos : SV_Position)
 {
@@ -345,7 +364,24 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const float4 rd = reflDir.Load(p);
     if (debug > 0.5) // the weapon's hits cyan, the world's magenta
         return float4((rd.w >= 1.5 ? float3(0, 1, 1) : float3(1, 0, 1)) * h.a * strength, 0);
-    const float3 cubeSeen = max(cube.SampleLevel(linearClamp, rd.xyz, kr.a * 6).rgb, 0);
+    float3 cubeDir = rd.xyz;
+    const float4 b0 = cube.SampleLevel(linearClamp, float3(1, 0, 0), 16);
+    if (b0.w < -1000) // the box projection's data in the cube's last level: read where fragLib read
+    {
+        const float4 b1 = cube.SampleLevel(linearClamp, float3(-1, 0, 0), 16), b2 = cube.SampleLevel(linearClamp, float3(0, 1, 0), 16);
+        const float4 b3 = cube.SampleLevel(linearClamp, float3(0, -1, 0), 16), b4 = cube.SampleLevel(linearClamp, float3(0, 0, 1), 16);
+        float3 H = 0; // the first-person view (its own depth range): at the camera
+        const float zP = hiz.Load(p);
+        if (rd.w < 1.5 && zP > 0)
+        {
+            const float wP = F(7).z / zP;
+            const float3 s3 = float3((p.xy + 0.5) / screenSize * wP, wP);
+            H = s3.x * boxH[0].xyz + s3.y * boxH[1].xyz + s3.z * boxH[2].xyz + boxH[3].xyz;
+        }
+        const float3 P = float3(boxH[0].w, boxH[1].w, boxH[2].w) + H;
+        cubeDir = BoxProject(rd.xyz, P, b0.xyz + b1.xyz, float2(b1.w, b2.w), b2.xyz, b3.xyz + b4.xyz, b3.w, b4.w);
+    }
+    const float3 cubeSeen = max(cube.SampleLevel(linearClamp, cubeDir, kr.a * 6).rgb, 0);
     // Never more taken away than the cube's part added (k cube): the pixel cannot go below what it was without it.
     // So without B, and for the first-person view's stock materials unless its setting (firstMode) says B: their reflectance
     // (SCAR 1.1 %, the suit 1.6 % at x4; a dielectric has 4 %) shows only by the engine's light factor (6 in the sun).

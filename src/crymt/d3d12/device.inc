@@ -148,6 +148,18 @@ void Device::PassName(const char* text)
         RunSmaa(m_sceneBackbuffer, true);
         return;
     }
+    // CryMT.cpp EnvBoxUpdate before each face of the engine's cube: the box projection's data the face's encode writes into
+    // the materials' cubes (EncodeMaterialsCube).
+    if (!strncmp(text, "CryMT env box ", 14))
+    {
+        float data[24];
+        m_stats.envBoxMarks++;
+        if (CryMTEnvBox(static_cast<uint32_t>(strtoul(text + 14, nullptr, 10)), data))
+            memcpy(m_envBox, data, sizeof(data));
+        else
+            m_stats.envBoxLost++;
+        return;
+    }
     // CryMT.cpp GpuBatchList around the top scene's glow lists.
     if (!strcmp(text, "CryMT glow") || !strcmp(text, "CryMT glow end"))
     {

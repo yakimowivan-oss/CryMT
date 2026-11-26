@@ -91,7 +91,8 @@ const char* const kEnvAll = R"(#if D3D10
     // The level by the gloss: the engine's cube holds GGX of roughness L / 6 at level L (the voxel cube one level):
     // alpha from the specular power (sqrt(2 / (n + 2))), roughness sqrt(alpha).
     half crymtLod = 6 * sqrt(sqrt(2 / (pPass.fSpecPow + 2)));
-    half4 crymtCube4 = texCUBElod(CryMT_EnvSampler, float4(pPass.vReflVec.xyz, crymtLod));
+    pPass.crymtBoxDir = CryMT_BoxDir(CryMT_EnvSampler, pPass.vReflVec.xyz, pPass.IN.vView.xyz); // CryMT box projection (kEnvBoxDecl)
+    half4 crymtCube4 = texCUBElod(CryMT_EnvSampler, float4(pPass.crymtBoxDir, crymtLod));
     half3 crymtCube = crymtCube4.rgb;
     pPass.crymtGlossEnv = crymtCube4.a; // 2: A on (kGlossEnv)
     pPass.crymtEnvCube = half4(crymtCube, crymtLod / 6); // CryMT materials SSR: the cube's radiance taken
@@ -1223,6 +1224,46 @@ std::string Crlf(const std::string& s)
 // metre; y its reach, m; w 4242, the mark): without the mark (no CryMT back end, the editor's other viewports, a pass the
 // volume was not made for) the engine's fog exactly, whatever the engine left bound there (2026-11-15: the editor). The
 // pixel shader is renamed so no cached build of the old one (ShaderCache.pak) is used.
+// CryMT box projection of the environment (CryMT.cpp EnvBoxUpdate; 2026-11-26): the engine's cube is drawn at the camera, a
+// face a flush; a surface reads it towards where its reflected ray leaves the camera's room (its VisArea as a box: Lagarde
+// & Zanuttini's parallax-corrected cube maps), so walls, floor and lamps reflect where they are and stand still while the
+// camera walks. The back end writes the box into the materials' cubes' last level (1 x 1 a face, never read for colour):
+// +X the box centre's whole part (world, multiples of 8 m) and the mark -1024; -X the rest, the yaw's cosine; +Y the half
+// extents along the box's x, y, z, the yaw's sine; -Y the cube centre's whole part, the strength (0..1, the fades between
+// rooms); +Z the rest, the margin (m) over which points outside the box (another room seen through a portal) fade to the
+// plain lookup. Without the mark (another cube: the game's own maps, the voxels', the placeholder; the switch off) the
+// direction stays as it was. The materials' SSR (matssr.hlsl) projects its cube read the same way.
+const char* const kEnvBoxDecl = R"(
+#if D3D10
+float3 CryMT_BoxProject(float3 R, float3 P, float3 B, float2 cs, float3 h, float3 C, float strength, float margin)
+{
+  float3 r = normalize(R);
+  float3 q = P - B;
+  q.xy = float2(cs.x * q.x + cs.y * q.y, cs.x * q.y - cs.y * q.x);
+  float3 rb = float3(cs.x * r.x + cs.y * r.y, cs.x * r.y - cs.y * r.x, r.z);
+  float w = strength * saturate(1 - length(max(abs(q) - h, 0)) / max(margin, 0.01));
+  float3 sg = rb >= 0 ? float3(1, 1, 1) : float3(-1, -1, -1);
+  float3 tExit = (h - sg * q) / max(abs(rb), 1e-5);
+  float t = max(min(min(tExit.x, tExit.y), tExit.z), 0);
+  float3 d = normalize(P + r * t - C);
+  return w > 0 ? normalize(lerp(r, d, w)) : R;
+}
+
+// The lookup direction for reflection vector R at the point toPoint from the camera (IN.vView), from cube s's data.
+float3 CryMT_BoxDir(samplerCUBE s, float3 R, float3 toPoint)
+{
+  float4 b0 = texCUBElod(s, float4(1, 0, 0, 16));
+  if (b0.w > -1000)
+    return R;
+  float4 b1 = texCUBElod(s, float4(-1, 0, 0, 16));
+  float4 b2 = texCUBElod(s, float4(0, 1, 0, 16));
+  float4 b3 = texCUBElod(s, float4(0, -1, 0, 16));
+  float4 b4 = texCUBElod(s, float4(0, 0, 1, 16));
+  return CryMT_BoxProject(R, PS_WorldViewPos.xyz + toPoint, b0.xyz + b1.xyz, float2(b1.w, b2.w), b2.xyz, b3.xyz + b4.xyz, b3.w, b4.w);
+}
+#endif
+)";
+
 const char* const kPbrLite = R"(// CryMT PBR-lite for the game's own materials, no new textures (the user, 2026-11-15): the specular lobe's AA by the
 // normal's change over the pixel (as Kaplanyan & Hill: alpha^2 += min(2 (|dN/dx|^2 + |dN/dy|^2), 0.18), alpha^2 = 2 /
 // (n + 2): a highlight no longer glitters between pixels on bumpy rocks and edges) and Schlick's Fresnel on the
@@ -1742,9 +1783,9 @@ const char* const kEnvLevelAgain = R"(
   {
     float crymtLodM = 6 * sqrt(saturate(-1 - pPass.crymtEnvCube.a));
   #if %_TT3_TCUBE
-    half3 crymtNew = texCUBElod(envMapSamplerCUBE, float4(pPass.vReflVec.xyz, crymtLodM)).rgb;
+    half3 crymtNew = texCUBElod(envMapSamplerCUBE, float4(pPass.crymtBoxDir, crymtLodM)).rgb;
   #else
-    half3 crymtNew = texCUBElod(CryMT_EnvSampler, float4(pPass.vReflVec.xyz, crymtLodM)).rgb;
+    half3 crymtNew = texCUBElod(CryMT_EnvSampler, float4(pPass.crymtBoxDir, crymtLodM)).rgb;
   #endif
     pPass.cEnvironment *= min(crymtNew / max(pPass.crymtEnvCube.rgb, 1e-4), 16);
     pPass.crymtEnvCube = half4(crymtNew, crymtLodM / 6);
@@ -2355,11 +2396,17 @@ std::wstring InstallGi()
                             "  //////////////////////////////////////////////////////////////////////////////////////////////////\n  // Compute coeficients") &&
                     // A material's own cube map at the level of its gloss (the engine's copy holds GGX by level).
                     Replace(frag, "pPass.cEnvironment = GetEnvironmentCMap(envMapSamplerCUBE, pPass.vReflVec.xyz);",
-                            "half4 crymtOwn4 = texCUBElod(envMapSamplerCUBE, float4(pPass.vReflVec.xyz, 6 * sqrt(sqrt(2 / (pPass.fSpecPow + 2))))); // CryMT\n"
+                            "#if D3D10\n"
+                            "      pPass.crymtBoxDir = CryMT_BoxDir(envMapSamplerCUBE, pPass.vReflVec.xyz, pPass.IN.vView.xyz); // CryMT box projection (kEnvBoxDecl)\n"
+                            "#endif\n"
+                            "      half4 crymtOwn4 = texCUBElod(envMapSamplerCUBE, float4(pPass.crymtBoxDir, 6 * sqrt(sqrt(2 / (pPass.fSpecPow + 2))))); // CryMT\n"
                             "      pPass.cEnvironment = crymtOwn4.xyz;\n"
                             "      pPass.crymtGlossEnv = crymtOwn4.a;\n"
                             "      pPass.crymtEnvCube = half4(pPass.cEnvironment, sqrt(sqrt(2 / (pPass.fSpecPow + 2)))); // CryMT materials SSR") &&
-                    Replace(frag, "#include \"CommonRAM.cfi\"\n", std::string(kGiDecl) + kFPlusDecl + kPbrLite) && // PBR-lite before frag_final_composition (its Fresnel)
+                    Replace(frag, "#include \"CommonRAM.cfi\"\n", std::string(kGiDecl) + kFPlusDecl + kPbrLite + kEnvBoxDecl) && // PBR-lite before frag_final_composition (its Fresnel)
+                    // The environment's lookup direction (box projection, kEnvBoxDecl): the plain reflection until a lookup projects it.
+                    Replace(frag, "pPass.vReflVec = (2.0 * pPass.fNdotE * pPass.vNormal.xyz) - pPass.vView.xyz;",
+                            "pPass.vReflVec = (2.0 * pPass.fNdotE * pPass.vNormal.xyz) - pPass.vView.xyz; pPass.crymtBoxDir = pPass.vReflVec.xyz; // CryMT") &&
                     // The sun's shadow mask with CryMT's screen-space shadows, also beyond the shadow maps.
                     Replace(frag, "    pPass.cShadowOcclMap = tex2Dproj(shadowOccludeMapSampler, pPass.IN.screenProj.xyzw);",
                             "    pPass.cShadowOcclMap = tex2Dproj(shadowOccludeMapSampler, pPass.IN.screenProj.xyzw);\n"
@@ -2425,7 +2472,8 @@ std::wstring InstallGi()
                               "  half4 crymtReflDir;    // ... the reflection's direction (its length the light the environment is shaded by; w 1)\n"
                               "  half crymtGlossEnv;    // ... the cube's alpha: 2 where Illum's gloss map counts (A)\n"
                               "  half crymtMaskRed;     // CryMT: the shadow mask's red without the sun's screen-space shadows\n"
-                              "  half3 crymtSkyGi;      // CryMT GI: the sky's ambient with the GI (grass's share of the terrain's colour)\n") &&
+                              "  half3 crymtSkyGi;      // CryMT GI: the sky's ambient with the GI (grass's share of the terrain's colour)\n"
+                              "  half3 crymtBoxDir;     // CryMT: the environment's lookup direction, projected on the camera's room (kEnvBoxDecl)\n") &&
                     // ... k and the direction at the composition, and Illum / Metal writing them out (CRYMT_MATSSR_SHADERS=0: not).
                     (!matSsrShaders ||
                      (Replace(frag, "    pPass.cSpecularAcc.xyz += pPass.cEnvironment.xyz;                                // 1 alu        \n",
@@ -2440,7 +2488,8 @@ std::wstring InstallGi()
                               "      if (CryMT_EnvCubeFor2D()) // CryMT: the engine's cube in their place (the materials' SSR takes its part)\n"
                               "      {\n"
                               "        half crymtLod2 = 3; // as the 2D map made from the cube (RunEnv2D: level 3, GGX alpha 0.25): the game reads 2D maps without a level by the power\n"
-                              "        pPass.cEnvironment = texCUBElod(CryMT_EnvSampler, float4(pPass.vReflVec.xyz, crymtLod2)).rgb;\n"
+                              "        pPass.crymtBoxDir = CryMT_BoxDir(CryMT_EnvSampler, pPass.vReflVec.xyz, pPass.IN.vView.xyz); // CryMT box projection\n"
+                              "        pPass.cEnvironment = texCUBElod(CryMT_EnvSampler, float4(pPass.crymtBoxDir, crymtLod2)).rgb;\n"
                               "        pPass.crymtEnvCube = half4(pPass.cEnvironment, crymtLod2 / 6);\n"
                               "      }\n"
                               "#endif\n") &&

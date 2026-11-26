@@ -16,6 +16,7 @@ cbuffer C : register(b0)
   float scaleAll; // ... the materials' copies: every material's (dst), those with their own map (dst2)
   float scaleOwn;
   uint size0;     // ... the HDR copy's level-0 size
+  float4 box[6];  // cubePrefilter with face 1 (the materials' copies' last level): the box projection's data, a texel a face
 };
 
 // The direction of a D3D cube face's point (s, t in -1..1, t down).
@@ -94,6 +95,12 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
 {
   if (id.x >= size || id.y >= size)
     return;
+  if (face == 1) // the last level (1 x 1): the box projection's data (CryMT.cpp EnvBoxUpdate; fragLib's CryMT_BoxDir reads it)
+  {
+    dst[id] = box[id.z];
+    dst2[id] = box[id.z];
+    return;
+  }
   float2 st = (id.xy + 0.5) / size * 2 - 1;
   float3 n = normalize(CubeDir(id.z, st.x, st.y));
   float3 c;

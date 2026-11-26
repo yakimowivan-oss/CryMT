@@ -109,6 +109,13 @@
                 double c[3], cp[3];
                 CameraPlace(info->view, info->camPos, c);
                 CameraPlace(m_ssrPrevView, m_ssrPrevCamPos, cp);
+                // The materials' SSR's box projection (matssr.hlsl boxH): H's rows over s and its constant, w the camera's place.
+                for (int i = 0; i < 4; i++)
+                {
+                    for (int k = 0; k < 3; k++)
+                        m_matSsrBoxH[i * 4 + k] = static_cast<float>(h[i][k]);
+                    m_matSsrBoxH[i * 4 + 3] = i < 3 ? static_cast<float>(c[i]) : 0.0f;
+                }
                 double q[4][4] = {}; // (s, 1) -> the previous view (x, y, z, 1)
                 for (int i = 0; i < 4; i++)
                 {

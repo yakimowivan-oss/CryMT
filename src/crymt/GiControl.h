@@ -170,6 +170,8 @@ struct GiControl
     std::atomic<int> envCubeOwnLight{-1}; // ... its light: 0 the main view's GI, 1 its mean, 2 the engine's own; -1 as CRYMT_ENVCUBE_OWNLIGHT
     std::atomic<int> envCubeEntities{-1}; // ... entities in it (vehicles, characters, objects) 1 / 0; -1 as CRYMT_ENVCUBE_ENTITIES
     std::atomic<int> envCubeClouds{-1};   // ... the clouds in it 1 / 0 (they are entities too); -1 as CRYMT_ENVCUBE_CLOUDS
+    std::atomic<int> envBox{-1};          // the materials' reflections projected on the camera's room (its VisArea's box) 1 / 0;
+                                          // -1 as CRYMT_ENVBOX (CryMT.cpp EnvBoxUpdate)
     std::atomic<float> envOwnScale{1.0f}, envAllScale{1.0f}; // their strengths
 };
 extern GiControl g_giControl;

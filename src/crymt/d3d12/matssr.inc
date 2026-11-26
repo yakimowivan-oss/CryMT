@@ -279,7 +279,7 @@
         D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 8}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.Num32BitValues = 14;
+        params[0].Constants.Num32BitValues = 32; // 14, 2 unused, the box projection's pixel-to-point rows (boxH)
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {2, ranges};
@@ -608,12 +608,13 @@
         FlushBarriers();
         const int mode = MatSsrMode();
         const float scaleAll = g_giControl.active ? g_giControl.envAllScale.load() : 1.0f; // as the cube holds it (EncodeMaterialsCube)
-        const float k[14] = {static_cast<float>(m_reflW), static_cast<float>(m_reflH), MatSsrRough() / 100.0f, MatSsrStrength() / 100.0f,
-                             mode == 2 ? 1.0f : mode == 3 ? 2.0f : 0.0f, 120.0f, nearestOnly ? 1.0f : 0.0f, static_cast<float>(MatSsrWeapon()),
-                             MatSsrEdge() / 100.0f, std::max(scaleAll, 0.01f), MatSsrLightFree() ? 1.0f : 0.0f, smooth ? 1.0f : 0.0f,
-                             MatSsrEnc() ? 1.0f : 0.0f, static_cast<float>(MatSsrFirst())};
+        float k[32] = {static_cast<float>(m_reflW), static_cast<float>(m_reflH), MatSsrRough() / 100.0f, MatSsrStrength() / 100.0f,
+                       mode == 2 ? 1.0f : mode == 3 ? 2.0f : 0.0f, 120.0f, nearestOnly ? 1.0f : 0.0f, static_cast<float>(MatSsrWeapon()),
+                       MatSsrEdge() / 100.0f, std::max(scaleAll, 0.01f), MatSsrLightFree() ? 1.0f : 0.0f, smooth ? 1.0f : 0.0f,
+                       MatSsrEnc() ? 1.0f : 0.0f, static_cast<float>(MatSsrFirst())};
+        memcpy(&k[16], m_matSsrBoxH, sizeof(m_matSsrBoxH)); // the box projection (the ps reads its cube's data as fragLib does)
         m_list->SetComputeRootSignature(m_matSsrRoot);
-        m_list->SetComputeRoot32BitConstants(0, 14, k, 0);
+        m_list->SetComputeRoot32BitConstants(0, 32, k, 0);
         m_list->SetComputeRootDescriptorTable(1, gpu);
         m_list->SetPipelineState(m_matSsrCs[0]);
         m_list->Dispatch((m_reflW + 7) / 8, (m_reflH + 7) / 8, 1);
@@ -646,7 +647,7 @@
         FlushBarriers();
         m_list->SetGraphicsRootSignature(m_matSsrRoot);
         m_list->SetPipelineState(m_matSsrPso);
-        m_list->SetGraphicsRoot32BitConstants(0, 14, k, 0);
+        m_list->SetGraphicsRoot32BitConstants(0, 32, k, 0);
         m_list->SetGraphicsRootDescriptorTable(1, {gpu.ptr + 2 * kTable * g.srvInc});
         const D3D12_VIEWPORT viewport = {0, 0, static_cast<float>(m_reflW), static_cast<float>(m_reflH), 0, 1};
         const D3D12_RECT scissor = {0, 0, static_cast<LONG>(m_reflW), static_cast<LONG>(m_reflH)};

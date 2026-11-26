@@ -241,6 +241,8 @@ struct Stats
     uint64_t engineCubeDraws, engineCubeFaces[6]; // draws into the engine's environment cube (Dx12EngineEnvCube), per face
     uint64_t engineCubeUnbinds;                   // its source let go as a render target (ReleaseOutput)
     uint64_t engineCubeHdrRuns;                   // faces taken into the HDR copy (RunCubeUpdate)
+    uint64_t envBoxMarks, envBoxLost, envBoxWrites, envBoxNoLevel; // box projection: marks, their data written over, written into
+                                                                   // the materials' cubes, encodes whose cube had no free level
     uint64_t hizRuns; // RunHiz: frames whose depth pyramid was built (the water's SSR)
     uint64_t matSsrRuns, matSsrSkipped; // RunMatSsr: passes, frames it could not run (no cube, previous frame, pyramid)
     uint64_t reflLateDraws, matSsrLateRuns; // ... draws writing its targets after the main pass (the weapon), late passes

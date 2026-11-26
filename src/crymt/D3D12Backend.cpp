@@ -56,6 +56,7 @@ void CryMTSetAaMode(int mode);                  // CryMT.cpp, main thread: the p
 int CryMTFullOpacity();                         // CryMT.cpp: opacity under more than 4 lights kept, now and by default
 int CryMTFullOpacityBase();
 bool CryMTIsEditor();                           // CryMT.cpp: an editor hosts the engine (Editor.exe, CRYMT_EDITOR=1)
+bool CryMTEnvBox(uint32_t seq, float* out);     // CryMT.cpp EnvBoxUpdate: the box projection's data of a face (24 floats)
 GiControl g_giControl;
 
 namespace dx12
@@ -1316,6 +1317,8 @@ private:
     bool m_env2DFailed = false, m_ldr2DReady = false;
     D3D12_CPU_DESCRIPTOR_HANDLE m_ldrCubeSrv{}, m_ldrCubeUav[12]{}, m_ldrCubeOwnSrv{}, m_ldrCubeOwnUav[12]{};
     bool m_ldrCubeReady = false;
+    float m_envBox[24] = {};      // the box projection's data for the materials' cubes' last level (the "CryMT env box" mark)
+    float m_matSsrBoxH[16] = {};  // ... the materials' SSR's way from a pixel to its point (WaterPrevFrame; matssr.hlsl boxH)
     bool m_cubeFailed = false;
     bool m_hdrFaceValid[6] = {};
     int m_engineCubeLastFace = -1; // the face drawn in this cube render (AfterDraw)
@@ -1989,6 +1992,9 @@ void Dx12WriteStats(FILE* f, double frames)
             static_cast<unsigned long long>(s.engineCubeFaces[3]), static_cast<unsigned long long>(s.engineCubeFaces[4]),
             static_cast<unsigned long long>(s.engineCubeFaces[5]), static_cast<unsigned long long>(s.engineCubeUnbinds),
             static_cast<unsigned long long>(s.engineCubeHdrRuns));
+    fprintf(f, "  box projection: marks %llu (data written over %llu), written into the materials' cubes %llu, cubes without a free level %llu\n",
+            static_cast<unsigned long long>(s.envBoxMarks), static_cast<unsigned long long>(s.envBoxLost),
+            static_cast<unsigned long long>(s.envBoxWrites), static_cast<unsigned long long>(s.envBoxNoLevel));
     fprintf(f, "  screen-space shadows (Bend): made in %llu frames, %.2f dispatches each; frames without the z-prepass target %llu\n",
             static_cast<unsigned long long>(s.sssRuns), s.sssRuns ? static_cast<double>(s.sssDispatches) / s.sssRuns : 0.0,
             static_cast<unsigned long long>(s.sssNoDepth));

@@ -597,6 +597,7 @@ uint64_t g_phaseTicks[3], g_phaseFrames;
 uint64_t g_shadowDrawTicks, g_shadowDraws; // nested flushes of PrepareDepthMap (the shadow map draws)
 uint64_t g_preSignals;
 uint64_t g_envCubeFaces, g_envCubeFull, g_envCubeTicks, g_envCubeSkips, g_envCubeSwaps, g_envDepthFreed; // EnvCubeUpdate
+uint64_t g_envBoxChanges, g_envBoxFacesIn, g_envBoxFacesOut; // EnvBoxUpdate: room changes; faces handed a box / none
 // Main inside its top-level C3DEngine::RenderWorld (WorldPush / WorldPop): the flush is the scene's. The editor's previews
 // (Material Editor, the asset browser's previews and thumbnails: Sandbox X, 2026-11-19) flush objects of their own outside
 // it; the engine cube must not follow their cameras (EnvCubeUpdate, editor only). Flushes passed over: g_envCubeOffScene.
@@ -1360,6 +1361,9 @@ void WriteStats()
         }
         fprintf(f, "engine cube: own frame id %d, main's frame id caught up %llu times\n", EnvCubeOwnFrame(),
                 static_cast<unsigned long long>(g_frameIdCaughtUp));
+        fprintf(f, "engine cube: box projection: faces with a room %llu, without %llu, room changes %llu\n",
+                static_cast<unsigned long long>(g_envBoxFacesIn), static_cast<unsigned long long>(g_envBoxFacesOut),
+                static_cast<unsigned long long>(g_envBoxChanges));
         fprintf(f, "engine cube: light ids put back after its EF_ADDDlight %llu (lights outside the 3D engine's list %llu, overflow %llu)\n",
                 static_cast<unsigned long long>(g_cubeIdsRestored), static_cast<unsigned long long>(g_cubeIdsOutside),
                 static_cast<unsigned long long>(g_cubeIdsOverflow));
@@ -6450,6 +6454,232 @@ void EnvCubeShowPlayer(const CubeHiddenNode* nodes, int n)
         *nodes[i].flags = (*nodes[i].flags & ~0x100u) | (nodes[i].was & 0x100u);
 }
 
+// Box projection of the materials' reflections (2026-11-26, the user's stand: level 123; the reflections page's "Проекция по
+// комнате", crymt_gictl envbox, CRYMT_ENVBOX; off by default until the user has looked). The engine's cube stays at the
+// camera, a face a flush; a surface reads it in the direction from the cube's centre to where its reflected ray leaves the
+// camera's room (Lagarde & Zanuttini's parallax-corrected cube maps, 2012), so walls, floor and lamps reflect where they
+// are and stand still while the camera walks. The room: the VisArea the camera stands in (CryMT's snapshot of the level's
+// areas, g_visSnap; the smallest that holds it), as its outline's smallest enclosing rectangle (a yaw) over its height
+// range. Another area: the box morphs to it over 0.5 s; out of every area the projection fades out over 0.3 s. Points
+// outside the box (another room seen through a portal) fade to the plain lookup within 1 m of it. Handed to the back end
+// with each face (the mark "CryMT env box <n>", entry n of a ring), which writes it into the materials' cubes' last level
+// (1 x 1 a face, never read for colour: the shaders' levels end at 6; needs a cube of 128 or more).
+struct EnvBoxShape
+{
+    float c[3]; // the centre, world
+    float h[3]; // the half extents along the box's own x (at the yaw), y and z
+    float yaw;  // radians: the box's x axis in the world's xy
+};
+constexpr int kEnvBoxRing = 16;
+float g_envBoxRing[kEnvBoxRing][24];
+std::atomic<uint32_t> g_envBoxRingSeq[kEnvBoxRing];
+uint32_t g_envBoxSeq;
+
+// The back end at the "CryMT env box <n>" mark: entry n of the ring (24 floats), false when it was written over.
+bool CryMTEnvBox(uint32_t seq, float* out)
+{
+    std::atomic<uint32_t>& slot = g_envBoxRingSeq[seq % kEnvBoxRing];
+    if (slot.load(std::memory_order_acquire) != seq)
+        return false;
+    memcpy(out, g_envBoxRing[seq % kEnvBoxRing], sizeof(g_envBoxRing[0]));
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return slot.load(std::memory_order_relaxed) == seq;
+}
+
+// A quarter turn of the box's frame swaps its x and y extents: the yaw kept within -45 .. 45 degrees.
+void EnvBoxCanon(EnvBoxShape& b)
+{
+    constexpr float kQuarter = 1.5707963f;
+    while (b.yaw >= 0.5f * kQuarter)
+    {
+        b.yaw -= kQuarter;
+        std::swap(b.h[0], b.h[1]);
+    }
+    while (b.yaw < -0.5f * kQuarter)
+    {
+        b.yaw += kQuarter;
+        std::swap(b.h[0], b.h[1]);
+    }
+}
+
+// The VisArea the point stands in (in its outline and height range; the smallest when several hold it) as a box.
+bool EnvBoxRoom(const float p[3], EnvBoxShape& out)
+{
+    bool found = false;
+    float bestVolume = 1e30f;
+    AcquireSRWLockShared(&g_lampLock);
+    for (int i = 0; i < g_visSnapCount; i++)
+    {
+        const float* a = g_visSnap[i];
+        if (p[0] < a[0] || p[0] > a[2] || p[1] < a[1] || p[1] > a[3] || p[2] < a[4] || p[2] > a[5])
+            continue;
+        const int np = std::min(static_cast<int>(a[6]), 16);
+        bool inside = false;
+        for (int k = 0, j = np - 1; k < np; j = k++)
+        {
+            const float xk = a[8 + 2 * k], yk = a[9 + 2 * k], xj = a[8 + 2 * j], yj = a[9 + 2 * j];
+            if ((yk > p[1]) != (yj > p[1]) && p[0] < (xj - xk) * (p[1] - yk) / (yj - yk) + xk)
+                inside = !inside;
+        }
+        const float volume = (a[2] - a[0]) * (a[3] - a[1]) * (a[5] - a[4]);
+        if (!inside || volume >= bestVolume)
+            continue;
+        // The outline's smallest enclosing rectangle: one of its sides lies along an edge of the outline's hull; the
+        // outline's own edges are tried (exact for rectangles and convex outlines, a fair box for the rest).
+        float bestArea = 1e30f;
+        EnvBoxShape box{};
+        for (int k = 0; k < np; k++)
+        {
+            const int j = (k + 1) % np;
+            float ux = a[8 + 2 * j] - a[8 + 2 * k], uy = a[9 + 2 * j] - a[9 + 2 * k];
+            const float len = sqrtf(ux * ux + uy * uy);
+            if (len < 0.01f)
+                continue;
+            ux /= len;
+            uy /= len;
+            float u0 = 1e30f, u1 = -1e30f, v0 = 1e30f, v1 = -1e30f;
+            for (int m = 0; m < np; m++)
+            {
+                const float x = a[8 + 2 * m], y = a[9 + 2 * m];
+                const float u = x * ux + y * uy, v = y * ux - x * uy;
+                u0 = std::min(u0, u);
+                u1 = std::max(u1, u);
+                v0 = std::min(v0, v);
+                v1 = std::max(v1, v);
+            }
+            const float area = (u1 - u0) * (v1 - v0);
+            if (area < bestArea)
+            {
+                bestArea = area;
+                const float cu = 0.5f * (u0 + u1), cv = 0.5f * (v0 + v1);
+                box.c[0] = cu * ux - cv * uy;
+                box.c[1] = cu * uy + cv * ux;
+                box.h[0] = 0.5f * (u1 - u0);
+                box.h[1] = 0.5f * (v1 - v0);
+                box.yaw = atan2f(uy, ux);
+            }
+        }
+        if (bestArea >= 1e29f)
+            continue;
+        box.c[2] = 0.5f * (a[4] + a[5]);
+        box.h[2] = 0.5f * (a[5] - a[4]);
+        EnvBoxCanon(box);
+        out = box;
+        bestVolume = volume;
+        found = true;
+    }
+    ReleaseSRWLockShared(&g_lampLock);
+    return found;
+}
+
+// Each face (EnvCubeUpdate on the render thread, main held), before its start mark: the box for it and its mark.
+// The data (6 texels, one a face of the last level): +X the box centre's whole part (multiples of 8 m: exact in the cube's
+// half floats) and the mark -1024; -X the rest of it, the yaw's cosine; +Y the half extents, the yaw's sine; -Y the cube
+// centre's whole part, the strength; +Z the rest of it, the fade margin (m); -Z unused.
+void EnvBoxUpdate(const float cam[3])
+{
+    static const int base = EnvCubeSetting("CRYMT_ENVBOX", 0) != 0 ? 1 : 0;
+    const int setting = g_giControl.envBox.load();
+    const bool on = (setting >= 0 ? setting : base) != 0;
+    static EnvBoxShape cur, from, to, target; // target: the room as found (canonical), to: its form nearest the morph's start
+    static float strength;
+    static bool have;
+    static int64_t last, morphStart;
+    static const double freq = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return static_cast<double>(f.QuadPart);
+    }();
+    const int64_t now = Now();
+    const float dt = last ? static_cast<float>(std::min((now - last) / freq, 0.25)) : 0.0f;
+    last = now;
+    EnvBoxShape room{};
+    if (!on)
+    {
+        have = false;
+        strength = 0;
+    }
+    else if (EnvBoxRoom(cam, room))
+    {
+        bool same = have;
+        for (int k = 0; k < 3 && same; k++)
+            same = std::fabs(room.c[k] - target.c[k]) < 0.01f && std::fabs(room.h[k] - target.h[k]) < 0.01f;
+        same = same && std::fabs(room.yaw - target.yaw) < 1e-3f;
+        if (!same)
+        {
+            g_envBoxChanges++;
+            target = room;
+            if (!have || strength < 0.01f)
+                cur = from = room; // nothing shown yet: no morph, only the fade in
+            else
+            {
+                from = cur;
+                constexpr float kQuarter = 1.5707963f;
+                for (int turn = -1; turn <= 1; turn += 2)
+                {
+                    EnvBoxShape alt = target;
+                    alt.yaw += turn * kQuarter;
+                    std::swap(alt.h[0], alt.h[1]);
+                    if (std::fabs(alt.yaw - from.yaw) < std::fabs(room.yaw - from.yaw))
+                        room = alt;
+                }
+            }
+            to = room;
+            have = true;
+            morphStart = now;
+        }
+        const float s = static_cast<float>(std::min((now - morphStart) / freq / 0.5, 1.0));
+        const float e = s * s * (3 - 2 * s);
+        for (int k = 0; k < 3; k++)
+        {
+            cur.c[k] = from.c[k] + (to.c[k] - from.c[k]) * e;
+            cur.h[k] = from.h[k] + (to.h[k] - from.h[k]) * e;
+        }
+        cur.yaw = from.yaw + (to.yaw - from.yaw) * e;
+        strength = std::min(strength + dt / 0.3f, 1.0f);
+    }
+    else
+        strength = std::max(strength - dt / 0.3f, 0.0f);
+    float d[24] = {};
+    if (have && strength > 0.001f)
+    {
+        const auto whole = [](float x) { return floorf(x / 8.0f) * 8.0f; };
+        for (int k = 0; k < 3; k++)
+        {
+            d[k] = whole(cur.c[k]);
+            d[4 + k] = cur.c[k] - d[k];
+            d[8 + k] = cur.h[k];
+            d[12 + k] = whole(cam[k]);
+            d[16 + k] = cam[k] - d[12 + k];
+        }
+        d[3] = -1024.0f;
+        d[7] = cosf(cur.yaw);
+        d[11] = sinf(cur.yaw);
+        d[15] = strength;
+        d[19] = 1.0f;
+        g_envBoxFacesIn++;
+    }
+    else
+        g_envBoxFacesOut++;
+    const uint32_t seq = ++g_envBoxSeq;
+    std::atomic<uint32_t>& slot = g_envBoxRingSeq[seq % kEnvBoxRing];
+    slot.store(~0u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    memcpy(g_envBoxRing[seq % kEnvBoxRing], d, sizeof(d));
+    slot.store(seq, std::memory_order_release);
+    char mark[32];
+    snprintf(mark, sizeof(mark), "CryMT env box %u", seq);
+    D3DLayerPassName(mark);
+    static uint64_t logged;
+    if (have && logged < 8 && g_envBoxChanges > logged)
+    {
+        logged = g_envBoxChanges;
+        FocusLog("frame %llu: env box: centre %.2f %.2f %.2f, half %.2f %.2f %.2f, yaw %.1f deg (camera %.1f %.1f %.1f)",
+                 static_cast<unsigned long long>(g_frame), target.c[0], target.c[1], target.c[2], target.h[0], target.h[1], target.h[2],
+                 target.yaw * 57.29578f, cam[0], cam[1], cam[2]);
+    }
+}
+
 void EnvCubeUpdate()
 {
     static const int flags = EnvCubeSetting("CRYMT_ENVCUBE_FLAGS", 0x89C);
@@ -6685,6 +6915,7 @@ void EnvCubeUpdate()
     // The back end lets the encode pass read its source (Device::ReleaseOutput) and takes the face into its HDR copy at the
     // end, replacing the old one while the cube is new here (fresh). " f<n>": the engine's face this render draws (entry +8),
     // for the back end's culling per face.
+    EnvBoxUpdate(cam); // the materials' box projection for this face (its mark before the face's)
     char cubeMark[48];
     snprintf(cubeMark, sizeof(cubeMark), "%s f%d", facesDrawn < 6 ? "CryMT engine cube fresh" : "CryMT engine cube",
              std::min(std::max(*reinterpret_cast<const int*>(entry + 8), 0), 5));
@@ -11225,6 +11456,8 @@ void RunTestCommands()
                 g_giControl.envCubeOwnLight = std::max(v, 0), keepGi = true;
             else if (_stricmp(name, "cubedown") == 0) // its -Z face in its turn 1 / 0
                 g_giControl.envCubeDown = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "envbox") == 0) // the materials' reflections projected on the camera's room 1 / 0
+                g_giControl.envBox = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "matssr") == 0) // SSR on the materials 0 off, 1 on, 2 debug
                 g_giControl.matSsr = v, keepGi = true;
             else if (_stricmp(name, "matssrstrength") == 0) // ... its strength (0 .. 4)

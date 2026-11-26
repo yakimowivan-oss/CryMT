@@ -446,6 +446,11 @@
             {3, "Нижняя грань кубкарты|Cube map down face", 0, 1, 1, true, onOff, 0, nullptr,
              [] { const int v = g_giControl.envCubeDown; return v < 0 ? EngineCubeDownBase() : v; }, [] { return EngineCubeDownBase(); },
              [](int v) { g_giControl.envCubeDown = v; }, true, nullptr},
+            // Box projection (2026-11-26, the user's stand: level 123): the materials read the cube where their reflected ray
+            // leaves the camera's room, its VisArea's box (CryMT.cpp EnvBoxUpdate; off by default until the user has looked).
+            {3, "Проекция по комнате (VisArea)|Box projection (VisArea)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.envBox; return v < 0 ? EnvBoxBase() : v; }, [] { return EnvBoxBase(); },
+             [](int v) { g_giControl.envBox = v; }, true, nullptr},
             {3, "Снимок кубкарты (logs\\play)|Cube map picture (logs\\play)", 0, 1, 1, true, cubePicture, 0, nullptr, [] { return 0; },
              [] { return 0; }, [](int) { g_cubeDumpWanted = true; }, false, nullptr},
             // The water's SSR hit from the blur pyramid by its footprint (the shimmer on bumpy water).
