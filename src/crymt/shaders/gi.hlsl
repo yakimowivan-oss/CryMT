@@ -62,7 +62,7 @@ Texture3D<float3> sixTex[24] : register(t17);
 // through t1.
 Texture2D<float4> probeTex : register(t41);
 Texture2D<float4> probeDepthTex : register(t42);
-Texture2D<float> giFoliageTex : register(t43); // the z-prepass's foliage mask (1 leaves, 0.6 grass; null: none), for upsample
+Texture2D<float> giFoliageTex : register(t43); // the z-prepass's foliage mask (1 leaves, 0.6 grass; null: none): the crowns' filter
 Texture2D<float2> giBendTex : register(t44);   // the bent vegetation's screen move (before minus now per 1/60 s; null: none), GTAO's history
 RWTexture2D<float4> probeDepthOut : register(u1);
 // The cones' light matched to the probes' past the probe grid (the user, 2026-11-14: near the probes lit, the cones
@@ -1216,6 +1216,12 @@ void filter(uint3 id : SV_DispatchThreadID)
     float weights = 0, aroundWeights = 0;
     float zmin = zc, zmax = zc; // the 3x3 around's distances (the history's test at a leaf's edge, below)
     float4 own = srcTex.SampleLevel(pointClamp, uv, 0);
+    // Tree crowns (the foliage mask, t43; visAreas[kProbeOptions].x >> 15: leafLoose, CRYMT_GI_LEAFLOOSE): among leaves the
+    // distances' tolerance x leafLoose for the blur and the history. A GI texel stands for one depth sample, and under the DLAA /
+    // TAA jitter that is a leaf in front in one frame and the crown's inside behind it in the next: by distance each took only
+    // its own kind around and the history went with the jump (the user's village tree at 15:00: 90 <-> 217 / 255 a frame).
+    const uint leafLoose = ((uint)visAreas[kProbeOptions].x >> 15) & 15;
+    const bool leafC = leafLoose != 0 && giFoliageTex.Load(int3(GiDepthUv(id.xy) * fullSize, 0)) > 0.8;
     bool thinHere = own.a < -0.5;
     [unroll] for (int y = -2; y <= 2; y++)
         [unroll] for (int x = -2; x <= 2; x++)
@@ -1228,7 +1234,10 @@ void filter(uint3 id : SV_DispatchThreadID)
                 zmin = min(zmin, zs);
                 zmax = max(zmax, zs);
             }
-            float w = exp(-abs(zs - zc) / (0.03 * zc + 0.05)) * spatial;
+            float tz = 0.03 * zc + 0.05;
+            if (leafC && giFoliageTex.Load(int3(GiDepthUv(int2(id.xy) + int2(x, y)) * fullSize, 0)) > 0.8)
+                tz *= leafLoose;
+            float w = exp(-abs(zs - zc) / tz) * spatial;
             float4 s = srcTex.SampleLevel(pointClamp, suv, 0);
             if (s.a < -0.5)
             {
@@ -1273,7 +1282,7 @@ void filter(uint3 id : SV_DispatchThreadID)
         const float2 tp = prevUv * giSize - 0.5;
         int2 p0 = int2(floor(tp));
         const float2 fr = tp - p0;
-        float tolerance = 0.04 * prevClip.w + 0.05;
+        float tolerance = (0.04 * prevClip.w + 0.05) * (leafC ? leafLoose : 1);
         float hw = 0;
         [unroll] for (int j = 0; j < 4; j++)
         {
@@ -1303,6 +1312,10 @@ void filter(uint3 id : SV_DispatchThreadID)
     float4 current = sum / max(weights, 1e-4);
     float4 sigma = sqrt(max(sum2 / max(weights, 1e-4) - current * current, 0));
     float4 result = current;
+    // Leaves' own history weight (visAreas[kProbeOptions].x >> 5, percent; CRYMT_GI_LEAFTEMPORAL), the foliage mask at this texel.
+    const uint leafTemporal = ((uint)visAreas[kProbeOptions].x >> 5) & 127;
+    if (history > 0 && leafTemporal > 0 && giFoliageTex.Load(int3(GiDepthUv(id.xy) * fullSize, 0)) > 0.8)
+        history = leafTemporal * 0.01;
     if (history > 0 && Finite(previous))
         result = lerp(current, clamp(previous, current - 1.5 * sigma - 0.01, current + 1.5 * sigma + 0.01), history);
     outTex[id.xy] = Finite(result) ? result : 0;
@@ -1696,6 +1709,11 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
     float zc = ZAt(pc);
     float sum = 0, sum2 = 0, weights = 0;
     float zmin = zc, zmax = zc; // the 3x3 around: the distances a jittered frame shows here (a leaf's edge, its background)
+    // Tree crowns (the foliage mask, t43; visAreas[kProbeOptions].x >> 19: CRYMT_GI_GTAOLEAFLOOSE): among leaves the distances'
+    // tolerance x aoLoose for the blur and the history, as the GI filter's (a texel's depth sample is a leaf in front or the
+    // crown's inside behind it by turns under the jitter).
+    const uint aoLoose = ((uint)visAreas[kProbeOptions].x >> 19) & 15;
+    const bool leafC = aoLoose != 0 && giFoliageTex.Load(int3(pc, 0)) > 0.8;
     [unroll] for (int y = -2; y <= 1; y++)
         [unroll] for (int x = -2; x <= 1; x++)
         {
@@ -1710,7 +1728,10 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
                 zmin = min(zmin, zp);
                 zmax = max(zmax, zp);
             }
-            float w = exp(-abs(zp - zc) / (0.02 * zc + 0.05));
+            float tz = 0.02 * zc + 0.05;
+            if (leafC && giFoliageTex.Load(int3(p, 0)) > 0.8)
+                tz *= aoLoose;
+            float w = exp(-abs(zp - zc) / tz);
             float v = srcTex.Load(int3(t, 0)).x;
             sum += v * w;
             sum2 += v * v * w;
@@ -1747,7 +1768,7 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
                 // its stored distance as this point's, or within the distances around it (motionParams.x > 0.5): the DLAA jitter shows a
                 // leaf's edge and its background in turn, and a test on this point alone threw the history away there every frame
                 // (a still view's occlusion changed 10 / 255 a frame; 0 without the jitter)
-                const float tol = 0.04 * prevClip.w + 0.05;
+                const float tol = (0.04 * prevClip.w + 0.05) * (leafC ? aoLoose : 1);
                 const bool same = abs(h.y - prevClip.w) < tol || (motionParams.x > 0.5 && h.y > zmin - tol && h.y < zmax + tol);
                 const float bw = (o.x ? fr.x : 1 - fr.x) * (o.y ? fr.y : 1 - fr.y) * (same ? 1.0 : 0.0);
                 hsum += h.x * bw;

@@ -140,6 +140,15 @@
         float sssNear = 0.0f;              // CRYMT_SSS_NEAR: metres; nearer pixels get none
         float sssFacetFirst = 0.25f;       // CRYMT_SSS_FACETFIRST: the first-person view's SSS only on surfaces facing the sun by more
                                            // than this cosine (0 everywhere; the user 2026-11-26: a hard false band on the glove)
+        // Tree crowns' GI under the DLAA / TAA jitter (the user, 2026-11-26: crowns boiled walking, only with the GI): a GI
+        // texel's depth sample is a leaf in front in one frame and the crown's inside behind it in the next (a texel 90 <->
+        // 217 / 255 in a still view), and by distance the filter took only its own kind around and the history went with the
+        // jump. Among leaves (the foliage mask) the distances' tolerance x leafLoose for the blur and the history, the history
+        // leafTemporal on leaves; GTAO's blur the same x gtaoLeafLoose. Crowns' GI flicker 4.9 -> 2.5 / 255 still, mean the same;
+        // walking at 2560x1440 the picture's crown flicker -7 % (the rest: crowns half as bright with the GI, 2/3 of it).
+        int leafLoose = 6;                 // CRYMT_GI_LEAFLOOSE (0: as for all)
+        int leafTemporal = 90;             // CRYMT_GI_LEAFTEMPORAL, percent (0: the common weight)
+        int gtaoLeafLoose = 8;             // CRYMT_GI_GTAOLEAFLOOSE (0: as for all)
         float sssWeaponThickness = 0.1f;   // CRYMT_SSS_WEAPONTHICK: the first-person view's thickness, a share of its depth (at
                                            // the world's 0.005 the weapon cast no shadow on the hands)
         float gtao = 1.5f;                 // CRYMT_GI_GTAO=<strength>: GTAO in place of the engine's SSAO, a factor on the GI's
@@ -321,6 +330,12 @@
                 v.gtaoFarStrength = std::min(std::max(_wtoi(text), 0), 100);
             read(L"CRYMT_SSS_WEAPONTHICK", v.sssWeaponThickness);
             read(L"CRYMT_SSS_FACETFIRST", v.sssFacetFirst);
+            if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFLOOSE", text, 32))
+                v.leafLoose = std::min(std::max(_wtoi(text), 0), 15);
+            if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFTEMPORAL", text, 32))
+                v.leafTemporal = std::min(std::max(_wtoi(text), 0), 99);
+            if (GetEnvironmentVariableW(L"CRYMT_GI_GTAOLEAFLOOSE", text, 32))
+                v.gtaoLeafLoose = std::min(std::max(_wtoi(text), 0), 15);
             if (GetEnvironmentVariableW(L"CRYMT_GI_BAKED", text, 32))
             {
                 _wcslwr_s(text);

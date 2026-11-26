@@ -166,6 +166,10 @@
         }();
         return g_giControl.giHistRange >= 0 ? g_giControl.giHistRange != 0 : env;
     }
+    // Tree crowns' GI and GTAO across their leaves (GiSettings::leafLoose; the AO page's "Листва: GI по кроне").
+    static int GiLeafLoose() { return g_giControl.giLeafLoose >= 0 ? g_giControl.giLeafLoose.load() : Gi().leafLoose; }
+    static int GiLeafTemporal() { return g_giControl.giLeafTemporal >= 0 ? g_giControl.giLeafTemporal.load() : Gi().leafTemporal; }
+    static int GtaoLeafLoose() { return g_giControl.gtaoLeafLoose >= 0 ? g_giControl.gtaoLeafLoose.load() : Gi().gtaoLeafLoose; }
     static int LeafBoost() { return g_giControl.leafBoost >= 0 ? g_giControl.leafBoost.load() : Gi().leafBoost; }
     static int LeafCrown() { return g_giControl.leafCrown >= 0 ? g_giControl.leafCrown.load() : Gi().leafCrown; }
     // Grass blades as GTAO's occluders, percent (CRYMT_GI_GRASSAO; the panel 0, 25, 50, 75, 100).
@@ -262,7 +266,9 @@
             for (uint32_t k = 0; k < m_giVisAreaCount; k++)
                 memcpy(f + 4 + k * 40, m_giVisAreas[k], sizeof(m_giVisAreas[k]));
             f[(kVisFloat4s - 1) * 4 + 0] = (Gi().probeFast ? 1.0f : 0.0f) + (g_giControl.giTest & 1 ? 2.0f : 0.0f) + // [161].x: the probes'
-                                           (GiHistRange() ? 4.0f : 0.0f); // + 4: the GI's history by the distances around (filter)
+                                           (GiHistRange() ? 4.0f : 0.0f) + // + 4: the GI's history by the distances around (filter)
+                                           32.0f * GiLeafTemporal() + 32768.0f * GiLeafLoose() + // + 32 x the leaves' history %, + 2^15 x
+                                           524288.0f * GtaoLeafLoose(); // the filter's tolerance among leaves, + 2^19 x GTAO blur's
                                                                          // faster response (probes), + 2 frozen (diagnosis)
             f[(kVisFloat4s - 1) * 4 + 1] = Gi().skyOcclusion ? 1.0f : 0.0f; // [161].y: the cones' occlusion from the sky only
             f[(kVisFloat4s - 1) * 4 + 2] = Gi().cellAxes ? 1.0f : 0.0f;     // [161].z: the cones' surface test by the cell read
@@ -362,8 +368,9 @@
             pdd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             g.dev->CreateShaderResourceView(probeCur, &pd, at(24 + kGiVoxTable - 4));
             g.dev->CreateShaderResourceView(probeDepthCur, &pdd, at(24 + kGiVoxTable - 3));
-            // t43: the foliage mask for the upsample's smoothing on grass and leaves (null: none)
-            const bool foliageOk = false && m_foliageSrv && m_foliageFrame == m_frame && m_foliageW == m_giFullW && m_foliageH == m_giFullH;
+            // t43: the foliage mask for the GI filter's and GTAO blur's leaves (null: none)
+            const bool foliageOk = (GiLeafLoose() > 0 || GiLeafTemporal() > 0 || GtaoLeafLoose() > 0) && m_foliageSrv && m_foliageFrame == m_frame &&
+                                   m_foliageW == m_giFullW && m_foliageH == m_giFullH;
             if (foliageOk)
             {
                 m_foliageSrv->Refresh();

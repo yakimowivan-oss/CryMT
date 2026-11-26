@@ -11103,6 +11103,12 @@ void RunTestCommands()
                 g_giControl.gtaoHistory = std::min(std::max(v, 0), 4), keepGi = true; // 4: 0.95 (tests)
             else if (_stricmp(name, "sssfacetfirst") == 0) // the first-person view's SSS only facing the sun, cosine x 1000 (0 off)
                 g_giControl.sssFacetFirst = std::min(std::max(v, 0), 1000), keepGi = true;
+            else if (_stricmp(name, "gileafloose") == 0) // the GI filter among leaves: the distances' tolerance x this (0 as for all)
+                g_giControl.giLeafLoose = std::min(std::max(v, 0), 15), keepGi = true;
+            else if (_stricmp(name, "gileaftemporal") == 0) // the GI history's weight on leaves, percent (0 the common one)
+                g_giControl.giLeafTemporal = std::min(std::max(v, 0), 99), keepGi = true;
+            else if (_stricmp(name, "gtaoleafloose") == 0) // GTAO's blur among leaves: the distances' tolerance x this (0 as for all)
+                g_giControl.gtaoLeafLoose = std::min(std::max(v, 0), 15), keepGi = true;
             else if (_stricmp(name, "gihistrange") == 0) // the GI filter's history by the distances around 1 / 0
                 g_giControl.giHistRange = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "gtaorange") == 0) // GTAO's history by the distances around 1 / its own point's 0

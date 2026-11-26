@@ -220,6 +220,15 @@
             // Leaves' AO (CRYMT_GI_LEAFAO; the user, 2026-11-26: GTAO flat in leaves against the SSAO).
             {1, "Затенение растительности|Vegetation's occlusion", 0, 3, 1, true, leafAo, 0, nullptr, [] { return LeafAo(); },
              [] { return Gi().leafAo; }, [](int v) { g_giControl.leafAo = v; }, true, nullptr},
+            // Tree crowns' GI and GTAO across their leaves (GiSettings::leafLoose; the user, 2026-11-26: crowns boiled walking).
+            {1, "Листва: GI по кроне|Leaves: GI across crowns", 0, 1, 1, true, onOff, 0, nullptr, [] { return GiLeafLoose() > 0 ? 1 : 0; },
+             [] { return Gi().leafLoose > 0 ? 1 : 0; },
+             [](int v) {
+                 g_giControl.giLeafLoose = v ? 6 : 0;
+                 g_giControl.giLeafTemporal = v ? 90 : 0;
+                 g_giControl.gtaoLeafLoose = v ? 8 : 0;
+             },
+             true, nullptr},
             // Leaves' occlusion as the engine's SSAO gives it, dark toward the trunk (CRYMT_GI_LEAFCROWN; the user, 2026-11-26:
             // GTAO shaded the crowns evenly, speckled), and its strength (CRYMT_GI_LEAFBOOST).
             {1, "Объём крон (как SSAO)|Crown depth (as the SSAO)", 0, 4, 1, false, crown, 0, nullptr,

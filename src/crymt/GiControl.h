@@ -55,6 +55,9 @@ struct GiControl
     std::atomic<int> gtaoFar{-1};  // GTAO's radius grows by itself every this many metres, 0 not; -1 as CRYMT_GI_GTAOFAR
     std::atomic<int> leafAo{-1}, grassAo{-1}, gtaoFarStrength{-1}, leafShade{-1}, leafFar{-1}, gtaoFarFrom{-1}, leafBoost{-1}, leafCrown{-1}; // GTAO on leaves 0..3, grass as an occluder %, far strength %; -1 as set
     std::atomic<int> gtaoFull{-1};    // GTAO at full size 1 / half 0 (crymt_gictl gtaofull); -1 as set
+    std::atomic<int> giLeafLoose{-1};    // the GI filter among leaves: their distances' tolerance x this (0 as for all); -1 as set
+    std::atomic<int> giLeafTemporal{-1}; // the GI filter's history weight on leaves, percent (0 the common one); -1 as set
+    std::atomic<int> gtaoLeafLoose{-1};  // GTAO's blur and history among leaves: the distances' tolerance x this (0 as for all); -1 as set
     std::atomic<int> giHistRange{-1}; // the GI filter's history by the distances around 1 / 0; -1 as set (CRYMT_GI_HISTRANGE)
     std::atomic<int> gtaoRange{1};    // GTAO's history kept where its distance is among those around (the jitter's edges) 1 / 0
     std::atomic<int> gtaoClamp{-1};   // GTAO's history clamp, the current's spread x 0.1 (crymt_gictl gtaoclamp; -1: 15)
