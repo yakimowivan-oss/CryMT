@@ -225,8 +225,40 @@ void FindPbrFiles(const std::wstring& dir, std::vector<std::wstring>& out, int d
     FindClose(h);
 }
 
-// The active mod's Game folder (-mod <name> on the command line, the name possibly quoted), or empty.
+// The active mod's Game folder, or empty: -mod <name> on the command line (the name possibly quoted); else CRYMT_MOD=<name>
+// (a host that hands -mod to the engine itself: SandboxX.exe's own command line has none, 2026-11-26); else Sandbox X's
+// own mod (CRYMT_HOST=SandboxX, Mods\SandboxX\Game) when that folder is there. g_modSource says which.
+const char* g_modSource = "none";
+std::wstring ModGameDirFromCommandLine(const std::wstring& gameRoot);
 std::wstring ModGameDir(const std::wstring& gameRoot)
+{
+    std::wstring dir = ModGameDirFromCommandLine(gameRoot);
+    if (!dir.empty())
+    {
+        g_modSource = "-mod";
+        return dir;
+    }
+    wchar_t name[128] = {};
+    if (GetEnvironmentVariableW(L"CRYMT_MOD", name, 128) > 0 && name[0])
+    {
+        g_modSource = "CRYMT_MOD";
+        return gameRoot + L"Mods\\" + name + L"\\Game\\";
+    }
+    wchar_t host[64] = {};
+    if (GetEnvironmentVariableW(L"CRYMT_HOST", host, 64) > 0 && _wcsicmp(host, L"SandboxX") == 0)
+    {
+        dir = gameRoot + L"Mods\\SandboxX\\Game\\";
+        if (GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+            g_modSource = "Sandbox X's mod";
+            return dir;
+        }
+    }
+    g_modSource = "none";
+    return std::wstring();
+}
+
+std::wstring ModGameDirFromCommandLine(const std::wstring& gameRoot)
 {
     const std::wstring line = GetCommandLineW();
     std::vector<std::wstring> args;
@@ -360,8 +392,8 @@ void PbrScan()
     g_scanned = true;
     g_scanSerial++;
     char line[512];
-    snprintf(line, sizeof(line), "pbr: %d of %zu .pbr files read (%s), %d materials (roughness maps %d, AO %d, emissive %d), %d without a diffuse map%s%s",
-             files, paths.size(), mod.empty() ? "game" : "game + mod", materials, roughMaps, aoMaps, emissive, skipped,
+    snprintf(line, sizeof(line), "pbr: %d of %zu .pbr files read (%s, mod by %s), %d materials (roughness maps %d, AO %d, emissive %d), %d without a diffuse map%s%s",
+             files, paths.size(), mod.empty() ? "game" : "game + mod", g_modSource, materials, roughMaps, aoMaps, emissive, skipped,
              firstError.empty() ? "" : "; first unread: ", firstError.c_str());
     CryMTSetupLog(line);
 }

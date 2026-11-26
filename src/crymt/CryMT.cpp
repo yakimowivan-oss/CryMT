@@ -215,7 +215,8 @@ uint64_t g_renderSum;
 uint64_t g_windowSum;
 uint64_t g_otherEndEf;
 double g_qpcToMs;
-char g_setupLog[2048];
+char g_setupLog[8192]; // 2048 was full in long editor sessions (the .pbr scan's line was lost, 2026-11-26)
+uint64_t g_pbrLookups, g_pbrFound, g_pbrRegistered; // PbrRegisterTick: albedo lookups, found loaded, _ra registrations
 
 struct TraceEntry
 {
@@ -1332,8 +1333,10 @@ void WriteStats()
             uint64_t binds = 0;
             int registered = 0;
             Dx12PbrStats(&binds, &registered);
-            fprintf(f, "pbr companions: %zu materials in .pbr files, %d diffuse textures registered, %llu draws took a _ra.dds\n", PbrMaterialCount(),
-                    registered, static_cast<unsigned long long>(binds));
+            fprintf(f, "pbr companions: %zu materials in .pbr files, %d diffuse textures registered, %llu draws took a _ra.dds; albedo lookups %llu, "
+                       "loaded by the game %llu (only those get their _ra.dds), registrations %llu\n",
+                    PbrMaterialCount(), registered, static_cast<unsigned long long>(binds), static_cast<unsigned long long>(g_pbrLookups),
+                    static_cast<unsigned long long>(g_pbrFound), static_cast<unsigned long long>(g_pbrRegistered));
         }
         if (g_envCubeFaces || g_envCubeSkips || g_envCubeOffScene)
             fprintf(f, "engine env cube: %llu renders (%llu with all faces), %.3f ms a render, %.3f ms/frame; %llu flushes without the pool; "
@@ -8003,39 +8006,94 @@ void Dx12PbrStats(uint64_t* binds, int* materials);
 namespace
 {
 const uint8_t* EngineEnv(); // below: gEnv where its module is at its own base
-constexpr int kEfLoadTextureSlot = 104;
 struct PbrRegistration
 {
     uintptr_t texture = 0;               // the CTexture (one reference held for the run)
     const void* deviceTexture = nullptr; // what was registered
     int logs = 0;
+    uint64_t retryAt = 0;                // a failed registration is tried again from this tick frame (as rarely as before: 64 frames)
 };
 std::map<const PbrMaterial*, PbrRegistration> g_pbrRegs;
 std::map<std::wstring, ID3D10ShaderResourceView*> g_pbrViewByPath;
 
+// The engine's texture of this name only when something has loaded it already: CTexture::ForName's own lookup (0x3813E590,
+// reached by EF_LoadTexture 0x380FD5B0) without its create-and-load path. EF_LoadTexture used to be called here for every
+// .pbr material, which LOADED the albedo of every import in the mod (on miami 950 of nuketown's, 1.2 GB) into any level.
+// GenName 0x3813E000 (hidden CCryName return, name, flags, amount1, amount2) makes the resource name: the path plus "(%x)"
+// of flags & 0xF3000603 (flags 0 as the old call; the amounts only while the int at 0x382E9AD4 is set), .tif read as .dds
+// as EF_LoadTexture does. CBaseResource::GetResource 0x380EFA20 (class name, name, bAddRef false) looks among the
+// "CTexture" resources (0x382E7548, the class's CCryName) and returns the base at CTexture + 8. A found texture gets one
+// reference (CTexture slot 0 AddRef, as ForName does): its device texture stays valid while registered. The temporary
+// name is let go as ForName does: its count at -0xC, at zero the name table's (0x382D2640) slot 2.
+uintptr_t LoadedTextureByName(const char* name)
+{
+    char path[520];
+    if (strlen(name) >= sizeof(path) - 4)
+        return 0;
+    strcpy_s(path, name);
+    if (char* dot = strrchr(path, '.'); dot && _stricmp(dot, ".tif") == 0)
+        strcpy_s(dot, path + sizeof(path) - dot, ".dds");
+    if (!*reinterpret_cast<char* const*>(0x382E7548))
+        return 0;
+    using GenNameFn = void*(__fastcall*)(char**, const char*, uint32_t, float, float);
+    using GetResourceFn = uintptr_t(__fastcall*)(const void*, char* const*, bool);
+    char* resName = nullptr;
+    reinterpret_cast<GenNameFn>(0x3813E000)(&resName, path, 0, -1.0f, -1.0f);
+    const uintptr_t base = resName ? reinterpret_cast<GetResourceFn>(0x380EFA20)(reinterpret_cast<const void*>(0x382E7548), &resName, false) : 0;
+    if (resName)
+    {
+        int* count = reinterpret_cast<int*>(resName - 0xC);
+        if (--*count <= 0)
+            if (void* table = *reinterpret_cast<void* const*>(0x382D2640))
+                (*reinterpret_cast<void(__fastcall* const* const*)(void*, void*)>(table))[2](table, count);
+    }
+    g_pbrLookups++;
+    if (!base)
+        return 0;
+    const uintptr_t texture = base - 8;
+    (*reinterpret_cast<void(__fastcall* const* const*)(uintptr_t)>(texture))[0](texture); // AddRef
+    g_pbrFound++;
+    return texture;
+}
+
+// Every 8th frame on main: materials whose albedo is not found yet are looked up, at most 64 a tick (round robin; a whole
+// pass right after a .pbr scan, i.e. a level load); found ones get their _ra.dds registered on the albedo's device texture.
 void PbrRegisterTick()
 {
     static uint64_t frames;
-    if (g_levelChange || (frames++ & 63) != 0)
+    static int doneSerial = -1;
+    static size_t cursor;
+    if (g_levelChange || (frames++ & 7) != 0)
         return;
-    const auto list = PbrMaterialList(nullptr);
+    int serial = 0;
+    const auto list = PbrMaterialList(&serial);
     if (list.empty())
         return;
-    const uint8_t* env = EngineEnv();
-    const uintptr_t renderer = env ? *reinterpret_cast<const uintptr_t*>(env + 0x18) : 0; // gEnv->pRenderer
-    if (!renderer)
+    if (!EngineEnv() || !*reinterpret_cast<const uintptr_t*>(EngineEnv() + 0x18)) // gEnv->pRenderer
         return;
-    using LoadTextureFn = uintptr_t(__fastcall*)(uintptr_t, const char*, uint32_t, uint8_t);
-    const auto loadTexture = reinterpret_cast<LoadTextureFn>((*reinterpret_cast<const uintptr_t* const*>(renderer))[kEfLoadTextureSlot]);
-    for (const PbrMaterial* m : list)
+    const bool wholePass = serial != doneSerial;
+    doneSerial = serial;
+    int lookups = 0;
+    for (size_t n = 0; n < list.size(); n++)
     {
+        const PbrMaterial* m = list[(cursor + n) % list.size()];
         if ((m->roughnessMap.empty() && m->aoMap.empty()) || m->albedo.empty())
             continue;
         PbrRegistration& reg = g_pbrRegs[m];
         if (!reg.texture)
-            reg.texture = loadTexture(renderer, m->albedo.c_str(), 0, 1); // eTT_2D
-        auto* device = reg.texture ? *reinterpret_cast<ID3D10Resource* const*>(reg.texture + 0x28) : nullptr;
-        if (!device || device == reg.deviceTexture)
+        {
+            if (!wholePass && lookups >= 64)
+            {
+                cursor = (cursor + n) % list.size();
+                break;
+            }
+            lookups++;
+            reg.texture = LoadedTextureByName(m->albedo.c_str());
+            if (!reg.texture)
+                continue;
+        }
+        auto* device = *reinterpret_cast<ID3D10Resource* const*>(reg.texture + 0x28);
+        if (!device || device == reg.deviceTexture || frames < reg.retryAt)
             continue;
         const std::wstring path = PbrFilePath(m->roughnessMap.empty() ? m->aoMap : m->roughnessMap);
         ID3D10ShaderResourceView*& view = g_pbrViewByPath[path];
@@ -8043,8 +8101,13 @@ void PbrRegisterTick()
             view = Dx12PbrLoadDds(path.c_str(), false);
         const bool ok = view && Dx12PbrRegister(device, view);
         if (ok)
+        {
             reg.deviceTexture = device;
-        if (reg.logs < 3 || ok)
+            g_pbrRegistered++;
+        }
+        else
+            reg.retryAt = frames + 64;
+        if ((!ok && reg.logs < 3) || (ok && g_pbrRegistered <= 20))
         {
             reg.logs++;
             FocusLog("frame %llu: pbr %s: %s (texture %p, device %p, view %p)", static_cast<unsigned long long>(g_frame), m->albedo.c_str(),
