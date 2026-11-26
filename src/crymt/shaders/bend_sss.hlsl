@@ -47,7 +47,7 @@ cbuffer CrySss : register(b0)
                            // the first pass: the second writes that view's pixels, not this one
   float2 TanHalf;          // the view's half angles' tangents (x, y): view x = ndc x tan w
   float FacetFade;         // the shadow fades out on surfaces the sun grazes, cosine up to this (0: not)
-  float SssPad;
+  float FacetFadeFirst;    // the first-person view: the shadow only on surfaces facing the sun by more than this cosine (0: not)
 };
 
 groupshared float DepthData[READ_COUNT * WAVE_SIZE];
@@ -355,6 +355,11 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
     const float cosine = SunCosine((int2)write_xy);
     result = lerp(1, result, max(smoothstep(0, FacetFade, cosine), smoothstep(0.2, 0.4, -cosine)));
   }
+  // CryMT: the first-person view has no shadow maps, its light alone darkens the sides turned away: there the window's own
+  // curves (a glove's fingers, its palm) cast hard false shadows (the user, 2026-11-26: the old contact shadows looked right,
+  // a dark band with a sharp edge on the glove). The shadow only where the surface faces the sun: a weapon over a hand.
+  [branch] if (FacetFadeFirst > 0 && first && result < 1)
+    result = lerp(1, result, smoothstep(0, FacetFadeFirst, SunCosine((int2)write_xy)));
 
   // CryMT: skin (HumanSkin's z-prepass marks it 0.3 in the foliage mask) receives none for now (the user, 2026-11-15:
   // to be reworked later); it still casts.

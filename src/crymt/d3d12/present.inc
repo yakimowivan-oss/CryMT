@@ -20,9 +20,9 @@ struct Capture
 };
 Capture g_capture;
 
-std::string AoStreamPath()
+std::string AoStreamPath(const char* suffix)
 {
-    return CryMTCapture("") + g_capture.tag + "_aostream.raw";
+    return CryMTCapture("") + g_capture.tag + suffix;
 }
 // The capture key (CryMT.cpp, PgUp with CRYMT_RECORDKEYS=auto): main asks for that many frames from the next present;
 // they go to logs\play\key_MMDD_HHMMSS_w1_c<n>.ppm. Ignored while a capture runs.

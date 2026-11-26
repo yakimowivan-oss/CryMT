@@ -25,6 +25,7 @@
     struct AoStream
     {
         int on = -1;
+        int mode = 0; // 0 R16G16F: x (GTAO); 1 RGBA16F: the GI's share (a - 2 x the flags) (CRYMT_CAPTURE_STREAM_GI=1: <tag>_gifullstream.raw)
         FILE* file = nullptr;
         UINT width = 0, height = 0;
         ID3D12Resource* buffers[kFramesInFlight] = {};
@@ -32,7 +33,7 @@
         UINT sizes[kFramesInFlight][2] = {};
         uint32_t worldFrames[kFramesInFlight] = {};
         bool filled[kFramesInFlight] = {};
-    } m_aoStream;
+    } m_aoStream, m_giFullStream;
     static float HalfToFloat(uint16_t h)
     {
         const uint32_t sign = (h & 0x8000u) << 16, exp = (h >> 10) & 31, mant = h & 1023;
@@ -47,14 +48,13 @@
         memcpy(&v, &bits, 4);
         return v;
     }
-    void StreamAoWrite(size_t slot)
+    void StreamAoWrite(AoStream& s, size_t slot)
     {
-        AoStream& s = m_aoStream;
         s.filled[slot] = false;
         const UINT w = s.sizes[slot][0], h = s.sizes[slot][1];
         if (!s.file)
         {
-            if (fopen_s(&s.file, AoStreamPath().c_str(), "wb") != 0 || !s.file)
+            if (fopen_s(&s.file, AoStreamPath(s.mode ? "_gifullstream.raw" : "_aostream.raw").c_str(), "wb") != 0 || !s.file)
             {
                 s.on = 0;
                 return;
@@ -68,7 +68,12 @@
         {
             const auto* row = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(p) + static_cast<size_t>(y) * s.footprints[slot].Footprint.RowPitch);
             for (UINT x = 0; x < w; x++)
-                out[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(std::min(std::max(HalfToFloat(row[x * 2]), 0.0f), 1.0f) * 255.0f + 0.5f);
+            {
+                float v = s.mode ? HalfToFloat(row[x * 4 + 3]) : HalfToFloat(row[x * 2]);
+                if (s.mode)
+                    v -= 2.0f * std::floor(v * 0.5f); // the share without the flags
+                out[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(std::min(std::max(v, 0.0f), 1.0f) * 255.0f + 0.5f);
+            }
         }
         s.buffers[slot]->Unmap(0, nullptr);
         const uint32_t head[3] = {s.worldFrames[slot], w, h};
@@ -76,20 +81,22 @@
         fwrite(out.data(), 1, out.size(), s.file);
         fflush(s.file);
     }
-    // After GTAO's passes: `ao` (R16G16F, x the occlusion) in NON_PIXEL_SHADER_RESOURCE, its top-left w x h.
-    void StreamAo(ID3D12Resource* ao, UINT w, UINT h)
+    // After GTAO's passes: `ao` (R16G16F, x the occlusion) in NON_PIXEL_SHADER_RESOURCE, its top-left w x h; or (mode 1) the
+    // full-size GI in UNORDERED_ACCESS.
+    void StreamAo(ID3D12Resource* ao, UINT w, UINT h, int mode = 0)
     {
-        AoStream& s = m_aoStream;
+        AoStream& s = mode ? m_giFullStream : m_aoStream;
         if (s.on < 0)
         {
             wchar_t v[8] = {};
-            s.on = GetEnvironmentVariableW(L"CRYMT_CAPTURE_STREAM_AO", v, 8) && wcscmp(v, L"0") != 0 ? 1 : 0;
+            s.mode = mode;
+            s.on = GetEnvironmentVariableW(mode ? L"CRYMT_CAPTURE_STREAM_GI" : L"CRYMT_CAPTURE_STREAM_AO", v, 8) && wcscmp(v, L"0") != 0 ? 1 : 0;
         }
         if (s.on != 1 || g_giControl.stream == 0)
             return;
         const size_t slot = m_frame % kFramesInFlight; // done by now: the wait at the end of the present kFramesInFlight - 1 frames ago
         if (s.filled[slot])
-            StreamAoWrite(slot);
+            StreamAoWrite(s, slot);
         D3D12_RESOURCE_DESC rd = ao->GetDesc();
         rd.Width = w;
         rd.Height = h;
@@ -108,7 +115,8 @@
         s.footprints[slot] = fp;
         s.sizes[slot][0] = w;
         s.sizes[slot][1] = h;
-        D3D12_RESOURCE_BARRIER b = Transition(ao, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const D3D12_RESOURCE_STATES state = mode ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        D3D12_RESOURCE_BARRIER b = Transition(ao, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
         m_list->ResourceBarrier(1, &b);
         D3D12_TEXTURE_COPY_LOCATION dst{};
         dst.pResource = s.buffers[slot];
@@ -148,6 +156,16 @@
     static int LeafShade() { return g_giControl.leafShade >= 0 ? g_giControl.leafShade.load() : Gi().leafShade; }
     static int LeafFar() { return g_giControl.leafFar >= 0 ? g_giControl.leafFar.load() : Gi().leafFar; }
     static int GtaoFarFrom() { return g_giControl.gtaoFarFrom >= 0 ? g_giControl.gtaoFarFrom.load() : Gi().gtaoFarFrom; }
+    // The GI filter's history by the 3x3's distances (CRYMT_GI_HISTRANGE=1 / crymt_gictl gihistrange 1; off by default: walking
+    // 2026-11-26 it cut the GI's change at leaf edges by 1-2 % only, the rest is their geometry moving).
+    static bool GiHistRange()
+    {
+        static const bool env = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_GI_HISTRANGE", v, 8) && wcscmp(v, L"0") != 0; // off: 1-2 % less change at leaf edges only
+        }();
+        return g_giControl.giHistRange >= 0 ? g_giControl.giHistRange != 0 : env;
+    }
     static int LeafBoost() { return g_giControl.leafBoost >= 0 ? g_giControl.leafBoost.load() : Gi().leafBoost; }
     static int LeafCrown() { return g_giControl.leafCrown >= 0 ? g_giControl.leafCrown.load() : Gi().leafCrown; }
     // Grass blades as GTAO's occluders, percent (CRYMT_GI_GRASSAO; the panel 0, 25, 50, 75, 100).
@@ -243,7 +261,8 @@
                             : 0.0f;
             for (uint32_t k = 0; k < m_giVisAreaCount; k++)
                 memcpy(f + 4 + k * 40, m_giVisAreas[k], sizeof(m_giVisAreas[k]));
-            f[(kVisFloat4s - 1) * 4 + 0] = (Gi().probeFast ? 1.0f : 0.0f) + (g_giControl.giTest & 1 ? 2.0f : 0.0f); // [161].x: the probes'
+            f[(kVisFloat4s - 1) * 4 + 0] = (Gi().probeFast ? 1.0f : 0.0f) + (g_giControl.giTest & 1 ? 2.0f : 0.0f) + // [161].x: the probes'
+                                           (GiHistRange() ? 4.0f : 0.0f); // + 4: the GI's history by the distances around (filter)
                                                                          // faster response (probes), + 2 frozen (diagnosis)
             f[(kVisFloat4s - 1) * 4 + 1] = Gi().skyOcclusion ? 1.0f : 0.0f; // [161].y: the cones' occlusion from the sky only
             f[(kVisFloat4s - 1) * 4 + 2] = Gi().cellAxes ? 1.0f : 0.0f;     // [161].z: the cones' surface test by the cell read
@@ -712,6 +731,7 @@
                 m_aoCur = aoCur;
                 StreamAo(m_aoHist[aoCur], aoW, aoH);
             }
+            StreamAo(m_giFull, m_giFullW, m_giFullH, 1); // CRYMT_CAPTURE_STREAM_GI (tests)
             if (m_giDumpWanted)
             {
                 if (m_shadowMaskRtv)

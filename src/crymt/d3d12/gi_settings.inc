@@ -138,6 +138,8 @@
         float sssFacet = 0.08f;            // CRYMT_SSS_FACET: no shadow on surfaces the sun grazes (its cosine to their geometry
                                            // under this, fading; 0: as Bend's)
         float sssNear = 0.0f;              // CRYMT_SSS_NEAR: metres; nearer pixels get none
+        float sssFacetFirst = 0.25f;       // CRYMT_SSS_FACETFIRST: the first-person view's SSS only on surfaces facing the sun by more
+                                           // than this cosine (0 everywhere; the user 2026-11-26: a hard false band on the glove)
         float sssWeaponThickness = 0.1f;   // CRYMT_SSS_WEAPONTHICK: the first-person view's thickness, a share of its depth (at
                                            // the world's 0.005 the weapon cast no shadow on the hands)
         float gtao = 1.5f;                 // CRYMT_GI_GTAO=<strength>: GTAO in place of the engine's SSAO, a factor on the GI's
@@ -318,6 +320,7 @@
             if (GetEnvironmentVariableW(L"CRYMT_GI_GTAOFARSTR", text, 32))
                 v.gtaoFarStrength = std::min(std::max(_wtoi(text), 0), 100);
             read(L"CRYMT_SSS_WEAPONTHICK", v.sssWeaponThickness);
+            read(L"CRYMT_SSS_FACETFIRST", v.sssFacetFirst);
             if (GetEnvironmentVariableW(L"CRYMT_GI_BAKED", text, 32))
             {
                 _wcslwr_s(text);

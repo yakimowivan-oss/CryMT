@@ -55,6 +55,7 @@ struct GiControl
     std::atomic<int> gtaoFar{-1};  // GTAO's radius grows by itself every this many metres, 0 not; -1 as CRYMT_GI_GTAOFAR
     std::atomic<int> leafAo{-1}, grassAo{-1}, gtaoFarStrength{-1}, leafShade{-1}, leafFar{-1}, gtaoFarFrom{-1}, leafBoost{-1}, leafCrown{-1}; // GTAO on leaves 0..3, grass as an occluder %, far strength %; -1 as set
     std::atomic<int> gtaoFull{-1};    // GTAO at full size 1 / half 0 (crymt_gictl gtaofull); -1 as set
+    std::atomic<int> giHistRange{-1}; // the GI filter's history by the distances around 1 / 0; -1 as set (CRYMT_GI_HISTRANGE)
     std::atomic<int> gtaoRange{1};    // GTAO's history kept where its distance is among those around (the jitter's edges) 1 / 0
     std::atomic<int> gtaoClamp{-1};   // GTAO's history clamp, the current's spread x 0.1 (crymt_gictl gtaoclamp; -1: 15)
     std::atomic<int> gtaoTod{1};   // ... its strength times the level's SSAO amount 1 / 0 (A/B)
@@ -65,6 +66,7 @@ struct GiControl
     std::atomic<int> contact{-1};  // contact shadows: 0 off, 1 the old 12 steps, 2 Bend's screen-space shadows
     std::atomic<int> sssPlanar{1}; // 0: grazing ground taken as edges by the screen-space shadows (as before 2026-11-25; A/B)
     std::atomic<int> sssReach{-1}; // the screen-space shadows' reach (metres); -1 as CRYMT_SSS_REACH says
+    std::atomic<int> sssFacetFirst{-1}; // the first-person view's SSS only on surfaces facing the sun, cosine x 1000 (crymt_gictl sssfacetfirst); -1 as set
     std::atomic<int> sssWeapon{-1}; // their thickness on the weapon and hands, the panel's list index; -1 as CRYMT_SSS_WEAPONTHICK
     std::atomic<int> giNear{-1};    // the GI at full strength up to (out by 2.5 x, the baked occlusion in): the panel's list
                                     // index (30 40 50 62 m); -1 as CRYMT_GI_TERRAINAONEAR

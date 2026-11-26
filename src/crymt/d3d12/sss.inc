@@ -200,6 +200,7 @@
         put(16, m_sssTan[0]);
         put(17, m_sssTan[1]);
         put(18, g_giControl.sssFacet >= 0 ? g_giControl.sssFacet / 1000.0f : s.sssFacet);
+        put(19, g_giControl.sssFacetFirst >= 0 ? g_giControl.sssFacetFirst / 1000.0f : s.sssFacetFirst); // the first-person view's facing
         put(14, s.sssNear);
         put(15, hw ? s.sssWeaponThickness : s.sssThickness); // the null view reads 0: all "first-person" without the buffer
         const bool second = hw && m_sssPsoFirst && g_giControl.sssFirst; // the first-person view's pixels: the second pass's alone

@@ -775,9 +775,9 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
     // its last update every frame (hot), one that has not changed for 8 updates in a row half as often (calm: the rays go
     // where the light moves). The offset texel's w: > 0 the hot frames left, <= 0 minus the calm updates (to -8).
     // visAreas[kProbeOptions].x, CRYMT_GI_PROBEFAST.
-    const float probeOption = visAreas[kProbeOptions].x; // 1 the faster response, + 2 the probes frozen (diagnosis)
-    const bool frozen = probeOption > 1.5;
-    const bool fast = (frozen ? probeOption - 2 : probeOption) > 0.5;
+    const uint probeOption = (uint)visAreas[kProbeOptions].x; // 1 the faster response, + 2 the probes frozen (diagnosis), + 4 (filter)
+    const bool frozen = (probeOption & 2) != 0;
+    const bool fast = (probeOption & 1) != 0;
     const float hot = fast ? offsetHot.w : 0;
     const bool calm = hot < -7.5;
     const uint base = (4u << c) - 1u; // every 4th, 8th, 16th, 32nd, 64th frame; calm probes half as often
@@ -1214,6 +1214,7 @@ void filter(uint3 id : SV_DispatchThreadID)
     float zc = Distance(GiDepthUv(id.xy));
     float4 sum = 0, sum2 = 0, around = 0;
     float weights = 0, aroundWeights = 0;
+    float zmin = zc, zmax = zc; // the 3x3 around's distances (the history's test at a leaf's edge, below)
     float4 own = srcTex.SampleLevel(pointClamp, uv, 0);
     bool thinHere = own.a < -0.5;
     [unroll] for (int y = -2; y <= 2; y++)
@@ -1221,7 +1222,13 @@ void filter(uint3 id : SV_DispatchThreadID)
         {
             float2 suv = uv + float2(x, y) / giSize;
             float spatial = 3 - 0.5 * (abs(x) + abs(y));
-            float w = exp(-abs(Distance(GiDepthUv(int2(id.xy) + int2(x, y))) - zc) / (0.03 * zc + 0.05)) * spatial;
+            const float zs = Distance(GiDepthUv(int2(id.xy) + int2(x, y)));
+            if (abs(x) <= 1 && abs(y) <= 1)
+            {
+                zmin = min(zmin, zs);
+                zmax = max(zmax, zs);
+            }
+            float w = exp(-abs(zs - zc) / (0.03 * zc + 0.05)) * spatial;
             float4 s = srcTex.SampleLevel(pointClamp, suv, 0);
             if (s.a < -0.5)
             {
@@ -1253,22 +1260,49 @@ void filter(uint3 id : SV_DispatchThreadID)
     float4 prevClip = mul(float4(V.xy, -V.z, 1), reproj);
     float2 prevUv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5;
     float history = 0;
+    // visAreas[kProbeOptions].x + 4 (CRYMT_GI_HISTRANGE=1, default off): the history's 2x2 texels taken by their distance - this
+    // point's or within the 3x3 around (the DLAA / TAA jitter and the motion show a leaf's edge and the sky or the ground
+    // behind in turn: the GI's occlusion there changed 10-12 / 255 a frame in a still view, 0.6 without the jitter) -, each
+    // weighted bilinearly; else as before: any of the 2x2 at this distance, the history filtered bilinearly whatever theirs.
+    const bool byRange = ((uint)visAreas[kProbeOptions].x & 4) != 0;
+    float4 previous = 0;
     if (prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
     {
         // Seen last frame if one of the 2x2 texels the history is filtered from was at this distance (one texel
         // alone misses on distant slopes, where the distance changes fast from row to row).
-        int2 p0 = int2(floor(prevUv * giSize - 0.5));
+        const float2 tp = prevUv * giSize - 0.5;
+        int2 p0 = int2(floor(tp));
+        const float2 fr = tp - p0;
         float tolerance = 0.04 * prevClip.w + 0.05;
+        float hw = 0;
         [unroll] for (int j = 0; j < 4; j++)
-            if (abs(distPrev[clamp(p0 + int2(j & 1, j >> 1), 0, int2(giSize) - 1)] - prevClip.w) < tolerance)
+        {
+            const int2 o = int2(j & 1, j >> 1);
+            const int2 t = clamp(p0 + o, 0, int2(giSize) - 1);
+            const float dp = distPrev[t];
+            const bool here = abs(dp - prevClip.w) < tolerance;
+            if (here)
                 history = temporal;
+            if (byRange && (here || (dp > zmin - tolerance && dp < zmax + tolerance)))
+            {
+                const float bw = (o.x ? fr.x : 1 - fr.x) * (o.y ? fr.y : 1 - fr.y) + 1e-3;
+                previous += historyTex.Load(int3(t, 0)) * bw;
+                hw += bw;
+            }
+        }
+        if (byRange)
+        {
+            history = hw > 0 ? temporal : 0;
+            previous /= max(hw, 1e-4);
+        }
+        else
+            previous = historyTex.SampleLevel(linearClamp, prevUv, 0);
     }
     // History kept within the spread of this frame's neighbourhood: what it no longer has (moved shadows, revealed
     // surfaces) does not trail.
     float4 current = sum / max(weights, 1e-4);
     float4 sigma = sqrt(max(sum2 / max(weights, 1e-4) - current * current, 0));
     float4 result = current;
-    float4 previous = historyTex.SampleLevel(linearClamp, prevUv, 0);
     if (history > 0 && Finite(previous))
         result = lerp(current, clamp(previous, current - 1.5 * sigma - 0.01, current + 1.5 * sigma + 0.01), history);
     outTex[id.xy] = Finite(result) ? result : 0;
