@@ -54,7 +54,7 @@
         D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.Num32BitValues = 20;
+        params[0].Constants.Num32BitValues = 21; // CrySss (bend_sss.hlsl)
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {2, ranges};
         D3D12_ROOT_SIGNATURE_DESC rd{};
@@ -185,7 +185,7 @@
         int size[2] = {static_cast<int>(w), static_cast<int>(h)}, lo[2] = {0, 0};
         Bend::DispatchList list = Bend::BuildDispatchList(clip, size, lo, size, false, 64);
         list.LightCoordinate_Shader[2] = 0; // the depth is 1 / linear depth: the sun, at infinity, at 0
-        uint32_t k[20] = {};
+        uint32_t k[21] = {};
         const auto put = [&k](int i, float v) { memcpy(&k[i], &v, sizeof(v)); };
         for (int i = 0; i < 4; i++)
             put(i, list.LightCoordinate_Shader[i]);
@@ -203,7 +203,11 @@
         put(19, g_giControl.sssFacetFirst >= 0 ? g_giControl.sssFacetFirst / 1000.0f : s.sssFacetFirst); // the first-person view's facing
         put(14, s.sssNear);
         put(15, hw ? s.sssWeaponThickness : s.sssThickness); // the null view reads 0: all "first-person" without the buffer
-        const bool second = hw && m_sssPsoFirst && g_giControl.sssFirst; // the first-person view's pixels: the second pass's alone
+        // The old contact shadows on the first-person view (1) and skin and eyes (2) in place of these (CRYMT_SSS_OLDNEAR, the AO
+        // page's "Тени на руках, оружии, лицах"): their pixels marked; the first-person view then needs no second pass.
+        const int oldNear = SssOldNear();
+        k[20] = static_cast<uint32_t>(oldNear);
+        const bool second = hw && m_sssPsoFirst && g_giControl.sssFirst && !(oldNear & 1); // the first-person view's pixels: the second pass's alone
         if (second)
             put(15, s.sssWeaponThickness + 16.0f);
         m_list->SetComputeRootSignature(m_sssRoot);
@@ -213,7 +217,7 @@
         {
             const Bend::DispatchData& d = list.Dispatch[i];
             memcpy(&k[4], d.WaveOffset_Shader, 2 * sizeof(int));
-            m_list->SetComputeRoot32BitConstants(0, 20, k, 0);
+            m_list->SetComputeRoot32BitConstants(0, 21, k, 0);
             m_list->Dispatch(d.WaveCount[0], d.WaveCount[1], d.WaveCount[2]);
         }
         // The first-person view's pixels again with the longer rays (the depth buffer tells them; groups without any leave at once).
@@ -229,7 +233,7 @@
             {
                 const Bend::DispatchData& d = list.Dispatch[i];
                 memcpy(&k[4], d.WaveOffset_Shader, 2 * sizeof(int));
-                m_list->SetComputeRoot32BitConstants(0, 20, k, 0);
+                m_list->SetComputeRoot32BitConstants(0, 21, k, 0);
                 m_list->Dispatch(d.WaveCount[0], d.WaveCount[1], d.WaveCount[2]);
             }
         }

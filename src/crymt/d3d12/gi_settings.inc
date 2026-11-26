@@ -138,6 +138,9 @@
         float sssFacet = 0.08f;            // CRYMT_SSS_FACET: no shadow on surfaces the sun grazes (its cosine to their geometry
                                            // under this, fading; 0: as Bend's)
         float sssNear = 0.0f;              // CRYMT_SSS_NEAR: metres; nearer pixels get none
+        int sssOldNear = 3;                // CRYMT_SSS_OLDNEAR: the old 12-step contact shadows in place of SSS on the first-person view
+                                           // (1) and on skin and eyes (2); 0 SSS everywhere (as until 2026-11-26: the user preferred the
+                                           // old ones on the weapon and hands, wanted them on faces)
         float sssFacetFirst = 0.25f;       // CRYMT_SSS_FACETFIRST: the first-person view's SSS only on surfaces facing the sun by more
                                            // than this cosine (0 everywhere; the user 2026-11-26: a hard false band on the glove)
         // Tree crowns' GI under the DLAA / TAA jitter (the user, 2026-11-26: crowns boiled walking, only with the GI): a GI
@@ -330,6 +333,8 @@
                 v.gtaoFarStrength = std::min(std::max(_wtoi(text), 0), 100);
             read(L"CRYMT_SSS_WEAPONTHICK", v.sssWeaponThickness);
             read(L"CRYMT_SSS_FACETFIRST", v.sssFacetFirst);
+            if (GetEnvironmentVariableW(L"CRYMT_SSS_OLDNEAR", text, 32))
+                v.sssOldNear = std::min(std::max(_wtoi(text), 0), 3);
             if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFLOOSE", text, 32))
                 v.leafLoose = std::min(std::max(_wtoi(text), 0), 15);
             if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFTEMPORAL", text, 32))

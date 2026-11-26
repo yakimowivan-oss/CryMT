@@ -947,7 +947,12 @@ half CryMT_ContactShadow(float3 viewVect, float sceneDepth, float2 screenTC, flo
   float4 sun = CryMT_Frame(1);
   float4 prm = CryMT_Frame(6);
   if (sun.w > 2.5) // the screen-space shadows, made by CryMT's back end (BendSss.h)
-    return tex2Dlod(CryMT_SSSSampler, float4(screenTC, 0, 0)).r;
+  {
+    float sss = tex2Dlod(CryMT_SSSSampler, float4(screenTC, 0, 0)).r;
+    if (abs(sss - 1.0 / 255) > 0.5 / 255)
+      return sss;
+    // 1 / 255: the old 12 steps here (bend_sss.hlsl kOldMark: the first-person view, skin and eyes; CRYMT_SSS_OLDNEAR)
+  }
   if (sun.w < 1.5 || sceneDepth <= 0)
     return 0;
   float4 f0 = CryMT_Frame(0);
@@ -1987,6 +1992,7 @@ pixout CryMT_ClothPS(vert2FragGeneral IN)
 
 const wchar_t* kPostProcess = L"Shaders\\HWScripts\\CryFX\\PostProcess.cfx";
 const wchar_t* kHumanSkin = L"Shaders\\HWScripts\\CryFX\\HumanSkin.cfx";
+const wchar_t* kEye = L"Shaders\\HWScripts\\CryFX\\Eye.cfx";
 const wchar_t* kWaterSurface = L"Shaders\\HWScripts\\CryFX\\WaterSurface.cfx";
 // (GT7 tone mapping, Polyphony Digital's operator in HDRFinalScenePS, was tried 2026-11-15 and removed the same day:
 // too much contrast, a white sky; tag experiments-2026-11-15.)
@@ -2112,9 +2118,10 @@ const char* const kRiverReflection = R"(  // CryMT: the water's reflection (the 
     reflectColor = CryMT_WaterReflection(half4(reflectColor, 1), viewVec, bumpNormal.xyz, IN.projTC, screenMapSampler).rgb;
 #endif
 )";
-// Skin marks itself in the z-prepass's foliage mask (0.3: under every foliage test's 0.5): CryMT's screen-space shadows
-// leave it (the user, 2026-11-15: no SSS on skin for now, to be reworked later); it still casts. Its own z technique,
-// the common one's with a pixel shader that writes the mark.
+// Skin and eyes mark themselves in the z-prepass's foliage mask (0.3: under every foliage test's 0.5): CryMT's screen-space
+// shadows leave them to the old 12-step contact shadows (CRYMT_SSS_OLDNEAR; the user, 2026-11-15: no SSS on skin for now;
+// 2026-11-26: the old ones on faces); they still cast. Their own z technique, the common one's with a pixel shader that
+// writes the mark (Eye.cfx and HumanSkin.cfx both use the common ZPass).
 const char* const kSkinZPass = R"(
 // CryMT: skin's z-prepass marks it in the foliage mask (0.3): the screen-space shadows leave it (see BendSss.h).
 #if D3D10
@@ -2298,7 +2305,7 @@ std::wstring InstallGi()
         CopyTree(UserShaders(), backup);
     const std::wstring tmp = g_dir + L"cache\\shaders_src";
     SHCreateDirectoryExW(nullptr, tmp.c_str(), nullptr);
-    if (!Run(L"tar.exe -xf \"" + g_game + L"Game\\Shaders.pak\" -C \"" + tmp + L"\" Shaders/HWScripts/CryFX/fragLib.cfi Shaders/HWScripts/CryFX/Terrain.cfx Shaders/HWScripts/CryFX/ShadowMaskGen.cfx Shaders/HWScripts/CryFX/CommonZPass.cfi Shaders/HWScripts/CryFX/Particles.cfi Shaders/HWScripts/CryFX/Metal.cfx Shaders/HWScripts/CryFX/Vegetation.cfx Shaders/HWScripts/CryFX/Water.cfx Shaders/HWScripts/CryFX/WaterVols.cfx Shaders/HWScripts/CryFX/ModificatorVT.cfi Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi Shaders/HWScripts/CryFX/PostProcess.cfx Shaders/HWScripts/CryFX/HumanSkin.cfx Shaders/HWScripts/CryFX/WaterSurface.cfx Shaders/HWScripts/CryFX/shadeLib.cfi Shaders/HWScripts/CryFX/Illum.cfx Shaders/HWScripts/CryFX/Cloth.cfx Shaders/HWScripts/CryFX/WetLayer.cfx"))
+    if (!Run(L"tar.exe -xf \"" + g_game + L"Game\\Shaders.pak\" -C \"" + tmp + L"\" Shaders/HWScripts/CryFX/fragLib.cfi Shaders/HWScripts/CryFX/Terrain.cfx Shaders/HWScripts/CryFX/ShadowMaskGen.cfx Shaders/HWScripts/CryFX/CommonZPass.cfi Shaders/HWScripts/CryFX/Particles.cfi Shaders/HWScripts/CryFX/Metal.cfx Shaders/HWScripts/CryFX/Vegetation.cfx Shaders/HWScripts/CryFX/Water.cfx Shaders/HWScripts/CryFX/WaterVols.cfx Shaders/HWScripts/CryFX/ModificatorVT.cfi Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi Shaders/HWScripts/CryFX/PostProcess.cfx Shaders/HWScripts/CryFX/HumanSkin.cfx Shaders/HWScripts/CryFX/Eye.cfx Shaders/HWScripts/CryFX/WaterSurface.cfx Shaders/HWScripts/CryFX/shadeLib.cfi Shaders/HWScripts/CryFX/Illum.cfx Shaders/HWScripts/CryFX/Cloth.cfx Shaders/HWScripts/CryFX/WetLayer.cfx"))
         return T(L"не удалось распаковать Shaders.pak", L"could not unpack Shaders.pak");
     std::string frag = Lf(ReadAll(tmp + L"\\" + kFragLib)), terrain = Lf(ReadAll(tmp + L"\\" + kTerrain)),
                 shadowMask = Lf(ReadAll(tmp + L"\\" + kShadowMask)), zpass = Lf(ReadAll(tmp + L"\\" + kZPass)),
@@ -2306,7 +2313,7 @@ std::wstring InstallGi()
                 vegetation = Lf(ReadAll(tmp + L"\\" + kVegetation)), water = Lf(ReadAll(tmp + L"\\" + kWater)),
                 waterVols = Lf(ReadAll(tmp + L"\\" + kWaterVols)), modificator = Lf(ReadAll(tmp + L"\\" + kModificator)),
                 motionBlur = Lf(ReadAll(tmp + L"\\" + kMotionBlurPass)), postProcess = Lf(ReadAll(tmp + L"\\" + kPostProcess)),
-                skin = Lf(ReadAll(tmp + L"\\" + kHumanSkin)), waterSurface = Lf(ReadAll(tmp + L"\\" + kWaterSurface)),
+                skin = Lf(ReadAll(tmp + L"\\" + kHumanSkin)), eye = Lf(ReadAll(tmp + L"\\" + kEye)), waterSurface = Lf(ReadAll(tmp + L"\\" + kWaterSurface)),
                 shadeLib = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\shadeLib.cfi")),
                 illum = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\Illum.cfx")),
                 cloth = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\Cloth.cfx")),
@@ -2607,9 +2614,11 @@ std::wstring InstallGi()
                             std::string("    reflectColor = tex2D(envMapSampler, vReflect.xy).xyz * cSunShading;  \n  #endif\n\n#endif\n") + kRiverReflection) &&
                     Replace(waterSurface, "pixout WaterSurfacePS(v2fReflect IN)\n", "pixout CryMT_WaterSurfacePS(v2fReflect IN)\n") &&
                     Replace(waterSurface, "    PixelShader = compile ps_Auto WaterSurfacePS();\n", "    PixelShader = compile ps_Auto CryMT_WaterSurfacePS();\n") &&
-                    // Skin: no screen-space shadows for now (kSkinZPass).
+                    // Skin and eyes: marked for the old contact shadows in place of SSS (kSkinZPass, CRYMT_SSS_OLDNEAR).
                     Replace(skin, "        \"TechniqueZ=ZPass;\"\n", "        \"TechniqueZ=CryMT_SkinZPass;\"\n") &&
                     Replace(skin, "#include \"CommonZPass.cfi\"\n", std::string("#include \"CommonZPass.cfi\"\n") + kSkinZPass) &&
+                    Replace(eye, "        \"TechniqueZ=ZPass;\"", "        \"TechniqueZ=CryMT_SkinZPass;\"") &&
+                    Replace(eye, "#include \"CommonZPass.cfi\"\n", std::string("#include \"CommonZPass.cfi\"\n") + kSkinZPass) &&
                     // The bending can be asked for an earlier time (default 0: every other caller as before).
                     Replace(modificator, "float _DetailBending(float3 worldPos, inout float4 vPos, float3 vNormal, float4 vVertexInfo, float4 vBendParams, float4 vBendDetailParams)",
                             "float _DetailBending(float3 worldPos, inout float4 vPos, float3 vNormal, float4 vVertexInfo, float4 vBendParams, float4 vBendDetailParams, float fTimeShift = 0)") &&
@@ -2726,6 +2735,7 @@ std::wstring InstallGi()
                               {"Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi", Crlf(motionBlur)},
                               {"Shaders/HWScripts/CryFX/PostProcess.cfx", Crlf(postProcess)},
                               {"Shaders/HWScripts/CryFX/HumanSkin.cfx", Crlf(skin)},
+                              {"Shaders/HWScripts/CryFX/Eye.cfx", Crlf(eye)},
                               {"Shaders/HWScripts/CryFX/WaterSurface.cfx", Crlf(waterSurface)},
                               {"Shaders/HWScripts/CryFX/shadeLib.cfi", Crlf(shadeLib)},
                               {"Shaders/HWScripts/CryFX/Illum.cfx", Crlf(illum)},

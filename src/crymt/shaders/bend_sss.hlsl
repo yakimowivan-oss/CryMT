@@ -48,7 +48,13 @@ cbuffer CrySss : register(b0)
   float2 TanHalf;          // the view's half angles' tangents (x, y): view x = ndc x tan w
   float FacetFade;         // the shadow fades out on surfaces the sun grazes, cosine up to this (0: not)
   float FacetFadeFirst;    // the first-person view: the shadow only on surfaces facing the sun by more than this cosine (0: not)
+  uint OldNear;            // CryMT: the old contact shadows (the shadow mask pass's 12 steps) in place of these: 1 the first-person
+                           // view, 2 skin and eyes (HumanSkin's and Eye's z-prepass mark 0.3); their pixels get the mark kOldMark
 };
+
+// The value that tells the shadow mask pass to run its old 12-step contact shadows at the pixel (Settings.cpp
+// CryMT_ContactShadow); Bend's own results never write it (rounded off below).
+static const float kOldMark = 1.0 / 255;
 
 groupshared float DepthData[READ_COUNT * WAVE_SIZE];
 groupshared uint AnyFirst; // FIRST_PERSON: a pixel of the group is the first-person view's
@@ -314,6 +320,16 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   if (!first)
     return; // the world's: the first pass wrote it
 #else
+  // CryMT: the old contact shadows on the first-person view (OldNear 1) and on skin and eyes (2): the user, 2026-11-26 - the
+  // weapon's shadow on the hands looked right with them, wrong with these in Sandbox X; faces got none. The mark only.
+  {
+    const float mark = CryFoliage.Load(int3((int2)write_xy, 0));
+    if (((OldNear & 1) && first) || ((OldNear & 2) && mark > 0.2 && mark < 0.4))
+    {
+      CryOut[(int2)write_xy] = kOldMark;
+      return;
+    }
+  }
   if (first && WeaponThickness > 8)
     return; // the second pass writes it
 #endif
@@ -367,7 +383,10 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   if (cryMark > 0.2 && cryMark < 0.4)
     result = 1;
 
-  // CryMT: written as the occlusion, faded out over the reach's last quarter
-  CryOut[(int2)write_xy] = (1 - result) * saturate((ReachMeters - start_meters) / (0.25 * ReachMeters));
+  // CryMT: written as the occlusion, faded out over the reach's last quarter (never as kOldMark: 1 / 255 -> 0)
+  float occlusion = (1 - result) * saturate((ReachMeters - start_meters) / (0.25 * ReachMeters));
+  if (occlusion > 0.5 / 255 && occlusion < 1.5 / 255)
+    occlusion = 0;
+  CryOut[(int2)write_xy] = occlusion;
 }
 )CRYMT"

@@ -109,6 +109,7 @@
     {
         static const char* const fullOpacity[] = {"КАК В ИГРЕ (БЛЕДНЕЮТ)|AS THE GAME (PALE)", "ИСПРАВЛЕНО|FIXED"};
         static const char* const onOff[] = {"ВЫКЛ|OFF", "ВКЛ|ON"};
+        static const char* const nearShadows[] = {"SSS|SSS", "СТАРЫЕ 12 ШАГОВ|OLD 12 STEPS"};
         static const char* const ao[] = {"SSAO ИГРЫ|GAME'S SSAO", "GTAO"};
         static const char* const leafAo[] = {"GTAO, СЛАБЕЕ НА ЛИСТВЕ|GTAO, WEAKER ON LEAVES", "SSAO ИГРЫ|GAME'S SSAO", "GTAO ЦЕЛИКОМ НА ЛИСТВЕ|GTAO IN FULL ON LEAVES",
                                              "ТОЛЬКО GTAO (SSAO ВЫКЛ)|GTAO ALONE (SSAO OFF)"};
@@ -220,6 +221,10 @@
             // Leaves' AO (CRYMT_GI_LEAFAO; the user, 2026-11-26: GTAO flat in leaves against the SSAO).
             {1, "Затенение растительности|Vegetation's occlusion", 0, 3, 1, true, leafAo, 0, nullptr, [] { return LeafAo(); },
              [] { return Gi().leafAo; }, [](int v) { g_giControl.leafAo = v; }, true, nullptr},
+            // The weapon, the hands and faces: the old 12-step contact shadows or SSS (GiSettings::sssOldNear; the user, 2026-11-26).
+            {1, "Тени на руках, оружии, лицах|Shadows on hands, weapon, faces", 0, 1, 1, true, nearShadows, 0, nullptr,
+             [] { return SssOldNear() ? 1 : 0; }, [] { return Gi().sssOldNear ? 1 : 0; }, [](int v) { g_giControl.sssOldNear = v ? 3 : 0; }, true,
+             nullptr},
             // Tree crowns' GI and GTAO across their leaves (GiSettings::leafLoose; the user, 2026-11-26: crowns boiled walking).
             {1, "Листва: GI по кроне|Leaves: GI across crowns", 0, 1, 1, true, onOff, 0, nullptr, [] { return GiLeafLoose() > 0 ? 1 : 0; },
              [] { return Gi().leafLoose > 0 ? 1 : 0; },

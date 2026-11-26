@@ -11103,6 +11103,8 @@ void RunTestCommands()
                 g_giControl.gtaoHistory = std::min(std::max(v, 0), 4), keepGi = true; // 4: 0.95 (tests)
             else if (_stricmp(name, "sssfacetfirst") == 0) // the first-person view's SSS only facing the sun, cosine x 1000 (0 off)
                 g_giControl.sssFacetFirst = std::min(std::max(v, 0), 1000), keepGi = true;
+            else if (_stricmp(name, "sssoldnear") == 0) // the old contact shadows: 1 the first-person view, 2 skin and eyes, 3 both
+                g_giControl.sssOldNear = std::min(std::max(v, 0), 3), keepGi = true;
             else if (_stricmp(name, "gileafloose") == 0) // the GI filter among leaves: the distances' tolerance x this (0 as for all)
                 g_giControl.giLeafLoose = std::min(std::max(v, 0), 15), keepGi = true;
             else if (_stricmp(name, "gileaftemporal") == 0) // the GI history's weight on leaves, percent (0 the common one)

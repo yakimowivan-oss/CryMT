@@ -167,6 +167,8 @@
         return g_giControl.giHistRange >= 0 ? g_giControl.giHistRange != 0 : env;
     }
     // Tree crowns' GI and GTAO across their leaves (GiSettings::leafLoose; the AO page's "Листва: GI по кроне").
+    // The old contact shadows on the first-person view (1) and on skin and eyes (2) in place of SSS (GiSettings::sssOldNear).
+    static int SssOldNear() { return g_giControl.sssOldNear >= 0 ? g_giControl.sssOldNear.load() : Gi().sssOldNear; }
     static int GiLeafLoose() { return g_giControl.giLeafLoose >= 0 ? g_giControl.giLeafLoose.load() : Gi().leafLoose; }
     static int GiLeafTemporal() { return g_giControl.giLeafTemporal >= 0 ? g_giControl.giLeafTemporal.load() : Gi().leafTemporal; }
     static int GtaoLeafLoose() { return g_giControl.gtaoLeafLoose >= 0 ? g_giControl.gtaoLeafLoose.load() : Gi().gtaoLeafLoose; }
