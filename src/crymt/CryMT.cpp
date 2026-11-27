@@ -3514,6 +3514,7 @@ int g_lightPickMost;
 extern uint64_t g_lightsHeld, g_lightHoldRefused[3];
 int FullOpacityNow(); // below: the opacity under many lights kept, now
 bool ApplyFullOpacity(); // below: the switch's byte written (main, once a frame)
+void WriteLightCapStats(FILE* f); // below: the 3D engine's lights a frame vs its cap
 void DlssWriteStats(FILE* f)
 {
     if (!g_dlssOn)
@@ -3525,6 +3526,7 @@ void DlssWriteStats(FILE* f)
                 static_cast<unsigned long long>(g_renderer), static_cast<int16_t>(viewport), static_cast<int16_t>(viewport >> 16),
                 static_cast<uint16_t>(viewport >> 32), static_cast<uint16_t>(viewport >> 48));
     }
+    WriteLightCapStats(f);
     fprintf(f, "\nlights held at portals %llu (refused: not alive %llu, not in view %llu, no cameras %llu); opacity under many lights kept %d",
             static_cast<unsigned long long>(g_lightsHeld), static_cast<unsigned long long>(g_lightHoldRefused[0]),
             static_cast<unsigned long long>(g_lightHoldRefused[1]), static_cast<unsigned long long>(g_lightHoldRefused[2]), FullOpacityNow());
@@ -10593,6 +10595,94 @@ bool ApplyLightAreas()
     return true;
 }
 
+// The 3D engine's cap on lights a frame (kLightListCapCompare1/2: 128, then the rest dropped in the order the entities add
+// them, so which ones changes as the view moves: lamps blink on a city import with hundreds). CRYMT_LIGHTCAP=<n>
+// (128..4096; 0 the engine's 128; default 1024), crymt_gictl lightcap <n> live (main, once a frame: AddDynamicLightSource
+// runs on main). Measured 2026-11-27 on the user's miami view: 245 lights a frame want in (most 323); at 128 the set churns
+// and also defeats the engine's own per-object cache of the per-triangle light test (FUN_300E7070 -> FUN_300E6B10,
+// e_cull_lights_per_triangle_min_obj_radius 8): frame 34.8 ms at 128, 24.0 at 512. Stock levels stay far below 128.
+int LightCapBase()
+{
+    static const int base = [] {
+        wchar_t v[16] = {};
+        return GetEnvironmentVariableW(L"CRYMT_LIGHTCAP", v, 16) ? _wtoi(v) : 1024;
+    }();
+    return base;
+}
+int g_lightCapState = -1; // -1 not looked at, -2 another code there, else the cap written
+uint64_t g_lightCapFrames, g_lightCapAtCap, g_lightCapCountSum;
+int g_lightCapMost;
+bool ApplyLightCap()
+{
+    if (g_lightCapState == -2)
+        return false;
+    auto* a = reinterpret_cast<uint8_t*>(kLightListCapCompare1);
+    auto* b = reinterpret_cast<uint8_t*>(kLightListCapCompare2);
+    if (g_lightCapState == -1)
+    {
+        static const uint8_t code[5] = {0x3D, 0x80, 0x00, 0x00, 0x00};
+        if (memcmp(a, code, 5) != 0 || memcmp(b, code, 5) != 0)
+        {
+            g_lightCapState = -2;
+            return false;
+        }
+        DWORD old;
+        VirtualProtect(a, 5, PAGE_EXECUTE_READWRITE, &old);
+        VirtualProtect(b, 5, PAGE_EXECUTE_READWRITE, &old);
+        g_lightCapState = 128;
+    }
+    const int asked = g_giControl.lightCap >= 0 ? g_giControl.lightCap.load() : LightCapBase();
+    const int want = asked <= 0 ? 128 : std::min(std::max(asked, 128), 4096);
+    if (want != g_lightCapState)
+    {
+        const int32_t v = want;
+        memcpy(a + 1, &v, 4);
+        memcpy(b + 1, &v, 4);
+        FlushInstructionCache(GetCurrentProcess(), a, 5);
+        FlushInstructionCache(GetCurrentProcess(), b, 5);
+        g_lightCapState = want;
+    }
+    if (const uintptr_t engine = *reinterpret_cast<const uintptr_t*>(k3DEngineGlobal))
+    {
+        const int count = *reinterpret_cast<const int*>(engine + kEngineLightCount);
+        g_lightCapFrames++;
+        g_lightCapCountSum += static_cast<uint64_t>(std::max(count, 0));
+        g_lightCapMost = std::max(g_lightCapMost, count);
+        g_lightCapAtCap += count > g_lightCapState;
+    }
+    return true;
+}
+// The list as the entities left it, before PrepareLightSourcesForRendering's tests and the 32 (the main scene only): the
+// call redirected here when CryMT's pick (LightPrepareHook) is off.
+uint64_t g_lightListFrames, g_lightListSum, g_lightListFill, g_lightListAtCap;
+int g_lightListMost;
+extern "C" void LightCountHook(uint8_t* engine)
+{
+    if (CryMTRenderLevel() == 0)
+    {
+        const int count = *reinterpret_cast<const int*>(engine + kEngineLightCount);
+        const uint8_t* lights = *reinterpret_cast<uint8_t* const*>(engine + kEngineLights);
+        int fill = 0;
+        for (int i = 0; lights && i < count; i++)
+            fill += (*reinterpret_cast<const uint32_t*>(lights + i * kLightBytesSize + 0x1D4) & 0x800000) != 0; // DLF_FILL_LIGHT
+        g_lightListFrames++;
+        g_lightListSum += static_cast<uint64_t>(std::max(count, 0));
+        g_lightListFill += static_cast<uint64_t>(fill);
+        g_lightListMost = std::max(g_lightListMost, count);
+        g_lightListAtCap += g_lightCapState > 0 && count > g_lightCapState;
+    }
+    reinterpret_cast<void (*)(uint8_t*)>(kLightPrepareFn)(engine);
+}
+void WriteLightCapStats(FILE* f)
+{
+    const double n = g_lightListFrames ? static_cast<double>(g_lightListFrames) : 1.0;
+    fprintf(f, "lights a frame, the 3D engine's list before its tests (main scene): cap %d%s, mean %.1f (fill lights %.1f), most %d, frames at "
+               "the cap %llu of %llu; after them (seen on main) mean %.1f, most %d\n",
+            g_lightCapState, g_lightCapState == -2 ? " (code differs)" : g_lightCapState == 128 ? " (the engine's)" : "", g_lightListSum / n,
+            g_lightListFill / n, g_lightListMost, static_cast<unsigned long long>(g_lightListAtCap), static_cast<unsigned long long>(g_lightListFrames),
+            g_lightCapFrames ? static_cast<double>(g_lightCapCountSum) / static_cast<double>(g_lightCapFrames) : 0.0, g_lightCapMost);
+}
+
 // A transparent material (decals, glass) keeps its opacity under more than 4 lights. The engine divides it by the batch's light
 // passes, for the base pass's alpha too: blood of opacity 0.99 on a floor with 8 lights was laid with 0.495, half see-through
 // (the user's stands on level 123, 2026-11-25: 4 lights right, 8 pale; by the lights in view, so it changed as the camera
@@ -11618,6 +11708,8 @@ void RunTestCommands()
                 g_giControl.giLamps = std::min(std::max(v, 0), kGiLamps), keepGi = true;
             else if (_stricmp(name, "lightareas") == 0) // lamps in VisAreas: the engine's frame tolerance (2 its own)
                 g_giControl.lightAreas = std::min(std::max(v, 2), 60), keepGi = true;
+            else if (_stricmp(name, "lightcap") == 0) // the 3D engine's lights a frame (0: its own 128)
+                g_giControl.lightCap = std::min(std::max(v, 0), 4096), keepGi = true;
             else if (_stricmp(name, "masksun") == 0) // tests: 0 the shadow mask's red taken as the sun's everywhere, as before
                 g_giControl.maskSun = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "sssfacet") == 0) // the screen-space shadows' fade on surfaces the sun grazes: the cosine (0: none)
@@ -11755,6 +11847,7 @@ void GiHotkeys()
 {
     ApplyFullOpacity(); // the panel's "decals, glass under >4 lights" (main, once a frame)
     ApplyLightAreas();
+    ApplyLightCap();
     ApplySsaoOff();
     if (!g_giKeys)
         return;
@@ -13064,6 +13157,7 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         SetupLog(ApplyFullOpacity() ? "transparent materials: the opacity's division by light passes found"
                                     : "transparent materials: the opacity's code differs, the engine's stays");
         SetupLog(ApplyLightAreas() ? "lamps in VisAreas: the engine's frame tolerance found" : "lamps in VisAreas: the code of the engine's frame tolerance differs, it stays");
+        SetupLog(ApplyLightCap() ? "lights a frame: the 3D engine's cap found (CRYMT_LIGHTCAP)" : "lights a frame: the cap's code differs, the engine's 128 stay");
         // The light pick and hold (LightPrepareHook) are PARKED (the user, 2026-11-25: lights still blink while moving
         // through level 123 with them; back later): the engine's own choice unless CRYMT_LIGHTPICK=1 or CRYMT_LIGHTHOLD=1.
         {
@@ -13071,7 +13165,11 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
             const bool lightsWanted = (GetEnvironmentVariableW(L"CRYMT_LIGHTPICK", v, 8) && _wtoi(v) != 0) ||
                                       (GetEnvironmentVariableW(L"CRYMT_LIGHTHOLD", v, 8) && _wtoi(v) != 0);
             if (!lightsWanted)
+            {
                 SetupLog("lights: the engine's own choice (CryMT's pick and hold parked: CRYMT_LIGHTPICK=1 / CRYMT_LIGHTHOLD=1)");
+                if (!RedirectCall(kLightPrepareCall, kLightPrepareFn, reinterpret_cast<const void*>(&LightCountHook)))
+                    SetupLog("lights: the light preparation's call differs, not counted");
+            }
             else
                 SetupLog(RedirectLightPrepare() ? "lights: the 32 most important kept (the engine keeps 32 by address)"
                                                 : "lights: the light preparation's code differs, the engine's 32 stay");

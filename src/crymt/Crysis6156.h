@@ -534,6 +534,10 @@ constexpr uintptr_t kTextureGetFlagsFn = 0x380D4300; // CTexture slot 9: mov eax
 // the copy's shader (+0x1B0) and projected texture (+0x198) and releases the ones of the light it replaces.
 constexpr uintptr_t kAddDynamicLightFn = 0x300FD090;
 constexpr uintptr_t kAddDynamicLightSize = 0x752;
+// Its cap (2026-11-27): with the list's count (+0x768) == 128 it warns and still adds, above it returns: at most 129 lights a
+// frame, the rest dropped in the order the entities add them (which changes as the view moves: fill lights blinking on
+// miami). Two "cmp eax, imm32" (3D 80 00 00 00); the list itself grows by kEngineRealloc.
+constexpr uintptr_t kLightListCapCompare1 = 0x300FD0F3, kLightListCapCompare2 = 0x300FD10F;
 // CGameSerialize::SaveGame (CryAction FUN_3069E460) ends with the save object's Complete(true) (slot 7, CXmlSaveGame
 // 0x306A7A70): the write (CXMLRichSaveGame slot 12 0x30791B40) and the object's deletion. The call sequence at
 // 0x306A08FE: mov rax,[rbx]; mov dl,1; mov rcx,rbx; call [rax+0x38]; the result goes to edi at 0x306A091C.
