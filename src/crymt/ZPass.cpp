@@ -938,6 +938,92 @@ bool TexRelaxJoin(uintptr_t r, uintptr_t obj, uintptr_t prev, uintptr_t re)
 void __fastcall DrawObjectsHook(uintptr_t renderer, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d);
 void __fastcall DrawObjectsAltHook(uintptr_t renderer, uintptr_t a, uintptr_t b);
 
+// Material census (CRYMT_RESCENSUS=1, 2026-11-27, miami's import: 17744 sub-materials, 4352 distinct by content): the
+// general list of the main scene (recursion level 1, list 2), per frame: per-object loops (one per pass of a batch),
+// objects, changes of (shader, resources) from one loop to the next, distinct shaders, resources, (shader, resources)
+// pairs, and distinct "looks" = shader + the CTexture of each material slot (resources +0x48 + slot * 8 -> SEfResTexture,
+// +0x120 its texture: PsReadsObjectTextures' path). Several resources per look = identical materials the engine keeps
+// apart; loop-to-loop look changes = what is left if every look had one resources object (the list's order kept).
+bool g_resCensus;
+struct ResCensusFrame
+{
+    uint32_t frame = ~0u;
+    uint64_t loops = 0, objects = 0, changes = 0, lookChanges = 0;
+    uintptr_t lastShader = 0, lastRes = 0;
+    uint64_t lastLook = 0;
+    std::unordered_map<uintptr_t, int> shaders, res;
+    std::unordered_map<uint64_t, int> pairs;
+    std::unordered_map<uint64_t, std::vector<uintptr_t>> looks; // look -> its resources objects
+};
+ResCensusFrame g_rcFrame;
+uint64_t g_rcFrames, g_rcLoops, g_rcObjects, g_rcChanges, g_rcLookChanges, g_rcShaders, g_rcRes, g_rcPairs, g_rcLooks, g_rcDupRes, g_rcSharedLooks;
+uint64_t ResLook(uintptr_t shader, uintptr_t res)
+{
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix(shader);
+    for (uintptr_t slot = 0; slot < 15; slot++)
+    {
+        const uintptr_t t = res ? *reinterpret_cast<const uintptr_t*>(res + 0x48 + slot * 8) : 0;
+        mix(t ? *reinterpret_cast<const uintptr_t*>(t + 0x120) : 0);
+    }
+    return h;
+}
+void ResCensusClose()
+{
+    ResCensusFrame& f = g_rcFrame;
+    if (f.frame == ~0u || !f.loops)
+        return;
+    g_rcFrames++;
+    g_rcLoops += f.loops;
+    g_rcObjects += f.objects;
+    g_rcChanges += f.changes;
+    g_rcLookChanges += f.lookChanges;
+    g_rcShaders += f.shaders.size();
+    g_rcRes += f.res.size();
+    g_rcPairs += f.pairs.size();
+    g_rcLooks += f.looks.size();
+    for (auto& [look, list] : f.looks)
+    {
+        std::sort(list.begin(), list.end());
+        const size_t n = static_cast<size_t>(std::unique(list.begin(), list.end()) - list.begin());
+        g_rcDupRes += n - 1;
+        g_rcSharedLooks += n > 1;
+    }
+}
+void ResCensusNote(uintptr_t r)
+{
+    if (*reinterpret_cast<const uint32_t*>(kRecurseLevel) != 1 || *reinterpret_cast<const uint32_t*>(r + kRdBatchListId) != 2)
+        return;
+    const uint32_t frame = *reinterpret_cast<const uint32_t*>(r + kRdFrameId);
+    ResCensusFrame& f = g_rcFrame;
+    if (frame != f.frame)
+    {
+        ResCensusClose();
+        f.loops = f.objects = f.changes = f.lookChanges = 0;
+        f.lastShader = f.lastRes = 0;
+        f.lastLook = 0;
+        f.shaders.clear();
+        f.res.clear();
+        f.pairs.clear();
+        f.looks.clear();
+        f.frame = frame;
+    }
+    const uintptr_t shader = *reinterpret_cast<const uintptr_t*>(r + kRdShader), res = *reinterpret_cast<const uintptr_t*>(r + kRdShaderRes);
+    const uint64_t look = ResLook(shader, res);
+    f.loops++;
+    f.objects += static_cast<uint64_t>(std::max(0, *reinterpret_cast<const int*>(r + kRdBatchObjects + 8)));
+    f.changes += f.loops > 1 && (shader != f.lastShader || res != f.lastRes);
+    f.lookChanges += f.loops > 1 && look != f.lastLook;
+    f.lastShader = shader;
+    f.lastRes = res;
+    f.lastLook = look;
+    f.shaders[shader]++;
+    f.res[res]++;
+    f.pairs[static_cast<uint64_t>(shader) * 0x9E3779B97F4A7C15ull ^ res]++;
+    f.looks[look].push_back(res);
+}
+
 // A mixed list once per texture run (alt: the instanced path FUN_38025690); false: the caller draws it as usual.
 bool SplitByTexture(uintptr_t r, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, bool alt)
 {
@@ -1004,6 +1090,8 @@ bool SplitByTexture(uintptr_t r, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_
 
 void __fastcall DrawObjectsHook(uintptr_t renderer, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d)
 {
+    if (g_resCensus && !g_inSplit)
+        ResCensusNote(renderer);
     if (SplitByTexture(renderer, a, b, c, d, false))
         return;
     CycleScope cycles(kCyObjects);
@@ -1037,6 +1125,8 @@ void __fastcall DrawObjectsHook(uintptr_t renderer, uintptr_t a, uintptr_t b, ui
 
 void __fastcall DrawObjectsAltHook(uintptr_t renderer, uintptr_t a, uintptr_t b)
 {
+    if (g_resCensus && !g_inSplit)
+        ResCensusNote(renderer);
     if (SplitByTexture(renderer, a, b, 0, 0, true))
         return;
     g_instancedLoops++;
@@ -3690,6 +3780,7 @@ void Install()
     g_loopCensus = GetEnvironmentVariableW(L"CRYMT_LOOPCENSUS", nullptr, 0) != 0;
     g_mergeCensus = GetEnvironmentVariableW(L"CRYMT_MERGECENSUS", nullptr, 0) != 0;
     g_objTexCensus = GetEnvironmentVariableW(L"CRYMT_OBJTEXCENSUS", nullptr, 0) != 0;
+    g_resCensus = GetEnvironmentVariableW(L"CRYMT_RESCENSUS", nullptr, 0) != 0;
     g_texRelax = on(L"CRYMT_TEXRELAX");
     g_texRelaxEven = g_texRelax && _wcsicmp(text, L"toggle2") == 0;
     g_texRelaxToggle = g_texRelax && (_wcsicmp(text, L"toggle") == 0 || g_texRelaxEven);
@@ -3727,7 +3818,7 @@ void Install()
     const bool drawVar = GetEnvironmentVariableW(L"CRYMT_ZOWNDRAW", text, 16) != 0;
     g_zownEngineDraw = drawVar && _wcsicmp(text, L"engine") == 0;
     g_zownFlushDraw = drawVar && _wcsicmp(text, L"flush") == 0;
-    if (g_packets || g_cycles || g_traceTarget || g_zown || g_loopCensus || g_objTexCensus || g_texRelax)
+    if (g_packets || g_cycles || g_traceTarget || g_zown || g_loopCensus || g_objTexCensus || g_texRelax || g_resCensus)
         g_drawObjects = reinterpret_cast<DrawObjectsFn>(
             detour(kDrawObjectsFn, kDrawObjectsHead, sizeof(kDrawObjectsHead), reinterpret_cast<const void*>(&DrawObjectsHook)));
     if (g_zown)
@@ -3791,6 +3882,15 @@ void WriteStats()
                 static_cast<unsigned long long>(g_trAltRuns), static_cast<unsigned long long>(g_trRuns), *reinterpret_cast<const uint32_t*>(0x382E9B64));
     WriteLoopCensus(f);
     WriteMergeCensus(f);
+    if (g_resCensus && g_rcFrames)
+    {
+        const double n = static_cast<double>(g_rcFrames);
+        fprintf(f, "material census, general list of the main scene, per frame over %.0f frames: loops %.1f, objects %.1f; changes of (shader, "
+                   "resources) loop to loop %.1f, of the look %.1f; distinct shaders %.1f, resources %.1f, pairs %.1f, looks (shader + slot "
+                   "textures) %.1f; looks with several resources %.1f, resources beyond one per look %.1f\n",
+                n, g_rcLoops / n, g_rcObjects / n, g_rcChanges / n, g_rcLookChanges / n, g_rcShaders / n, g_rcRes / n, g_rcPairs / n, g_rcLooks / n,
+                g_rcSharedLooks / n, g_rcDupRes / n);
+    }
     WriteProcCensus(f);
     if (g_zown)
     {
