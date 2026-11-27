@@ -32,7 +32,7 @@ $parts = [ordered]@{
                  Link = @('-municode', '-mwindows', '-luser32', '-lgdi32', '-lshell32', '-lole32', '-lcomctl32', '-lversion')}
     Report   = @{Out = 'CryMTReport.exe'; Args = @('-municode'); Src = @("$crymt\report\Report.cpp"); Link = @('-municode', '-mwindows', '-luser32', '-lshell32')}
     Launcher = @{Out = 'CryMTLauncher.exe'; Args = @('-municode', "-I$root\sdk\webview2\pkg\build\native\include", "-I$launcher"); Src = @("$launcher\Launcher.cpp")
-                 Link = @('-municode', '-mwindows', '-luser32', '-lole32', '-lshell32', '-ldwmapi', '-lversion', '-lgdi32', '-luuid', '-lwinhttp', '-lbcrypt', '-lshlwapi')}
+                 Link = @('-municode', '-mwindows', '-luser32', '-lole32', '-lshell32', '-ldwmapi', '-lversion', '-lgdi32', '-luuid', '-lwinhttp', '-lbcrypt', '-lshlwapi', '-ladvapi32')}
     Sign     = @{Out = 'CryMTSign.exe'; Args = @('-municode'); Src = @("$launcher\sign\CryMTSign.cpp"); Link = @('-municode', '-lbcrypt')}
     Inject   = @{Out = 'Inject.exe'; Args = @('-municode'); Src = @("$crymt\Inject.cpp"); Link = @('-municode')}
 }

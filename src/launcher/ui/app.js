@@ -204,7 +204,9 @@
         rollback: () => send('rollback'),
         verify: () => send('verify'),
         restart: () => send('restart'),
+        compatFix: () => send('compat-fix'),
     } : {
+        compatFix: () => toast(tt('В окне лаунчера: убрать режим совместимости у Bin64\\Crysis.exe', 'In the launcher window: remove the compatibility mode of Bin64\\Crysis.exe')),
         save: () => {},
         saveSoon: () => {},
         play: () => toast(tt('В окне лаунчера: записать CryMT.ini → ', 'In the launcher window: write CryMT.ini → ') + (shadersNeeded(S.values) ? tt('поставить шейдеры GI → ', 'install the GI shaders → ') : tt('убрать шейдеры GI → ', 'remove the GI shaders → ')) +
@@ -281,7 +283,14 @@
             S.iniText = m.ini || '';
             Object.assign(C.STATUS, m.status || {});
             applyMods(); // before reading: a Mod= line is valid only for a folder that is there
-            if (m.exists) S.values = I.readValues(C, S.iniText);
+            let migrated = [];
+            const first = firstState;
+            if (m.exists) {
+                const mg = I.migrate(C, S.iniText); // old defaults of CryMT itself (options.js MIGRATIONS), once per file
+                S.iniText = mg.text;
+                migrated = mg.notes;
+                S.values = I.readValues(C, S.iniText);
+            }
             document.documentElement.classList.toggle('maxed', !!C.STATUS.max);
             if (m.reason === 'external') toast(tt('CryMT.ini изменён вне лаунчера — настройки перечитаны', 'CryMT.ini changed outside the launcher — settings read again'));
             if (firstState) {
@@ -296,6 +305,17 @@
             }
             buildNews();
             sync();
+            if (migrated.length) {
+                host.save();
+                toast(tt('Обновлены настройки CryMT: ', 'CryMT settings updated: ') + migrated.join('; '));
+            } else if (first && compatLayers()) {
+                toast(tt('Crysis.exe стоит в режиме совместимости с ', 'Crysis.exe runs in compatibility mode for ') + compatName() +
+                      tt(' — это замедляет игру с CryMT (до 8 % на тяжёлых картах)', ' — it slows the game with CryMT down (up to 8 % on heavy maps)'),
+                      {label: tt('Снять', 'Remove'), run: fixCompat});
+            }
+        } else if (m.type === 'compat') {
+            toast(m.ok ? tt('Режим совместимости снят', 'Compatibility mode removed') : tt('Режим совместимости не снят: ', 'Compatibility mode not removed: ') + m.error);
+            send('load');
         } else if (m.type === 'saved') {
             S.iniText = m.ini;
         } else if (m.type === 'played') {
@@ -1078,6 +1098,23 @@
         v.append(wrap);
     }
 
+    // Windows compatibility mode on Bin64\Crysis.exe (STATUS.compat from the window: {layers: 'VISTASP2', user, machine}):
+    // GOG's installer sets "Windows Vista SP2"; its heap shim slows CryMT's D3D12 thread (miami 2026-11-27: -8 % frame time
+    // without it). The window drops only the older-Windows layers (machine-wide ones ask for administrator rights).
+    const compatLayers = () => (C.STATUS.compat && C.STATUS.compat.layers) || '';
+    function compatName() {
+        const names = {WIN95: 'Windows 95', WIN98: 'Windows 98', NT4SP5: 'Windows NT 4.0 SP5', WIN2000: 'Windows 2000', WINXP: 'Windows XP',
+                       WINXPSP2: 'Windows XP SP2', WINXPSP3: 'Windows XP SP3', WINSRV03SP1: 'Windows Server 2003 SP1', WINSRV08SP1: 'Windows Server 2008 SP1',
+                       VISTARTM: 'Windows Vista', VISTASP1: 'Windows Vista SP1', VISTASP2: 'Windows Vista SP2', WIN7RTM: 'Windows 7', WIN8RTM: 'Windows 8',
+                       WIN81RTM: 'Windows 8.1'};
+        return compatLayers().split(' ').filter(Boolean).map(l => names[l] || l).join(', ');
+    }
+    function fixCompat() {
+        if (C.STATUS.compat && C.STATUS.compat.machine)
+            toast(tt('Windows спросит права администратора: режим задан для всех пользователей', 'Windows will ask for administrator rights: the mode is set for all users'));
+        host.compatFix();
+    }
+
     // ---------------------------------------------------------------- footer
     function syncFooter() {
         const st = C.STATUS, vals = S.values;
@@ -1096,6 +1133,9 @@
             (msaaOff(vals) ? '<span class="warn" title="' + esc(tt('MSAA из настроек игры в режимах с DirectX 12 выключается (пока не поддерживается)', 'The game\'s MSAA is turned off in the DirectX 12 modes (not supported yet)')) + '">' +
                 dot('warn') + tt('MSAA выключен', 'MSAA off') + '</span>' : '') +
             (st.lastOff ? '<span class="warn" title="' + esc(st.lastOff) + '">' + dot('warn') + tt('Прошлый запуск: CryMT был выключен</span>', 'Last start: CryMT was off</span>') : '') +
+            (compatLayers() ? '<button class="linkish warn" type="button" id="compatLink" title="' +
+                esc(tt('Режим совместимости с ', 'Compatibility mode for ') + compatName() + tt(' у Bin64\\Crysis.exe замедляет игру с CryMT. Нажмите, чтобы снять (остальные флаги совместимости остаются).', ' on Bin64\\Crysis.exe slows the game with CryMT down. Click to remove it (other compatibility flags stay).')) + '">' +
+                dot('warn') + tt('Режим совместимости: ', 'Compatibility mode: ') + esc(compatName()) + tt(' — снять', ' — remove') + '</button>' : '') +
             (S.upd.state === 'available' ? '<button class="linkish" type="button" id="updLink">' + dot('acc') + tt('Есть обновление v', 'Update available: v') +
                 esc(S.upd.manifest.version) + '</button>' : '') +
             (S.upd.state === 'done' && S.upd.restart ? '<button class="linkish" type="button" id="restartLink">' + dot('acc') +
@@ -1104,6 +1144,8 @@
         if (u) u.addEventListener('click', () => showTab('news'));
         const r = $('#restartLink');
         if (r) r.addEventListener('click', restartLauncher);
+        const cl = $('#compatLink');
+        if (cl) cl.addEventListener('click', fixCompat);
         $$('.tab').forEach(b => b.classList.toggle('badge', b.dataset.tab === 'news' && (S.upd.state === 'available' || (S.upd.state === 'done' && S.upd.restart))));
         const cur = currentPreset(vals);
         const ms = loadMs(vals);

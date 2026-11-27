@@ -33,7 +33,8 @@ const HIDDEN = new Set([
     'FILLLIGHTQ', 'Q17', 'SSS', 'SSS_CONTRAST', 'SSS_EDGE', 'SSS_NEAR', 'SSS_REACH', 'SSS_SAMPLES', 'SSS_THICKNESS', 'SSS_WEAPONTHICK', 'WATERCUBE', 'WATERSKY', 'ENVCUBE', 'ENVCUBE_FLAGS', 'ENVCUBE_JUMP', 'ENVCUBE_RATE', 'ENVCUBE_ROLL1', 'ENVCUBE_SCALE', 'ENVCUBE_CULL', 'ENVCUBE_BLEND', 'ENVCUBE_DOWN', 'ENVCUBE_ENTITIES', 'ENVCUBE_NEAR', 'ENVCUBE_FOV',
     'BENDBEFORE', 'DLSS_BIAS', 'ENVCUBE_OWNFRAME', 'MVSEQ', 'OMB_EXACT', 'OMB_ANYPRESET',
     'MATSSR_EDGE', 'MATSSR_SMOOTH', 'MATSSR_ENC', 'MATSSR_LIGHTFREE', 'GLOSSENV', 'MATSSR_FIRST', 'TONEMAP_CURVE', 'GI_GTAOFAR', 'GI_LEAFAO', 'GI_LEAFSHADE', 'GI_LEAFFAR', 'GI_GTAOFARFROM', 'GI_LEAFBOOST', 'GI_LEAFCROWN', 'SSS_FACETFIRST', 'GI_HISTRANGE', 'GI_LEAFLOOSE', 'GI_LEAFTEMPORAL', 'GI_GTAOLEAFLOOSE', 'SSS_OLDNEAR', 'GI_GRASSAO', 'GI_GTAOFARSTR', 'LIGHTAREAS', 'GI_FOLIAGESCATTER', 'GRASSTERRAIN_SHADERS', 'GI_GTAOTOD', 'SSS_FACET', 'ENVCUBE_OWNLIGHT', // materials SSR, the engine cube (2026-11-25)
-    'SMAA', 'TAA_FEEDBACK', 'TAA_GAMMA', 'TAA_SHARPEN', 'TAA_SPEED', 'FSR_DEBUG' // anti-aliasing tuning (CRYMT_AA is the launcher's)
+    'SMAA', 'TAA_FEEDBACK', 'TAA_GAMMA', 'TAA_SHARPEN', 'TAA_SPEED', 'FSR_DEBUG', // anti-aliasing tuning (CRYMT_AA is the launcher's)
+    'ENVCUBE_BUDGET', 'GI_VOXCULL', 'HOLDKEEP' // 2026-11-27 night optimization: A/B switches, on by default
 ].map(k => 'CRYMT_' + k));
 // Set by the proxy from [CryMT] Mode / GI / Borderless / PauseOnFocusLoss.
 const FROM_MODE = new Set(['CRYMT_MODE', 'CRYMT_LEVEL', 'CRYMT_FILL', 'CRYMT_TERRAINOWN', 'CRYMT_D3D12', 'CRYMT_D3DSTREAM', 'CRYMT_DLSS',
@@ -69,7 +70,20 @@ console.log('Значения по умолчанию: сверено ' + checke
 
 // Round trip on the installed ini.
 const iniPath = process.argv[2] || 'D:\\Games\\Crysis\\CryMT\\CryMT.ini';
-const text = fs.readFileSync(iniPath, 'utf8');
+const raw = fs.readFileSync(iniPath, 'utf8');
+// Old defaults (options.js MIGRATIONS): the page applies them at its first look, then saves (ConfigVersion in [Launcher]).
+const mg = I.migrate(C, raw);
+console.log('Миграции (ConfigVersion ' + mg.from + ' -> ' + C.CONFIG_VERSION + '): ' + (mg.notes.length ? mg.notes.map(n => n.ru).join('; ') : 'нечего менять'));
+const text = mg.text === raw && !/ConfigVersion=/i.test(raw) ? I.merge(C, raw, I.readValues(C, raw)) : I.merge(C, mg.text, I.readValues(C, mg.text));
+// A test of the step itself on an old file with e_cbuffer=0, and that a file after it is left alone.
+{
+    const old = '[CryMT]\r\nMode=dx12\r\n[CVars]\r\ne_cbuffer=0\r\npp_RSFDebugWrite=0\r\n';
+    const a = I.migrate(C, old), saved = I.merge(C, a.text, I.readValues(C, a.text));
+    const b = I.migrate(C, saved.replace('pp_RSFDebugWrite=0', 'e_cbuffer=0\r\npp_RSFDebugWrite=0'));
+    console.log('  старый ini с e_cbuffer=0: ' + (/e_cbuffer/.test(saved) ? 'строка ОСТАЛАСЬ' : 'строка убрана') + ', ConfigVersion ' +
+                ((saved.match(/ConfigVersion=(\d+)/) || [])[1] || 'НЕТ') + ', буфер ' + (I.readValues(C, saved).cbuffer ? 'вкл' : 'ВЫКЛ') +
+                '; выключенный игроком после этого: ' + (b.notes.length ? 'МИГРАЦИЯ СНОВА' : 'остаётся'));
+}
 const values = I.readValues(C, text);
 const same = I.merge(C, text, values);
 const lines = t => t.split(/\r?\n/);

@@ -5,8 +5,9 @@
 //                             editor\n<gi 0|1>\n<crymt 0|1>\n<arguments>\n<minimize|close|stay> |
 //                             drag | min | max | close | resize\n<n|s|e|w|ne|nw|se|sw> | open\n<game|crymt|logs|mods>
 //                             fetch\n<id>\n<url> | update-manifest\n<url>\n<signature url> | update-install\n<zip url> |
-//                             rollback | verify | restart
+//                             rollback | verify | restart | compat-fix
 //   window -> page (JSON):    {type: state, ini, exists, reason, status{...}} | {type: saved, ini} | {type: played, ok, error}
+//                             {type: compat, ok, error}
 //                             {type: window, max}
 //                             {type: fetched, id, ok, status, body} | {type: manifest, ok, error, text} |
 //                             {type: progress, stage, done, total} | {type: installed | rolledback, ok, error, restart} |
@@ -358,6 +359,135 @@ std::wstring GpuJson()
     return L"\"gpu\":" + Json(name) + L",\"dlss\":" + Bool(rtx);
 }
 
+// Windows compatibility mode on Bin64\Crysis.exe (Properties > Compatibility, or GOG's installer, which writes
+// "DISABLETHEMES DISABLEDWM HIGHDPIAWARE VISTASP2" machine-wide): an older-Windows layer brings AcLayers' heap shim, which
+// cost CryMT's D3D12 thread ~5 ms a frame on a heavy level (miami, 2026-11-27: -8 % frame time without it). The page offers
+// to drop just those layers; the others (DPI, admin, themes) stay. Value names are paths as Windows saw them: case differs.
+const wchar_t* const kLayersKey = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
+bool IsOsLayer(const std::wstring& t)
+{
+    static const wchar_t* const os[] = {L"WIN95", L"WIN98", L"NT4SP5", L"WIN2000", L"WINXP", L"WINXPSP2", L"WINXPSP3", L"WINSRV03SP1",
+                                        L"WINSRV08SP1", L"VISTARTM", L"VISTASP1", L"VISTASP2", L"WIN7RTM", L"WIN8RTM", L"WIN81RTM"};
+    for (const wchar_t* o : os)
+        if (_wcsicmp(t.c_str(), o) == 0)
+            return true;
+    return false;
+}
+// The Layers value of exe in root (HKCU or HKLM, the 64-bit view): its stored name and data; false when there is none.
+bool FindLayers(HKEY root, const std::wstring& exe, std::wstring& name, std::wstring& data)
+{
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(root, kLayersKey, 0, KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
+        return false;
+    bool found = false;
+    for (DWORD i = 0; !found; i++)
+    {
+        wchar_t vn[1024], vd[1024];
+        DWORD vnLen = 1024, vdSize = sizeof(vd) - sizeof(wchar_t), type = 0;
+        const LONG r = RegEnumValueW(key, i, vn, &vnLen, nullptr, &type, reinterpret_cast<BYTE*>(vd), &vdSize);
+        if (r == ERROR_NO_MORE_ITEMS)
+            break;
+        if (r != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || _wcsicmp(vn, exe.c_str()) != 0)
+            continue;
+        vd[vdSize / sizeof(wchar_t)] = 0;
+        name = vn;
+        data = vd;
+        found = true;
+    }
+    RegCloseKey(key);
+    return found;
+}
+// The older-Windows layers of a Layers value ("~ VISTASP2 HIGHDPIAWARE" -> "VISTASP2"), or the value without them
+// ("~ HIGHDPIAWARE"; empty when only "~" or nothing is left).
+std::wstring SplitLayers(const std::wstring& data, bool osOnes)
+{
+    std::wstring out, rest;
+    for (size_t at = 0; at < data.size();)
+    {
+        const size_t end = std::min(data.find(L' ', at), data.size());
+        const std::wstring t = data.substr(at, end - at);
+        at = end + 1;
+        if (t.empty())
+            continue;
+        std::wstring& to = IsOsLayer(t) == osOnes ? out : rest;
+        to += (to.empty() ? L"" : L" ") + t;
+    }
+    return osOnes || out != L"~" ? out : L"";
+}
+std::wstring CompatJson()
+{
+    const std::wstring exe = g_game + L"Bin64\\Crysis.exe";
+    std::wstring name, data, layers;
+    bool user = false, machine = false;
+    if (FindLayers(HKEY_CURRENT_USER, exe, name, data) && !SplitLayers(data, true).empty())
+    {
+        user = true;
+        layers = SplitLayers(data, true);
+    }
+    if (FindLayers(HKEY_LOCAL_MACHINE, exe, name, data) && !SplitLayers(data, true).empty())
+    {
+        machine = true;
+        if (layers.find(SplitLayers(data, true)) == std::wstring::npos)
+            layers += (layers.empty() ? L"" : L" ") + SplitLayers(data, true);
+    }
+    if (!user && !machine)
+        return L"null";
+    return L"{\"layers\":" + Json(layers) + L",\"user\":" + Bool(user) + L",\"machine\":" + Bool(machine) + L"}";
+}
+// Drops the older-Windows layers of Bin64\Crysis.exe: the user's own value directly, the machine-wide one through reg.exe
+// run as administrator (Windows asks). On a thread: the window keeps drawing while the UAC prompt is up.
+void FixCompat()
+{
+    std::thread([] {
+        const std::wstring exe = g_game + L"Bin64\\Crysis.exe";
+        std::wstring name, data, error;
+        if (FindLayers(HKEY_CURRENT_USER, exe, name, data) && !SplitLayers(data, true).empty())
+        {
+            HKEY key = nullptr;
+            LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, kLayersKey, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
+            if (r == ERROR_SUCCESS)
+            {
+                const std::wstring rest = SplitLayers(data, false);
+                r = rest.empty() ? RegDeleteValueW(key, name.c_str())
+                                 : RegSetValueExW(key, name.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE*>(rest.c_str()),
+                                                  static_cast<DWORD>((rest.size() + 1) * sizeof(wchar_t)));
+                RegCloseKey(key);
+            }
+            if (r != ERROR_SUCCESS)
+                error = T(L"HKCU: ошибка ", L"HKCU: error ") + std::to_wstring(r);
+        }
+        if (FindLayers(HKEY_LOCAL_MACHINE, exe, name, data) && !SplitLayers(data, true).empty())
+        {
+            const std::wstring rest = SplitLayers(data, false);
+            const std::wstring key = L"\"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers\"";
+            const std::wstring args = rest.empty() ? L"delete " + key + L" /v \"" + name + L"\" /f /reg:64"
+                                                   : L"add " + key + L" /v \"" + name + L"\" /t REG_SZ /d \"" + rest + L"\" /f /reg:64";
+            SHELLEXECUTEINFOW sei{sizeof(sei)};
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+            sei.lpVerb = L"runas";
+            sei.lpFile = L"reg.exe";
+            sei.lpParameters = args.c_str();
+            sei.nShow = SW_HIDE;
+            if (!ShellExecuteExW(&sei) || !sei.hProcess)
+                error += (error.empty() ? L"" : L"; ") +
+                         (GetLastError() == ERROR_CANCELLED ? T(L"права администратора не даны", L"administrator rights were not given")
+                                                            : T(L"reg.exe не запустился: ", L"reg.exe did not start: ") + std::to_wstring(GetLastError()));
+            else
+            {
+                WaitForSingleObject(sei.hProcess, 30000);
+                DWORD code = 1;
+                GetExitCodeProcess(sei.hProcess, &code);
+                CloseHandle(sei.hProcess);
+                if (code != 0)
+                    error += std::wstring(error.empty() ? L"" : L"; ") + T(L"reg.exe вернул ", L"reg.exe returned ") + std::to_wstring(code);
+            }
+        }
+        if (error.empty() && CompatJson() != L"null")
+            error = T(L"флаги остались", L"the flags are still there");
+        SendLater(L"{\"type\":\"compat\",\"ok\":" + std::wstring(Bool(error.empty())) + L",\"error\":" + Json(error) + L"}");
+    }).detach();
+}
+
 std::wstring Status()
 {
     std::wstring build = L"?", launcher = T(L"Crysis.exe без c1-launcher (не проверялся)", L"Crysis.exe without c1-launcher (untested)");
@@ -408,7 +538,7 @@ std::wstring Status()
     const bool editor = Exists(g_game + L"Bin64\\Editor.exe");
     return std::wstring(L"{\"wars\":") + Bool(GameIsWars()) + L",\"warsDll\":" + Bool(Exists(g_dir + L"CryMT_Wars.dll")) + L",\"msaa\":" + Json(GameMsaa()) + L",\"mods\":" + ModsJson() + L"," + GpuJson() + L",\"editor\":" + Bool(editor) + L",\"max\":" + Bool(g_wnd && IsZoomed(g_wnd)) + L",\"installed\":" + Json(Utf16(version)) + L",\"installedDate\":" + Json(Utf16(date)) +
            L",\"game\":" + Json(g_game) + L",\"build\":" + Json(build) + L",\"buildOk\":" + Bool(buildOk) + L",\"launcher\":" + Json(launcher) +
-           L",\"launcherOk\":" + Bool(launcherOk) + L",\"launcherWarn\":" + Bool(launcherWarn) + L",\"proxy\":" + Bool(Exists(g_game + L"Bin64\\dbghelp.dll")) + L",\"lastOff\":" + Json(Utf16(off)) + L"}";
+           L",\"launcherOk\":" + Bool(launcherOk) + L",\"launcherWarn\":" + Bool(launcherWarn) + L",\"proxy\":" + Bool(Exists(g_game + L"Bin64\\dbghelp.dll")) + L",\"lastOff\":" + Json(Utf16(off)) + L",\"compat\":" + CompatJson() + L"}";
 }
 
 void SendState(const wchar_t* reason)
@@ -1256,6 +1386,8 @@ void OnMessage(const std::wstring& m)
         VerifyInstalled();
     else if (cmd == L"restart")
         Restart();
+    else if (cmd == L"compat-fix")
+        FixCompat();
     else if (cmd == L"open")
     {
         const std::wstring path = rest == L"game" ? g_game : rest == L"logs" ? g_dir + L"logs" : rest == L"mods" ? g_game + L"Mods" : g_dir;

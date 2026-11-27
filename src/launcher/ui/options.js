@@ -263,9 +263,12 @@ window.CRYMT = (function () {
          ini: ['Env', 'CRYMT_FPSLIMIT'], codec: {write: v => (v === 'off' ? null : v), read: s => (t(s) || 'off').toLowerCase()},
          hint: L('Ограничение в начале кадра, до ввода и расчёта игры: задержка не растёт, шаг времени игры ровный. Настройки движка не трогает, поэтому работает и в мультиплеере. «Авто» — чуть ниже частоты монитора (144 Гц → 138), для G-Sync / FreeSync вместе с V-Sync в панели драйвера. Не работает в режиме «Ваниль».', 'Applied at the start of the frame, before input and the game update: no added latency, an even game time step. It changes no engine setting, so it works in multiplayer too. "Auto" is a little under the display\'s refresh (144 Hz -> 138), for G-Sync / FreeSync together with V-Sync in the driver panel. Not in the Vanilla mode.'),
          affects: L('FPS, задержка, плавность', 'FPS, latency, smoothness')},
-        {id: 'cbuffer', section: 'engine', label: L('Буфер перекрытий движка', 'Engine coverage buffer'), type: 'toggle', def: false, expert: true,
+        // On since 2026-11-27 (it was off from 2026-11-05 for a race with the parallel frame that later builds no longer show;
+        // miami: 28.2 -> 21.3 ms). Old ini files that still say e_cbuffer=0 lose that line once (MIGRATIONS below).
+        {id: 'cbuffer', section: 'engine', label: L('Буфер перекрытий движка', 'Engine coverage buffer'), type: 'toggle', def: true, expert: true,
          ini: ['CVars', 'e_cbuffer'], codec: defOn,
-         hint: L('Отсечение объектов, закрытых другими. Выключен из-за гонки с многопоточностью (мигали кусты вдали); на скорость почти не влияет.', 'Culling of objects hidden behind others. Off because of a race with multithreading (distant bushes flickered); it barely changes speed.'), affects: L('мигание дальних кустов', 'distant bushes flicker')},
+         hint: L('Отсечение объектов, закрытых другими (как в оригинале). На тяжёлых картах с тысячами объектов — до +30 % FPS, на обычных уровнях почти не влияет. Если вдали мигают кусты или рельеф под деревьями — выключите.', 'Culling of objects hidden behind others (as in the original). Up to +30 % FPS on heavy maps with thousands of objects; it barely matters on the usual levels. If distant bushes or the ground under trees blink, turn it off.'),
+         affects: L('FPS на тяжёлых картах', 'FPS on heavy maps'), cost: L('+FPS', '+FPS')},
         {id: 'sprites', section: 'engine', label: L('Дистанция спрайтов деревьев', 'Tree sprite distance'), type: 'slider', def: 1.5, min: 0.3, max: 2, step: 0.1, expert: true,
          ini: ['CVars', 'e_vegetation_sprites_distance_ratio'], codec: num(1.5),
          hint: L('Когда дальние деревья становятся плоскими спрайтами. Меньше — раньше и быстрее (0.3: на 35% меньше вершин), но деревья плоские ближе к камере. Very High = 1.5.', 'When distant trees turn into flat sprites. Lower is earlier and faster (0.3: 35% fewer vertices), but flat trees come closer. Very High = 1.5.'),
@@ -324,10 +327,20 @@ window.CRYMT = (function () {
         {group: L('Отладка', 'Debugging'), keys: [['Num2', L('Вид вокселей: выкл / каркас / объём', 'Voxel view: off / wire / solid')], ['Num/', L('Скрыть панель CryMT', 'Hide the CryMT panel')], ['Ctrl+F11', L('Оверлей производительности', 'Performance overlay'), 'overlay'], ['PgUp', L('Снимок 8 кадров для разбора ошибок', 'Capture 8 frames for bug reports')]]},
     ];
 
+    // Changes of CryMT's own defaults that an old CryMT.ini would keep: at its first look at the file the launcher applies
+    // every step above the file's [Launcher] ConfigVersion once (drop: a line [section, key, value] is removed when it
+    // still holds that value), says so, and writes the version (ALWAYS below). A player's own choice made after that stays.
+    const MIGRATIONS = [
+        {v: 1, drop: [['CVars', 'e_cbuffer', '0']],
+         note: L('Буфер перекрытий движка снова включён, как в оригинале (на тяжёлых картах до +30 % FPS)', 'The engine coverage buffer is on again, as in the original (up to +30 % FPS on heavy maps)')},
+    ];
+    const CONFIG_VERSION = MIGRATIONS.reduce((n, m) => Math.max(n, m.v), 0);
+
     // Lines CryMT.ini always gets.
     const ALWAYS = [
         ['CVars', 'pp_RSFDebugWrite', '0', L('-DEVMODE пишет XML-копию каждого сохранения; выключено', '-DEVMODE writes an XML copy of every save; off')],
         ['CVars', 'pp_RSFDebugWriteOnLoad', '0', null],
+        ['Launcher', 'ConfigVersion', String(CONFIG_VERSION), null],
     ];
 
     const NEWS = [
@@ -350,5 +363,5 @@ window.CRYMT = (function () {
         mods: [], gpu: '', dlss: true, editor: false, // <game>\Mods: [{name, dll, dll32, shaders, gi}]; the graphics card
     };
 
-    return {SECTIONS, OPTIONS, PRESETS, HOTKEYS, ALWAYS, NEWS, STATUS, UPDATE, BENCH, BENCH_WARS};
+    return {SECTIONS, OPTIONS, PRESETS, HOTKEYS, ALWAYS, MIGRATIONS, CONFIG_VERSION, NEWS, STATUS, UPDATE, BENCH, BENCH_WARS};
 })();

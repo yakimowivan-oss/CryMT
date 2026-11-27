@@ -106,6 +106,26 @@
         return out.join(nl) + nl;
     }
 
+    // The steps of C.MIGRATIONS above the file's [Launcher] ConfigVersion: {text, notes, from} (text unchanged when none
+    // applies). Only the dropped lines go here; the version line itself is written by the next save (C.ALWAYS).
+    function migrate(C, text) {
+        const p = parse(text);
+        const at = p.keys[id('Launcher', 'ConfigVersion')];
+        const from = at ? parseInt(at.value, 10) || 0 : 0;
+        const remove = {}, notes = [];
+        (C.MIGRATIONS || []).filter(m => m.v > from).forEach(m => {
+            let hit = false;
+            (m.drop || []).forEach(([sec, key, val]) => {
+                const k = p.keys[id(sec, key)];
+                if (k && k.value === val) { remove[k.line] = true; hit = true; }
+            });
+            if (hit && m.note) notes.push(m.note);
+        });
+        if (!Object.keys(remove).length) return {text, notes, from};
+        const nl = /\r\n/.test(text) ? '\r\n' : '\n';
+        return {text: p.lines.filter((l, i) => !remove[i]).join(nl), notes, from};
+    }
+
     function fresh(C, values) {
         const w = wanted(C, values).filter(x => x.val != null);
         const lines = ['; CryMT settings, read at every start of Bin64\\Crysis.exe. Written by the CryMT launcher;',
@@ -117,5 +137,5 @@
         return lines.join('\r\n') + '\r\n';
     }
 
-    root.CryIni = {parse, readValues, readOption, wanted, merge, fresh, keysOf, writeOf, valid, same};
+    root.CryIni = {parse, readValues, readOption, wanted, merge, migrate, fresh, keysOf, writeOf, valid, same};
 })(typeof window !== 'undefined' ? window : globalThis);
