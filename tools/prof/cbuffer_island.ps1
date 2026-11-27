@@ -6,7 +6,7 @@
 #   powershell -File tools\prof\cbuffer_island.ps1 -Variants cb1,cb0,cb1,cb0 [-Dll <CryMT.dll>]
 param([string]$Variants = 'cb1,cb0', [int]$Count = 50, [string]$Frames = '2040,2110', [string]$Dll = '')
 . "$PSScriptRoot\run_game.ps1"
-$play = 'D:\Games\Crysis-RE\logs\play'
+$play = 'D:\Games\Crysis\CryMT\logs\play' # where the D3D12 back end writes captures (CryMTCapture)
 $outRoot = 'D:\Games\Crysis-RE\logs\cbuffer_island'
 New-Item -ItemType Directory -Force $outRoot | Out-Null
 $i = 0
