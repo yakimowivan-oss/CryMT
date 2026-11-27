@@ -2350,7 +2350,7 @@ std::wstring InstallGi()
         CopyTree(UserShaders(), backup);
     const std::wstring tmp = g_dir + L"cache\\shaders_src";
     SHCreateDirectoryExW(nullptr, tmp.c_str(), nullptr);
-    if (!Run(L"tar.exe -xf \"" + g_game + L"Game\\Shaders.pak\" -C \"" + tmp + L"\" Shaders/HWScripts/CryFX/fragLib.cfi Shaders/HWScripts/CryFX/Terrain.cfx Shaders/HWScripts/CryFX/ShadowMaskGen.cfx Shaders/HWScripts/CryFX/CommonZPass.cfi Shaders/HWScripts/CryFX/Particles.cfi Shaders/HWScripts/CryFX/Metal.cfx Shaders/HWScripts/CryFX/Vegetation.cfx Shaders/HWScripts/CryFX/Water.cfx Shaders/HWScripts/CryFX/WaterVols.cfx Shaders/HWScripts/CryFX/ModificatorVT.cfi Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi Shaders/HWScripts/CryFX/PostProcess.cfx Shaders/HWScripts/CryFX/HumanSkin.cfx Shaders/HWScripts/CryFX/Eye.cfx Shaders/HWScripts/CryFX/WaterSurface.cfx Shaders/HWScripts/CryFX/shadeLib.cfi Shaders/HWScripts/CryFX/Illum.cfx Shaders/HWScripts/CryFX/Cloth.cfx Shaders/HWScripts/CryFX/WetLayer.cfx"))
+    if (!Run(L"tar.exe -xf \"" + g_game + L"Game\\Shaders.pak\" -C \"" + tmp + L"\" Shaders/HWScripts/CryFX/fragLib.cfi Shaders/HWScripts/CryFX/Terrain.cfx Shaders/HWScripts/CryFX/ShadowMaskGen.cfx Shaders/HWScripts/CryFX/CommonZPass.cfi Shaders/HWScripts/CryFX/Particles.cfi Shaders/HWScripts/CryFX/Metal.cfx Shaders/HWScripts/CryFX/Vegetation.cfx Shaders/HWScripts/CryFX/Water.cfx Shaders/HWScripts/CryFX/WaterVols.cfx Shaders/HWScripts/CryFX/ModificatorVT.cfi Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi Shaders/HWScripts/CryFX/PostProcess.cfx Shaders/HWScripts/CryFX/HumanSkin.cfx Shaders/HWScripts/CryFX/Eye.cfx Shaders/HWScripts/CryFX/WaterSurface.cfx Shaders/HWScripts/CryFX/shadeLib.cfi Shaders/HWScripts/CryFX/Illum.cfx Shaders/HWScripts/CryFX/Cloth.cfx Shaders/HWScripts/CryFX/WetLayer.cfx Shaders/HWScripts/CryFX/AmbientOcclusion.cfx"))
         return T(L"не удалось распаковать Shaders.pak", L"could not unpack Shaders.pak");
     std::string frag = Lf(ReadAll(tmp + L"\\" + kFragLib)), terrain = Lf(ReadAll(tmp + L"\\" + kTerrain)),
                 shadowMask = Lf(ReadAll(tmp + L"\\" + kShadowMask)), zpass = Lf(ReadAll(tmp + L"\\" + kZPass)),
@@ -2362,7 +2362,14 @@ std::wstring InstallGi()
                 shadeLib = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\shadeLib.cfi")),
                 illum = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\Illum.cfx")),
                 cloth = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\Cloth.cfx")),
-                wet = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\WetLayer.cfx"));
+                wet = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\WetLayer.cfx")),
+                ao = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\AmbientOcclusion.cfx"));
+    // Fill lights (Deferred_FillLight_Pass_PS, 2026-11-27, the user's miami import): the game's falloff 1 - d/R ends in a
+    // visible crease at the radius; smoothstep of it (same centre and radius, no edge). Not fatal: without the line the
+    // file goes in as the game has it.
+    Replace(ao, "  OUT.Color = saturate(1.f-length(vLightDir) / FillLightPos.w);\n",
+            "  half crymtFill = saturate(1.f-length(vLightDir) / FillLightPos.w); // CryMT: smooth edge (was linear)\n"
+            "  OUT.Color = crymtFill * crymtFill * (3.f - 2.f * crymtFill);\n");
     // PBR-lite's lobe (kLobe): the game's Blinn / Phong renamed *_Game, the GGX ones after them (shadeLib itself uses
     // Phong further on). CRYMT_PBR_LOBE=0: shadeLib as it is.
     wchar_t lobeVar[8] = {};
@@ -2794,6 +2801,7 @@ std::wstring InstallGi()
                               {"Shaders/HWScripts/CryFX/Illum.cfx", Crlf(illum)},
                               {"Shaders/HWScripts/CryFX/Cloth.cfx", Crlf(cloth)},
                               {"Shaders/HWScripts/CryFX/WetLayer.cfx", Crlf(wet)},
+                              {"Shaders/HWScripts/CryFX/AmbientOcclusion.cfx", Crlf(ao)},
                               {"Textures/CryMT/vfog.dds", vfog},
                               {"Textures/CryMT/vfogp.dds", vfogParams},
                               {"Textures/CryMT/waterenv.dds", waterEnv},
