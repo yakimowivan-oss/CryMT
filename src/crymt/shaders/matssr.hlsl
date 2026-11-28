@@ -263,13 +263,31 @@ float4 Trace(int3 p)
             const float2 uvR = Rh.xy / Rh.z;
             if (any(uvR < 0) || any(uvR > 1))
                 return 0;
-            const float zR = hiz.SampleLevel(pointClamp, uvR, 0);
-            if (zR > skyZ)
-                return 0;
+            // The screen's sky is the camera's view; the reflecting point sees from lower down (the mirrored camera), so where
+            // the camera sees an object in this direction the reflection may well see sky (the march found nothing): the
+            // sky next to that object, up the screen in growing steps (else the cube there left object-shaped holes of
+            // another colour, off the real reflections by the parallax - the user, 2026-11-29). The objects themselves
+            // come from the march's hits, with their right parallax.
+            float2 uvSky = uvR;
+            if (hiz.SampleLevel(pointClamp, uvR, 0) > skyZ)
+            {
+                bool found = false;
+                float up = 0.006;
+                [loop] for (int s = 0; s < 10 && !found; s++)
+                {
+                    uvSky.y = uvR.y - up;
+                    if (uvSky.y < 0)
+                        break;
+                    found = hiz.SampleLevel(pointClamp, uvSky, 0) <= skyZ;
+                    up *= 1.6;
+                }
+                if (!found)
+                    return 0;
+            }
             const float2 fov = edgeFade * float2(screenSize.y / screenSize.x, 1);
             const float2 border = smoothstep(0, fov, uvR) * (1 - smoothstep(1 - fov, 1, uvR));
             confidence = border.x * border.y;
-            if (confidence <= 0.02 || !PrevUv(float4(uvR * Rh.z, Rh.z, 0), uvPrev))
+            if (confidence <= 0.02 || !PrevUv(float4(uvSky * Rh.z, Rh.z, 0), uvPrev))
                 return 0;
             distPx = length((uvR - uvP) * screenSize);
         }
