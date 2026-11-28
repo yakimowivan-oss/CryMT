@@ -532,6 +532,11 @@ constexpr uintptr_t kTextureReleaseFn = 0x380D43E0; // CTexture slot 1
 constexpr uintptr_t kTextureGetFlagsFn = 0x380D4300; // CTexture slot 9: mov eax,[rcx+0xB8]
 // C3DEngine::AddDynamicLightSource (FUN_300FD090, 0x752 bytes): copies the CDLight into the frame's light array, AddRefs
 // the copy's shader (+0x1B0) and projected texture (+0x198) and releases the ones of the light it replaces.
+// CD3D9Renderer's NVIDIA query at device init (CryRenderD3D10 FUN_380C5FD0: NVAPI driver version, display handles,
+// physical / logical GPUs -> SLI flags at renderer + 0x28FC8..): called at 0x380C73B1 (48 8B CF / E8 rel32, the vendor
+// 0x10DE branch). NVIDIA driver 591.86 returns from NVAPI with RSI clobbered (the Sandbox X chat's tester, 2026-11-28:
+// rsi -> 1, then mov r11,[rsi+118h] at 0x380C7442 crashes); FUN_380C5FD0 itself saves only rbx and rdi.
+constexpr uintptr_t kNvQueryCall = 0x380C73B1, kNvQueryFn = 0x380C5FD0;
 constexpr uintptr_t kAddDynamicLightFn = 0x300FD090;
 constexpr uintptr_t kAddDynamicLightSize = 0x752;
 // Its cap (2026-11-27): with the list's count (+0x768) == 128 it warns and still adds, above it returns: at most 129 lights a

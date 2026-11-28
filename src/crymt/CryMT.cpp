@@ -1282,9 +1282,11 @@ DWORD WINAPI TitleMain(void*)
 }
 
 void DlssWriteStats(FILE* f);
+void ReportNvidiaQuery(); // below: once, what the driver changed in the renderer's NVIDIA query
 
 void WriteStats()
 {
+    ReportNvidiaQuery();
     D3DLayerWriteStats();
     zpass::WriteStats();
     FILE* f = nullptr;
@@ -10464,6 +10466,86 @@ bool RedirectOceanFlags()
     return true;
 }
 
+// NVIDIA driver 591.86 (the Sandbox X chat's tester, 2026-11-28): the renderer's NVIDIA query at device init
+// (kNvQueryFn, called at kNvQueryCall) comes back from NVAPI with RSI clobbered (-> 1), and the caller then reads
+// [rsi+0x118]: a crash at renderer init (Crysis x64 DX10 without CryMT too). The call goes through a guard that keeps
+// every register Win64 says survives a call (rbx rbp rsi rdi r12-r15, xmm6-15) and puts them back; it records the values
+// before and after (g_nvGuard: before[8], after[8], calls) for the stats line. Machine code, as the other thunks here.
+uint64_t* g_nvGuard; // [0..7] before, [8..15] after (rbx rbp rsi rdi r12 r13 r14 r15), [16] calls
+bool g_nvGuardReported;
+bool GuardNvidiaQuery()
+{
+    auto* page = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!page)
+        return false;
+    g_nvGuard = reinterpret_cast<uint64_t*>(page + 2048);
+    std::vector<uint8_t> c;
+    const auto put = [&c](std::initializer_list<uint8_t> b) { c.insert(c.end(), b); };
+    const auto imm64 = [&c](uint64_t v) { for (int i = 0; i < 8; i++) c.push_back(static_cast<uint8_t>(v >> (8 * i))); };
+    const auto xmm = [&](bool store) { // movdqu [rsp+0x20+i*16], xmm(6+i)  /  movdqu xmm(6+i), [rsp+...]
+        for (int i = 0; i < 10; i++)
+        {
+            const int reg = 6 + i;
+            c.push_back(0xF3);
+            if (reg >= 8)
+                c.push_back(0x44); // REX.R
+            put({0x0F, static_cast<uint8_t>(store ? 0x7F : 0x6F), static_cast<uint8_t>(0x84 | ((reg & 7) << 3)), 0x24});
+            const uint32_t disp = 0x20 + 0x10 * static_cast<uint32_t>(i);
+            for (int k = 0; k < 4; k++)
+                c.push_back(static_cast<uint8_t>(disp >> (8 * k)));
+        }
+    };
+    // mov [r11 + 8k], reg for rbx rbp rsi rdi r12 r13 r14 r15 (reg codes 3 5 6 7 and 4..7 with REX.R)
+    const auto saveRegs = [&](uint64_t base) {
+        put({0x49, 0xBB});
+        imm64(base);
+        const uint8_t regs[8] = {3, 5, 6, 7, 4, 5, 6, 7};
+        for (int k = 0; k < 8; k++)
+            put({static_cast<uint8_t>(k < 4 ? 0x49 : 0x4D), 0x89, static_cast<uint8_t>(0x43 | (regs[k] << 3)), static_cast<uint8_t>(8 * k)});
+    };
+    put({0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57}); // push rbx rbp rsi rdi r12-r15
+    put({0x48, 0x81, 0xEC, 0xC8, 0x00, 0x00, 0x00});                                   // sub rsp, 0xC8 (16-aligned at the call)
+    xmm(true);
+    saveRegs(reinterpret_cast<uint64_t>(g_nvGuard));
+    put({0x48, 0xB8});
+    imm64(kNvQueryFn); // mov rax, the original
+    put({0xFF, 0xD0}); // call rax
+    saveRegs(reinterpret_cast<uint64_t>(g_nvGuard + 8));
+    put({0x49, 0xFF, 0x43, 0x40}); // inc qword [r11 + 0x40] (the calls, g_nvGuard[16])
+    xmm(false);
+    put({0x48, 0x81, 0xC4, 0xC8, 0x00, 0x00, 0x00});                                   // add rsp, 0xC8
+    put({0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3}); // pop r15..rbx; ret (rax, xmm0 kept)
+    memcpy(page, c.data(), c.size());
+    FlushInstructionCache(GetCurrentProcess(), page, c.size());
+    auto* site = reinterpret_cast<const uint8_t*>(kNvQueryCall);
+    if (site[-3] != 0x48 || site[-2] != 0x8B || site[-1] != 0xCF || memcmp(reinterpret_cast<const void*>(kNvQueryFn), "\x48\x89\x5C\x24\x18\x57", 6) != 0 ||
+        !RedirectCall(kNvQueryCall, kNvQueryFn, page))
+    {
+        VirtualFree(page, 0, MEM_RELEASE);
+        g_nvGuard = nullptr;
+        return false;
+    }
+    return true;
+}
+// Once, after the query ran: what the driver changed (crymt_stats.txt setup lines).
+void ReportNvidiaQuery()
+{
+    if (!g_nvGuard || g_nvGuardReported || g_nvGuard[16] == 0)
+        return;
+    g_nvGuardReported = true;
+    static const char* const names[8] = {"rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15"};
+    std::string changed;
+    for (int k = 0; k < 8; k++)
+        if (g_nvGuard[k] != g_nvGuard[8 + k])
+        {
+            char one[80];
+            sprintf_s(one, " %s %llx -> %llx", names[k], static_cast<unsigned long long>(g_nvGuard[k]), static_cast<unsigned long long>(g_nvGuard[8 + k]));
+            changed += one;
+        }
+    SetupLog(("renderer's NVIDIA query: " + std::to_string(g_nvGuard[16]) + " call(s), registers changed by the driver and put back:" +
+              (changed.empty() ? std::string(" none") : changed)).c_str());
+}
+
 // The engine's own limit (cmp r12d, 0x20) lifted to 127, its list then cut by LightPrepareHook.
 bool RedirectLightPrepare()
 {
@@ -13305,6 +13387,8 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         PatchDxgi(reinterpret_cast<uintptr_t>(data->base));
     if (n->Length == 18 * 2 && _wcsnicmp(n->Buffer, L"CryRenderD3D10.dll", 18) == 0)
     {
+        SetupLog(GuardNvidiaQuery() ? "renderer's NVIDIA query guarded (registers kept: NVIDIA 591.86 clobbers rsi)"
+                                    : "renderer's NVIDIA query: call site differs (or another tool guards it), not guarded");
         PatchDxgi(reinterpret_cast<uintptr_t>(GetModuleHandleW(L"dxgi.dll")));
         TryPatchRenderer(reinterpret_cast<uintptr_t>(data->base));
         g_sysEventSyncAll = EnvCubeSetting("CRYMT_SYSEVENTSYNC", 2) == 1;
