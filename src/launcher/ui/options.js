@@ -286,8 +286,8 @@ window.CRYMT = (function () {
          text: L('Многопоточность на стоковом рендере. Ничего в картинке не меняется — подходит для своих шейдеров и модов.', 'Multithreading on the stock renderer. Nothing in the image changes — fine for your own shaders and mods.'), values: {mode: 'mt', gi: false}},
         {id: 'dx12', label: 'MT + DX12', tag: L('Чистая картинка', 'Clean image'), shaders: L('малый пак', 'small pak'), cost: '+FPS',
          text: L('Наш рендер DirectX 12 поверх многопоточности, картинка как в оригинале. Сглаживание на выбор: DLAA на RTX, FSR, TAA, SMAA T2x.', 'Our DirectX 12 renderer on top of multithreading, the image as in the original. Anti-aliasing of your choice: DLAA on RTX, FSR, TAA, SMAA T2x.'), values: {mode: 'dx12', gi: false}},
-        {id: 'full', label: L('Полный', 'Full'), tag: L('Всё включено', 'Everything on'), shaders: L('5 файлов', '5 files'), cost: L('≈ 5–6 мс', '≈ 5–6 ms'),
-         text: L('Сглаживание, глобальное освещение, GTAO, контактные тени, освещение дыма.', 'Anti-aliasing, global illumination, GTAO, contact shadows, lit smoke.'), values: {mode: 'dx12', gi: true}},
+        {id: 'full', label: L('Полный', 'Full'), tag: L('Всё включено', 'Everything on'), shaders: L('полный пак', 'full pak'), cost: L('≈ 5–6 мс', '≈ 5–6 ms'),
+         text: L('Сглаживание, глобальное освещение, GTAO, контактные тени, отражения (SSR и кубкарта), объёмный туман, освещение дыма.', 'Anti-aliasing, global illumination, GTAO, contact shadows, reflections (SSR and a cube map), volumetric fog, lit smoke.'), values: {mode: 'dx12', gi: true}},
     ];
 
     // The author's measurements shown on the preset cards (tools\prof\preset_bench.ps1, second of two passes; filled
@@ -343,11 +343,12 @@ window.CRYMT = (function () {
         ['Launcher', 'ConfigVersion', String(CONFIG_VERSION), null],
     ];
 
+    // Shown on the news page only when the GitHub releases cannot be read (offline).
     const NEWS = [
-        {date: '06.11', title: L('Дрожание DLAA на месте — исправлено', 'DLAA shimmer on a still camera — fixed'), text: L('Пост-обработка игры читала копии сцены до DLAA. Теперь они тоже сглажены.', 'The game\'s post-processing read copies of the scene made before DLAA. Now they are anti-aliased too.')},
-        {date: '06.11', title: L('Дым и пыль в помещениях', 'Smoke and dust indoors'), text: L('Частицы берут освещение в своей точке пространства: темнеют в комнатах и под кронами, не мигают.', 'Particles take the lighting at their own point in space: they darken in rooms and under crowns, without flicker.')},
-        {date: '06.11', title: L('Бинокль', 'Binoculars'), text: L('Второй зум больше не замораживает GTAO и снова сглаживается.', 'The second zoom no longer freezes GTAO and is anti-aliased again.')},
-        {date: '05.11', title: L('Контактные тени и visibility bitmask', 'Contact shadows and visibility bitmask'), text: L('Тени у основания предметов; экранный GI без свечения углов.', 'Shadows at the base of objects; screen GI without glowing corners.')},
+        {date: '27.11', title: L('Тяжёлые сцены быстрее', 'Heavy scenes faster'), text: L('Буфер перекрытий движка снова включён, больше 128 ламп в кадре, меньше работы в потоках рендера и команд: на тяжёлой карте до +80 % FPS.', 'The engine\'s coverage buffer is on again, more than 128 lamps a frame, less work on the render and command threads: up to +80 % FPS on a heavy map.')},
+        {date: '26.11', title: L('GTAO, кроны и отражения в комнатах', 'GTAO, tree crowns and reflections in rooms'), text: L('GTAO со своей историей кадров, кроны без «кипения», отражения материалов по форме комнаты (box projection).', 'GTAO with a frame history of its own, crowns without boiling, materials\' reflections fitted to the room (box projection).')},
+        {date: '25.11', title: L('Исправления по сообщениям игроков', 'Fixes from players\' reports'), text: L('Вспышки океана, мусор в вокселях GI, лампы за дверью, контактные тени на земле, кольца в отражениях.', 'Ocean flashes, garbage in the GI voxels, lamps behind a door, contact shadows on the ground, rings in reflections.')},
+        {date: '20.11', title: L('Сглаживание на выбор', 'Anti-aliasing of your choice'), text: L('DLAA, FSR, TAA или SMAA T2x в любом режиме с DirectX 12; поддержка Crysis Wars 1.5.', 'DLAA, FSR, TAA or SMAA T2x in every DirectX 12 mode; Crysis Wars 1.5 support.')},
     ];
 
     // Where the launcher looks for new builds (GitHub releases with manifest.txt, manifest.sig and a .zip).

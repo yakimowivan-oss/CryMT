@@ -1,5 +1,5 @@
-CryMT v16 for Crysis (2007): multithreaded rendering, DirectX 12, NVIDIA DLAA, global illumination
-==================================================================================================
+CryMT v21 for Crysis (2007): multithreaded rendering, DirectX 12, anti-aliasing of your choice, global illumination
+=================================================================================================================
 
 What it is
 ----------
@@ -7,27 +7,33 @@ CryMT is a runtime modification of Crysis 1.2.1 (64-bit). It was made by reverse
 the shipped game binaries, without engine source code.
 
 Bin64\dbghelp.dll loads CryMT.dll whenever Bin64\Crysis.exe starts, and CryMT then changes how
-the engine works, in memory only. No game file is replaced. The one exception: with GI on, a
-Game\zzCryMT.pak with edits to five shaders is added.
+the engine works, in memory only. No game file is replaced. The exception is the DirectX 12
+modes: they add a Game\zzCryMT.pak with edits to the game's shaders (a small pak without GI,
+the full one with GI).
 
   * Multithreading: the renderer runs on its own thread while the main thread builds the next frame.
   * DirectX 12: its own back end instead of D3D10, with pipeline states created ahead of time
     (no first-use stutter).
-  * NVIDIA DLAA (DLSS at native resolution) instead of the stock anti-aliasing. Needs an RTX card.
-  * Global illumination: bounced light and occlusion from the surroundings (voxels around the
-    camera plus a screen part), GTAO, contact shadows, lit smoke and dust.
+  * Anti-aliasing of your choice: NVIDIA DLAA (needs an RTX card), AMD FSR, TAA or SMAA T2x.
+  * Global illumination: bounced light and occlusion from the surroundings (voxels and probes
+    around the camera), GTAO, contact shadows, lit smoke and dust.
+  * Reflections: SSR on water and materials, an environment cube map from the engine, fitted to
+    the room indoors. Volumetric fog with GI and sun shadows.
   * Launcher: ready-made modes, every setting with an explanation, updates.
 
 Requirements
 ------------
   * Crysis 1.2.1, 64-bit (build 6156): Steam, GOG or disc with patch 1.2.1.
-    Warhead, Wars and Remastered are not supported.
+    Crysis Wars 1.5 (build 6729): in test builds only for now; the loader picks CryMT_Wars.dll
+    itself. Warhead and Remastered are not supported.
   * c1-launcher as Bin64\Crysis.exe (GOG installs it): https://github.com/ccomrade/c1-launcher/releases
     v7 (GOG's) and v8 both work. Only v8 fixes the 64-bit game's crashes with memory above
     4 GB; with an older one CryMT applies its own fix.
   * Windows 10/11 64-bit. The launcher needs the Microsoft Edge WebView2 Runtime, which is
     already part of an updated Windows 10 or 11.
-  * DLAA needs an NVIDIA RTX card. The other modes work on any DirectX 12 card.
+  * DLAA needs an NVIDIA RTX card. Everything else works on any DirectX 12 card.
+  * The Windows Vista compatibility mode (GOG's installer sets it) slows the game down with
+    CryMT. The launcher finds it and offers to remove it.
 
 Install
 -------
@@ -37,24 +43,34 @@ Install
 Mods: put the mod into the game's Mods folder and pick it on the launcher's home page (Mod).
 Play starts the game with -mod <name>. If the mod changes the shaders the GI patches, the GI
 is off for it. The Editor button (with the Mod SDK installed) opens the Sandbox Editor with the
-chosen mod and with CryMT (DirectX 12 and the GI in the viewport, no DLAA); the launcher's
+chosen mod and with CryMT (DirectX 12, the GI and DLAA in the main viewport); the launcher's
 "Editor with CryMT" switch turns CryMT off for the editor. An editor started outside the
 launcher runs without CryMT.
 
 Starting the game the usual way (Steam, shortcut, a mod's .bat) works too. It then uses
 CryMT\CryMT.ini, which the launcher writes.
 
+Modes
+-----
+  Vanilla      - the game as it is; CryMT is not loaded.
+  MT only      - multithreading on the stock renderer, the picture unchanged
+                 (fine for mods with their own shaders).
+  MT + DX12    - our DirectX 12 renderer, the picture as in the original; anti-aliasing of your choice.
+  Full         - the same plus global illumination, GTAO, contact shadows, reflections,
+                 volumetric fog, lit smoke.
+
 Updates
 -------
 The launcher takes builds from the releases of https://github.com/yakimowivan-oss/CryMT-Releases
-(Updates tab).
+(Updates tab; test builds in the Test channel).
   * Before installing, it checks the signature of the file list and the SHA-256 of every file.
   * Replaced files are kept in CryMT\backup, so "Rollback" brings the previous version back.
-  * CryMT.ini is never touched by an update.
+  * An update never overwrites CryMT.ini. When CryMT changes one of its own defaults, the
+    launcher fixes the old line once and says so.
 
 Uninstall
 ---------
-Delete Bin64\dbghelp.dll, the CryMT folder and Game\zzCryMT.pak (if GI was on).
+Delete Bin64\dbghelp.dll, the CryMT folder and Game\zzCryMT.pak.
 
 License
 -------

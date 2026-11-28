@@ -28,6 +28,7 @@ New-Item -ItemType Directory -Force $stage, $out | Out-Null
 $files = [ordered]@{
     'Bin64/dbghelp.dll'                       = "$build\dbghelp.dll"
     'CryMT/CryMT.dll'                         = "$build\CryMT.dll"
+    'CryMT/CryMT_Wars.dll'                    = "$build\CryMT_Wars.dll" # Crysis Wars 6729: the loader takes it there (build_wars.py first)
     'CryMT/CryMTLauncher.exe'                 = "$build\CryMTLauncher.exe"
     'CryMT/CryMTSettings.exe'                 = "$build\CryMTSettings.exe"
     'CryMT/CryMTReport.exe'                   = "$build\CryMTReport.exe"
