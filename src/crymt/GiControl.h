@@ -96,6 +96,7 @@ struct GiControl
     std::atomic<int> matSsrSmooth{-1};    // ... rough surfaces' hits smoothed 1 / 0; -1 as CRYMT_MATSSR_SMOOTH
     std::atomic<int> matSsrEnc{-1};       // ... the scene as the cube holds it 1 / as on the screen 0; -1 as CRYMT_MATSSR_ENC
     std::atomic<int> matSsrLightFree{-1}; // ... B: without the engine's light factor 1 / 0; -1 as CRYMT_MATSSR_LIGHTFREE
+    std::atomic<int> matSsrSky{-1};       // ... missed rays: the sky from the screen 1 / 0; -1 as CRYMT_MATSSR_SKY
     std::atomic<int> matSsrFirst{-1};     // ... the first-person view's stock materials' way 0..3; -1 as CRYMT_MATSSR_FIRST
     std::atomic<int> glossEnv{-1};        // A: Illum's gloss map in the reflection's level 1 / 0; -1 as CRYMT_GLOSSENV
     std::atomic<int> giLamps{24};         // tests: how many of the GI's lamps light the voxels (8 as before 2026-11-25)

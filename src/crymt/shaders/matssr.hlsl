@@ -37,7 +37,9 @@ cbuffer Constants : register(b0)
     float encWorld;    // 1: the scene taken as the cube holds it (without B)
     float firstMode;   // the first-person view's stock materials: 0 the engine's way, the scene as on the screen; 1 the same, as
                        // the cube holds it; 2 as B; 3 as B, low reflectances lifted
-    float2 boxPad;
+    float skyScreen;   // 1: a ray that meets nothing takes the sky from the screen where its direction lands, if the screen shows
+                       // the sky there (the skybox as drawn: clouds, sun, haze); else the cube
+    float skyZ;        // the depth pyramid's value (near / w) at and below which a pixel is the sky (near / far, a little over)
     float4 boxH[4];    // ps, the box projection: a pixel's point from s = (u w, v w, w): its offset from the camera (world) is
                        // s.x boxH[0] + s.y boxH[1] + s.z boxH[2] + boxH[3] (xyz); w unused
 };
@@ -244,12 +246,33 @@ float4 Trace(int3 p)
         float stepFade;
         const float3 hit = HiZMarch(origin, endPoint - origin, valid, stepFade);
         confidence = valid ? HiZConfidence(hit, uvP, nearZ) * stepFade : 0;
-        if (confidence <= 0)
-            return 0;
-        const float wHit = nearZ / max(hit.z, 1e-7);
-        if (!PrevUv(float4(hit.xy * wHit, wHit, 1), uvPrev))
-            return 0;
-        distPx = length((hit.xy - uvP) * screenSize);
+        if (confidence > 0)
+        {
+            const float wHit = nearZ / max(hit.z, 1e-7);
+            if (!PrevUv(float4(hit.xy * wHit, wHit, 1), uvPrev))
+                return 0;
+            distPx = length((hit.xy - uvP) * screenSize);
+        }
+        else
+        {
+            // Nothing met on the way (2026-11-28, the user's puddles: the sky in them was the cube's, 256 a face and blurred,
+            // a flat colour): the direction's point at infinity on the screen; where the screen shows the sky there, the
+            // sky as drawn (its clouds, the sun, the haze of the fog) from the previous frame, as a hit; else the cube.
+            if (skyScreen < 0.5 || wR <= 0.02)
+                return 0;
+            const float2 uvR = Rh.xy / Rh.z;
+            if (any(uvR < 0) || any(uvR > 1))
+                return 0;
+            const float zR = hiz.SampleLevel(pointClamp, uvR, 0);
+            if (zR > skyZ)
+                return 0;
+            const float2 fov = edgeFade * float2(screenSize.y / screenSize.x, 1);
+            const float2 border = smoothstep(0, fov, uvR) * (1 - smoothstep(1 - fov, 1, uvR));
+            confidence = border.x * border.y;
+            if (confidence <= 0.02 || !PrevUv(float4(uvR * Rh.z, Rh.z, 0), uvPrev))
+                return 0;
+            distPx = length((uvR - uvP) * screenSize);
+        }
     }
     const float weight = confidence * fade * above;
     // Rough surfaces: the scene blurred as wide as the lobe's footprint at the hit (alpha = roughness^2 times the

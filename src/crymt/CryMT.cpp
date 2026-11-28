@@ -11782,6 +11782,8 @@ void RunTestCommands()
                 g_giControl.matSsrEnc = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "matssrlight") == 0) // B: the materials' reflections without the engine's light factor 1 / 0
                 g_giControl.matSsrLightFree = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "matssrsky") == 0) // the materials' missed rays: the sky from the screen 1 / 0
+                g_giControl.matSsrSky = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "matssrfirst") == 0) // the first-person view's stock materials: 0 screen, 1 cube, 2 B, 3 B lifted
                 g_giControl.matSsrFirst = std::min(std::max(v, 0), 3), keepGi = true;
             else if (_stricmp(name, "glossenv") == 0) // A: Illum's gloss map in the reflection's level 1 / 0

@@ -91,6 +91,13 @@
         return env;
     }
     static int MatSsrLightFree() { return g_giControl.matSsrLightFree >= 0 ? g_giControl.matSsrLightFree.load() : MatSsrLightFreeBase(); }
+    // Rays that meet nothing take the sky from the screen where it shows (CRYMT_MATSSR_SKY, 1; crymt_gictl matssrsky;
+    // 2026-11-28, the user's puddles): the skybox as drawn instead of the engine cube's blurred 256 a face.
+    static int MatSsrSky()
+    {
+        static const int env = MatSsrSetting(L"CRYMT_MATSSR_SKY", 1, 0, 1);
+        return g_giControl.matSsrSky >= 0 ? g_giControl.matSsrSky.load() : env;
+    }
     // The first-person view's stock materials (CRYMT_MATSSR_FIRST; the panel's "Отражения оружия и рук", the user compares):
     // 0 the engine's way with the scene as on the screen (default), 1 the same as the cube holds it, 2 as B, 3 as B with low
     // reflectances lifted. Materials with a .pbr companion take B (when it is on) in every case.
@@ -611,7 +618,8 @@
         float k[32] = {static_cast<float>(m_reflW), static_cast<float>(m_reflH), MatSsrRough() / 100.0f, MatSsrStrength() / 100.0f,
                        mode == 2 ? 1.0f : mode == 3 ? 2.0f : 0.0f, 120.0f, nearestOnly ? 1.0f : 0.0f, static_cast<float>(MatSsrWeapon()),
                        MatSsrEdge() / 100.0f, std::max(scaleAll, 0.01f), MatSsrLightFree() ? 1.0f : 0.0f, smooth ? 1.0f : 0.0f,
-                       MatSsrEnc() ? 1.0f : 0.0f, static_cast<float>(MatSsrFirst())};
+                       MatSsrEnc() ? 1.0f : 0.0f, static_cast<float>(MatSsrFirst()),
+                       MatSsrSky() && m_hizNearOverFar > 0 ? 1.0f : 0.0f, m_hizNearOverFar * 1.02f}; // the sky: near / w <= near / far
         memcpy(&k[16], m_matSsrBoxH, sizeof(m_matSsrBoxH)); // the box projection (the ps reads its cube's data as fragLib does)
         m_list->SetComputeRootSignature(m_matSsrRoot);
         m_list->SetComputeRoot32BitConstants(0, 32, k, 0);
