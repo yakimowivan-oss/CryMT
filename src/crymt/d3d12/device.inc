@@ -130,6 +130,7 @@ void Device::RestoreListState()
     m_psoApplied = nullptr;
     m_topologyDirty = m_omDirty = m_viewportDirty = m_scissorDirty = m_blendFactorDirty = m_stencilRefDirty = true;
     memset(m_vbApplied, 0, sizeof(m_vbApplied));
+    m_vbAppliedEnd = 0;
     m_ibApplied = {};
     for (StageState& st : m_stage)
     {
@@ -832,17 +833,19 @@ bool Device::ApplyOnce(bool indexed)
 
     // Vertex and index buffers: views compared with the applied ones (dynamic buffers rename under the same binding).
     const UINT vbEnd = m_layout ? m_layout->slotEnd : 0;
+    const UINT vbScan = std::max(vbEnd, m_vbAppliedEnd);
     UINT first = 16, last = 0;
-    for (UINT i = 0; i < vbEnd; i++)
+    for (UINT i = 0; i < vbScan; i++)
     {
         D3D12_VERTEX_BUFFER_VIEW v{};
-        if (Buffer12* b = m_vb[i].buffer)
-        {
-            v.BufferLocation = b->Gpu() + m_vb[i].offset;
-            v.SizeInBytes = b->desc.ByteWidth > m_vb[i].offset ? b->desc.ByteWidth - m_vb[i].offset : 0;
-            v.StrideInBytes = m_vb[i].stride;
-            MarkRead(b);
-        }
+        if (i < vbEnd)
+            if (Buffer12* b = m_vb[i].buffer)
+            {
+                v.BufferLocation = b->Gpu() + m_vb[i].offset;
+                v.SizeInBytes = b->desc.ByteWidth > m_vb[i].offset ? b->desc.ByteWidth - m_vb[i].offset : 0;
+                v.StrideInBytes = m_vb[i].stride;
+                MarkRead(b);
+            }
         if (memcmp(&v, &m_vbApplied[i], sizeof(v)) != 0)
         {
             m_vbApplied[i] = v;
@@ -852,6 +855,7 @@ bool Device::ApplyOnce(bool indexed)
     }
     if (first < last)
         m_list->IASetVertexBuffers(first, last - first, &m_vbApplied[first]);
+    m_vbAppliedEnd = vbEnd;
     if (indexed)
     {
         D3D12_INDEX_BUFFER_VIEW v{};
@@ -937,6 +941,50 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         LogLimited("srvslot", "stage %d uses texture slot %u beyond the root signature", s, srvEnd - 1);
         srvEnd = kTableSrvs;
     }
+    const auto isBoundOutput = [&](const ResourceInfo* info) {
+        if (!info)
+            return false;
+        if (m_dsv && m_dsv->info == info)
+            return true;
+        for (UINT i = 0; i < 8; i++)
+            if (m_rtv[i] && m_rtv[i]->info == info)
+                return true;
+        return false;
+    };
+    EnvView envSub[2] = {};
+    EnvView envAll;
+    if (s == kPS && (!g_giControl.active || g_giControl.envAll) && m_ps && !m_ps->refractive && !m_ps->noEnv)
+    {
+        if (EnvEngineOn() && m_ldrCubeReady)
+        {
+            envAll.info = &m_ldrCube;
+            envAll.cpu = m_ldrCubeSrv;
+        }
+        else if (EnvOn() && m_envReady)
+        {
+            envAll.info = m_envCubeAll->info;
+            envAll.cpu = m_envCubeAll->cpu;
+        }
+        if (isBoundOutput(envAll.info))
+            envAll = {};
+    }
+    EnvView waterEnv = s == kPS && m_ps && (st.srvDirty || m_ps->waterEnvSamplerSlot >= 0) ? WaterEnvCube() : EnvView{};
+    if (isBoundOutput(waterEnv.info))
+        waterEnv = {};
+    if (s == kPS && m_ps && st.srvDirty)
+        for (int k = 0; k < 2; k++)
+            if (const int slot = k ? m_ps->env2DSlot : m_ps->envCubeSlot; slot >= 0 && slot < static_cast<int>(kTableSrvs) && st.srv[slot])
+            {
+                const EnvView sub = EnvSubstitute(slot);
+                if (sub.info && !isBoundOutput(sub.info))
+                {
+                    envSub[k] = sub;
+                    Require(sub.info, kSrvState);
+                    m_envBinds++;
+                    if (k == 1)
+                        m_env2DBinds++;
+                }
+            }
     const auto visitSrv = [&](UINT i, Srv12* v) {
         if (v->info->buffer)
         {
@@ -946,7 +994,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 st.srvDirty = true;
             return;
         }
-        Require(v->info, kSrvState);
+        if (!isBoundOutput(v->info))
+            Require(v->info, kSrvState);
         if (m_pastScene && v->info == m_doneColour)
             m_note.colourReads++;
         if (m_pastScene && v->info != m_doneColour)
@@ -971,15 +1020,19 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         // The half-size copy of the glow target the halos are made from (glow.inc), drawn before the hand-over.
         if (s == kPS && m_glowTargetFrame == m_frame && v->info == m_glowTarget && !m_pastScene && m_rtv[0] && m_rtv[0]->info != v->info)
             NoteGlowCopy(static_cast<TextureCore*>(m_rtv[0]->info));
-        if (s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder)
+        if (s == kPS && envAll.info && v->info == g_envPlaceholder)
+            Require(envAll.info, kSrvState);
+        if (s == kPS && waterEnv.info && v->info == g_waterEnvPlaceholder)
+            Require(waterEnv.info, kSrvState);
+        if (s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder && !isBoundOutput(m_foliageSrv->info))
             Require(m_foliageSrv->info, kSrvState);
-        if (s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame)
+        if (s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame && !isBoundOutput(&m_sss))
             Require(&m_sss, kSrvState);
-        if (s == kPS && v->info == g_hizPlaceholder && m_hizFrame == m_frame)
+        if (s == kPS && v->info == g_hizPlaceholder && m_hizFrame == m_frame && !isBoundOutput(&m_hiz))
             Require(&m_hiz, kSrvState);
-        if (s == kPS && v->info == g_ssrPartPlaceholder && m_ssrPrevOn && LastParticleLayer())
+        if (s == kPS && v->info == g_ssrPartPlaceholder && m_ssrPrevOn && LastParticleLayer() && !isBoundOutput(LastParticleLayer()->info))
             Require(LastParticleLayer()->info, kSrvState);
-        if (s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlur.res)
+        if (s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlur.res && !isBoundOutput(&m_ssrBlur))
             Require(&m_ssrBlur, kSrvState);
     };
     if (opt2)
@@ -996,41 +1049,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             if (Srv12* v = st.srv[i])
                 visitSrv(i, v);
     }
-    if (s == kPS && m_giSrv)
+    if (s == kPS && m_giSrv && !isBoundOutput(m_giSrv->info))
         Require(m_giSrv->info, kSrvState);
-    EnvView envSub[2] = {};
-    // fragLib's reflection on every material but water, glass, eyes, hair and skin (the black placeholder there).
-    EnvView envAll;
-    if (s == kPS && (!g_giControl.active || g_giControl.envAll) && m_ps && !m_ps->refractive && !m_ps->noEnv)
-    {
-        if (EnvEngineOn() && m_ldrCubeReady)
-        {
-            envAll.info = &m_ldrCube;
-            envAll.cpu = m_ldrCubeSrv;
-        }
-        else if (EnvOn() && m_envReady)
-        {
-            envAll.info = m_envCubeAll->info;
-            envAll.cpu = m_envCubeAll->cpu;
-        }
-    }
-    if (envAll.info && st.srvDirty)
-        Require(envAll.info, kSrvState);
-    // The ocean's reflection cube (Water.cfx reads it in place of its placeholder; water is "refractive", so not envAll).
-    // Only where it is used: a new table (its slot) or the water's own sampler slot (2026-11-27: asked at every draw).
-    const EnvView waterEnv = s == kPS && m_ps && (st.srvDirty || m_ps->waterEnvSamplerSlot >= 0) ? WaterEnvCube() : EnvView{};
-    if (waterEnv.info && st.srvDirty)
-        Require(waterEnv.info, kSrvState);
-    if (s == kPS && m_ps && st.srvDirty)
-        for (int k = 0; k < 2; k++)
-            if (const int slot = k ? m_ps->env2DSlot : m_ps->envCubeSlot; slot >= 0 && slot < static_cast<int>(kTableSrvs) && st.srv[slot])
-                if ((envSub[k] = EnvSubstitute(slot)).info)
-                {
-                    Require(envSub[k].info, kSrvState);
-                    m_envBinds++;
-                    if (k == 1)
-                        m_env2DBinds++;
-                }
     // A material's .pbr _ra.dds in place of Textures/CryMT/pbr.dds (Illum's CryMT_PbrSampler), found by the diffuse texture
     // it draws with (Dx12PbrRegister); the placeholder stays where there is none (its alpha 0: the shader keeps the .mtl's).
     Srv12* pbrView = nullptr;
@@ -1056,19 +1076,21 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : it->second));
         }
     }
-    if (pbrView)
+    if (pbrView && !isBoundOutput(pbrView->info))
     {
         pbrView->Refresh();
         Require(pbrView->info, kSrvState);
         g_pbrBinds++;
     }
+    else
+        pbrView = nullptr;
     // The table always holds all bound views (and the GI slot), so a later shader reading further slots finds them.
     if (srvEnd && st.srvDirty)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE src[kTableSrvs];
         const auto fillBound = [&](UINT i, Srv12* v) {
             v->Refresh();
-            D3D12_CPU_DESCRIPTOR_HANDLE h = v->cpu;
+            D3D12_CPU_DESCRIPTOR_HANDLE h = isBoundOutput(v->info) ? g_nullSrv : v->cpu;
             if (s == kPS && v->info == g_giPlaceholder && m_engineCubePass && EngineCubeOwnLight())
             {
                 if (m_cubeGiFrame == m_frame && m_cubeGiSrv.ptr)
@@ -1095,15 +1117,15 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 h = envSub[1].cpu;
             if (pbrView && v->info == g_pbrPlaceholder)
                 h = pbrView->cpu;
-            if (s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder)
+            if (s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder && !isBoundOutput(m_foliageSrv->info))
                 h = m_foliageSrv->cpu;
-            if (s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame)
+            if (s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame && !isBoundOutput(&m_sss))
                 h = m_sssSrv;
-            if (s == kPS && v->info == g_hizPlaceholder && m_hizFrame == m_frame)
+            if (s == kPS && v->info == g_hizPlaceholder && m_hizFrame == m_frame && !isBoundOutput(&m_hiz))
                 h = m_hizSrv;
-            if (s == kPS && v->info == g_ssrPartPlaceholder && m_ssrPrevOn && LastParticleLayer())
+            if (s == kPS && v->info == g_ssrPartPlaceholder && m_ssrPrevOn && LastParticleLayer() && !isBoundOutput(LastParticleLayer()->info))
                 h = LastParticleLayer()->cpu;
-            if (s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr)
+            if (s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr && !isBoundOutput(&m_ssrBlur))
                 h = m_ssrBlurSrv;
             if (s == kPS && v->info == g_ssrPrevPlaceholder && m_ssrPrevOn && m_ssrPrevSrv.ptr)
             {

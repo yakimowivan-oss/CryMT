@@ -1364,6 +1364,7 @@
         m_list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
         int created = 0, compiled = 0;
         ID3D12PipelineState* applied = nullptr;
+        UINT appliedVbCount = m_vbAppliedEnd;
         for (const Job& job : jobs)
         {
             const int l = job.level;
@@ -1423,8 +1424,10 @@
                         m_stats.voxGeomFoliage++;
                     continue;
                 }
-                ID3D12PipelineState* pso = VoxGeomPso(d, ps ? ps : m_voxGeomPs, created);
-                if (!pso && ps)
+                if (!ps)
+                    ps = m_voxGeomPs;
+                ID3D12PipelineState* pso = VoxGeomPso(d, ps, created);
+                if (!pso && ps != m_voxGeomPs)
                     pso = VoxGeomPso(d, ps = m_voxGeomPs, created); // the outputs did not link: plain
                 if (!pso)
                 {
@@ -1433,7 +1436,7 @@
                 }
                 if (pso != applied)
                     m_list->SetPipelineState(applied = pso);
-                if (ps != m_voxGeomPs)
+                if (ps != m_voxGeomPs && d.psSrv.ptr)
                 {
                     m_list->SetGraphicsRootDescriptorTable(kRootSrv[kPS], d.psSrv);
                     if (counted)
@@ -1447,7 +1450,14 @@
                     MarkPageRead(d.pages[k]);
                 FlushBarriers();
                 m_list->IASetPrimitiveTopology(static_cast<D3D12_PRIMITIVE_TOPOLOGY>(d.topology));
-                m_list->IASetVertexBuffers(0, d.vbCount, d.vb);
+                if (d.vbCount || appliedVbCount)
+                {
+                    D3D12_VERTEX_BUFFER_VIEW vbViews[16]{};
+                    for (UINT k = 0; k < d.vbCount; k++)
+                        vbViews[k] = d.vb[k];
+                    m_list->IASetVertexBuffers(0, std::max(d.vbCount, appliedVbCount), vbViews);
+                    appliedVbCount = d.vbCount;
+                }
                 if (d.indexed)
                     m_list->IASetIndexBuffer(&d.ib);
                 for (UINT i = 0; i < kRootCbSlots[kVS]; i++)
@@ -1487,6 +1497,12 @@
         m_cubeCopies.clear();
         m_cubeKeys.clear();
         VoxHoldReplayed();
+        if (appliedVbCount > 0)
+        {
+            D3D12_VERTEX_BUFFER_VIEW zeroVb[16]{};
+            m_list->IASetVertexBuffers(0, appliedVbCount, zeroVb);
+            m_vbAppliedEnd = 0;
+        }
         m_psoApplied = nullptr; // RunGi ends with RestoreListState (the cube's face: its "end" mark calls it)
     }
 

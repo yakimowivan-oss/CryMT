@@ -22,12 +22,45 @@
         if (info->state == D3D12_RESOURCE_STATE_DEPTH_WRITE && needed == kSrvState)
             m_stats.depthToSrv++;
         NoteBarrier(info, info->state, needed);
+        for (auto it = m_barriers.begin(); it != m_barriers.end(); ++it)
+        {
+            if (it->Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && it->Transition.pResource == info->res &&
+                it->Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)
+            {
+                if (it->Transition.StateBefore == needed)
+                    m_barriers.erase(it);
+                else
+                    it->Transition.StateAfter = needed;
+                info->state = needed;
+                return;
+            }
+        }
         m_barriers.push_back(Transition(info->res, info->state, needed));
         info->state = needed;
     }
 
     void FlushBarriers()
     {
+        for (size_t i = 0; i < m_barriers.size(); i++)
+        {
+            if (m_barriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
+                continue;
+            for (size_t j = i + 1; j < m_barriers.size();)
+            {
+                if (m_barriers[j].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+                    m_barriers[j].Transition.pResource == m_barriers[i].Transition.pResource &&
+                    m_barriers[j].Transition.Subresource == m_barriers[i].Transition.Subresource &&
+                    m_barriers[i].Transition.StateAfter == m_barriers[j].Transition.StateBefore)
+                {
+                    m_barriers[i].Transition.StateAfter = m_barriers[j].Transition.StateAfter;
+                    m_barriers.erase(m_barriers.begin() + static_cast<ptrdiff_t>(j));
+                }
+                else
+                    j++;
+            }
+            if (m_barriers[i].Transition.StateBefore == m_barriers[i].Transition.StateAfter)
+                m_barriers.erase(m_barriers.begin() + static_cast<ptrdiff_t>(i--));
+        }
         if (m_barriers.empty())
             return;
         m_list->ResourceBarrier(static_cast<UINT>(m_barriers.size()), m_barriers.data());

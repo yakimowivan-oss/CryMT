@@ -953,6 +953,7 @@ private:
     Layout12* m_layout = nullptr;
     VertexBinding m_vb[16];
     D3D12_VERTEX_BUFFER_VIEW m_vbApplied[16] = {};
+    UINT m_vbAppliedEnd = 0;
     Buffer12* m_ib = nullptr;
     DXGI_FORMAT m_ibFormat = DXGI_FORMAT_R16_UINT;
     UINT m_ibOffset = 0;
