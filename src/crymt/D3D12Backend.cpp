@@ -1587,6 +1587,11 @@ void Dx12QueryFlush(uint64_t serial)
         dx12::g_device->Submit();
 }
 
+bool Dx12IsDynamicBuffer(ID3D10Buffer* buffer)
+{
+    return dx12::IsDynamicBuffer(buffer);
+}
+
 bool Dx12DiscardNow(ID3D10Buffer* buffer, Dx12Discard* out)
 {
     return dx12::DiscardNow(buffer, out);

@@ -1199,6 +1199,27 @@ HRESULT STDMETHODCALLTYPE StreamBufferMap(ID3D10Buffer* buffer, D3D10_MAP type, 
     return BufferOriginals(buffer).map(buffer, type, flags, data);
 }
 
+bool IsDirectBufferImpl(ID3D10Buffer* buffer)
+{
+    return g_directMaps && g_ringMapCount == 0 && Dx12IsDynamicBuffer(buffer);
+}
+
+void* FastCbDiscardImpl(ID3D10Buffer* buffer)
+{
+    if (!g_directMaps || g_censusOn)
+        return nullptr;
+    Dx12Discard dd;
+    if (!Dx12DiscardNow(buffer, &dd) || !dd.cpu)
+        return nullptr;
+    Recorder r = Begin(kOpDiscard, 48);
+    Hold(buffer);
+    r.Word(reinterpret_cast<uint64_t>(buffer));
+    for (int k = 0; k < 5; k++)
+        r.Word(dd.words[k]);
+    End(r);
+    return dd.cpu;
+}
+
 void STDMETHODCALLTYPE StreamBufferUnmap(ID3D10Buffer* buffer)
 {
     for (int i = 0; i < g_ringMapCount; i++)
@@ -2699,6 +2720,16 @@ HRESULT WINAPI HookD3D10CreateDevice(IDXGIAdapter* adapter, D3D10_DRIVER_TYPE ty
 ID3D10Device* D3DLayerPublicDevice()
 {
     return g_publicDevice;
+}
+
+bool D3DLayerIsDirectBuffer(ID3D10Buffer* buffer)
+{
+    return IsDirectBufferImpl(buffer);
+}
+
+void* D3DLayerFastCbDiscard(ID3D10Buffer* buffer)
+{
+    return FastCbDiscardImpl(buffer);
 }
 
 // Called for every module load (CryMT's LdrRegisterDllNotification callback).

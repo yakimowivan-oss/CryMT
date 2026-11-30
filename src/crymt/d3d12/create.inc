@@ -141,7 +141,8 @@ HRESULT Device::CreateBuffer(const D3D10_BUFFER_DESC* desc, const D3D10_SUBRESOU
     const void* initData = init ? init->pSysMem : nullptr;
     if (desc->Usage == D3D10_USAGE_DYNAMIC)
     {
-        b->slice = g_slices.Alloc(desc->ByteWidth);
+        b->sliceClass = SizeClass(desc->ByteWidth, SliceHeap::kClasses);
+        b->slice = g_slices.AllocClass(b->sliceClass, desc->ByteWidth);
         b->prod = b->slice;
         g_buffer12Vtable = *reinterpret_cast<void* const*>(static_cast<ID3D10Buffer*>(b));
         if (!b->slice.cpu)

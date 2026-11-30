@@ -435,8 +435,8 @@ struct SliceHeap
     // per slice made them fight over it (miami, 2026-11-27: 4.7 ms a frame of the render thread in Alloc and its lock).
     // A thread's magazines are its own (made at its first use, kept for its life): at most kBatch x 2 slices of each
     // small class sit there unused.
-    static constexpr int kBatchClasses = 5;
-    static constexpr int kBatch = 32;
+    static constexpr int kBatchClasses = 6;
+    static constexpr int kBatch = 128;
     struct Magazine
     {
         Slice s[kBatch];
@@ -456,7 +456,11 @@ struct SliceHeap
 
     Slice Alloc(uint64_t bytes)
     {
-        const int c = SizeClass(bytes, kClasses);
+        return AllocClass(SizeClass(bytes, kClasses), bytes);
+    }
+
+    Slice AllocClass(int c, uint64_t bytes)
+    {
         Slice s;
         if (c < 0)
         {
@@ -469,14 +473,16 @@ struct SliceHeap
             dedicated++;
             return s;
         }
-        Magazine* take = c < kBatchClasses ? &Mine().take[c] : nullptr;
+        const int batch = g_giControl.rtOpt.load(std::memory_order_relaxed) ? kBatch : 32;
+        const int batchClasses = g_giControl.rtOpt.load(std::memory_order_relaxed) ? kBatchClasses : 5;
+        Magazine* take = c < batchClasses ? &Mine().take[c] : nullptr;
         if (take && take->n > 0)
             return take->s[--take->n];
         std::lock_guard<std::mutex> guard(m);
         if (take && !free[c].empty())
         {
             // Refill the magazine from the shared list (its newest slices), hand out one of them.
-            const int n = static_cast<int>(std::min<size_t>(free[c].size(), kBatch));
+            const int n = static_cast<int>(std::min<size_t>(free[c].size(), static_cast<size_t>(batch)));
             for (int i = 0; i < n; i++)
             {
                 take->s[take->n++] = free[c].back();
@@ -533,12 +539,14 @@ struct SliceHeap
         }
         Done(s);
         const int c = s.Class();
-        if (c < kBatchClasses)
+        const int batch = g_giControl.rtOpt.load(std::memory_order_relaxed) ? kBatch : 32;
+        const int batchClasses = g_giControl.rtOpt.load(std::memory_order_relaxed) ? kBatchClasses : 5;
+        if (c < batchClasses)
         {
             // Into the thread's magazine; a full one goes to the shared list in one lock.
             Magazine& give = Mine().give[c];
             give.s[give.n++] = s;
-            if (give.n < kBatch)
+            if (give.n < batch)
                 return;
             std::lock_guard<std::mutex> guard(m);
             free[c].insert(free[c].end(), give.s, give.s + give.n);

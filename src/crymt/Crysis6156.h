@@ -151,6 +151,27 @@ constexpr uint8_t kMeshDrawHead[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x50};
 // list (topology 4, cached at renderer +0x2C290), DrawIndexed(+0x12928, +0x12934 + +0x12930, 0); statistics at
 // renderer +0x13FD0 (triangles) and +0x13F94 (draws) indexed by the list at +0xF08.
 constexpr uintptr_t kCommitConstantsFn = 0x380452F0;
+constexpr uint8_t kCommitConstantsHead[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x18};
+constexpr uintptr_t kUpdateProjMatricesFn = 0x38044690; // called by CommitConstants when r +0xAF8 & 0x202000
+constexpr uintptr_t kUpdateObjMatricesFn = 0x380445B0;  // called right after kUpdateProjMatricesFn
+constexpr uintptr_t kUnmapCbFn = 0x3801B7A0;            // (int slot, int stage): unmaps & binds one CB
+constexpr uintptr_t kCbPool = 0x382D81D0;               // ID3D10Buffer**[27]: per-(stage*9+slot) pool indexed by cbVectors
+constexpr uintptr_t kCbVecs = 0x382D82B0;               // int[27]: mapped vector count per (stage*9+slot)
+constexpr uintptr_t kCbObjects = 0x382D8320;            // ID3D10Buffer*[27]: current buffer per (stage*9+slot)
+constexpr uintptr_t kCbMapped = 0x382D8400;             // uintptr_t[27]: mapped pointer while a write is pending
+constexpr uintptr_t kCbBound = 0x382D84E0;              // ID3D10Buffer*[27]: buffer currently bound to the device
+constexpr uintptr_t kCbUpdateMethod = 0x382E74B4;       // int (r_CBUpdateMethod: 0 = Map/Unmap)
+constexpr uintptr_t kCbLogCvar = 0x382E6AEC;            // int (CB stats logging cvar: 0 normally)
+constexpr uintptr_t kCbDebugCvar = 0x382E9B54;          // int (CB dump cvar: < 3 normally)
+constexpr uintptr_t kCbVsSlot2Mirror = 0x382D93C0;      // mirror updated on stage == 0 && slot == 2 writes
+constexpr uintptr_t kSetTexturesRTFn = 0x3803C810;      // bool(CHWShader* shader) called from vf7
+constexpr uintptr_t kSetTexturesRTCallSite = 0x3805BA7B; // single E8 call site to kSetTexturesRTFn
+constexpr uintptr_t kUpdateTexFn = 0x38170B20;          // void(SEfResTexture* tex, int slot)
+constexpr uintptr_t kTexSlotBase = 0x38641F90;          // material placeholder CTexture array base (stride 0x1A0)
+constexpr uintptr_t kTexSlotEnd = 0x386437F0;           // exclusive upper bound of material slots (15 entries)
+constexpr uintptr_t kDefaultBumpTex = 0x3863F4A0;       // CTexture* fallback for slot 1 when missing
+constexpr uintptr_t kFlag3Dc = 0x38659160;              // uint64_t mask OR'd into r +0xB10 for 3Dc normal maps
+constexpr uintptr_t kRendererGlobal2 = 0x382E9B68;      // CD3D9Renderer* duplicate global read in texture/fx helpers
 constexpr uintptr_t kSetTargetsFn = 0x38024810;
 constexpr uintptr_t kDrawDisabled = 0x382E97B8;
 constexpr uintptr_t kCurVsInstance = 0x382D80B0;

@@ -10,6 +10,9 @@
 // The device the engine holds (D3DLayer.cpp: the wrapper, with the command stream recording its calls), or null: what a
 // resource's GetDevice gives, so code that takes the device from a texture (D3DX10) goes the engine's way.
 ID3D10Device* D3DLayerPublicDevice();
+// Render-thread constant buffer fast helpers (D3DLayer.cpp).
+bool D3DLayerIsDirectBuffer(ID3D10Buffer* buffer);
+void* D3DLayerFastCbDiscard(ID3D10Buffer* buffer);
 // The renderer's final device, implemented on D3D12; null if D3D12 cannot start (the caller then creates the real one).
 ID3D10Device* Dx12CreateDevice(IDXGIAdapter* adapter, UINT flags);
 // Whether a device given to the DXGI factory is ours.
@@ -49,6 +52,7 @@ struct Dx12Discard
     uint64_t words[5];
     void* cpu;
 };
+bool Dx12IsDynamicBuffer(ID3D10Buffer* buffer);
 bool Dx12DiscardNow(ID3D10Buffer* buffer, Dx12Discard* out);
 // Producer side: the memory a Map(NO_OVERWRITE) of one of our dynamic buffers writes (its last DISCARD's); null for others.
 void* Dx12ProducerMemory(ID3D10Buffer* buffer);

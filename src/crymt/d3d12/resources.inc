@@ -206,6 +206,7 @@ public:
         }
     };
     RetiredRing retired;
+    int sliceClass = -1;
     uint32_t generation = 0; // dynamic renames, for buffer views
     // Default constant buffers: their first 12 floats as last written (creation, UpdateSubresource), in stream order
     // like the draws - the object matrix (PI_ObjMatrix at c0) the GI geometry's cache keys on.
@@ -381,12 +382,17 @@ Buffer12* OurDynamicBuffer(ID3D10Buffer* buffer)
     return b->Dynamic() ? b : nullptr;
 }
 
+bool IsDynamicBuffer(ID3D10Buffer* buffer)
+{
+    return OurDynamicBuffer(buffer) != nullptr;
+}
+
 bool DiscardNow(ID3D10Buffer* buffer, Dx12Discard* out)
 {
     Buffer12* b = OurDynamicBuffer(buffer);
     if (!b)
         return false;
-    const Slice s = g_slices.Alloc(b->desc.ByteWidth);
+    const Slice s = b->sliceClass >= 0 ? g_slices.AllocClass(b->sliceClass, b->desc.ByteWidth) : g_slices.Alloc(b->desc.ByteWidth);
     out->cpu = s.cpu;
     if (!s.cpu)
         return true;

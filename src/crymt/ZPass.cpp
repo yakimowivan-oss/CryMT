@@ -4,6 +4,7 @@
 // parameter types it has to compute. The trace (CRYMT_ZTRACE=n, with CRYMT_D3DSTREAM): the n-th z-prepass's recorded
 // D3D commands interleaved with marks for batch flushes, object changes, the per-object loops and each parameter set.
 #include <windows.h>
+#include <d3d10_1.h>
 #include <intrin.h>
 
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "Crysis6156.h"
+#include "D3D12Backend.h"
 #include "DrawPacket.h"
 #include "GiControl.h"
 #include "ZPass.h"
@@ -161,18 +163,18 @@ constexpr TimedSite kTimedSites[] = {
 };
 
 template <int I>
-void InstallTimedOne(bool skipShaderSet)
+void InstallTimedOne(bool skipShaderSet, bool skipCommit)
 {
-    if (I == 0 && skipShaderSet) // vf7 carries the reuse hook, which keeps the same cycle slot
+    if ((I == 0 && skipShaderSet) || (I == 7 && skipCommit)) // vf7 / CommitConstants keep their own hooks when installed
         return;
     Timed<kCyShaderSet + I>::orig = reinterpret_cast<AnyFn>(
         DetourHead(kTimedSites[I].fn, kTimedSites[I].head, kTimedSites[I].len, reinterpret_cast<const void*>(&Timed<kCyShaderSet + I>::Hook)));
 }
 
 template <int... I>
-void InstallTimed(std::integer_sequence<int, I...>, bool skipShaderSet)
+void InstallTimed(std::integer_sequence<int, I...>, bool skipShaderSet, bool skipCommit)
 {
-    (InstallTimedOne<I>(skipShaderSet), ...);
+    (InstallTimedOne<I>(skipShaderSet, skipCommit), ...);
 }
 
 uint32_t g_traceTarget; // pass number to trace (1-based), 0: off
@@ -1752,7 +1754,252 @@ void __fastcall CbWriteHook(int reg, int slot, int stage, const void* data, int 
             }
             break;
         }
+    if (g_giControl.rtOpt.load(std::memory_order_relaxed) &&
+        reg >= 0 && floats >= 0 && cbVectors > 0 && reg + floats <= cbVectors * 4 &&
+        static_cast<uint32_t>(stage) < 3u && static_cast<uint32_t>(slot) < 9u &&
+        *reinterpret_cast<const int*>(kCbDebugCvar) < 3)
+    {
+        const int idx = stage * 9 + slot;
+        auto* const mapped = reinterpret_cast<uintptr_t*>(kCbMapped);
+        auto* const vecs = reinterpret_cast<int*>(kCbVecs);
+        const uintptr_t m = mapped[idx];
+        const auto writeCopy = [&](uintptr_t dstBase) {
+            if (floats > 0)
+            {
+                memcpy(reinterpret_cast<uint8_t*>(dstBase) + static_cast<size_t>(reg) * 4, data, static_cast<size_t>(floats) * 4);
+                if (slot == 2 && stage == 0 && data != reinterpret_cast<const void*>(kCbVsSlot2Mirror))
+                    memcpy(reinterpret_cast<uint8_t*>(kCbVsSlot2Mirror) + static_cast<size_t>(reg) * 4, data, static_cast<size_t>(floats) * 4);
+            }
+        };
+        if (m > 1 && vecs[idx] == cbVectors)
+        {
+            writeCopy(m);
+            return;
+        }
+        if (m == 0 && *reinterpret_cast<const int*>(kCbUpdateMethod) == 0 && *reinterpret_cast<const int*>(kCbLogCvar) == 0)
+        {
+            auto* const pool = reinterpret_cast<ID3D10Buffer* const* const*>(kCbPool)[idx];
+            ID3D10Buffer* buf = pool ? pool[cbVectors] : nullptr;
+            if (buf)
+            {
+                if (void* cpu = D3DLayerFastCbDiscard(buf))
+                {
+                    vecs[idx] = cbVectors;
+                    reinterpret_cast<ID3D10Buffer**>(kCbObjects)[idx] = buf;
+                    mapped[idx] = reinterpret_cast<uintptr_t>(cpu);
+                    writeCopy(reinterpret_cast<uintptr_t>(cpu));
+                    return;
+                }
+            }
+        }
+    }
     g_cbWrite(reg, slot, stage, data, floats, cbVectors);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Render-thread engine optimizations (crymt_gictl rtopt 0/1, 1 default):
+// 1. CommitConstantsHook (FUN_380452F0): scan kCbMapped[0..26] directly (skipping ~25 of 27 calls to FUN_3801B7A0) and
+//    omit the no-op ID3D10Buffer::Unmap() on direct-mapped D3D12 buffers.
+// 2. SetTexturesRTHook (FUN_3803C810 via kSetTexturesRTCallSite): inline the already-updated check in FUN_38170B20 and
+//    CTexture::GetFlags() when using stock CTexture vtable.
+// ---------------------------------------------------------------------------------------------------------------------
+using MatrixUpdateFn = void(__fastcall*)();
+using UnmapCbFn = void(__fastcall*)(int slot, int stage);
+using SetTexturesRTFn = bool(__fastcall*)(uintptr_t shader);
+using UpdateTexFn = void(__fastcall*)(uintptr_t efTex, int slot);
+using GetFlagsFn = uint32_t(__fastcall*)(uintptr_t ctex);
+using ReFn01 = uintptr_t(__fastcall*)(uintptr_t obj, int pass);
+
+void(__fastcall* g_commitConstants)(char);
+
+inline void BindStageCb(ID3D10Device* dev, int stage, UINT slot, ID3D10Buffer* const* buf)
+{
+    if (stage == 0)
+        dev->VSSetConstantBuffers(slot, 1, buf);
+    else if (stage == 1)
+        dev->PSSetConstantBuffers(slot, 1, buf);
+    else
+        dev->GSSetConstantBuffers(slot, 1, buf);
+}
+
+inline void FastUnmapBindCb(ID3D10Device* dev, int idx, int stage, UINT slot)
+{
+    auto* const mapped = reinterpret_cast<uintptr_t*>(kCbMapped);
+    auto* const objects = reinterpret_cast<ID3D10Buffer**>(kCbObjects);
+    auto* const bound = reinterpret_cast<ID3D10Buffer**>(kCbBound);
+    const uintptr_t m = mapped[idx];
+    if (!m)
+        return;
+    if (m != 1 && *reinterpret_cast<const int*>(kCbUpdateMethod) == 0 && D3DLayerIsDirectBuffer(objects[idx]))
+    {
+        mapped[idx] = 0;
+        ID3D10Buffer* buf = objects[idx];
+        if (bound[idx] != buf)
+        {
+            bound[idx] = buf;
+            BindStageCb(dev, stage, slot, &buf);
+        }
+        return;
+    }
+    reinterpret_cast<UnmapCbFn>(kUnmapCbFn)(static_cast<int>(slot), stage);
+}
+
+void __fastcall CommitConstantsHook(char bindMatAndLights)
+{
+    if (!g_giControl.rtOpt.load(std::memory_order_relaxed))
+    {
+        g_commitConstants(bindMatAndLights);
+        return;
+    }
+    const uintptr_t r = *reinterpret_cast<const uintptr_t*>(kRendererGlobal);
+    if (*reinterpret_cast<uint32_t*>(r + 0xAF8) & 0x202000u)
+    {
+        *reinterpret_cast<uint32_t*>(r + 0xAF8) &= 0xFFDFDFFFu;
+        reinterpret_cast<MatrixUpdateFn>(kUpdateProjMatricesFn)();
+        reinterpret_cast<MatrixUpdateFn>(kUpdateObjMatricesFn)();
+    }
+    auto* const dev = *reinterpret_cast<ID3D10Device* const*>(r + kRdDevice);
+    auto* const mapped = reinterpret_cast<const uintptr_t*>(kCbMapped);
+    for (int stage = 0; stage < 3; stage++)
+    {
+        const int base = stage * 9;
+        for (int slot = 0; slot < 9; slot++)
+            if (mapped[base + slot])
+                FastUnmapBindCb(dev, base + slot, stage, static_cast<UINT>(slot));
+    }
+    if (!bindMatAndLights)
+        return;
+    auto* const objects = reinterpret_cast<ID3D10Buffer* const*>(kCbObjects);
+    auto* const bound = reinterpret_cast<ID3D10Buffer**>(kCbBound);
+    if (const uintptr_t res = *reinterpret_cast<const uintptr_t*>(r + kRdShaderRes))
+    {
+        const uintptr_t vs = *reinterpret_cast<const uintptr_t*>(kCurVsInstance);
+        if (vs && *reinterpret_cast<const uint8_t*>(vs + 0x89))
+        {
+            const uintptr_t obj = *reinterpret_cast<const uintptr_t*>(r + kRdCurObject);
+            const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(obj);
+            const uintptr_t od = reinterpret_cast<ReFn01>(*reinterpret_cast<const uintptr_t*>(vt + 8))(obj, 0);
+            const uintptr_t arr = od ? *reinterpret_cast<const uintptr_t*>(od + 0x18) : 0;
+            const int vecs = arr ? *reinterpret_cast<const int*>(arr - 4) : 0;
+            if (vecs != 0)
+            {
+                CbWriteHook(0, 3, 0, reinterpret_cast<const void*>(arr), vecs * 4, vecs);
+                FastUnmapBindCb(dev, 3, 0, 3);
+            }
+            else
+            {
+                ID3D10Buffer* b = *reinterpret_cast<ID3D10Buffer* const*>(res + 0x128);
+                if (bound[3] != b)
+                {
+                    bound[3] = b;
+                    dev->VSSetConstantBuffers(3, 1, &b);
+                }
+            }
+        }
+        const uintptr_t ps = *reinterpret_cast<const uintptr_t*>(kCurPsInstance);
+        if (ps && *reinterpret_cast<const uint8_t*>(ps + 0x89))
+        {
+            ID3D10Buffer* b = *reinterpret_cast<ID3D10Buffer* const*>(res + 0x130);
+            if (bound[12] != b)
+            {
+                bound[12] = b;
+                dev->PSSetConstantBuffers(3, 1, &b);
+            }
+        }
+        const uintptr_t gs = *reinterpret_cast<const uintptr_t*>(kCurGsInstance);
+        if (gs && *reinterpret_cast<const uint8_t*>(gs + 0x89))
+        {
+            ID3D10Buffer* b = *reinterpret_cast<ID3D10Buffer* const*>(res + 0x138);
+            if (bound[21] != b)
+            {
+                bound[21] = b;
+                dev->GSSetConstantBuffers(3, 1, &b);
+            }
+        }
+    }
+    if (ID3D10Buffer* b = objects[13])
+        if (bound[13] != b)
+        {
+            bound[13] = b;
+            dev->PSSetConstantBuffers(4, 1, &b);
+        }
+    if (ID3D10Buffer* b = objects[4])
+        if (bound[4] != b)
+        {
+            bound[4] = b;
+            dev->VSSetConstantBuffers(4, 1, &b);
+        }
+    if (ID3D10Buffer* b = objects[22])
+        if (bound[22] != b)
+        {
+            bound[22] = b;
+            dev->GSSetConstantBuffers(4, 1, &b);
+        }
+}
+
+bool __fastcall SetTexturesRTHook(uintptr_t shader)
+{
+    if (!g_giControl.rtOpt.load(std::memory_order_relaxed))
+        return reinterpret_cast<SetTexturesRTFn>(kSetTexturesRTFn)(shader);
+    const uintptr_t inst = *reinterpret_cast<const uintptr_t*>(shader + 0x70);
+    if (!inst)
+        return false;
+    const uintptr_t holder = *reinterpret_cast<const uintptr_t*>(inst + 0x48);
+    if (!holder)
+        return true;
+    const uintptr_t entries = *reinterpret_cast<const uintptr_t*>(holder);
+    const uint32_t count = *reinterpret_cast<const uint32_t*>(entries - 4);
+    if (!count)
+        return true;
+    const uintptr_t r = *reinterpret_cast<const uintptr_t*>(kRendererGlobal2);
+    const uintptr_t res = *reinterpret_cast<const uintptr_t*>(r + kRdShaderRes);
+    const int curFrame = *reinterpret_cast<const int*>(r + kFrameIdAllOffset);
+    const int curRecurse = *reinterpret_cast<const int*>(kRecurseLevel);
+    const uint64_t flag3dc = *reinterpret_cast<const uint64_t*>(kFlag3Dc);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        uintptr_t ctex = *reinterpret_cast<const uintptr_t*>(entries + static_cast<uintptr_t>(i) * 0x40 + 0x10);
+        if (!ctex)
+            continue;
+        if (ctex >= kTexSlotBase && ctex < kTexSlotEnd)
+        {
+            const int slot = static_cast<int>((ctex - kTexSlotBase) / 0x1A0);
+            uintptr_t efTex = res ? *reinterpret_cast<const uintptr_t*>(res + 0x48 + static_cast<uintptr_t>(slot) * 8) : 0;
+            if (efTex)
+            {
+                const bool skipUpdate = (slot == 4) && ((*reinterpret_cast<const uint32_t*>(*reinterpret_cast<const uintptr_t*>(r + kRdShader) + 0x40) & (1u << 24)) != 0);
+                if (!skipUpdate)
+                {
+                    if (*reinterpret_cast<const uint8_t*>(efTex + 0x78) == 0 &&
+                        *reinterpret_cast<const int*>(efTex + 0x6C) == curFrame &&
+                        *reinterpret_cast<const int*>(efTex + 0x70) == curRecurse)
+                    {
+                        *reinterpret_cast<uintptr_t*>(r + 0x13E08 + static_cast<uintptr_t>(slot) * 8) = efTex;
+                        if (slot < 4)
+                            *reinterpret_cast<uint32_t*>(r + 0xB18) |= (*reinterpret_cast<const uint32_t*>(efTex + 0x74) << slot);
+                    }
+                    else
+                    {
+                        reinterpret_cast<UpdateTexFn>(kUpdateTexFn)(efTex, slot);
+                    }
+                }
+                efTex = *reinterpret_cast<const uintptr_t*>(res + 0x48 + static_cast<uintptr_t>(slot) * 8);
+                ctex = *reinterpret_cast<const uintptr_t*>(efTex + 0x120);
+            }
+            else if (slot == 1)
+            {
+                ctex = *reinterpret_cast<const uintptr_t*>(kDefaultBumpTex);
+            }
+        }
+        if (ctex)
+        {
+            const uintptr_t vfn = *reinterpret_cast<const uintptr_t*>(*reinterpret_cast<const uintptr_t*>(ctex) + 0x48);
+            const uint32_t flags = (vfn == kTextureGetFlagsFn) ? *reinterpret_cast<const uint32_t*>(ctex + 0xB8) : reinterpret_cast<GetFlagsFn>(vfn)(ctex);
+            if ((flags & 2u) && *reinterpret_cast<const int*>(ctex + 0xB4) == 0x18)
+                *reinterpret_cast<uint64_t*>(r + 0xB10) |= flag3dc;
+        }
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1968,9 +2215,6 @@ struct SetMemo
     uintptr_t pbCb;             // ... and the buffer it was written to
     std::vector<CbWrite> pb;
 };
-constexpr uintptr_t kCbObjects = 0x382D8320; // [stage * 9 + slot]: buffer of the current size
-constexpr uintptr_t kCbMapped = 0x382D8400;  // mapped pointer while a write is pending
-constexpr uintptr_t kCbBound = 0x382D84E0;   // buffer bound to the device
 
 // The skipped per-batch constants are still valid only while their buffer is the one bound and nothing is pending.
 bool MemoBufferValid(const SetMemo& m, uint32_t type)
@@ -3898,9 +4142,11 @@ void Install()
     if (g_mergeCensus || g_texRelax)
         g_merge = reinterpret_cast<MergeFn>(detour(kInstanceMergeFn, kMergeHead, sizeof(kMergeHead), reinterpret_cast<const void*>(&MergeHook)));
     g_mergeCensus = g_mergeCensus && g_merge;
-    if (g_piVerify)
-        if (auto* t = reinterpret_cast<CbWriteFn>(detour(kCbWriteFn, kCbWriteHead, sizeof(kCbWriteHead), reinterpret_cast<const void*>(&CbWriteHook))))
-            g_cbWrite = t;
+    if (auto* t = reinterpret_cast<CbWriteFn>(detour(kCbWriteFn, kCbWriteHead, sizeof(kCbWriteHead), reinterpret_cast<const void*>(&CbWriteHook))))
+        g_cbWrite = t;
+    if (!g_cycles)
+        g_commitConstants = reinterpret_cast<CommitFn>(detour(kCommitConstantsFn, kCommitConstantsHead, sizeof(kCommitConstantsHead), reinterpret_cast<const void*>(&CommitConstantsHook)));
+    PatchCall(kSetTexturesRTCallSite, kSetTexturesRTFn, reinterpret_cast<const void*>(&SetTexturesRTHook));
     if (g_piFast || g_piVerify || g_cycles)
         g_setGroup = reinterpret_cast<SetGroupFn>(
             detour(kShaderSetGroupFn, kShaderSetGroupHead, sizeof(kShaderSetGroupHead), reinterpret_cast<const void*>(&SetGroupHook)));
@@ -3960,7 +4206,7 @@ void Install()
     if (g_setReuse || g_setVerify)
         g_shaderSet = reinterpret_cast<ShaderSetFn>(detour(kTimedSites[0].fn, kTimedSites[0].head, kTimedSites[0].len, reinterpret_cast<const void*>(&ShaderSetHook)));
     if (g_cycles)
-        InstallTimed(std::make_integer_sequence<int, static_cast<int>(sizeof(kTimedSites) / sizeof(kTimedSites[0]))>{}, g_shaderSet != nullptr);
+        InstallTimed(std::make_integer_sequence<int, static_cast<int>(sizeof(kTimedSites) / sizeof(kTimedSites[0]))>{}, g_shaderSet != nullptr, g_commitConstants != nullptr);
     if (g_traceTarget)
     {
         g_trace.reserve(1 << 20);
