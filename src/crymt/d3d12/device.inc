@@ -283,6 +283,11 @@ void Device::Submit()
     m_frameRing.Mark(fence);
     m_srvRing.Mark(fence);
     g_mainSerial++;
+    if (++m_srvCacheSerial == 0)
+    {
+        memset(m_srvCacheTags, 0, sizeof(m_srvCacheTags));
+        m_srvCacheSerial = 1;
+    }
     Retire();
     if (m_listStamps)
     {
@@ -317,6 +322,8 @@ void Device::WaitIdle()
     Submit();
     WaitFence(g.signaled);
     std::lock_guard<std::recursive_mutex> guard(g.lock);
+    if (g_streamBindActive)
+        SweepStreamHeld(false);
     Retire();
     RunDeferred();
 }
@@ -329,6 +336,7 @@ void Device::ClearState()
             Bind(cb, static_cast<Buffer12*>(nullptr));
         for (UINT i = 0; i < st.srvEnd; i++)
             Bind(st.srv[i], static_cast<Srv12*>(nullptr));
+        st.srvBoundMask = 0;
         for (auto& smp : st.sampler)
             Bind(smp, static_cast<Sampler12*>(nullptr));
         st.srvDirty = st.samplerDirty = true;
@@ -352,6 +360,61 @@ void Device::ClearState()
     m_stencilRef = 0;
     m_numViewports = m_numScissors = 0;
     m_psoDirty = m_topologyDirty = m_viewportDirty = m_scissorDirty = m_blendFactorDirty = m_stencilRefDirty = true;
+}
+
+void Device::SyncStreamBindMode(bool want)
+{
+    if (want == g_streamBindActive)
+        return;
+    const auto visit = [want](auto* p) {
+        if (!p)
+            return;
+        if (want)
+        {
+            if (!p->streamHeld)
+            {
+                p->streamHeld = true;
+                g_streamHeld.push_back({static_cast<IUnknown*>(p), static_cast<StreamHold*>(p)});
+            }
+            else
+                p->Release();
+            p->streamBinds++;
+            p->streamEpoch = g_streamEpoch;
+        }
+        else
+        {
+            p->AddRef();
+            p->streamBinds--;
+        }
+    };
+    for (StageState& st : m_stage)
+    {
+        for (Buffer12* p : st.cb)
+            visit(p);
+        for (UINT i = 0; i < st.srvEnd; i++)
+            visit(st.srv[i]);
+        for (Sampler12* p : st.sampler)
+            visit(p);
+    }
+    visit(m_vs);
+    visit(m_gs);
+    visit(m_ps);
+    visit(m_layout);
+    for (VertexBinding& vb : m_vb)
+        visit(vb.buffer);
+    visit(m_ib);
+    for (Rtv12* p : m_rtv)
+        visit(p);
+    visit(m_dsv);
+    visit(m_blend);
+    visit(m_depth);
+    visit(m_raster);
+    visit(m_shadowMaskRtv);
+    for (SunMap& s : m_sunMaps)
+        visit(s.view);
+    g_streamBindActive = want;
+    if (!want)
+        SweepStreamHeld(false);
 }
 
 ID3D12PipelineState* Device::Pso(bool indexed)
@@ -394,9 +457,31 @@ ID3D12PipelineState* Device::Pso(bool indexed)
         m_psos.clear();
         m_psoEpoch = epoch;
     }
+    const bool opt2 = g_giControl.cpuOpt2.load(std::memory_order_relaxed) != 0;
+    const uint64_t psoHash = opt2 ? PsoKeyHash64(k) : 0;
+    if (opt2)
+    {
+        const size_t i0 = static_cast<size_t>(psoHash) & (kPsoFastSlots - 1);
+        const size_t i1 = (i0 + 1) & (kPsoFastSlots - 1);
+        if (m_psoFast[i0].epoch == epoch && m_psoFast[i0].key == k)
+            return m_psoFast[i0].pso;
+        if (m_psoFast[i1].epoch == epoch && m_psoFast[i1].key == k)
+            return m_psoFast[i1].pso;
+    }
+    const auto putFast = [&](ID3D12PipelineState* res) {
+        if (!opt2)
+            return;
+        const size_t i0 = static_cast<size_t>(psoHash) & (kPsoFastSlots - 1);
+        const size_t i1 = (i0 + 1) & (kPsoFastSlots - 1);
+        const size_t dst = m_psoFast[i0].epoch != epoch ? i0 : m_psoFast[i1].epoch != epoch ? i1 : i0;
+        m_psoFast[dst] = {epoch, k, res};
+    };
     const auto found = m_psos.find(k);
     if (found != m_psos.end())
+    {
+        putFast(found->second);
         return found->second;
+    }
 
     // The description by content: the name pipelines are recorded and created ahead under.
     PsoRecipe r;
@@ -479,6 +564,7 @@ ID3D12PipelineState* Device::Pso(bool indexed)
         if (ready)
             m_stats.psoCreated++;
         m_psos.emplace(k, ready);
+        putFast(ready);
         return ready;
     }
     LARGE_INTEGER t0, t1, freq;
@@ -513,6 +599,7 @@ ID3D12PipelineState* Device::Pso(bool indexed)
     else
         m_stats.psoCreated++;
     m_psos.emplace(k, pso);
+    putFast(pso);
     return pso;
 }
 
@@ -844,60 +931,71 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         }
     }
 
+    const bool opt2 = g_giControl.cpuOpt2.load(std::memory_order_relaxed) != 0;
     if (srvEnd > kTableSrvs)
     {
         LogLimited("srvslot", "stage %d uses texture slot %u beyond the root signature", s, srvEnd - 1);
         srvEnd = kTableSrvs;
     }
-    for (UINT i = 0; i < srvEnd; i++)
-        if (Srv12* v = st.srv[i])
+    const auto visitSrv = [&](UINT i, Srv12* v) {
+        if (v->info->buffer)
         {
-            if (v->info->buffer)
-            {
-                auto* b = static_cast<Buffer12*>(v->info);
-                MarkRead(b);
-                if (b->Dynamic() && v->generation != b->generation)
-                    st.srvDirty = true;
-            }
-            else
-            {
-                Require(v->info, kSrvState);
-                if (m_pastScene && v->info == m_doneColour)
-                    m_note.colourReads++;
-                if (m_pastScene && v->info != m_doneColour)
-                    for (uint32_t c = 0; c < m_preCopyCount; c++)
-                        if (m_preCopies[c] == v->info)
-                        {
-                            m_note.copyReads++;
-                            if (CopyLog() && m_preCopyReads[c].size() < 600)
-                            {
-                                char text[200];
-                                snprintf(text, sizeof(text), "\n    read by [%s] stage %d slot %u ps %016llx", CurrentPass().c_str(), static_cast<int>(s), i,
-                                         static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0));
-                                m_preCopyReads[c] += text;
-                            }
-                        }
-                // Before the hand-over, a full-size draw that only copies a scene-sized colour into another one (a plain
-                // copy shader): a copy of the jittered scene. Other passes reading the scene (the water into the scene
-                // itself) are not copies: DLSS's picture must not replace what they made.
-                if (!m_pastScene && s == kPS && m_rtv[0] && m_rtv[0]->info != v->info && LikeSceneColour(v->info) &&
-                    LikeSceneColour(m_rtv[0]->info) && m_ps && m_ps->plainCopy)
-                    NotePreCopy(m_rtv[0]->info, "copy shader");
-                // The half-size copy of the glow target the halos are made from (glow.inc), drawn before the hand-over.
-                if (s == kPS && m_glowTargetFrame == m_frame && v->info == m_glowTarget && !m_pastScene && m_rtv[0] && m_rtv[0]->info != v->info)
-                    NoteGlowCopy(static_cast<TextureCore*>(m_rtv[0]->info));
-                if (s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder)
-                    Require(m_foliageSrv->info, kSrvState);
-                if (s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame)
-                    Require(&m_sss, kSrvState);
-                if (s == kPS && v->info == g_hizPlaceholder && m_hizFrame == m_frame)
-                    Require(&m_hiz, kSrvState);
-                if (s == kPS && v->info == g_ssrPartPlaceholder && m_ssrPrevOn && LastParticleLayer())
-                    Require(LastParticleLayer()->info, kSrvState);
-                if (s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlur.res)
-                    Require(&m_ssrBlur, kSrvState);
-            }
+            auto* b = static_cast<Buffer12*>(v->info);
+            MarkRead(b);
+            if (b->Dynamic() && v->generation != b->generation)
+                st.srvDirty = true;
+            return;
         }
+        Require(v->info, kSrvState);
+        if (m_pastScene && v->info == m_doneColour)
+            m_note.colourReads++;
+        if (m_pastScene && v->info != m_doneColour)
+            for (uint32_t c = 0; c < m_preCopyCount; c++)
+                if (m_preCopies[c] == v->info)
+                {
+                    m_note.copyReads++;
+                    if (CopyLog() && m_preCopyReads[c].size() < 600)
+                    {
+                        char text[200];
+                        snprintf(text, sizeof(text), "\n    read by [%s] stage %d slot %u ps %016llx", CurrentPass().c_str(), static_cast<int>(s), i,
+                                 static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0));
+                        m_preCopyReads[c] += text;
+                    }
+                }
+        // Before the hand-over, a full-size draw that only copies a scene-sized colour into another one (a plain
+        // copy shader): a copy of the jittered scene. Other passes reading the scene (the water into the scene
+        // itself) are not copies: DLSS's picture must not replace what they made.
+        if (!m_pastScene && s == kPS && m_rtv[0] && m_rtv[0]->info != v->info && LikeSceneColour(v->info) &&
+            LikeSceneColour(m_rtv[0]->info) && m_ps && m_ps->plainCopy)
+            NotePreCopy(m_rtv[0]->info, "copy shader");
+        // The half-size copy of the glow target the halos are made from (glow.inc), drawn before the hand-over.
+        if (s == kPS && m_glowTargetFrame == m_frame && v->info == m_glowTarget && !m_pastScene && m_rtv[0] && m_rtv[0]->info != v->info)
+            NoteGlowCopy(static_cast<TextureCore*>(m_rtv[0]->info));
+        if (s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder)
+            Require(m_foliageSrv->info, kSrvState);
+        if (s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame)
+            Require(&m_sss, kSrvState);
+        if (s == kPS && v->info == g_hizPlaceholder && m_hizFrame == m_frame)
+            Require(&m_hiz, kSrvState);
+        if (s == kPS && v->info == g_ssrPartPlaceholder && m_ssrPrevOn && LastParticleLayer())
+            Require(LastParticleLayer()->info, kSrvState);
+        if (s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlur.res)
+            Require(&m_ssrBlur, kSrvState);
+    };
+    if (opt2)
+    {
+        for (uint32_t mask = st.srvBoundMask & ((1u << srvEnd) - 1u); mask; mask &= mask - 1)
+        {
+            const UINT i = static_cast<UINT>(__builtin_ctz(mask));
+            visitSrv(i, st.srv[i]);
+        }
+    }
+    else
+    {
+        for (UINT i = 0; i < srvEnd; i++)
+            if (Srv12* v = st.srv[i])
+                visitSrv(i, v);
+    }
     if (s == kPS && m_giSrv)
         Require(m_giSrv->info, kSrvState);
     EnvView envSub[2] = {};
@@ -939,16 +1037,24 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     if (s == kPS && st.srvDirty && g_pbrPlaceholder && g_pbrCount.load(std::memory_order_relaxed) && m_ps && m_ps->diffuseSlot >= 0 &&
         m_ps->diffuseSlot < static_cast<int>(kTableSrvs) && st.srv[m_ps->diffuseSlot] && PbrFilesOn())
     {
-        // Main's registrations copied when they change (the lock once then, not at every table).
-        if (g_pbrSerial.load(std::memory_order_acquire) != m_pbrViewsSerial)
+        if (opt2)
         {
-            std::lock_guard<std::mutex> guard(g_pbrLock);
-            m_pbrViews = g_pbrViews;
-            m_pbrViewsSerial = g_pbrSerial.load(std::memory_order_relaxed);
+            if (ID3D10ShaderResourceView* raw = st.srv[m_ps->diffuseSlot]->info->pbrView.load(std::memory_order_acquire))
+                pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : raw));
         }
-        const auto it = m_pbrViews.find(st.srv[m_ps->diffuseSlot]->info);
-        if (it != m_pbrViews.end())
-            pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : it->second));
+        else
+        {
+            // Main's registrations copied when they change (the lock once then, not at every table).
+            if (g_pbrSerial.load(std::memory_order_acquire) != m_pbrViewsSerial)
+            {
+                std::lock_guard<std::mutex> guard(g_pbrLock);
+                m_pbrViews = g_pbrViews;
+                m_pbrViewsSerial = g_pbrSerial.load(std::memory_order_relaxed);
+            }
+            const auto it = m_pbrViews.find(st.srv[m_ps->diffuseSlot]->info);
+            if (it != m_pbrViews.end())
+                pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : it->second));
+        }
     }
     if (pbrView)
     {
@@ -960,99 +1066,205 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     if (srvEnd && st.srvDirty)
     {
         D3D12_CPU_DESCRIPTOR_HANDLE src[kTableSrvs];
-        for (UINT i = 0; i < kTableSrvs; i++)
-        {
-            Srv12* v = st.srv[i];
-            if (v)
-                v->Refresh();
-            src[i] = v ? v->cpu : g_nullSrv;
-            if (v && s == kPS && v->info == g_giPlaceholder && m_engineCubePass && EngineCubeOwnLight())
+        const auto fillBound = [&](UINT i, Srv12* v) {
+            v->Refresh();
+            D3D12_CPU_DESCRIPTOR_HANDLE h = v->cpu;
+            if (s == kPS && v->info == g_giPlaceholder && m_engineCubePass && EngineCubeOwnLight())
             {
                 if (m_cubeGiFrame == m_frame && m_cubeGiSrv.ptr)
-                    src[i] = m_cubeGiSrv; // else the placeholder
+                    h = m_cubeGiSrv; // else the placeholder
             }
-            else if (v && s == kPS && m_giCpu.ptr && v->info == g_giPlaceholder)
+            else if (s == kPS && m_giCpu.ptr && v->info == g_giPlaceholder)
             {
                 if (m_giSrv || m_giRunFrame + 2 >= m_frame)
-                    src[i] = m_giCpu; // not a pass of long ago (frames without a main camera: the binoculars' frozen GTAO)
+                    h = m_giCpu; // not a pass of long ago (frames without a main camera: the binoculars' frozen GTAO)
                 else
                     m_giBindStale++; // the GI log (2026-11-21: never in Sandbox X's pulsing GI)
             }
-            if (v && s == kPS && m_jitterCpu.ptr && v->info == g_jitterPlaceholder)
-                src[i] = m_jitterCpu;
-            if (v && s == kPS && m_fplusCpu.ptr && v->info == g_fplusPlaceholder)
-                src[i] = m_fplusCpu;
-            if (v && envSub[0].info && static_cast<int>(i) == m_ps->envCubeSlot)
-                src[i] = envSub[0].cpu;
-            if (v && envAll.info && v->info == g_envPlaceholder)
-                src[i] = envAll.cpu;
-            if (v && waterEnv.info && v->info == g_waterEnvPlaceholder)
-                src[i] = waterEnv.cpu;
-            if (v && envSub[1].info && static_cast<int>(i) == m_ps->env2DSlot)
-                src[i] = envSub[1].cpu;
-            if (v && pbrView && v->info == g_pbrPlaceholder)
-                src[i] = pbrView->cpu;
-            if (v && s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder)
-                src[i] = m_foliageSrv->cpu;
-            if (v && s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame)
-                src[i] = m_sssSrv;
-            if (v && s == kPS && v->info == g_hizPlaceholder && m_hizFrame == m_frame)
-                src[i] = m_hizSrv;
-            if (v && s == kPS && v->info == g_ssrPartPlaceholder && m_ssrPrevOn && LastParticleLayer())
-                src[i] = LastParticleLayer()->cpu;
-            if (v && s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr)
-                src[i] = m_ssrBlurSrv;
-            if (v && s == kPS && v->info == g_ssrPrevPlaceholder && m_ssrPrevOn && m_ssrPrevSrv.ptr)
+            if (s == kPS && m_jitterCpu.ptr && v->info == g_jitterPlaceholder)
+                h = m_jitterCpu;
+            if (s == kPS && m_fplusCpu.ptr && v->info == g_fplusPlaceholder)
+                h = m_fplusCpu;
+            if (envSub[0].info && static_cast<int>(i) == m_ps->envCubeSlot)
+                h = envSub[0].cpu;
+            if (envAll.info && v->info == g_envPlaceholder)
+                h = envAll.cpu;
+            if (waterEnv.info && v->info == g_waterEnvPlaceholder)
+                h = waterEnv.cpu;
+            if (envSub[1].info && static_cast<int>(i) == m_ps->env2DSlot)
+                h = envSub[1].cpu;
+            if (pbrView && v->info == g_pbrPlaceholder)
+                h = pbrView->cpu;
+            if (s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder)
+                h = m_foliageSrv->cpu;
+            if (s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame)
+                h = m_sssSrv;
+            if (s == kPS && v->info == g_hizPlaceholder && m_hizFrame == m_frame)
+                h = m_hizSrv;
+            if (s == kPS && v->info == g_ssrPartPlaceholder && m_ssrPrevOn && LastParticleLayer())
+                h = LastParticleLayer()->cpu;
+            if (s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr)
+                h = m_ssrBlurSrv;
+            if (s == kPS && v->info == g_ssrPrevPlaceholder && m_ssrPrevOn && m_ssrPrevSrv.ptr)
             {
-                src[i] = m_ssrPrevSrv;
+                h = m_ssrPrevSrv;
                 if (m_ssrPrevBinds++ == 0)
                     Log("water SSR: the previous frame's scene bound (frame %llu)", static_cast<unsigned long long>(m_frame));
             }
-            // The GI in the fog: the patched fog pass's two slots always filled (the engine's post-process code binds only
-            // its own textures; whatever another pass left in these stays: the editor, 2026-11-15): this frame's volume
-            // and parameters for the scene's fog pass, else typed null views (no mark: the pass keeps the engine's fog).
-            // The final HDR pass's parameters (tone mapping), always filled: the engine binds its own textures only.
-            if (s == kPS && m_ps && static_cast<int>(i) == m_ps->postParamSlot)
-                src[i] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
-            if (s == kPS && m_ps && m_ps->vfogSlot >= 0 && (static_cast<int>(i) == m_ps->vfogSlot || static_cast<int>(i) == m_ps->vfogParamSlot))
-            {
-                const bool valid = m_vfogFrame == m_frame && m_rtv[0] && m_rtv[0]->info == m_vfogTarget && m_vfogParamSrv.ptr;
-                if (static_cast<int>(i) == m_ps->vfogSlot)
-                    src[i] = valid ? m_vfogSrv : VfogNull3d();
-                else
-                    src[i] = valid ? m_vfogParamSrv : g_nullSrv;
-            }
-            if (v && s == kPS && m_pvolBuilt && m_pvolCpu.ptr && v->info == g_pvolPlaceholder && Gi().on && Gi().particlesGi)
-                src[i] = m_pvolCpu;
-        }
-        const uint64_t epoch = g_srvCpuEpoch.load(std::memory_order_relaxed);
-        if (g_giControl.cpuOpt.load(std::memory_order_relaxed) && st.srvTableValid && st.srvTableEpoch == epoch &&
-            memcmp(src, st.srvTableSrc, sizeof(src)) == 0)
+            if (s == kPS && m_pvolBuilt && m_pvolCpu.ptr && v->info == g_pvolPlaceholder && Gi().on && Gi().particlesGi)
+                h = m_pvolCpu;
+            src[i] = h;
+        };
+        if (opt2)
         {
-            st.srvDirty = false;
-            m_stats.srvTablesReused++;
+            for (UINT i = 0; i < kTableSrvs; i++)
+                src[i] = g_nullSrv;
+            for (uint32_t mask = st.srvBoundMask; mask; mask &= mask - 1)
+            {
+                const UINT i = static_cast<UINT>(__builtin_ctz(mask));
+                fillBound(i, st.srv[i]);
+            }
+            if (s == kPS && m_ps)
+            {
+                if (static_cast<UINT>(m_ps->postParamSlot) < kTableSrvs)
+                    src[m_ps->postParamSlot] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
+                if (m_ps->vfogSlot >= 0)
+                {
+                    const bool valid = m_vfogFrame == m_frame && m_rtv[0] && m_rtv[0]->info == m_vfogTarget && m_vfogParamSrv.ptr;
+                    if (static_cast<UINT>(m_ps->vfogSlot) < kTableSrvs)
+                        src[m_ps->vfogSlot] = valid ? m_vfogSrv : VfogNull3d();
+                    if (static_cast<UINT>(m_ps->vfogParamSlot) < kTableSrvs)
+                        src[m_ps->vfogParamSlot] = valid ? m_vfogParamSrv : g_nullSrv;
+                }
+            }
+            const uint64_t cpuEpoch64 = g_srvCpuEpoch.load(std::memory_order_relaxed);
+            if (st.srvTableValid && st.srvTableEpoch == cpuEpoch64 && memcmp(src, st.srvTableSrc, sizeof(src)) == 0)
+            {
+                st.srvDirty = false;
+                m_stats.srvTablesReused++;
+                m_stats.srvTablesSame++;
+            }
+            else
+            {
+                uint64_t h = 1469598103934665603ull;
+                for (UINT i = 0; i < kTableSrvs; i++)
+                    h = (h ^ src[i].ptr) * 0x9E3779B97F4A7C15ull;
+                h ^= h >> 32;
+                const uint64_t stamp = (static_cast<uint64_t>(m_srvCacheSerial) << 32) | static_cast<uint32_t>(cpuEpoch64);
+                const size_t base = static_cast<size_t>(h) & (kSrvCacheSlots - 1);
+                D3D12_GPU_DESCRIPTOR_HANDLE hitGpu{};
+                for (size_t p = 0; p < 2; p++)
+                {
+                    const size_t idx = (base + p) & (kSrvCacheSlots - 1);
+                    if (m_srvCacheTags[idx].stamp == stamp && m_srvCacheTags[idx].hash == h &&
+                        memcmp(m_srvCacheKeys[idx], src, sizeof(src)) == 0)
+                    {
+                        hitGpu = m_srvCacheTags[idx].gpu;
+                        break;
+                    }
+                }
+                if (hitGpu.ptr)
+                {
+                    if (st.srvTable.ptr != hitGpu.ptr)
+                    {
+                        m_list->SetGraphicsRootDescriptorTable(kRootSrv[s], hitGpu);
+                        st.srvTable = hitGpu;
+                        st.srvApplied = kTableSrvs;
+                    }
+                    else
+                        m_stats.srvTablesSame++;
+                    memcpy(st.srvTableSrc, src, sizeof(src));
+                    st.srvTableEpoch = cpuEpoch64;
+                    st.srvTableValid = true;
+                    st.srvDirty = false;
+                    m_stats.srvTablesReused++;
+                }
+                else
+                {
+                    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+                    D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+                    while (!m_srvRing.TryAlloc(kTableSrvs, cpu, gpu))
+                    {
+                        Submit();
+                        WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+                        PollFence();
+                        m_srvRing.Reclaim();
+                    }
+                    const UINT count = kTableSrvs;
+                    g.dev->CopyDescriptors(1, &cpu, &count, kTableSrvs, src, nullptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    m_list->SetGraphicsRootDescriptorTable(kRootSrv[s], gpu);
+                    st.srvTable = gpu;
+                    memcpy(st.srvTableSrc, src, sizeof(src));
+                    const uint64_t curEpoch64 = g_srvCpuEpoch.load(std::memory_order_relaxed);
+                    st.srvTableEpoch = curEpoch64;
+                    st.srvTableValid = true;
+                    st.srvApplied = kTableSrvs;
+                    st.srvDirty = false;
+                    m_stats.srvTables++;
+                    const uint64_t curStamp = (static_cast<uint64_t>(m_srvCacheSerial) << 32) | static_cast<uint32_t>(curEpoch64);
+                    size_t evict = (base + (m_stats.srvTables & 1)) & (kSrvCacheSlots - 1);
+                    for (size_t p = 0; p < 2; p++)
+                    {
+                        const size_t idx = (base + p) & (kSrvCacheSlots - 1);
+                        if (m_srvCacheTags[idx].stamp != curStamp)
+                        {
+                            evict = idx;
+                            break;
+                        }
+                    }
+                    m_srvCacheTags[evict] = {curStamp, h, gpu};
+                    memcpy(m_srvCacheKeys[evict], src, sizeof(src));
+                }
+            }
         }
         else
         {
-            D3D12_CPU_DESCRIPTOR_HANDLE cpu;
-            D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-            while (!m_srvRing.TryAlloc(kTableSrvs, cpu, gpu))
+            for (UINT i = 0; i < kTableSrvs; i++)
             {
-                Submit();
-                WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
-                PollFence();
-                m_srvRing.Reclaim();
+                if (Srv12* v = st.srv[i])
+                    fillBound(i, v);
+                else
+                    src[i] = g_nullSrv;
+                if (s == kPS && m_ps && static_cast<int>(i) == m_ps->postParamSlot)
+                    src[i] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
+                if (s == kPS && m_ps && m_ps->vfogSlot >= 0 && (static_cast<int>(i) == m_ps->vfogSlot || static_cast<int>(i) == m_ps->vfogParamSlot))
+                {
+                    const bool valid = m_vfogFrame == m_frame && m_rtv[0] && m_rtv[0]->info == m_vfogTarget && m_vfogParamSrv.ptr;
+                    if (static_cast<int>(i) == m_ps->vfogSlot)
+                        src[i] = valid ? m_vfogSrv : VfogNull3d();
+                    else
+                        src[i] = valid ? m_vfogParamSrv : g_nullSrv;
+                }
             }
-            const UINT count = kTableSrvs;
-            g.dev->CopyDescriptors(1, &cpu, &count, kTableSrvs, src, nullptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            m_list->SetGraphicsRootDescriptorTable(kRootSrv[s], gpu);
-            st.srvTable = gpu;
-            memcpy(st.srvTableSrc, src, sizeof(src));
-            st.srvTableEpoch = g_srvCpuEpoch.load(std::memory_order_relaxed);
-            st.srvTableValid = true;
-            st.srvApplied = kTableSrvs;
-            st.srvDirty = false;
-            m_stats.srvTables++;
+            const uint64_t epoch = g_srvCpuEpoch.load(std::memory_order_relaxed);
+            if (g_giControl.cpuOpt.load(std::memory_order_relaxed) && st.srvTableValid && st.srvTableEpoch == epoch &&
+                memcmp(src, st.srvTableSrc, sizeof(src)) == 0)
+            {
+                st.srvDirty = false;
+                m_stats.srvTablesReused++;
+            }
+            else
+            {
+                D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+                D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+                while (!m_srvRing.TryAlloc(kTableSrvs, cpu, gpu))
+                {
+                    Submit();
+                    WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+                    PollFence();
+                    m_srvRing.Reclaim();
+                }
+                const UINT count = kTableSrvs;
+                g.dev->CopyDescriptors(1, &cpu, &count, kTableSrvs, src, nullptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                m_list->SetGraphicsRootDescriptorTable(kRootSrv[s], gpu);
+                st.srvTable = gpu;
+                memcpy(st.srvTableSrc, src, sizeof(src));
+                st.srvTableEpoch = g_srvCpuEpoch.load(std::memory_order_relaxed);
+                st.srvTableValid = true;
+                st.srvApplied = kTableSrvs;
+                st.srvDirty = false;
+                m_stats.srvTables++;
+            }
         }
     }
 

@@ -574,6 +574,8 @@ void RunTestCommands()
                 keepGi = true, activateGi = false;
             else if (_stricmp(name, "cpuopt") == 0) // CPU hot-path + SRV table deduplication (1 default, 0 baseline)
                 g_giControl.cpuOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
+            else if (_stricmp(name, "cpuopt2") == 0) // CPU bundle 2 (1 default, 0 baseline over bundle 1)
+                g_giControl.cpuOpt2 = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
             else
                 known = false;
             if (activateGi)

@@ -623,6 +623,9 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
     m_list->CopyResource(target, backbuffer->res);
     m_barriers.push_back(Transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
     Submit();
+    SyncStreamBindMode(g_giControl.cpuOpt2.load(std::memory_order_relaxed) != 0);
+    if (g_streamBindActive)
+        SweepStreamHeld(true);
     const HRESULT hr = chain->Present(sync, flags);
     if (FAILED(hr) && !m_removedLogged)
     {
@@ -651,6 +654,11 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         m_stats = Stats{};
         std::fill(m_passTicks.begin(), m_passTicks.end(), 0);
         m_passStampsDropped = 0;
+        memset(g_renames, 0, sizeof(g_renames));
+        memset(g_renameBytes, 0, sizeof(g_renameBytes));
+        g_directDiscards = g_directDiscardBytes = 0;
+        m_clears.clear();
+        m_barrierKinds.clear();
     }
     // Buffer memory over a long session (a heap that only grows ends in the engine's "Pipeline buffer overflow. Current
     // geometry cannot fit in video memory" when a page can no longer be created).

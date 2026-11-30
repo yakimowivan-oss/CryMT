@@ -157,7 +157,55 @@ public:
         Slice slice;
         uint64_t serial;
     };
-    std::deque<Retired> retired;
+    struct RetiredRing
+    {
+        Retired inlineBuf[4]{};
+        Retired* data = inlineBuf;
+        uint32_t cap = 4;
+        uint32_t head = 0;
+        uint32_t count = 0;
+
+        ~RetiredRing()
+        {
+            if (data != inlineBuf)
+                delete[] data;
+        }
+        bool empty() const
+        {
+            return count == 0;
+        }
+        const Retired& front() const
+        {
+            return data[head];
+        }
+        const Retired& at(uint32_t i) const
+        {
+            return data[(head + i) & (cap - 1)];
+        }
+        void pop_front()
+        {
+            head = (head + 1) & (cap - 1);
+            count--;
+        }
+        void push_back(const Retired& v)
+        {
+            if (count == cap)
+            {
+                const uint32_t newCap = cap * 2;
+                auto* next = new Retired[newCap];
+                for (uint32_t i = 0; i < count; i++)
+                    next[i] = data[(head + i) & (cap - 1)];
+                if (data != inlineBuf)
+                    delete[] data;
+                data = next;
+                cap = newCap;
+                head = 0;
+            }
+            data[(head + count) & (cap - 1)] = v;
+            count++;
+        }
+    };
+    RetiredRing retired;
     uint32_t generation = 0; // dynamic renames, for buffer views
     // Default constant buffers: their first 12 floats as last written (creation, UpdateSubresource), in stream order
     // like the draws - the object matrix (PI_ObjMatrix at c0) the GI geometry's cache keys on.
@@ -295,13 +343,13 @@ protected:
         if (Dynamic())
         {
             std::vector<Slice> slices{slice};
-            for (const Retired& r : retired)
-                slices.push_back(r.slice);
+            for (uint32_t i = 0; i < retired.count; i++)
+                slices.push_back(retired.at(i).slice);
             // Memory the producer took that the stream never applied is in neither list (without the producer path
             // prod stays the creation slice, which is in one of them).
             bool known = prod.cpu == slice.cpu;
-            for (const Retired& r : retired)
-                known = known || r.slice.cpu == prod.cpu;
+            for (uint32_t i = 0; i < retired.count; i++)
+                known = known || retired.at(i).slice.cpu == prod.cpu;
             if (!known)
                 slices.push_back(prod);
             DeferCall([slices] {
@@ -525,6 +573,8 @@ protected:
 
     void Destroy() override
     {
+        if (TextureCore::pbrView.load(std::memory_order_relaxed))
+            UnregisterPbrTexture(static_cast<TextureCore*>(this));
         FreeMemory();
         Child<I>::Destroy();
     }

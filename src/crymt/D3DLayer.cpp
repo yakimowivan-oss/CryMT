@@ -76,6 +76,8 @@ void Trace(const char* text)
 }
 volatile LONG64 g_deviceCalls[kDeviceSlots];
 uint64_t g_censusFrames;
+std::atomic<bool> g_layerResetAsked{false};
+uint64_t g_streamBusyTicksBase;
 CRITICAL_SECTION g_censusLock;
 std::map<std::string, uint64_t> g_created; // creation descriptions
 std::map<std::string, uint64_t> g_maps;    // resource kind, map type, flags
@@ -375,7 +377,8 @@ constexpr uint64_t kPublishBytes = 1024; // the producer hands commands over in 
 uint8_t* g_stream;
 HANDLE g_streamWake;
 ID3D10Device1* g_streamDevice; // the real device the stream thread calls; set once the stream runs
-uint64_t g_streamCommands, g_streamPublishes, g_streamBusyTicks;
+uint64_t g_streamCommands, g_streamPublishes;
+std::atomic<uint64_t> g_streamBusyTicks{0};
 
 // Byte positions in the stream, monotonic. Each shared one has its own cache line: the producer and the stream thread
 // touch them at different rates.
@@ -529,14 +532,15 @@ std::vector<HeldObject> g_held;
 size_t g_heldGone; // kHeldGone slots in the set
 uint32_t g_holdEpoch = 1;
 uint64_t g_heldTotal, g_holds, g_heldKept;
-// A small direct-mapped look in front of the set (2026-11-27, miami: ~180k holds a frame of ~10k objects, the set's probes
-// cost 1.4 ms a frame of the render thread in cache misses): only objects held now (and their slots), emptied with every
-// release.
-constexpr size_t kHeldRecent = 256;
+// A direct-mapped look in front of the set (2026-11-27, miami: ~170k holds a frame of ~5.6k active objects): cpuOpt2 expands
+// it to 8192 entries, avoids writing g_heldSlotEpoch on repeat intra-frame hits, and preserves entries across frame syncs.
+constexpr size_t kHeldRecentBits = 13;
+constexpr size_t kHeldRecent = size_t{1} << kHeldRecentBits;
 struct HeldRecent
 {
     const void* object;
     uint32_t slot;
+    uint32_t epoch;
 };
 HeldRecent g_heldRecent[kHeldRecent];
 const void* g_heldLast;
@@ -557,7 +561,7 @@ bool HoldKeepOn()
 
 size_t HeldRecentSlot(const void* object)
 {
-    return static_cast<size_t>((reinterpret_cast<uintptr_t>(object) >> 4) * 0x9E3779B97F4A7C15ull >> (64 - 8));
+    return static_cast<size_t>((reinterpret_cast<uintptr_t>(object) >> 4) * 0x9E3779B97F4A7C15ull >> (64 - kHeldRecentBits));
 }
 
 size_t HeldSlot(const void* object)
@@ -567,8 +571,10 @@ size_t HeldSlot(const void* object)
 
 void ReleaseHeld(bool keepRecent)
 {
-    memset(g_heldRecent, 0, sizeof(g_heldRecent));
+    const bool opt2 = g_giControl.cpuOpt2.load(std::memory_order_relaxed) != 0;
     g_heldLast = nullptr;
+    if (!keepRecent || !opt2)
+        memset(g_heldRecent, 0, sizeof(g_heldRecent));
     if (!keepRecent)
     {
         for (const HeldObject& h : g_held)
@@ -595,6 +601,12 @@ void ReleaseHeld(bool keepRecent)
             g_held[kept++] = h;
             continue;
         }
+        if (opt2)
+        {
+            HeldRecent& r = g_heldRecent[HeldRecentSlot(h.object)];
+            if (r.object == h.object)
+                r = {};
+        }
         g_heldSet[h.slot] = kHeldGone;
         g_heldGone++;
         h.object->Release();
@@ -607,6 +619,7 @@ void ReleaseHeld(bool keepRecent)
     if (g_held.size() + g_heldGone > kMaxHeld)
     {
         memset(g_heldSet, 0, sizeof(g_heldSet));
+        memset(g_heldRecent, 0, sizeof(g_heldRecent));
         g_heldGone = 0;
         for (HeldObject& h : g_held)
         {
@@ -696,10 +709,20 @@ void Hold(const void* object)
     g_holds++;
     if (g_giControl.cpuOpt.load(std::memory_order_relaxed) && object == g_heldLast)
         return;
+    const bool opt2 = g_giControl.cpuOpt2.load(std::memory_order_relaxed) != 0;
     HeldRecent& recent = g_heldRecent[HeldRecentSlot(object)];
     if (recent.object == object)
     {
-        g_heldSlotEpoch[recent.slot] = g_holdEpoch;
+        if (opt2)
+        {
+            if (recent.epoch != g_holdEpoch)
+            {
+                g_heldSlotEpoch[recent.slot] = g_holdEpoch;
+                recent.epoch = g_holdEpoch;
+            }
+        }
+        else
+            g_heldSlotEpoch[recent.slot] = g_holdEpoch;
         g_heldLast = object;
         return;
     }
@@ -708,11 +731,11 @@ void Hold(const void* object)
         if (g_heldSet[i] == object)
         {
             g_heldSlotEpoch[i] = g_holdEpoch;
-            recent = {object, static_cast<uint32_t>(i)};
+            recent = {object, static_cast<uint32_t>(i), g_holdEpoch};
             g_heldLast = object;
             return;
         }
-    recent = {object, static_cast<uint32_t>(i)};
+    recent = {object, static_cast<uint32_t>(i), g_holdEpoch};
     g_heldLast = object;
     g_heldSet[i] = object;
     g_heldSlotEpoch[i] = g_holdEpoch;
@@ -1530,7 +1553,7 @@ DWORD WINAPI StreamMain(void*)
             {
                 LARGE_INTEGER now;
                 QueryPerformanceCounter(&now);
-                g_streamBusyTicks += now.QuadPart - runStart.QuadPart;
+                g_streamBusyTicks.fetch_add(static_cast<uint64_t>(now.QuadPart - runStart.QuadPart), std::memory_order_relaxed);
                 running = false;
             }
             bool idle = true;
@@ -2815,7 +2838,7 @@ bool D3DLayerTrace(std::vector<uint32_t>* sink)
 
 const char* D3DLayerOpName(uint32_t op)
 {
-    return op < 101 ? kWrapNames[op] : op == kOpUpload ? "Upload" : op == kOpScene ? "Scene" : "?";
+    return op < 101 ? kWrapNames[op] : op == kOpUpload ? "Upload" : op == kOpDiscard ? "Discard" : op == kOpScene ? "Scene" : "?";
 }
 
 // Per top-level frame; device: the interface the renderer keeps (renderer +0x2C270), which may differ from the one
@@ -2834,6 +2857,23 @@ void D3DLayerFrame(void* device)
         }
         InstallCensus(static_cast<ID3D10Device*>(device));
     }
+    if (g_layerResetAsked.exchange(false, std::memory_order_acquire))
+    {
+        g_censusFrames = 0; // incremented to 1 below so census install guard (!= 0) stayed intact
+        g_streamCommands = g_streamPublishes = 0;
+        g_streamBusyTicksBase = g_streamBusyTicks.load(std::memory_order_relaxed);
+        g_recorderSwitches = 0;
+        g_heldTotal = g_holds = g_heldKept = 0;
+        g_ringUploads = g_ringBytes = 0;
+        g_directNoOverwrite = 0;
+        g_updatesAsync = g_updatesSynced = g_presentsAsync = 0;
+        g_queryPolls = g_queryBehind = g_queryFlushes = 0;
+        memset(g_syncs, 0, sizeof(g_syncs));
+        memset(g_syncWaits, 0, sizeof(g_syncWaits));
+        memset(g_syncWaitTicks, 0, sizeof(g_syncWaitTicks));
+        memset(g_wrapCalls, 0, sizeof(g_wrapCalls));
+        memset(g_bufferMapCallers, 0, sizeof(g_bufferMapCallers));
+    }
     g_censusFrames++;
 }
 
@@ -2843,15 +2883,11 @@ void D3DLayerSetHoldKeep(int v)
     g_holdKeepLive.store(v, std::memory_order_relaxed);
 }
 
-// Test command crymt_statsreset: the census per frame from here on (the place a test moved to, not the whole session).
-// Counters of other threads are plain: a few counts around the reset may land on either side.
+// Test command crymt_statsreset: applied on the render thread at the next D3DLayerFrame boundary so non-atomic RT
+// counters (g_streamCommands etc.) are never clobbered mid-frame from the console thread.
 void D3DLayerResetStats()
 {
-    g_censusFrames = 1; // 0 would install the census again (mode 0)
-    g_streamCommands = g_streamPublishes = g_streamBusyTicks = 0;
-    g_recorderSwitches = 0;
-    g_heldTotal = g_holds = 0;
-    g_ringUploads = g_ringBytes = 0;
+    g_layerResetAsked.store(true, std::memory_order_release);
     if (g_d3d12Device)
         Dx12ResetStats();
 }
@@ -2879,7 +2915,8 @@ void D3DLayerWriteStats()
         QueryPerformanceFrequency(&freq);
         const double ms = 1000.0 / static_cast<double>(freq.QuadPart);
         fprintf(f, "command stream: %.1f commands/frame, stream thread busy %.3f ms/frame, recorder thread changes %.2f/frame\n",
-                g_streamCommands / frames, g_streamBusyTicks * ms / frames, g_recorderSwitches / frames);
+                g_streamCommands / frames, (g_streamBusyTicks.load(std::memory_order_relaxed) - g_streamBusyTicksBase) * ms / frames,
+                g_recorderSwitches / frames);
         fprintf(f, "data ring: %.1f uploads/frame, %.1f KB/frame; publishes %.1f/frame; holds %.1f/frame, objects held and released %.1f/frame, kept held at a frame's sync %.1f/frame (keep %s)\n",
                 g_ringUploads / frames, g_ringBytes / 1024.0 / frames, g_streamPublishes / frames, g_holds / frames, g_heldTotal / frames,
                 g_heldKept / frames, HoldKeepOn() ? "on" : "off");

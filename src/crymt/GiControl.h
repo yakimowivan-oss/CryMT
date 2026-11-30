@@ -180,6 +180,7 @@ struct GiControl
                                           // (the engine's recursive passes: 10); -1 as CRYMT_ENVCUBE_ROOMDIST (EnvCubeViewDistSet)
     std::atomic<float> envOwnScale{1.0f}, envAllScale{1.0f}; // their strengths
     std::atomic<int> cpuOpt{1}; // CPU hot-path + SRV table deduplication (crymt_gictl cpuopt 0/1; 1 default)
+    std::atomic<int> cpuOpt2{1}; // CPU bundle 2: Hold L1, recorder filter, ZListOwn plain res, 2K SRV cache, StreamBind, L1 PSO/PBR (crymt_gictl cpuopt2 0/1; 1 default)
 };
 extern GiControl g_giControl;
 

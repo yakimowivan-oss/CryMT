@@ -101,6 +101,19 @@ struct BytesHash
     }
 };
 
+inline uint64_t PsoKeyHash64(const PsoKey& k)
+{
+    static_assert(sizeof(PsoKey) == 76, "unexpected PsoKey padding");
+    const auto* w = reinterpret_cast<const uint64_t*>(&k);
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < 9; i++)
+        h = (h ^ w[i]) * 0x9E3779B97F4A7C15ull;
+    uint32_t tail;
+    memcpy(&tail, reinterpret_cast<const uint8_t*>(&k) + 72, 4);
+    h = (h ^ tail) * 0x9E3779B97F4A7C15ull;
+    return h ^ (h >> 32);
+}
+
 D3D12_PRIMITIVE_TOPOLOGY_TYPE TopologyType(D3D10_PRIMITIVE_TOPOLOGY t)
 {
     switch (t)
@@ -204,7 +217,7 @@ const D3D10_RASTERIZER_DESC kDefaultRaster = {D3D10_FILL_SOLID, D3D10_CULL_BACK,
 
 struct Stats
 {
-    uint64_t draws, packets, submissions, frames, barriers, barrierCalls, psoSwitches, srvTables, srvTablesReused, samplerTables, samplerResets, splits, psoCreated, psoFailed, skippedDraws;
+    uint64_t draws, packets, submissions, frames, barriers, barrierCalls, psoSwitches, srvTables, srvTablesReused, srvTablesSame, samplerTables, samplerResets, splits, psoCreated, psoFailed, skippedDraws;
     double psoMs;
     uint64_t gpuTicks, gpuLists; // GPU time from the start to the end of each main list
     uint64_t depthToSrv, rtClears, dsClears;
@@ -1007,9 +1020,27 @@ void Bind(T*& slot, T* value)
 {
     if (slot == value)
         return;
+    if (!g_streamBindActive)
+    {
+        if (value)
+            value->AddRef();
+        if (slot)
+            slot->Release();
+        slot = value;
+        return;
+    }
     if (value)
-        value->AddRef();
+    {
+        value->streamBinds++;
+        value->streamEpoch = g_streamEpoch;
+        if (!value->streamHeld)
+        {
+            value->AddRef();
+            value->streamHeld = true;
+            g_streamHeld.push_back({static_cast<IUnknown*>(value), static_cast<StreamHold*>(value)});
+        }
+    }
     if (slot)
-        slot->Release();
+        slot->streamBinds--;
     slot = value;
 }

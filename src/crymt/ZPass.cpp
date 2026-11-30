@@ -22,6 +22,7 @@
 
 #include "Crysis6156.h"
 #include "DrawPacket.h"
+#include "GiControl.h"
 #include "ZPass.h"
 #include "Paths.h"
 
@@ -1157,6 +1158,14 @@ void WriteMotionBlurShutter(uintptr_t params, int count, void* dst, int stage, u
 
 void* __fastcall SetParamsHook(uintptr_t params, int count, void* dst, int stage, uint32_t slot)
 {
+    if (!g_tracing && !g_census && g_giControl.cpuOpt2.load(std::memory_order_relaxed))
+    {
+        if (stage != 0 || !params || count <= 0)
+            return g_setParams(params, count, dst, stage, slot);
+        const uintptr_t r = *reinterpret_cast<const uintptr_t*>(kRendererGlobal);
+        if (!r || !(*reinterpret_cast<const uint32_t*>(r + kRdBatchFilter) & 0x88u))
+            return g_setParams(params, count, dst, stage, slot);
+    }
     if (g_tracing && g_zThread == GetCurrentThreadId() && params && count > 0)
     {
         Mark(kMarkSetCall, static_cast<uint32_t>(count & 0xFF) | (slot & 0xFF) << 8 | (dst ? 1u : 0u) << 16);
@@ -2240,11 +2249,13 @@ uint64_t g_zVerified;
 struct ZRun
 {
     bool ok;
+    bool plainRes;
     uint32_t sortKey;
     uintptr_t shader, resources, pass, loopArg, stageShader[3]; // stage shaders in the renderer's numbering: VS, PS, GS
     uint32_t vertexFormat, objFlags, objC0, objF8, obj84;
     uint8_t obj8A;
 };
+uint64_t g_zCrossRes;
 
 // Points the E8 call at site (calling target) at hook, through a jump in a page near the module.
 bool PatchCall(uintptr_t site, uintptr_t target, const void* hook)
@@ -2438,10 +2449,98 @@ bool CommitNeeded(uintptr_t r, uintptr_t obj)
     return false;
 }
 
+bool PlainZResource(uintptr_t res)
+{
+    if (!res)
+        return false;
+    if (*reinterpret_cast<const float*>(res + 0xC) != 0.0f || *reinterpret_cast<const uintptr_t*>(res + 0x108) != 0)
+        return false;
+    const uintptr_t mat = *reinterpret_cast<const uintptr_t*>(res + 0x118);
+    return mat != 0 && *reinterpret_cast<const float*>(mat + 0xC) == 1.0f;
+}
+
+bool SafeBatchParamType(int type)
+{
+    const char* n = reinterpret_cast<NameFn>(kParamNameFn)(nullptr, type);
+    if (!n)
+        return false;
+    static const char* const kSafe[] = {"PB_ViewProjMatrix",  "PB_ViewProjZeroMatrix", "PB_ProjMatrix",     "PB_ViewMatrix",
+                                        "PB_CameraFront",     "PB_CameraPos",          "PB_CameraRight",    "PB_CameraUp",
+                                        "PB_NearFarClipDist", "PB_Time",               "PB_FrameTime",      "PB_HPosScale",
+                                        "PB_ScreenSize",      "PB_AvgFogVolumeContrib","PB_MotionBlurParams","PB_TempData",
+                                        "PB_FromRE"};
+    for (const char* s : kSafe)
+        if (strcmp(n, s) == 0)
+            return true;
+    return false;
+}
+
+bool StageUsesMaterial(uintptr_t sh)
+{
+    if (!sh)
+        return false;
+    const uintptr_t inst = *reinterpret_cast<const uintptr_t*>(sh + 0x70);
+    if (!inst)
+        return true;
+    static std::unordered_map<uintptr_t, bool> cache;
+    if (cache.size() > 16384)
+        cache.clear();
+    const auto it = cache.find(inst);
+    if (it != cache.end())
+        return it->second;
+    bool uses = *reinterpret_cast<const uint8_t*>(inst + 0x89) != 0;
+    if (!uses)
+    {
+        const uintptr_t holder = *reinterpret_cast<const uintptr_t*>(inst + 0x48);
+        uses = holder && *reinterpret_cast<const uintptr_t*>(holder) != 0;
+    }
+    if (!uses)
+    {
+        const auto* range = *reinterpret_cast<const uintptr_t* const*>(inst + 0x38);
+        if (range && range[1] > range[0])
+        {
+            const int count = static_cast<int>((range[1] - range[0]) / kParamSize);
+            for (int i = 0; i < count; i++)
+            {
+                const uintptr_t p = range[0] + static_cast<uintptr_t>(i) * kParamSize;
+                const uint32_t flags = *reinterpret_cast<const uint32_t*>(p + 8);
+                if (!((flags & 8) || *reinterpret_cast<const int16_t*>(p + 0xC) >= 0))
+                    continue;
+                if (!SafeBatchParamType(static_cast<int>(*reinterpret_cast<const uint32_t*>(p + 0x18) & 0xFF)))
+                {
+                    uses = true;
+                    break;
+                }
+            }
+        }
+    }
+    cache[inst] = uses;
+    return uses;
+}
+
+bool CompatiblePlainRes(const ZRun& run, uint32_t itemKey, uintptr_t& itemRes)
+{
+    if (itemKey == run.sortKey)
+    {
+        itemRes = run.resources;
+        return true;
+    }
+    if (!run.plainRes || (!g_zownVerify && !g_giControl.cpuOpt2.load(std::memory_order_relaxed)))
+        return false;
+    if ((itemKey & 0x3FFFFu) != (run.sortKey & 0x3FFFFu))
+        return false;
+    uintptr_t itemShader = 0;
+    KeyShader(itemKey, itemShader, itemRes);
+    return itemShader == run.shader && PlainZResource(itemRes) &&
+           *reinterpret_cast<const uint32_t*>(itemRes + 8) == *reinterpret_cast<const uint32_t*>(run.resources + 8) &&
+           *reinterpret_cast<const uint64_t*>(itemRes + 0x18) == *reinterpret_cast<const uint64_t*>(run.resources + 0x18);
+}
+
 // After the original drew the run's base group (one item, one plain per-object loop): what our items must match.
 void BeginRun(uintptr_t r, uintptr_t item, bool plainSingle, ZRun& run)
 {
     run.ok = false;
+    run.plainRes = false;
     run.sortKey = *reinterpret_cast<const uint32_t*>(item);
     if (!plainSingle || !g_lastPass)
     {
@@ -2477,11 +2576,13 @@ void BeginRun(uintptr_t r, uintptr_t item, bool plainSingle, ZRun& run)
     }
     run.vertexFormat = *reinterpret_cast<const uint32_t*>(*reinterpret_cast<const uintptr_t*>(re + 0x48) + kMeshVertexFormat);
     ObjectInputs(obj, run.objFlags, run.objC0, run.objF8, run.obj84, run.obj8A);
+    run.plainRes = PlainZResource(run.resources) && !StageUsesMaterial(run.stageShader[0]) &&
+                   !StageUsesMaterial(run.stageShader[1]) && !StageUsesMaterial(run.stageShader[2]);
     run.ok = true;
 }
 
 // One item of a run drawn by us. False: not ours (nothing done, the caller gives it to the original).
-bool OurItem(uintptr_t r, uintptr_t item, const ZRun& run, ListFn original, int index, uint32_t filter)
+bool OurItem(uintptr_t r, uintptr_t item, const ZRun& run, uintptr_t itemRes, ListFn original, int index, uint32_t filter)
 {
     const uintptr_t re = *reinterpret_cast<const uintptr_t*>(item + 8), obj = *reinterpret_cast<const uintptr_t*>(item + 0x18);
     g_zOurPi.clear();
@@ -2505,7 +2606,7 @@ bool OurItem(uintptr_t r, uintptr_t item, const ZRun& run, ListFn original, int 
 
     CycleScope cycles(kCyOurItem);
     // FX_ProcessBatchesList's per-item part: the object change (false: the original skips the item too), then prepare.
-    if (!reinterpret_cast<ObjChangeFn>(kObjectChangeFn)(r, run.shader, run.resources, obj, re))
+    if (!reinterpret_cast<ObjChangeFn>(kObjectChangeFn)(r, run.shader, itemRes, obj, re))
     {
         g_zSkipped++;
         return true;
@@ -2513,7 +2614,7 @@ bool OurItem(uintptr_t r, uintptr_t item, const ZRun& run, ListFn original, int 
     // A new object starts a new batch in FX_ProcessBatchesList: FUN_380A1360 resets the masks and counts and takes
     // the object's flags (+0xAEC), light mask (+0xF1C), the shader's vertex format (+0x180C) and the matrix (+0xA80).
     const uint32_t technique = (run.sortKey & 0x3F) == 0x3F ? 0xFFFFFFFFu : (run.sortKey & 0x3F);
-    reinterpret_cast<BatchStartFn>(kBatchStartFn)(r, run.shader, technique, run.resources, re);
+    reinterpret_cast<BatchStartFn>(kBatchStartFn)(r, run.shader, technique, itemRes, re);
     reinterpret_cast<ReFn0>(Vt(re, 2))(re);
     if (g_zownFlushDraw)
     {
@@ -2545,6 +2646,7 @@ bool OurItem(uintptr_t r, uintptr_t item, const ZRun& run, ListFn original, int 
     // restores the bindings after the draw), else vf17.
     PacketGeometry geo;
     const bool ownStreams = !g_zownEngineDraw && ExtractStreams(r, re, geo);
+    bool ourDrew = false;
     if (reinterpret_cast<DeclSetFn>(kDeclSetFn)(r, *reinterpret_cast<const uint32_t*>(r + 0xB00), *reinterpret_cast<const uint32_t*>(r + 0x180C)) >= 0 &&
         (ownStreams || reinterpret_cast<ReFn1>(Vt(re, 17))(re, run.pass) & 0xFF))
     {
@@ -2556,6 +2658,7 @@ bool OurItem(uintptr_t r, uintptr_t item, const ZRun& run, ListFn original, int 
         *reinterpret_cast<int*>(r + 0xB44) += 1;
         *reinterpret_cast<uintptr_t*>(r + kRdCurObject) = obj;
         *reinterpret_cast<uintptr_t*>(r + kRdObjMatrix) = obj + 0x14;
+        ourDrew = true;
         for (const uintptr_t s : run.stageShader)
         {
             Expect group[kMaxGroupParams];
@@ -2602,7 +2705,7 @@ bool OurItem(uintptr_t r, uintptr_t item, const ZRun& run, ListFn original, int 
         D3DLayerTrace(nullptr);
         g_cbCapture = nullptr;
         g_zVerified++;
-        if (ownStreams)
+        if (ownStreams && ourDrew)
         {
             // vf17 left its streams in the engine's caches: they must be ours.
             g_zStreamsCompared++;
@@ -2681,7 +2784,7 @@ bool OurItem(uintptr_t r, uintptr_t item, const ZRun& run, ListFn original, int 
         bool drew = false;
         for (const uint32_t op : ops)
             drew = drew || strncmp(D3DLayerOpName(op & 0xFFFF), "DrawIndexed", 11) == 0 || strncmp(D3DLayerOpName(op & 0xFFFF), "Draw", 4) == 0;
-        if (!drew)
+        if (ourDrew && !drew)
         {
             g_zOrigNoDraw++;
             if (g_zNoDrawLog.size() < 3000)
@@ -2697,10 +2800,10 @@ bool OurItem(uintptr_t r, uintptr_t item, const ZRun& run, ListFn original, int 
         for (const uint32_t op : ops)
         {
             const char* name = D3DLayerOpName(op & 0xFFFF);
-            // Streams are not expected either: ours set them through the same vf17, so the engine's cache must skip them.
+            // Streams are not expected when using vf17 (the engine's cache skips them); ownStreams intentionally leaves them untouched.
             static const char* const kExpected[] = {"VSSetConstantBuffers", "PSSetConstantBuffers", "GSSetConstantBuffers", "DrawIndexed", "Upload",
-                                                    "IASetPrimitiveTopology"};
-            bool expected = false;
+                                                    "Discard", "IASetPrimitiveTopology"};
+            bool expected = ownStreams && (strcmp(name, "IASetVertexBuffers") == 0 || strcmp(name, "IASetIndexBuffer") == 0);
             for (const char* e : kExpected)
                 expected = expected || strcmp(name, e) == 0;
             if (!expected)
@@ -3444,7 +3547,7 @@ void ZListBucketed(uintptr_t r, int first, int last, uint32_t filter, uintptr_t 
         drawBase(v[0]);
         for (size_t m = 1; m < v.size(); m++)
         {
-            if (run.ok && OurItem(r, at(v[m]), run, original, v[m], filter))
+            if (run.ok && OurItem(r, at(v[m]), run, run.resources, original, v[m], filter))
                 g_zItems++;
             else
                 drawBase(v[m]);
@@ -3546,24 +3649,27 @@ void ZListOwn(uintptr_t r, int first, int last, uint32_t filter)
         // Usable when one plain per-object loop drew the group (its state is then that of a single item).
         BeginRun(r, at(k - 1), g_objectLoops == 1 && g_instancedLoops == 0, run);
         int j = k;
-        while (run.ok && j < last && key(j) == run.sortKey)
+        uintptr_t itemRes = run.resources;
+        while (run.ok && j < last && CompatiblePlainRes(run, key(j), itemRes))
         {
             if (!matches(j))
             {
                 j++;
                 continue;
             }
-            if (j + 1 < last && key(j + 1) == run.sortKey && re(j + 1) == re(j))
+            const uint32_t jk = key(j);
+            if (j + 1 < last && key(j + 1) == jk && re(j + 1) == re(j))
             {
                 // A group of its own: ours unless the engine would instance it (then the original, as a new run).
                 int g = j + 1;
-                while (g < last && key(g) == run.sortKey && re(g) == re(j))
+                while (g < last && key(g) == jk && re(g) == re(j))
                     g++;
-                if (!g_zownSplit || PredictInstanced(run.sortKey, g - j))
+                if (!g_zownSplit || PredictInstanced(jk, g - j))
                     break;
             }
-            if (!OurItem(r, at(j), run, original, j, filter))
+            if (!OurItem(r, at(j), run, itemRes, original, j, filter))
                 break;
+            g_zCrossRes += itemRes != run.resources;
             g_zItems++;
             j++;
         }
@@ -3894,9 +4000,10 @@ void WriteStats()
     WriteProcCensus(f);
     if (g_zown)
     {
-        fprintf(f, "own z-prepass (%s): items %llu, ours %llu (%.1f%%), skipped by the object change %llu; packets sent %llu\n",
+        fprintf(f, "own z-prepass (%s): items %llu, ours %llu (%.1f%%, cross-res %llu), skipped by the object change %llu; packets sent %llu\n",
                 g_zownVerify ? "verify" : "on", static_cast<unsigned long long>(g_zItems), static_cast<unsigned long long>(g_zOurs),
-                g_zItems ? 100.0 * static_cast<double>(g_zOurs) / static_cast<double>(g_zItems) : 0.0, static_cast<unsigned long long>(g_zSkipped),
+                g_zItems ? 100.0 * static_cast<double>(g_zOurs) / static_cast<double>(g_zItems) : 0.0,
+                static_cast<unsigned long long>(g_zCrossRes), static_cast<unsigned long long>(g_zSkipped),
                 static_cast<unsigned long long>(g_packetsSent));
         for (int i = 0; i < kRejCount; i++)
             fprintf(f, "  not ours: %-36s %llu\n", kRejectNames[i], static_cast<unsigned long long>(g_zReject[i]));

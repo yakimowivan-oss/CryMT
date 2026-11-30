@@ -30,6 +30,13 @@
             {
                 Bind(st.srv[start + i], v);
                 st.srvDirty = true;
+                if (start + i < kTableSrvs)
+                {
+                    if (v)
+                        st.srvBoundMask |= static_cast<uint16_t>(1u << (start + i));
+                    else
+                        st.srvBoundMask &= static_cast<uint16_t>(~(1u << (start + i)));
+                }
             }
         }
         if (n)
@@ -211,6 +218,8 @@
                 {
                     Bind(st.srv[i], static_cast<Srv12*>(nullptr));
                     st.srvDirty = true;
+                    if (i < kTableSrvs)
+                        st.srvBoundMask &= static_cast<uint16_t>(~(1u << i));
                 }
     }
 

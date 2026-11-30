@@ -64,8 +64,44 @@ namespace dx12
 namespace
 {
 #include "d3d12/infra.inc"
+
+// Non-atomic stream-thread reference holding for Device's currently bound slots (cpuOpt2): avoids 250k+ atomic
+// AddRef/Release lock bounces per frame on m_refs against Render Thread's Hold(). Kept strictly on the stream thread
+// (and Present / WaitIdle when no stream command executes concurrently).
+struct StreamHold
+{
+    uint32_t streamBinds = 0;
+    uint32_t streamEpoch = 0;
+    bool streamHeld = false;
+};
+struct StreamHeldItem
+{
+    IUnknown* unknown;
+    StreamHold* hold;
+};
+std::vector<StreamHeldItem> g_streamHeld;
+uint32_t g_streamEpoch = 1;
+bool g_streamBindActive = false;
+
+void SweepStreamHeld(bool keepUsed)
+{
+    size_t kept = 0;
+    for (const StreamHeldItem& it : g_streamHeld)
+    {
+        if (it.hold->streamBinds > 0 || (keepUsed && it.hold->streamEpoch == g_streamEpoch))
+        {
+            g_streamHeld[kept++] = it;
+            continue;
+        }
+        it.hold->streamHeld = false;
+        it.unknown->Release();
+    }
+    g_streamHeld.resize(kept);
+    g_streamEpoch++;
+}
+
 template <class I>
-class Child : public I
+class Child : public I, public StreamHold
 {
 public:
     Child() : m_id(g_nextId.fetch_add(1, std::memory_order_relaxed)) {}
@@ -171,10 +207,12 @@ struct ResourceInfo
     uint64_t gpuWriteSerial = 0, gpuReadSerial = 0;            // staging: last main lists copying into / out of it
     uint8_t* stagingCpu = nullptr;
     bool envCube = false; // a material's environment cube map (see IsEnvCube)
+    std::atomic<ID3D10ShaderResourceView*> pbrView{nullptr};   // .pbr companion view (_ra.dds) for direct lookup
 };
 
 ResourceInfo* Info(ID3D10Resource* r);
 uint32_t EnvTestColour(); // CRYMT_ENVTEST (see IsEnvCube)
+void UnregisterPbrTexture(ResourceInfo* key);
 
 // Resources only water and see-through surfaces read: their environment maps stay the game's. Water.cfx, WaterOcean.cfx
 // and WaterVortex.cfx read envMapSamplerRefl/Refr, but the compiled WaterSurface.cfx / WaterVols.cfx variants of some
@@ -204,6 +242,23 @@ std::atomic<uint32_t> g_pbrSerial{0};
 ID3D10ShaderResourceView* g_pbrDebugView; // 4x4 RGBA8 (R 10 = roughness 0.04, G 0 = AO 0, A 255): pbrfiles 2
 std::atomic<int> g_pbrCount{0};
 uint64_t g_pbrBinds = 0; // draws that took a material's _ra.dds (stream thread)
+
+// Called from Texture12::Destroy under g_pbrLock so freed texture addresses cannot retain stale views.
+void UnregisterPbrTexture(ResourceInfo* key)
+{
+    if (!key)
+        return;
+    key->pbrView.store(nullptr, std::memory_order_release);
+    std::lock_guard<std::mutex> guard(g_pbrLock);
+    const auto it = g_pbrViews.find(key);
+    if (it != g_pbrViews.end())
+    {
+        it->second->Release();
+        g_pbrViews.erase(it);
+        g_pbrSerial.fetch_add(1, std::memory_order_release);
+        g_pbrCount.store(static_cast<int>(g_pbrViews.size()));
+    }
+}
 const ResourceInfo* g_giPlaceholder; // Textures/CryMT/gi.dds, see IsGiPlaceholder
 const ResourceInfo* g_jitterPlaceholder; // Textures/CryMT/jitter.dds, see IsJitterPlaceholder
 const ResourceInfo* g_foliagePlaceholder; // Textures/CryMT/foliage.dds, see IsFoliagePlaceholder
@@ -871,6 +926,7 @@ private:
         Srv12* srv[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
         Sampler12* sampler[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
         UINT srvEnd = 0; // highest slot ever set + 1, for hazard scans
+        uint16_t srvBoundMask = 0; // non-null slots in [0, kTableSrvs)
         D3D12_GPU_VIRTUAL_ADDRESS cbApplied[8] = {};
         bool srvDirty = true, samplerDirty = true;
         UINT srvApplied = 0, samplerApplied = 0;
@@ -929,7 +985,26 @@ private:
     DescriptorRing m_samplerHeap; // used linearly; sampler tables are cached
     std::unordered_map<SamplerKey, D3D12_GPU_DESCRIPTOR_HANDLE, BytesHash> m_samplerTables;
     std::unordered_map<PsoKey, ID3D12PipelineState*, BytesHash> m_psos;
+    static constexpr size_t kPsoFastSlots = 2048;
+    struct PsoFastEntry
+    {
+        uint32_t epoch = ~0u;
+        PsoKey key{};
+        ID3D12PipelineState* pso = nullptr;
+    };
+    PsoFastEntry m_psoFast[kPsoFastSlots];
+    static constexpr size_t kSrvCacheSlots = 1024;
+    struct SrvCacheTag
+    {
+        uint64_t stamp = 0;
+        uint64_t hash = 0;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+    };
+    SrvCacheTag m_srvCacheTags[kSrvCacheSlots];
+    D3D12_CPU_DESCRIPTOR_HANDLE m_srvCacheKeys[kSrvCacheSlots][kTableSrvs] = {};
+    uint32_t m_srvCacheSerial = 1;
     uint32_t m_psoEpoch = 0; // g_psoEpoch the map was made under
+    void SyncStreamBindMode(bool want);
     ID3D12Resource* m_zeroCb = nullptr;
     Srv12* m_giSrv = nullptr;          // CRYMT_GITEST texture
     D3D12_CPU_DESCRIPTOR_HANDLE m_giCpu{}; // the view pixel shaders see in place of the placeholder (none: the placeholder)
@@ -1619,11 +1694,12 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view)
     using namespace dx12;
     if (!diffuse || !g_texture2DVtable || *reinterpret_cast<void* const*>(diffuse) != g_texture2DVtable)
         return false;
-    const ResourceInfo* key = Info(diffuse);
+    ResourceInfo* key = Info(diffuse);
     if (!key)
         return false;
     if (!view)
     {
+        key->pbrView.store(nullptr, std::memory_order_release);
         std::lock_guard<std::mutex> guard(g_pbrLock);
         const auto it = g_pbrViews.find(key);
         if (it != g_pbrViews.end())
@@ -1649,6 +1725,7 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view)
             tex->Release();
         }
     }
+    key->pbrView.store(view, std::memory_order_release);
     std::lock_guard<std::mutex> guard(g_pbrLock);
     auto& slot = g_pbrViews[key];
     if (slot != view)
@@ -1926,11 +2003,11 @@ void Dx12WriteStats(FILE* f, double frames)
     if (!g_device)
         return;
     const Stats& s = g_device->m_stats;
-    fprintf(f, "D3D12 back end, per frame: draws %.1f (packets %.1f, skipped %.1f), submissions %.2f, barriers %.1f in %.1f calls, pipeline switches %.1f, srv tables %.1f (reused %.1f), "
+    fprintf(f, "D3D12 back end, per frame: draws %.1f (packets %.1f, skipped %.1f), submissions %.2f, barriers %.1f in %.1f calls, pipeline switches %.1f, srv tables %.1f (reused %.1f, same %.1f), "
                "sampler tables %.2f, splits %.2f\n",
             s.draws / frames, s.packets / frames, s.skippedDraws / frames, s.submissions / frames, s.barriers / frames, s.barrierCalls / frames,
             s.psoSwitches / frames,
-            s.srvTables / frames, s.srvTablesReused / frames, s.samplerTables / frames, s.splits / frames);
+            s.srvTables / frames, s.srvTablesReused / frames, s.srvTablesSame / frames, s.samplerTables / frames, s.splits / frames);
     UINT64 frequency = 1;
     g.queue->GetTimestampFrequency(&frequency);
     fprintf(f, "  GPU busy %.3f ms/frame (%llu lists timed), depth to SRV %.2f, clears RT %.1f DS %.1f per frame\n",
