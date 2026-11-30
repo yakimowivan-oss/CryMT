@@ -3798,7 +3798,7 @@ void Install()
     if (g_piFast || g_piVerify || g_cycles)
         g_setGroup = reinterpret_cast<SetGroupFn>(
             detour(kShaderSetGroupFn, kShaderSetGroupHead, sizeof(kShaderSetGroupHead), reinterpret_cast<const void*>(&SetGroupHook)));
-    if (g_packets || g_cycles)
+    if ((g_packets && g_setGroup) || g_cycles)
         g_meshDraw = reinterpret_cast<MeshDrawFn>(detour(kMeshDrawFn, kMeshDrawHead, sizeof(kMeshDrawHead), reinterpret_cast<const void*>(&MeshDrawHook)));
     g_zownVerify = GetEnvironmentVariableW(L"CRYMT_ZOWNVERIFY", nullptr, 0) != 0;
     g_zown = g_zownVerify || on(L"CRYMT_ZOWN");

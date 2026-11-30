@@ -204,7 +204,7 @@ const D3D10_RASTERIZER_DESC kDefaultRaster = {D3D10_FILL_SOLID, D3D10_CULL_BACK,
 
 struct Stats
 {
-    uint64_t draws, packets, submissions, frames, barriers, barrierCalls, psoSwitches, srvTables, samplerTables, samplerResets, splits, psoCreated, psoFailed, skippedDraws;
+    uint64_t draws, packets, submissions, frames, barriers, barrierCalls, psoSwitches, srvTables, srvTablesReused, samplerTables, samplerResets, splits, psoCreated, psoFailed, skippedDraws;
     double psoMs;
     uint64_t gpuTicks, gpuLists; // GPU time from the start to the end of each main list
     uint64_t depthToSrv, rtClears, dsClears;

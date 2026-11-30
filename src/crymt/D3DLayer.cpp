@@ -7,6 +7,7 @@
 #include <d3d10shader.h>
 
 #include "D3D12Backend.h"
+#include "GiControl.h"
 #include "DrawPacket.h"
 #include "Paths.h"
 #include "DlssScene.h"
@@ -538,6 +539,7 @@ struct HeldRecent
     uint32_t slot;
 };
 HeldRecent g_heldRecent[kHeldRecent];
+const void* g_heldLast;
 // Objects held across frames (2026-11-27): at the frame's own sync (the event query's GetData) the objects of the frame
 // just recorded stay held and only those it did not use are let go, so the same ~10k objects are not AddRef'd (a cache
 // miss each: ~1 ms a frame of the render thread on miami) and released again every frame. Every other sync (resize, full
@@ -566,6 +568,7 @@ size_t HeldSlot(const void* object)
 void ReleaseHeld(bool keepRecent)
 {
     memset(g_heldRecent, 0, sizeof(g_heldRecent));
+    g_heldLast = nullptr;
     if (!keepRecent)
     {
         for (const HeldObject& h : g_held)
@@ -691,10 +694,13 @@ void Hold(const void* object)
     if (!object)
         return;
     g_holds++;
+    if (g_giControl.cpuOpt.load(std::memory_order_relaxed) && object == g_heldLast)
+        return;
     HeldRecent& recent = g_heldRecent[HeldRecentSlot(object)];
     if (recent.object == object)
     {
         g_heldSlotEpoch[recent.slot] = g_holdEpoch;
+        g_heldLast = object;
         return;
     }
     size_t i = HeldSlot(object);
@@ -703,9 +709,11 @@ void Hold(const void* object)
         {
             g_heldSlotEpoch[i] = g_holdEpoch;
             recent = {object, static_cast<uint32_t>(i)};
+            g_heldLast = object;
             return;
         }
     recent = {object, static_cast<uint32_t>(i)};
+    g_heldLast = object;
     g_heldSet[i] = object;
     g_heldSlotEpoch[i] = g_holdEpoch;
     auto* unknown = static_cast<IUnknown*>(const_cast<void*>(object));
@@ -1111,7 +1119,8 @@ HRESULT STDMETHODCALLTYPE StreamBufferMap(ID3D10Buffer* buffer, D3D10_MAP type, 
             Dx12Discard dd;
             if (Dx12DiscardNow(buffer, &dd))
             {
-                NoteBufferMap(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), buffer, true);
+                if (g_censusOn || !g_giControl.cpuOpt.load(std::memory_order_relaxed))
+                    NoteBufferMap(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), buffer, true);
                 *data = dd.cpu;
                 if (!dd.cpu)
                     return E_OUTOFMEMORY;
@@ -1129,7 +1138,8 @@ HRESULT STDMETHODCALLTYPE StreamBufferMap(ID3D10Buffer* buffer, D3D10_MAP type, 
             if (void* p = Dx12ProducerMemory(buffer))
             {
                 NoteRecorder();
-                NoteBufferMap(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), buffer, false);
+                if (g_censusOn || !g_giControl.cpuOpt.load(std::memory_order_relaxed))
+                    NoteBufferMap(reinterpret_cast<uintptr_t>(__builtin_return_address(0)), buffer, false);
                 g_directNoOverwrite++;
                 *data = p;
                 return S_OK;

@@ -738,6 +738,7 @@ struct CpuDescriptors
 };
 CpuDescriptors g_srvCpu, g_rtvCpu, g_dsvCpu, g_samplerCpu;
 D3D12_CPU_DESCRIPTOR_HANDLE g_nullSrv, g_defaultSampler;
+std::atomic<uint64_t> g_srvCpuEpoch{1}; // bumped on CPU SRV frees or in-place rewrites within a command list
 
 // A shader resource view in place of what was let go: reads give zeros.
 void PoisonDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE h)
@@ -752,6 +753,8 @@ void CpuDescriptors::Free(D3D12_CPU_DESCRIPTOR_HANDLE h)
 {
     if (!h.ptr)
         return;
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
     if ((PoisonMask() & kPoisonDescriptors) && type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
         PoisonDescriptor(h);
     std::lock_guard<std::mutex> guard(m);

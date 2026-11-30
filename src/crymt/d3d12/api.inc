@@ -374,11 +374,19 @@
         LogLimited("drawauto", "DrawAuto is not supported");
     }
 
+    static bool CensusMapsOn()
+    {
+        static const bool env = GetEnvironmentVariableW(L"CRYMT_D3DCENSUS", nullptr, 0) != 0;
+        return env || !g_giControl.cpuOpt.load(std::memory_order_relaxed);
+    }
+
     // Clear census: which targets are cleared to what, to give them matching optimized clear values (fast clears).
     std::map<std::string, uint64_t> m_clears;
 
     void NoteClear(const TextureCore* t, const FLOAT* color, float depth, UINT flagsAndStencil)
     {
+        if (!CensusMapsOn())
+            return;
         char key[160];
         if (color)
             snprintf(key, sizeof(key), "RT %ux%u fmt %d color %.3g %.3g %.3g %.3g", t->width, t->height, t->format, color[0], color[1], color[2], color[3]);
@@ -393,6 +401,8 @@
 
     void NoteBarrier(const ResourceInfo* info, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
     {
+        if (!CensusMapsOn())
+            return;
         char key[160];
         if (info)
         {
@@ -412,6 +422,7 @@
         DrawPacketHeader h;
         memcpy(&h, packet, sizeof(h));
         m_stats.packets++;
+        const bool fastSwap = g_giControl.cpuOpt.load(std::memory_order_relaxed) != 0;
         // The packet's own streams and index buffer, after its constants; the bindings they replace come back after.
         const uint8_t* q = packet + sizeof(h);
         for (uint32_t i = 0; i < h.constants; i++)
@@ -423,8 +434,7 @@
         struct Saved
         {
             UINT slot;
-            ID3D10Buffer* buffer;
-            UINT stride, offset;
+            VertexBinding vb;
         } saved[kDrawPacketMaxStreams];
         UINT savedCount = 0;
         for (uint32_t i = 0; i < h.streams && savedCount < kDrawPacketMaxStreams; i++)
@@ -435,14 +445,17 @@
             if (s.slot >= 16)
                 continue;
             VertexBinding& vb = m_vb[s.slot];
-            saved[savedCount] = {s.slot, vb.buffer, vb.stride, vb.offset};
-            if (vb.buffer)
+            saved[savedCount] = {s.slot, vb};
+            if (!fastSwap && vb.buffer)
                 vb.buffer->AddRef();
             savedCount++;
             ID3D10Buffer* b = reinterpret_cast<ID3D10Buffer*>(s.buffer);
-            IASetVertexBuffers(s.slot, 1, &b, &s.stride, &s.offset);
+            if (fastSwap)
+                vb = {static_cast<Buffer12*>(b), s.stride, s.offset}; // D3DLayer Hold keeps s.buffer alive; m_vb keeps old vb.buffer alive
+            else
+                IASetVertexBuffers(s.slot, 1, &b, &s.stride, &s.offset);
         }
-        ID3D10Buffer* savedIb = nullptr;
+        Buffer12* savedIb = nullptr;
         DXGI_FORMAT savedIbFormat = m_ibFormat;
         UINT savedIbOffset = m_ibOffset;
         if (h.indexBuffer)
@@ -450,9 +463,20 @@
             DrawPacketIndex x;
             memcpy(&x, q, sizeof(x));
             savedIb = m_ib;
-            if (savedIb)
+            if (!fastSwap && savedIb)
                 savedIb->AddRef();
-            IASetIndexBuffer(reinterpret_cast<ID3D10Buffer*>(x.buffer), static_cast<DXGI_FORMAT>(x.format), x.offset);
+            ID3D10Buffer* ib = reinterpret_cast<ID3D10Buffer*>(x.buffer);
+            const DXGI_FORMAT fmt = static_cast<DXGI_FORMAT>(x.format);
+            if (fastSwap)
+            {
+                m_ib = static_cast<Buffer12*>(ib);
+                if (fmt != m_ibFormat && StripTopology(m_topology))
+                    m_psoDirty = true;
+                m_ibFormat = fmt;
+                m_ibOffset = x.offset;
+            }
+            else
+                IASetIndexBuffer(ib, fmt, x.offset);
         }
         for (int attempt = 0; attempt < 3; attempt++)
         {
@@ -500,17 +524,34 @@
                 RecordVoxDraw(2, true, h.count, 1, h.start, h.base, 0);
             break;
         }
-        for (UINT i = 0; i < savedCount; i++)
+        for (UINT i = savedCount; i-- > 0;)
         {
-            IASetVertexBuffers(saved[i].slot, 1, &saved[i].buffer, &saved[i].stride, &saved[i].offset);
-            if (saved[i].buffer)
-                saved[i].buffer->Release();
+            if (fastSwap)
+                m_vb[saved[i].slot] = saved[i].vb;
+            else
+            {
+                ID3D10Buffer* b = saved[i].vb.buffer;
+                IASetVertexBuffers(saved[i].slot, 1, &b, &saved[i].vb.stride, &saved[i].vb.offset);
+                if (saved[i].vb.buffer)
+                    saved[i].vb.buffer->Release();
+            }
         }
         if (h.indexBuffer)
         {
-            IASetIndexBuffer(savedIb, savedIbFormat, savedIbOffset);
-            if (savedIb)
-                savedIb->Release();
+            if (fastSwap)
+            {
+                if (savedIbFormat != m_ibFormat && StripTopology(m_topology))
+                    m_psoDirty = true;
+                m_ib = savedIb;
+                m_ibFormat = savedIbFormat;
+                m_ibOffset = savedIbOffset;
+            }
+            else
+            {
+                IASetIndexBuffer(savedIb, savedIbFormat, savedIbOffset);
+                if (savedIb)
+                    savedIb->Release();
+            }
         }
         AfterDraw();
     }

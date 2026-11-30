@@ -179,6 +179,7 @@ struct GiControl
     std::atomic<int> envCubeRoomDist{-1}; // the objects' view distance in the cube's faces in a room, percent of their own
                                           // (the engine's recursive passes: 10); -1 as CRYMT_ENVCUBE_ROOMDIST (EnvCubeViewDistSet)
     std::atomic<float> envOwnScale{1.0f}, envAllScale{1.0f}; // their strengths
+    std::atomic<int> cpuOpt{1}; // CPU hot-path + SRV table deduplication (crymt_gictl cpuopt 0/1; 1 default)
 };
 extern GiControl g_giControl;
 

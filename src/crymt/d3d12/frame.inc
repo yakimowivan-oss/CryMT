@@ -54,6 +54,7 @@
                 m_ssrPrevSrv = g_srvCpu.Alloc();
             g.dev->CreateShaderResourceView(prevScene, nullptr, m_ssrPrevSrv);
             m_ssrPrevRes = prevScene;
+            g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
         }
         if (m_ssrPrevOn)
         {

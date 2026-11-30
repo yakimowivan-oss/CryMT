@@ -669,6 +669,7 @@ public:
         D3D12_SHADER_RESOURCE_VIEW_DESC d = d12;
         d.Buffer.FirstElement += b->Offset() / FormatBytes(d.Format);
         g.dev->CreateShaderResourceView(b->Res(), &d, cpu);
+        g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
     }
 
 protected:

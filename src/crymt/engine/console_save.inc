@@ -361,7 +361,7 @@ void RunTestCommands()
         if (sscanf_s(command + 12, "%31s %f", name, static_cast<unsigned>(sizeof(name)), &value) == 2)
         {
             const int v = static_cast<int>(value);
-            bool known = true, keepGi = false;
+            bool known = true, keepGi = false, activateGi = true;
             if (_stricmp(name, "gi") == 0)
                 g_giControl.enabled = v != 0;
             else if (_stricmp(name, "foliagegi") == 0) // leaves: the GI's occlusion times this
@@ -570,9 +570,14 @@ void RunTestCommands()
                 g_giControl.tonemapCurve = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "tonemapexp") == 0) // ... its exposure, times its own (0.25 .. 4)
                 g_giControl.tonemapExposure = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 25), 400), keepGi = true;
+            else if (_stricmp(name, "segmark") == 0) // A/B segment marker (tools/prof/ab_run.ps1): keep GI history and panel state
+                keepGi = true, activateGi = false;
+            else if (_stricmp(name, "cpuopt") == 0) // CPU hot-path + SRV table deduplication (1 default, 0 baseline)
+                g_giControl.cpuOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
             else
                 known = false;
-            g_giControl.active = true;
+            if (activateGi)
+                g_giControl.active = true;
             if (!keepGi) // the GI's history starts over (not for the picture's last steps)
                 g_giControl.resetSerial++;
             FocusLog("frame %llu: crymt_gictl %s %.3f%s", static_cast<unsigned long long>(g_frame), name, value, known ? "" : " (unknown name)");

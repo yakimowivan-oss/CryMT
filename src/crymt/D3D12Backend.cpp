@@ -875,6 +875,9 @@ private:
         bool srvDirty = true, samplerDirty = true;
         UINT srvApplied = 0, samplerApplied = 0;
         D3D12_GPU_DESCRIPTOR_HANDLE srvTable{}; // the table last set (the GI geometry pass reuses the PS's)
+        D3D12_CPU_DESCRIPTOR_HANDLE srvTableSrc[kTableSrvs] = {};
+        uint64_t srvTableEpoch = 0;
+        bool srvTableValid = false;
     };
     struct VertexBinding
     {
@@ -1923,11 +1926,11 @@ void Dx12WriteStats(FILE* f, double frames)
     if (!g_device)
         return;
     const Stats& s = g_device->m_stats;
-    fprintf(f, "D3D12 back end, per frame: draws %.1f (packets %.1f, skipped %.1f), submissions %.2f, barriers %.1f in %.1f calls, pipeline switches %.1f, srv tables %.1f, "
+    fprintf(f, "D3D12 back end, per frame: draws %.1f (packets %.1f, skipped %.1f), submissions %.2f, barriers %.1f in %.1f calls, pipeline switches %.1f, srv tables %.1f (reused %.1f), "
                "sampler tables %.2f, splits %.2f\n",
             s.draws / frames, s.packets / frames, s.skippedDraws / frames, s.submissions / frames, s.barriers / frames, s.barrierCalls / frames,
             s.psoSwitches / frames,
-            s.srvTables / frames, s.samplerTables / frames, s.splits / frames);
+            s.srvTables / frames, s.srvTablesReused / frames, s.samplerTables / frames, s.splits / frames);
     UINT64 frequency = 1;
     g.queue->GetTimestampFrequency(&frequency);
     fprintf(f, "  GPU busy %.3f ms/frame (%llu lists timed), depth to SRV %.2f, clears RT %.1f DS %.1f per frame\n",
@@ -2069,17 +2072,23 @@ void Dx12WriteStats(FILE* f, double frames)
         if (s.giProbeRuns)
             fprintf(f, "  GI v2 probes: %llu runs (their pass is inside the trace's time)\n", static_cast<unsigned long long>(s.giProbeRuns));
     }
-    fprintf(f, "  clears per frame:\n");
-    for (const auto& [key, count] : g_device->m_clears)
-        if (count / frames >= 0.05)
-            fprintf(f, "    %6.2f  %s\n", count / frames, key.c_str());
+    if (!g_device->m_clears.empty())
+    {
+        fprintf(f, "  clears per frame:\n");
+        for (const auto& [key, count] : g_device->m_clears)
+            if (count / frames >= 0.05)
+                fprintf(f, "    %6.2f  %s\n", count / frames, key.c_str());
+    }
     fprintf(f, "  Map(DISCARD) per frame: constant buffers %.0f (%.2f MB), vertex/index buffers %.0f (%.2f MB), other %.0f (%.2f MB)\n", g_renames[0] / frames,
             g_renameBytes[0] / frames / 1048576.0, g_renames[1] / frames, g_renameBytes[1] / frames / 1048576.0, g_renames[2] / frames,
             g_renameBytes[2] / frames / 1048576.0);
-    fprintf(f, "  barriers per frame:\n");
-    for (const auto& [key, count] : g_device->m_barrierKinds)
-        if (count / frames >= 0.05)
-            fprintf(f, "    %6.2f  %s\n", count / frames, key.c_str());
+    if (!g_device->m_barrierKinds.empty())
+    {
+        fprintf(f, "  barriers per frame:\n");
+        for (const auto& [key, count] : g_device->m_barrierKinds)
+            if (count / frames >= 0.05)
+                fprintf(f, "    %6.2f  %s\n", count / frames, key.c_str());
+    }
     fprintf(f, "  memory: upload slice pages %llu (+%llu dedicated), default buffer pages %llu (+%llu dedicated), creation uploads %.1f MB in %llu upload lists\n",
             static_cast<unsigned long long>(g_slices.pages), static_cast<unsigned long long>(g_slices.dedicated), static_cast<unsigned long long>(g_blocks.pages),
             static_cast<unsigned long long>(g_blocks.dedicated), g_uploadBytes / 1048576.0, static_cast<unsigned long long>(g_uploadSubmits));

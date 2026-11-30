@@ -136,6 +136,8 @@ void Device::RestoreListState()
         memset(st.cbApplied, 0, sizeof(st.cbApplied));
         st.srvDirty = st.samplerDirty = true;
         st.srvApplied = st.samplerApplied = 0;
+        st.srvTable = {};
+        st.srvTableValid = false;
     }
 }
 
@@ -330,6 +332,7 @@ void Device::ClearState()
         for (auto& smp : st.sampler)
             Bind(smp, static_cast<Sampler12*>(nullptr));
         st.srvDirty = st.samplerDirty = true;
+        st.srvTableValid = false;
     }
     Bind(m_vs, static_cast<VS12*>(nullptr));
     Bind(m_gs, static_cast<GS12*>(nullptr));
@@ -956,15 +959,6 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     // The table always holds all bound views (and the GI slot), so a later shader reading further slots finds them.
     if (srvEnd && st.srvDirty)
     {
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        while (!m_srvRing.TryAlloc(kTableSrvs, cpu, gpu))
-        {
-            Submit();
-            WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
-            PollFence();
-            m_srvRing.Reclaim();
-        }
         D3D12_CPU_DESCRIPTOR_HANDLE src[kTableSrvs];
         for (UINT i = 0; i < kTableSrvs; i++)
         {
@@ -1031,13 +1025,35 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             if (v && s == kPS && m_pvolBuilt && m_pvolCpu.ptr && v->info == g_pvolPlaceholder && Gi().on && Gi().particlesGi)
                 src[i] = m_pvolCpu;
         }
-        const UINT count = kTableSrvs;
-        g.dev->CopyDescriptors(1, &cpu, &count, kTableSrvs, src, nullptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        m_list->SetGraphicsRootDescriptorTable(kRootSrv[s], gpu);
-        st.srvTable = gpu;
-        st.srvApplied = kTableSrvs;
-        st.srvDirty = false;
-        m_stats.srvTables++;
+        const uint64_t epoch = g_srvCpuEpoch.load(std::memory_order_relaxed);
+        if (g_giControl.cpuOpt.load(std::memory_order_relaxed) && st.srvTableValid && st.srvTableEpoch == epoch &&
+            memcmp(src, st.srvTableSrc, sizeof(src)) == 0)
+        {
+            st.srvDirty = false;
+            m_stats.srvTablesReused++;
+        }
+        else
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+            while (!m_srvRing.TryAlloc(kTableSrvs, cpu, gpu))
+            {
+                Submit();
+                WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+                PollFence();
+                m_srvRing.Reclaim();
+            }
+            const UINT count = kTableSrvs;
+            g.dev->CopyDescriptors(1, &cpu, &count, kTableSrvs, src, nullptr, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            m_list->SetGraphicsRootDescriptorTable(kRootSrv[s], gpu);
+            st.srvTable = gpu;
+            memcpy(st.srvTableSrc, src, sizeof(src));
+            st.srvTableEpoch = g_srvCpuEpoch.load(std::memory_order_relaxed);
+            st.srvTableValid = true;
+            st.srvApplied = kTableSrvs;
+            st.srvDirty = false;
+            m_stats.srvTables++;
+        }
     }
 
     samplerEnd = std::min(samplerEnd, kTableSamplers);
