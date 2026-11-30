@@ -498,7 +498,12 @@
                  wchar_t e[8] = {};
                  return GetEnvironmentVariableW(L"CRYMT_PBR_FILES", e, 8) && wcscmp(e, L"0") == 0 ? 0 : 1;
              },
-             [](int v) { g_giControl.pbrFiles = v; }, true, nullptr},
+             [](int v) {
+                 g_giControl.pbrFiles = v;
+                 if (v && ::CryMTIsEditor())
+                     ::CryMTConsoleCommand("crymt_pbrscan");
+             },
+             true, nullptr},
             {3, "Форма отражения (EnvBRDF)|Reflection shape (EnvBRDF)", 0, 4, 1, false, pct5, 0, nullptr,
              [] {
                  const int on = g_giControl.pbrEnv < 0 ? (GiBase().pbrEnv ? 1 : 0) : g_giControl.pbrEnv.load();

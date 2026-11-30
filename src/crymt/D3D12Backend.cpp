@@ -1614,11 +1614,24 @@ ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb)
 bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view)
 {
     using namespace dx12;
-    if (!diffuse || !view || !g_texture2DVtable || *reinterpret_cast<void* const*>(diffuse) != g_texture2DVtable)
+    if (!diffuse || !g_texture2DVtable || *reinterpret_cast<void* const*>(diffuse) != g_texture2DVtable)
         return false;
     const ResourceInfo* key = Info(diffuse);
     if (!key)
         return false;
+    if (!view)
+    {
+        std::lock_guard<std::mutex> guard(g_pbrLock);
+        const auto it = g_pbrViews.find(key);
+        if (it != g_pbrViews.end())
+        {
+            it->second->Release(); // g_pbrViewByPath still holds its own ref >= 1 for the run
+            g_pbrViews.erase(it);
+            g_pbrSerial.fetch_add(1, std::memory_order_release);
+            g_pbrCount.store(static_cast<int>(g_pbrViews.size()));
+        }
+        return true;
+    }
     if (!g_pbrDebugView && g_device)
     {
         uint32_t texels[16];

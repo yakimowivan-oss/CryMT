@@ -5939,6 +5939,14 @@ void DrawOverlay(void* renderer)
     o.keyWasDown = down;
     if (!o.on)
         return;
+    if (g_editor)
+    {
+        const uint64_t mainVp = g_mainViewport.load(std::memory_order_acquire);
+        const int* vp = reinterpret_cast<const int*>(static_cast<const uint8_t*>(renderer) + kViewportOffset);
+        if (reinterpret_cast<uintptr_t>(renderer) != g_mainRenderer.load(std::memory_order_acquire) || !mainVp || !ValidViewportRect(vp) ||
+            PackViewportRect(vp) != mainVp || vp[2] < 640 || vp[3] < 360)
+            return;
+    }
     if ((Now() - o.lastTick) * g_qpcToMs >= 500.0 || !o.lastTick)
         RefreshOverlay();
     using Draw2dLabelFn = void (*)(void*, float, float, float, const float*, bool, const char*, ...);
@@ -8044,13 +8052,22 @@ namespace
 const uint8_t* EngineEnv(); // below: gEnv where its module is at its own base
 struct PbrRegistration
 {
-    uintptr_t texture = 0;               // the CTexture (one reference held for the run)
-    const void* deviceTexture = nullptr; // what was registered
+    uintptr_t texture = 0;                     // the CTexture (one reference held for the run)
+    ID3D10Resource* deviceTexture = nullptr;   // what was registered
+    ID3D10ShaderResourceView* view = nullptr;  // the _ra.dds view currently registered on deviceTexture
     int logs = 0;
-    uint64_t retryAt = 0;                // a failed registration is tried again from this tick frame (as rarely as before: 64 frames)
+    uint64_t retryAt = 0;                      // a failed registration is tried again from this tick frame (as rarely as before: 64 frames)
 };
-std::map<const PbrMaterial*, PbrRegistration> g_pbrRegs;
-std::map<std::wstring, ID3D10ShaderResourceView*> g_pbrViewByPath;
+std::map<std::string, PbrRegistration> g_pbrRegs; // keyed by PbrTextureKey(albedo), survives rescans without extra AddRef
+std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrViewByPath; // (path, writeTime): kept for the run
+
+uint64_t FileWriteTicks(const std::wstring& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+        return 0;
+    return (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+}
 
 // The engine's texture of this name only when something has loaded it already: CTexture::ForName's own lookup (0x3813E590,
 // reached by EF_LoadTexture 0x380FD5B0) without its create-and-load path. EF_LoadTexture used to be called here for every
@@ -8109,13 +8126,28 @@ void PbrRegisterTick()
         return;
     const bool wholePass = serial != doneSerial;
     doneSerial = serial;
+    if (wholePass)
+    {
+        for (auto& kv : g_pbrRegs)
+        {
+            if (!kv.second.deviceTexture)
+                continue;
+            const PbrMaterial* cur = PbrForTexture(kv.first.c_str());
+            if (!cur || (cur->roughnessMap.empty() && cur->aoMap.empty()))
+            {
+                Dx12PbrRegister(kv.second.deviceTexture, nullptr);
+                kv.second.deviceTexture = nullptr;
+                kv.second.view = nullptr;
+            }
+        }
+    }
     int lookups = 0;
     for (size_t n = 0; n < list.size(); n++)
     {
         const PbrMaterial* m = list[(cursor + n) % list.size()];
         if ((m->roughnessMap.empty() && m->aoMap.empty()) || m->albedo.empty())
             continue;
-        PbrRegistration& reg = g_pbrRegs[m];
+        PbrRegistration& reg = g_pbrRegs[PbrTextureKey(m->albedo.c_str())];
         if (!reg.texture)
         {
             if (!wholePass && lookups >= 64)
@@ -8129,17 +8161,22 @@ void PbrRegisterTick()
                 continue;
         }
         auto* device = *reinterpret_cast<ID3D10Resource* const*>(reg.texture + 0x28);
-        if (!device || device == reg.deviceTexture || frames < reg.retryAt)
+        if (!device || (!wholePass && device == reg.deviceTexture && reg.view) || frames < reg.retryAt)
             continue;
         const std::wstring path = PbrFilePath(m->roughnessMap.empty() ? m->aoMap : m->roughnessMap);
-        ID3D10ShaderResourceView*& view = g_pbrViewByPath[path];
+        const uint64_t stamp = path.empty() ? 0 : FileWriteTicks(path);
+        ID3D10ShaderResourceView*& view = g_pbrViewByPath[{path, stamp}];
+        if (device == reg.deviceTexture && view && view == reg.view)
+            continue;
         if (!view && !path.empty())
             view = Dx12PbrLoadDds(path.c_str(), false);
         const bool ok = view && Dx12PbrRegister(device, view);
         if (ok)
         {
+            if (reg.deviceTexture != device)
+                g_pbrRegistered++;
             reg.deviceTexture = device;
-            g_pbrRegistered++;
+            reg.view = view;
         }
         else
             reg.retryAt = frames + 64;

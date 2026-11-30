@@ -191,6 +191,12 @@
             m_sceneBackbuffer = nullptr;
     }
 
+    void ForgetChain(const void* sc)
+    {
+        if (m_panelChain == sc)
+            m_panelChain = nullptr;
+    }
+
     // atHud: from the "CryMT HUD" mark (else the present's fallback).
     void RunSmaa(TextureCore* bb, bool atHud)
     {

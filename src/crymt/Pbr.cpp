@@ -291,7 +291,7 @@ std::string MapOf(const Json* j)
     return j && j->kind == Json::kObject ? j->Str("map") : std::string();
 }
 
-void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& materials, int& skipped, std::string& firstError)
+void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& materials, int& skipped, int& nonIllum, std::string& firstError)
 {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE)
@@ -321,6 +321,12 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
     for (size_t i = 0; list && list->kind == Json::kArray && i < list->items.size(); i++)
     {
         const Json& m = list->items[i];
+        const std::string shader = m.Str("shader");
+        if (!shader.empty() && _stricmp(shader.c_str(), "illum") != 0)
+        {
+            nonIllum++; // Glass, HumanSkin, Hair, Eye keep their own look and must not overwrite Illum sharing albedo.map
+            continue;
+        }
         const std::string albedo = MapOf(m.Get("albedo"));
         if (albedo.empty())
         {
@@ -333,6 +339,8 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
         e.albedo = albedo;
         e.material = m.Str("name");
         e.stockBrightness = static_cast<float>(stockBrightness);
+        e.shader = shader;
+        e.alphaMode = m.Str("alphaMode");
         if (const Json* rough = m.Get("roughness"))
         {
             e.roughnessMap = rough->Str("map");
@@ -348,11 +356,24 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
                     e.emissive[k] = static_cast<float>(v->items[k].number);
             e.intensity = static_cast<float>(em->Num("intensity", m.Num("intensity", 0)));
         }
-        table[PathKey(albedo.c_str())] = std::move(e);
+        const std::string key = PathKey(albedo.c_str());
+        const auto existing = table.find(key);
+        const bool hasMaps = !e.roughnessMap.empty() || !e.aoMap.empty();
+        if (existing != table.end() && !hasMaps && (!existing->second.roughnessMap.empty() || !existing->second.aoMap.empty()))
+        {
+            materials++;
+            continue;
+        }
+        table[key] = std::move(e);
         materials++;
     }
 }
 } // namespace
+
+std::string PbrTextureKey(const char* name)
+{
+    return PathKey(name ? name : "");
+}
 
 void PbrScan()
 {
@@ -372,10 +393,10 @@ void PbrScan()
         if (!dir.empty())
             FindPbrFiles(dir, paths);
     auto table = std::make_shared<PbrTable>();
-    int files = 0, materials = 0, skipped = 0;
+    int files = 0, materials = 0, skipped = 0, nonIllum = 0;
     std::string firstError;
     for (const auto& p : paths)
-        ReadPbrFile(p, *table, files, materials, skipped, firstError);
+        ReadPbrFile(p, *table, files, materials, skipped, nonIllum, firstError);
     int roughMaps = 0, aoMaps = 0, emissive = 0;
     for (const auto& kv : *table)
     {
@@ -392,9 +413,10 @@ void PbrScan()
     g_scanned = true;
     g_scanSerial++;
     char line[512];
-    snprintf(line, sizeof(line), "pbr: %d of %zu .pbr files read (%s, mod by %s), %d materials (roughness maps %d, AO %d, emissive %d), %d without a diffuse map%s%s",
-             files, paths.size(), mod.empty() ? "game" : "game + mod", g_modSource, materials, roughMaps, aoMaps, emissive, skipped,
-             firstError.empty() ? "" : "; first unread: ", firstError.c_str());
+    snprintf(line, sizeof(line),
+             "pbr: %d of %zu .pbr files read (%s, mod by %s), %d materials (roughness maps %d, AO %d, emissive %d), %d without a diffuse map, %d non-Illum%s%s",
+             files, paths.size(), mod.empty() ? "game" : "game + mod", g_modSource, materials, roughMaps, aoMaps, emissive, skipped, nonIllum,
+             firstError.empty() ? "" : "; first unread: ", firstError.empty() ? "" : firstError.c_str());
     CryMTSetupLog(line);
 }
 

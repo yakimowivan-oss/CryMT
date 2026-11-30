@@ -452,14 +452,20 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
     m_note = FrameNote{};
     m_preCopyCount = 0;
     GiApplyControl();
-    if (m_sceneForPresent)
+    const bool editor = ::CryMTIsEditor();
+    const bool smallPreview = editor && (backbuffer->width < 640 || backbuffer->height < 360);
+    if (m_sceneForPresent && !smallPreview && (!editor || !m_doneWidth || (backbuffer->width == m_doneWidth && backbuffer->height == m_doneHeight)))
+    {
         m_panelChain = chain;
-    m_sceneForPresent = false;
-    if (!m_panelChain || m_panelChain == chain) // the scene's window only (m_panelChain)
+        m_sceneForPresent = false;
+    }
+    else if (!editor)
+        m_sceneForPresent = false;
+    // The scene's window only: in an editor never before the first scene's present, and never on small child preview swap
+    // chains (56x56, 192x192, 400x270 in Sandbox X, which may also present between SceneDone and the main viewport).
+    if (!smallPreview && (m_panelChain ? m_panelChain == chain : !editor))
     {
         m_sceneBackbuffer = backbuffer;
-        // Where no "CryMT HUD" mark ran it this frame (the editor, menus), before the panel; only on the scene's own window
-        // (m_panelChain: none before the first scene, so no other window of the editor gets it).
         if (m_panelChain == chain)
             RunSmaa(backbuffer, false);
         RunVoxelView(backbuffer);
@@ -728,8 +734,11 @@ public:
         chain->GetDesc1(&d1);
         desc.BufferDesc.Width = d1.Width;
         desc.BufferDesc.Height = d1.Height;
-        g_screenWidth = d1.Width;
-        g_screenHeight = d1.Height;
+        if (!::CryMTIsEditor() || (d1.Width >= 640 && d1.Height >= 360))
+        {
+            g_screenWidth = d1.Width;
+            g_screenHeight = d1.Height;
+        }
         for (UINT i = 0; i < kSwapBuffers; i++)
             if (FAILED(chain->GetBuffer(i, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&buffers[i]))))
                 return false;
@@ -794,6 +803,7 @@ public:
         {
             g_device->WaitIdle();
             ReleaseBuffers();
+            g_device->ForgetChain(chain);
             if (!windowed)
                 chain->SetFullscreenState(FALSE, nullptr);
             chain->Release();

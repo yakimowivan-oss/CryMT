@@ -14,7 +14,11 @@ struct PbrMaterial
     float emissive[3] = {0, 0, 0};       // a constant colour (linear) when there is no map
     float intensity = 0;                 // nits of a white texel (the importer's setting x the source's strength)
     float stockBrightness = 0.5f;        // the .mtl's Diffuse / Specular multiplier the importer wrote
+    std::string shader, alphaMode;       // "Illum" (or empty in older files), "Glass", "HumanSkin", ...; "opaque" | "mask" | "blend"
 };
+
+// Canonical lookup key for a game texture path (lower case, '/' slashes, no leading "./" or '/', no extension).
+std::string PbrTextureKey(const char* name);
 
 // Finds the .pbr files under Game\Objects and the active mod's Game\Objects and replaces the table. Called at a level load
 // and by crymt_pbrscan (an editor import while it runs); the first lookup scans when nothing has.
