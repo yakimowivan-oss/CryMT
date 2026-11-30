@@ -12,10 +12,13 @@
 #include <sl_consts.h>
 #include <sl_dlss.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
-
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include "Dlss.h"
 #include "GiControl.h"
@@ -39,6 +42,7 @@ PFun_slSetConstants* g_slSetConstants;
 PFun_slSetTagForFrame* g_slSetTagForFrame;
 PFun_slEvaluateFeature* g_slEvaluateFeature;
 PFun_slUpgradeInterface* g_slUpgradeInterface;
+PFun_slGetNativeInterface* g_slGetNativeInterface;
 PFun_slGetFeatureFunction* g_slGetFeatureFunction;
 PFun_slDLSSSetOptions* g_slDLSSSetOptions;
 // Streamline's proxies are kept for the life of the device: the command queue proxy points back at the device
@@ -65,10 +69,105 @@ void Logf(const char* format, ...)
     g_log(text);
 }
 
+struct SlLogState
+{
+    uint64_t count = 0;
+    uint64_t lastReported = 0;
+    uint64_t nextReport = 0;
+};
+std::mutex g_slLogLock;
+std::unordered_map<std::string, SlLogState> g_slLogSeen;
+std::atomic<uint64_t> g_slLogSuppressed{0};
+
+bool IsHexDigit(unsigned char c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+std::string SlLogKey(const char* text, size_t len)
+{
+    size_t i = 0;
+    if (len >= 13 && strncmp(text, "[streamline][", 13) == 0)
+        i = 12;
+    while (i < len)
+    {
+        while (i < len && (text[i] == ' ' || text[i] == '\t'))
+            i++;
+        if (i >= len || text[i] != '[')
+            break;
+        size_t close = i + 1;
+        while (close < len && text[close] != ']')
+            close++;
+        if (close >= len)
+            break;
+        i = close + 1;
+    }
+    while (i < len && (text[i] == ' ' || text[i] == '\t'))
+        i++;
+
+    std::string key;
+    key.reserve(std::min<size_t>(len - i, 160));
+    while (i < len && key.size() < 160)
+    {
+        if (i + 2 < len && text[i] == '0' && (text[i + 1] == 'x' || text[i + 1] == 'X') &&
+            IsHexDigit(static_cast<unsigned char>(text[i + 2])))
+        {
+            if (key.size() + 3 > 160)
+                break;
+            key += "0x*";
+            i += 2;
+            while (i < len && IsHexDigit(static_cast<unsigned char>(text[i])))
+                i++;
+            continue;
+        }
+        key.push_back(text[i++]);
+    }
+    return key;
+}
+
 void OnSlLog(sl::LogType type, const char* message)
 {
-    if (type != sl::LogType::eInfo)
-        Logf("streamline: %s", message);
+    if (type == sl::LogType::eInfo || !message)
+        return;
+    size_t len = strlen(message);
+    while (len > 0 && (message[len - 1] == '\n' || message[len - 1] == '\r'))
+        len--;
+    if (len == 0)
+        return;
+
+    const std::string key = SlLogKey(message, len);
+    uint64_t repeated = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_slLogLock);
+        if (!key.empty() && (g_slLogSeen.find(key) != g_slLogSeen.end() || g_slLogSeen.size() < 64))
+        {
+            SlLogState& st = g_slLogSeen[key];
+            st.count++;
+            const uint64_t initialLimit = type == sl::LogType::eError ? 3 : 1;
+            if (st.count <= initialLimit)
+            {
+                st.lastReported = st.count;
+                st.nextReport = 10;
+            }
+            else if (st.count >= st.nextReport)
+            {
+                repeated = st.count - st.lastReported;
+                st.lastReported = st.count;
+                st.nextReport = st.nextReport <= UINT64_MAX / 10 ? st.nextReport * 10 : UINT64_MAX;
+            }
+            else
+            {
+                g_slLogSuppressed.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+
+    const int outLen = static_cast<int>(std::min<size_t>(len, 420));
+    if (repeated == 0)
+        Logf("streamline: %.*s", outLen, message);
+    else
+        Logf("streamline: %.*s [+%llu repeated]", outLen, message, static_cast<unsigned long long>(repeated));
 }
 
 // ---- matrices (row vectors, rows in memory, as both the engine and Streamline use them)
@@ -174,6 +273,7 @@ bool Init(ID3D12Device* device, const LUID& adapter, void (*log)(const char*))
         return false;
     }
     Resolve(sl, "slFreeResources", g_slFreeResources);
+    Resolve(sl, "slGetNativeInterface", g_slGetNativeInterface);
     if (!Resolve(sl, "slInit", g_slInit) || !Resolve(sl, "slSetD3DDevice", g_slSetD3DDevice) || !Resolve(sl, "slIsFeatureSupported", g_slIsFeatureSupported) ||
         !Resolve(sl, "slGetNewFrameToken", g_slGetNewFrameToken) || !Resolve(sl, "slSetConstants", g_slSetConstants) ||
         !Resolve(sl, "slSetTagForFrame", g_slSetTagForFrame) || !Resolve(sl, "slEvaluateFeature", g_slEvaluateFeature) ||
@@ -276,6 +376,20 @@ IDXGIFactory4* ProxyFactory(IDXGIFactory4* factory)
     IDXGIFactory4* result = g_factoryProxy ? g_factoryProxy : factory;
     result->AddRef();
     return result;
+}
+
+ID3D12CommandQueue* NativeQueue(ID3D12CommandQueue* queue)
+{
+    if (!queue)
+        return nullptr;
+    if (g_active && g_slGetNativeInterface)
+    {
+        void* native = nullptr;
+        if (g_slGetNativeInterface(queue, &native) == sl::Result::eOk && native)
+            return static_cast<ID3D12CommandQueue*>(native); // AddRef'd by slGetNativeInterface
+    }
+    queue->AddRef();
+    return queue;
 }
 
 // The DLAA model (2026-11-13: the panel switches it live; the launcher sets CRYMT_DLSS_PRESET): K the transformer (the
@@ -516,5 +630,7 @@ void WriteStats(FILE* f)
     fprintf(f, "  dlss: active %d, evaluations %llu, failures %llu, history resets %llu; model comparison (right half) %llu\n", g_active,
             static_cast<unsigned long long>(g_evaluations), static_cast<unsigned long long>(g_failures), static_cast<unsigned long long>(g_resets),
             static_cast<unsigned long long>(g_compareEvaluations));
+    if (const uint64_t suppressed = g_slLogSuppressed.load(std::memory_order_relaxed))
+        fprintf(f, "  dlss: suppressed %llu repeated streamline log lines\n", static_cast<unsigned long long>(suppressed));
 }
 } // namespace dlss

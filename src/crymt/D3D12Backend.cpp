@@ -2082,16 +2082,52 @@ HRESULT Dx12CreateSwapChain(IUnknown*, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChai
     const bool borderless = BorderlessOn();
     if (borderless)
         fs.Windowed = TRUE;
-    // Through Streamline's factory proxy when DLSS runs, so it sees every Present.
-    IDXGIFactory4* factory = dlss::ProxyFactory(g.factory);
+    // Through Streamline's factory proxy when DLSS runs, so it sees every Present — except small child preview
+    // swap chains (< 640x360) in editors, where a second proxied swap chain triggers ~60 Hz notifyAfterPresent spam.
+    uint32_t effW = d1.Width, effH = d1.Height;
+    if ((!effW || !effH) && desc->OutputWindow)
+    {
+        RECT rc{};
+        if (GetClientRect(desc->OutputWindow, &rc))
+        {
+            if (!effW && rc.right > rc.left)
+                effW = static_cast<uint32_t>(rc.right - rc.left);
+            if (!effH && rc.bottom > rc.top)
+                effH = static_cast<uint32_t>(rc.bottom - rc.top);
+        }
+    }
+    const bool editorPreview = ::CryMTIsEditor() && effW > 0 && effH > 0 && (effW < 640 || effH < 360);
+    IDXGIFactory4* factory = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    bool bypassSl = false;
+    if (editorPreview && dlss::Active())
+    {
+        ID3D12CommandQueue* nativeQueue = dlss::NativeQueue(g.queue);
+        if (nativeQueue && nativeQueue != g.queue)
+        {
+            queue = nativeQueue;
+            factory = g.factory;
+            factory->AddRef();
+            bypassSl = true;
+        }
+        else if (nativeQueue)
+            nativeQueue->Release();
+    }
+    if (!factory)
+    {
+        factory = dlss::ProxyFactory(g.factory);
+        queue = g.queue;
+        queue->AddRef();
+    }
     IDXGISwapChain1* sc1 = nullptr;
-    HRESULT hr = factory->CreateSwapChainForHwnd(g.queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
+    HRESULT hr = factory->CreateSwapChainForHwnd(queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
     if (FAILED(hr) && !fs.Windowed)
     {
         Log("fullscreen swap chain failed %08lx, creating windowed", static_cast<unsigned long>(hr));
         fs.Windowed = TRUE;
-        hr = factory->CreateSwapChainForHwnd(g.queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
+        hr = factory->CreateSwapChainForHwnd(queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
     }
+    queue->Release();
     factory->Release();
     if (FAILED(hr))
     {
@@ -2113,8 +2149,8 @@ HRESULT Dx12CreateSwapChain(IUnknown*, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChai
         Log("swap chain buffers failed");
         return E_FAIL;
     }
-    Log("swap chain: %ux%u fmt %d, %u buffers, windowed %d, flags 0x%x", s->desc.BufferDesc.Width, s->desc.BufferDesc.Height, d1.Format, kSwapBuffers,
-        s->windowed, d1.Flags);
+    Log("swap chain: %ux%u fmt %d, %u buffers, windowed %d, flags 0x%x%s", s->desc.BufferDesc.Width, s->desc.BufferDesc.Height, d1.Format, kSwapBuffers,
+        s->windowed, d1.Flags, bypassSl ? " (editor preview, native)" : "");
     *out = s;
     return S_OK;
 }

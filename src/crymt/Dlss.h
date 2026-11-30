@@ -20,6 +20,7 @@ int PresetDefaultIndex();
 // The command queue and swap chain go through Streamline's proxies so it sees every Present (manual hooking).
 HRESULT CreateQueue(ID3D12Device* device, const D3D12_COMMAND_QUEUE_DESC* desc, ID3D12CommandQueue** queue);
 IDXGIFactory4* ProxyFactory(IDXGIFactory4* factory); // AddRef'd; the factory itself when Streamline is off
+ID3D12CommandQueue* NativeQueue(ID3D12CommandQueue* queue); // AddRef'd; the underlying D3D12 queue when Streamline is active
 
 struct Images
 {
