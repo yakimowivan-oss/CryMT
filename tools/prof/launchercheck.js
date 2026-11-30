@@ -22,10 +22,10 @@ const HIDDEN = new Set([
     'DLSS_EXPOSURE', 'DLSS_EXPOSUREKEY', 'DLSS_EXPOSURESCALE', 'DLSS_JITTER', 'DLSS_MVSCALE', 'EARLYBARRIER',
     'FENCE', 'FENCEAT', 'FRUSTUMTEST', 'GI_CONELIFT', 'SSR_PREV', 'SSR_PARTICLES', 'GI_PROBEFAST', 'GI_FLASHLIGHT', 'GI_SKYOCC', 'GI_CELLAXES', 'GI_FARPROBES', 'POM_OLD', 'PAK_RESTORE', 'PAK_RESTORED', 'GI_CONESTART', 'GI_DISTANCE', 'GI_VOXELS',
     'GI_FIXEDNOISE', 'GI_FLOOR', 'GI_FOLIAGE', 'GI_LAMPS', 'GI_MATERIALS', 'GI_MIPOPACITY', 'GI_NARROWNORMALS',
-    'GI_NEAREST', 'GI_NEAROCC', 'GI_OCCRANGE', 'GI_OCCSTRENGTH', 'GI_PARTICLECELL', 'GI_ROOFCELLS', 'GI_SCALE', 'GI_CUBEGEOM', 'GI_CUBEINJECT', 'GI_SUNMARCH', 'GI_ROOMLIGHT', 'GI_DIRLIGHT', 'ENVCUBE_DOWNMOVE', 'ENVCUBE_PLAYER', 'ENVCUBE_NEARHIDDEN', 'ENVCUBE_CLOUDS', 'GI_PROBES', 'GI_PROBESTRENGTH', 'OCEANFLAGS', 'WATER_FARSKY', 'VFOG', 'VFOG_GI', 'VFOG_OUT', 'VFOG_SUN', 'VFOG_HAZE', 'VFOG_HAZEREACH', 'VFOG_SAMPLES', 'GI_PROBEVIS', 'GI_PROBEPRECISE',
+    'GI_NEAREST', 'GI_NEAROCC', 'GI_OCCRANGE', 'GI_OCCSTRENGTH', 'GI_PARTICLECELL', 'GI_ROOFCELLS', 'GI_SCALE', 'GI_CUBEGEOM', 'GI_CUBEINJECT', 'GI_SUNMARCH', 'GI_ROOMLIGHT', 'GI_DIRLIGHT', 'ENVCUBE_DOWNMOVE', 'ENVCUBE_PLAYER', 'ENVCUBE_NEARHIDDEN', 'ENVCUBE_CLOUDS', 'GI_PROBES', 'GI_PROBESTRENGTH', 'OCEANFLAGS', 'WATER_FARSKY', 'VFOG', 'VFOG_GI', 'VFOG_OUT', 'VFOG_SUN', 'VFOG_HAZE', 'VFOG_HAZEREACH', 'VFOG_SAMPLES', 'GI_PROBEVIS',
     // 2026-11-14: guards and A/B switches of the cube, fleet and editor fixes; experiments kept off
-    'CUBEDIFF', 'EDITOR', 'ENVCUBE_KEEPGSM', 'ENVCUBE_KEEPIDS', 'ENVCUBE_KEEPSHADOWLISTS', 'ENVCUBE_KEEPVIS', 'GI_CANOPY', 'GI_FOLIAGESMOOTH',
-    'LIGHTCAMCHECK', 'NONULLFRUSTUMS', 'NONULLLIGHTS', 'PARTICLESOUND_RT', 'SSS_TEMPORAL', 'SYSEVENTSYNC', 'GI_FOLIAGEBOUNCE',
+    'CUBEDIFF', 'EDITOR', 'ENVCUBE_KEEPIDS', 'ENVCUBE_KEEPSHADOWLISTS', 'ENVCUBE_KEEPVIS',
+    'LIGHTCAMCHECK', 'NONULLFRUSTUMS', 'NONULLLIGHTS', 'PARTICLESOUND_RT', 'SYSEVENTSYNC', 'GI_FOLIAGEBOUNCE',
     'GI_SHADOWGEOM', 'GI_SKYFILL', 'GI_STARTTIME', 'GI_SUNALBEDO', 'GI_THIN', 'GI_TIMESPEED', 'GI_UPSAMPLE',
     'GI_VOXELREACH', 'GI_VOXELSIZE', 'GI_VOXELVIEW', 'LOOPGROUPS', 'MIPBIAS', 'MOTION', 'NODEFERFREE', 'NOPROXY',
     'NOPUMP', 'PIFAST', 'PROCBUDGET', 'SCENESYNC', 'SETREUSE', 'SPRITEFIX', 'SYNC_BEGINFRAME', 'TERRAINFENCE',
@@ -38,7 +38,7 @@ const HIDDEN = new Set([
     // 2026-11-28 (v21): panel switches and A/B knobs of 11-18..27 (lights, materials SSR, PBR-lite, tone mapping, box
     // projection, editor host), their defaults in the code
     'CARRYWIN', 'CASTERCOPY', 'ENVBOX', 'ENVCUBE_ROOMDIST', 'ENVSUN', 'FULLOPACITY', 'GAMESPY_DNS', 'GISTREAM', 'GLOWAA', 'HOST',
-    'JITTERCHECK', 'LIGHTCAP', 'LIGHTHOLD', 'LIGHTPICK', 'MATSSR', 'MATSSR_ROUGH', 'MATSSR_STRENGTH', 'MATSSR_WEAPON', 'PAK_KEEP',
+    'JITTERCHECK', 'LIGHTCAP', 'LIGHTHOLD', 'LIGHTPICK', 'MATSSR', 'MATSSR_ROUGH', 'MATSSR_SKY', 'MATSSR_STRENGTH', 'MATSSR_WEAPON', 'PAK_KEEP',
     'PBRLITE', 'PBR_ENERGY', 'PBR_ENV', 'PBR_ENV_STRENGTH', 'PBR_FILES', 'PBR_LIGHTFRESNEL', 'PBR_SMITH', 'REPLAYHOLD', 'SPECSHADOW',
     'SUIT_ENV', 'TAA_STATIC', 'TONEMAP', 'TONEMAP_EXPOSURE', 'WATER_SSR_BLUR'
 ].map(k => 'CRYMT_' + k));
@@ -47,8 +47,11 @@ const FROM_MODE = new Set(['CRYMT_MODE', 'CRYMT_LEVEL', 'CRYMT_FILL', 'CRYMT_TER
                            'CRYMT_GI', 'CRYMT_BORDERLESS', 'CRYMT_PAUSEONFOCUS']);
 
 const src = path.join(repo, 'src', 'crymt');
-const files = ['CryMT.cpp', 'D3D12Backend.cpp', 'D3DLayer.cpp', 'Dlss.cpp', 'ZPass.cpp', 'Window.cpp', 'RenderDocCapture.cpp', 'MemoryFix.cpp'].concat(fs.readdirSync(path.join(src, 'd3d12')).filter(f => f.endsWith('.inc')).map(f => path.join('d3d12', f))).concat(['proxy/DbgHelpProxy.cpp'])
-    .map(f => fs.readFileSync(path.join(src, f), 'utf8')); // the back end's pieces (d3d12/*.inc since 2026-11-15), the loader
+const files = ['CryMT.cpp', 'D3D12Backend.cpp', 'D3DLayer.cpp', 'Dlss.cpp', 'ZPass.cpp', 'Window.cpp', 'RenderDocCapture.cpp', 'MemoryFix.cpp']
+    .concat(fs.readdirSync(path.join(src, 'd3d12')).filter(f => f.endsWith('.inc')).map(f => path.join('d3d12', f)))
+    .concat(fs.readdirSync(path.join(src, 'engine')).filter(f => f.endsWith('.inc')).map(f => path.join('engine', f)))
+    .concat(['proxy/DbgHelpProxy.cpp'])
+    .map(f => fs.readFileSync(path.join(src, f), 'utf8')); // the back end's pieces (d3d12/*.inc) and engine layer (engine/*.inc), the loader
 const code = new Set();
 files.forEach(t => (t.match(/"CRYMT_[A-Z0-9_]+"/g) || []).forEach(m => code.add(m.slice(1, -1))));
 const launcher = new Map(); // key -> option
@@ -61,7 +64,7 @@ console.log('  в коде, но нет в лаунчере (' + missing.length 
 console.log('  в лаунчере, но код не читает (' + unknown.length + '): ' + (unknown.join(' ') || '-'));
 
 // Defaults: read(L"CRYMT_X", v.member) + "member = 1.5f" in the GI settings struct.
-const backend = files[1];
+const backend = files[1] + '\n' + fs.readFileSync(path.join(src, 'd3d12', 'gi_settings.inc'), 'utf8');
 let checked = 0;
 const wrong = [];
 for (const m of backend.matchAll(/read\(L"(CRYMT_[A-Z0-9_]+)",\s*v\.(\w+)\)/g)) {

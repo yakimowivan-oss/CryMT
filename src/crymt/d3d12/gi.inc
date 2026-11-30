@@ -494,19 +494,27 @@
         }
         ReprojDouble(m_giView, m_giCamPos, m_giPrevView, m_giPrevCamPos, m_giPrevProj, reproj);
         const GiSettings& s = Gi();
+        const uint32_t frameBits = static_cast<uint32_t>(g_giControl.giTest & 2 ? 5 : m_giFrame & 1023) |
+                                   (LeafAo() == 1 ? (1u << 10) : 0u) |
+                                   (static_cast<uint32_t>((s.pbrLite ? 1 : 0) + (s.pbrEnv ? 0 : 2) + (s.specShadow ? 4 : 0) + (s.envSun ? 8 : 0) +
+                                                          (EnvEngineOn() && m_ldrCubeReady && (!g_giControl.active || g_giControl.envAll) ? 16 : 0)) << 11) |
+                                   (static_cast<uint32_t>(4 - std::min(std::max((s.envShape + 12) / 25, 0), 4)) << 16) |
+                                   (static_cast<uint32_t>(s.suitEnv & 3) << 19) |
+                                   (static_cast<uint32_t>((s.pbrEnergy ? 0 : 1) + (s.pbrSmith ? 0 : 2) + (s.pbrLightFresnel ? 0 : 4)) << 21);
+        const uint32_t optionBits = (s.fixedNoise ? 1u : 0u) | (s.nearest ? 2u : 0u) | (s.farProbes && s.probes > 0 ? 4u : 0u) |
+                                    (s.narrowNormals ? 8u : 0u) | (cones && s.weaponGi && m_giCam && m_giPsoCamera ? 16u : 0u) |
+                                    (s.pomOld ? 0u : 32u) | (s.mipOpacity >= 4 ? 64u : 0u) | (s.roofCells ? 128u : 0u) |
+                                    (s.thinFix ? 256u : 0u) | (s.replaceSsao ? 512u : 0u) | (s.gtaoHistory ? 1024u : 0u) |
+                                    (static_cast<uint32_t>(s.bakedOff & 30) << 10) | (s.gtaoFull ? 32768u : 0u) |
+                                    (static_cast<uint32_t>(std::min(31, std::max(0, static_cast<int>(s.terrainAoNear * 0.5f + 0.5f)))) << 16) |
+                                    (s.particlesGi ? (1u << 21) : 0u) | (s.gtaoNoFoliage ? (1u << 22) : 0u) |
+                                    (s.gtaoFoliageShade ? (1u << 23) : 0u);
         float c[kGiConstants] = {static_cast<float>(m_giFullW), static_cast<float>(m_giFullH), static_cast<float>(m_giW), static_cast<float>(m_giH),
                                  1.0f / m_giProj[0], 1.0f / m_giProj[5], m_giProj[10], m_giProj[14],
                                  0.0f, 0.0f, 0.0f, m_giReset ? 0.0f : s.temporal,
-                                 s.maxDistance, static_cast<float>((g_giControl.giTest & 2 ? 5 : m_giFrame & 1023) + (LeafAo() == 1 ? 1024 : 0) + 2048 * ((s.pbrLite ? 1 : 0) + (s.pbrEnv ? 0 : 2) + (s.specShadow ? 4 : 0) + (s.envSun ? 8 : 0) +
-                                                             (EnvEngineOn() && m_ldrCubeReady && (!g_giControl.active || g_giControl.envAll) ? 16 : 0)) +
-                                                     65536 * (4 - std::min(std::max((s.envShape + 12) / 25, 0), 4)) + 524288 * (s.suitEnv & 3) +
-                                                     2097152 * ((s.pbrEnergy ? 0 : 1) + (s.pbrSmith ? 0 : 2) + (s.pbrLightFresnel ? 0 : 4))), s.debug, (s.fixedNoise ? 1.0f : 0.0f) + (s.nearest ? 2.0f : 0.0f) + (s.farProbes && s.probes > 0 ? 4.0f : 0.0f) + (s.narrowNormals ? 8.0f : 0.0f) +
-                                 (cones && s.weaponGi && m_giCam && m_giPsoCamera ? 16.0f : 0.0f) + (s.pomOld ? 0.0f : 32.0f) + // 32: CryMT's POM (0, no GI texture: the game's)
-                                 (s.mipOpacity >= 4 ? 64.0f : 0.0f) + (s.roofCells ? 128.0f : 0.0f) + (s.thinFix ? 256.0f : 0.0f) +
-                                 (s.replaceSsao ? 512.0f : 0.0f) + static_cast<float>((s.bakedOff & 30) << 10) + (s.gtaoFull ? 32768.0f : 0.0f) + (s.gtaoHistory ? 1024.0f : 0.0f) + (s.gtaoNoFoliage ? 4194304.0f : 0.0f) +
-                                 (s.gtaoFoliageShade ? 8388608.0f : 0.0f) +
-                                 static_cast<float>(std::min(31, std::max(0, static_cast<int>(s.terrainAoNear * 0.5f + 0.5f))) * 65536) +
-                                 (s.particlesGi ? 2097152.0f : 0.0f)};  // + reproj, motionParams 0
+                                 s.maxDistance, 0.0f, s.debug, 0.0f}; // + reproj, motionParams 0
+        memcpy(&c[13], &frameBits, sizeof(frameBits));
+        memcpy(&c[15], &optionBits, sizeof(optionBits));
         memcpy(c + 16, reproj, sizeof(reproj));
         for (int j = 0; j < 3; j++)
             for (int i = 0; i < 4; i++)
@@ -694,16 +702,19 @@
                 m_list->SetComputeRoot32BitConstants(0, 1, &gtaoFar, 34);
                 // motionParams.w for this pass: 1 grass occludes, + 2 x the far part's strength (percent), + 512 the leaves' mode x 1,
                 // + 2048 x the leaves' occlusion (percent), + 2^19 x the leaves' crown radius (x 0.1 GTAO's; 0 GTAO's horizons)
-                const float gtaoBits = (GrassOccludes() ? 1.0f : 0.0f) + 2.0f * static_cast<float>(GtaoFarStrength()) + 512.0f * static_cast<float>(LeafAo()) +
-                                       2048.0f * static_cast<float>(LeafBoost()) + 524288.0f * static_cast<float>(LeafCrown());
+                const uint32_t gtaoBits = (GrassOccludes() ? 1u : 0u) + 2u * static_cast<uint32_t>(std::max(GtaoFarStrength(), 0)) +
+                                          512u * static_cast<uint32_t>(std::max(LeafAo(), 0)) + 2048u * static_cast<uint32_t>(std::max(LeafBoost(), 0)) +
+                                          524288u * static_cast<uint32_t>(std::max(LeafCrown(), 0));
                 m_list->SetComputeRoot32BitConstants(0, 1, &gtaoBits, 35);
                 // motionParams.y for this pass: the leaves' factors (percent) in the sun's shadow + 128 x far away; GTAO in full: none
                 // GTAO in full on leaves (2): none; GTAO alone (3): none in the shade, the far one kept (a far forest 13 % darker than
                 // the SSAO's with none, village 2026-11-26).
                 const int mode = LeafAo();
                 // + 16384 x the metres from which the far weakenings count (0..127) + 2^21 x the grass's occlusion in quarters (0..4)
-                const float leafBits = static_cast<float>((mode >= 2 ? 100 : LeafShade()) + 128 * (mode == 2 ? 100 : LeafFar()) + 16384 * std::min(GtaoFarFrom(), 127) +
-                                                          2097152 * ((GrassOcclusion() + 12) / 25));
+                const uint32_t leafBits = static_cast<uint32_t>((mode >= 2 ? 100 : std::max(LeafShade(), 0)) +
+                                                                128 * (mode == 2 ? 100 : std::max(LeafFar(), 0)) +
+                                                                16384 * std::min(std::max(GtaoFarFrom(), 0), 127) +
+                                                                2097152 * std::max((GrassOcclusion() + 12) / 25, 0));
                 m_list->SetComputeRoot32BitConstants(0, 1, &leafBits, 33);
                 m_list->Dispatch((aoW + 7) / 8, (aoH + 7) / 8, 1);
                 m_list->SetComputeRoot32BitConstants(0, 1, &c[33], 33); // the strength again for the passes after

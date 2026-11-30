@@ -8,7 +8,7 @@ cbuffer GiConstants : register(b0)
     float2 depthParams; // proj._33, proj._43 (right-handed): distance = _43 / (d + _33)
     float radius; float bounce; float occlusion; float temporal; // radius..occlusion: 0 in trace (its screen part's, removed
                                                                  // 2026-11-15); the motion, GTAO and exposure passes' own
-    float maxDistance; float frame; float debug; float options; // options: 1 fixed sample pattern, 2 nearest depth of the 2x2 block, 4 far probes (CRYMT_GI_FARPROBES),
+    float maxDistance; uint frame; float debug; uint options; // options: 1 fixed sample pattern, 2 nearest depth of the 2x2 block, 4 far probes (CRYMT_GI_FARPROBES),
                                                                  // 8 narrow normals, 16 the first-person view takes the camera's GI (upsample t2),
                                                                  // 32 the game's POM (CRYMT_POM_OLD), 64 opacity per axis,
                                                                  // 128 the roof texture (CRYMT_GI_ROOFCELLS), 256 thin features
@@ -18,7 +18,7 @@ cbuffer GiConstants : register(b0)
                                                                  // GTAO at full size, 65536 x half TerrainAO's GI distance
                                                                  // (5 bits), 2^21 the blended particles' GI,
                                                                  // 2^22 foliage occludes nothing in GTAO, 2^23 GTAO on
-                                                                 // foliage in the sun's shadow at 0.2 (all exact in a float)
+                                                                 // foliage in the sun's shadow at 0.2 (32-bit uints in root constants: no 24-bit float ceiling)
     row_major float4x4 reproj; // this frame's view space (x, y, -distance) to the previous frame's clip space
     float4 motionParams;       // motion: x far plane, y 1 with the engine's object velocities in t1; GI: z the ambient
                                // floor (Strengthen)
@@ -30,6 +30,9 @@ cbuffer GiConstants : register(b0)
     float2 occRange;   // x: the cones' occlusion counts fully up to x / 2 metres, fading to none at x (light from all the
                        // reach); y: the occlusion strength where there is cover above (Strengthen)
 };
+// Frame index (0..1023) without the material flags in `frame`'s upper bits (multiplying the packed float when bits
+// 21..23 were set quantized golden-ratio phases to 0.5 steps).
+float FramePhase() { return (float)(frame & 1023u); }
 // trace: t0 depth, t1 colour, u0 raw. filter: t0 depth, t1 raw, t2 previous GI, u0 new GI, u1 distance out, u2 previous.
 Texture2D<float> depthTex : register(t0);
 Texture2D<float4> srcTex : register(t1);
@@ -788,8 +791,8 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
     float hit = 0;
     if (due)
     {
-        dir = ProbeRayDir(gi, frame + c * 0.5);
-        ray = RayTrace(ProbePos(wc, c) + offset, dir, voxParams.z, frac(gi * 0.618034 + frame * 0.381966), hit);
+        dir = ProbeRayDir(gi, FramePhase() + c * 0.5);
+        ray = RayTrace(ProbePos(wc, c) + offset, dir, voxParams.z, frac(gi * 0.618034 + FramePhase() * 0.381966), hit);
     }
     // The distance kept up to 16 m (the classification below asks whether the ray met anything at all); the
     // visibility's moments clamp it at ProbeMaxDistance. Backface hits by the cells' L1 direction were tried and
@@ -1033,7 +1036,7 @@ void trace(uint3 id : SV_DispatchThreadID)
         }
         if (dot(N, P) > 0)
             N = -N; // facing the camera
-        float noise = frac(52.9829189 * frac(dot(float2(id.xy), float2(0.06711056, 0.00583715))) + ((uint)options & 1 ? 0 : frame * 0.618034));
+        float noise = frac(52.9829189 * frac(dot(float2(id.xy), float2(0.06711056, 0.00583715))) + ((options & 1u) ? 0 : FramePhase() * 0.618034));
         // (The screen part - bounce and occlusion traced on screen with a visibility bitmask, CRYMT_GI_SCREEN, off
         // since 2026-11-10 - was removed 2026-11-15: noisy, at odds with the rest of the GI; tag experiments-2026-11-15.)
         // Near the GI alone, then over 1.5 x that the engine's baked occlusion takes over (the shader patch's
@@ -1409,9 +1412,9 @@ void camera(uint3 id : SV_DispatchThreadID)
     float k = id.x + 0.5;
     float z = 1 - 2 * k / 32;
     float r = sqrt(saturate(1 - z * z));
-    float phi = k * 2.39996323 + frac(frame * 0.618034) * 6.2831853;
+    float phi = k * 2.39996323 + frac(FramePhase() * 0.618034) * 6.2831853;
     float3 dir = float3(r * cos(phi), r * sin(phi), z);
-    cameraCones[id.x] = ConeTrace(eye, dir, 0.577, voxParams.x * 2, voxParams.z, false, false, eye, dir, frac(frame * 0.618034 + k * 0.1));
+    cameraCones[id.x] = ConeTrace(eye, dir, 0.577, voxParams.x * 2, voxParams.z, false, false, eye, dir, frac(FramePhase() * 0.618034 + k * 0.1));
     GroupMemoryBarrierWithGroupSync();
     if (id.x != 0)
         return;
@@ -1587,7 +1590,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
     float minS = 1.0 / radiusPx;
     float falloffMul = -1 / (gR * 0.615), falloffAdd = 0.385 / 0.615 + 1;
     // motionParams.y for this pass (below): >> 21, the grass blades as occluders in quarters (they let light through).
-    const float grassOpacity = (float)(((uint)motionParams.y >> 21) & 7) * 0.25;
+    const float grassOpacity = (float)((asuint(motionParams.y) >> 21) & 7u) * 0.25;
     const int slices = 2, gsteps = 6;
     float vis = 0;
     [unroll] for (int k = 0; k < slices; k++)
@@ -1639,11 +1642,11 @@ void gtao(uint3 id : SV_DispatchThreadID)
     }
     float occlusion = saturate(1 - vis / slices);
     // motionParams.w: 1 grass occludes, 2 x the far part's strength (percent), 512 x the leaves' mode (2: GTAO in full).
-    const uint bits = (uint)motionParams.w;
+    const uint bits = asuint(motionParams.w);
     // motionParams.y for this pass: the leaves' factors, percent: in the sun's shadow + 128 x far away (GTAO in full: 100, 100)
     // + 16384 x the metres from which the far weakenings count on leaves (CRYMT_GI_GTAOFARFROM; from the camera on they took
     // the depth out of tree crowns at 20-30 m, the user 2026-11-26; grass and the rest as they were: grass darker else).
-    const uint leafBits = (uint)motionParams.y;
+    const uint leafBits = asuint(motionParams.y);
     const float leafShade = (leafBits & 127) / 100.0, leafFar = ((leafBits >> 7) & 127) / 100.0;
     const float foliage = srcTex.Load(int3(px, 0)).x; // 1 leaves, 0.6 grass
     const bool leafPx = foliage > 0.5;

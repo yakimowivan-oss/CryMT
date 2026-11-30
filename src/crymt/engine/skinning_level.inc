@@ -1,0 +1,1058 @@
+// CryMT engine layer: frame pacing, PBR texture registration, RT pose capture and level/PreThunk hooks (included by CryMT.cpp).
+
+// Frame limiter (CRYMT_FPSLIMIT=<fps> or "auto"; the launcher's "Ограничение FPS"). It holds the main thread at the
+// start of its frame, before the engine's timer reads the time: the frame's input, game update and time step then
+// follow the cap (a limiter at Present would let input age a frame in the queue; the game's own dt here is the capped
+// one, so the simulation stays even). Nothing of the engine's is changed (no cvar the multiplayer server could see or
+// refuse). Absolute deadlines on QPC (no drift): a high-resolution waitable timer for the bulk, a spin for the last
+// 0.3 ms; a frame late by more than a frame re-bases the schedule (no burst to catch up). "auto": for a variable
+// refresh display, a little under its refresh (refresh - refresh^2 / 3600: 60 -> 59, 144 -> 138, 240 -> 224), taken
+// from the monitor the game's window is on at the first paced frame.
+double g_fpsLimit;    // frames a second, 0 off
+bool g_fpsLimitAuto;  // "auto": from the monitor's refresh
+void PaceFrame()
+{
+    static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    static int64_t freq = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart;
+    }();
+    static int64_t next;
+    if (g_fpsLimitAuto)
+    {
+        g_fpsLimitAuto = false;
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        HMONITOR mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        const bool known = GetMonitorInfoW(mon, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1;
+        const double hz = known ? static_cast<double>(dm.dmDisplayFrequency) : 60.0;
+        g_fpsLimit = hz - hz * hz / 3600.0;
+        FocusLog("frame limiter: auto, the display at %.0f Hz -> %.1f FPS", hz, g_fpsLimit);
+    }
+    if (!(g_fpsLimit > 0))
+        return;
+    const int64_t interval = static_cast<int64_t>(static_cast<double>(freq) / g_fpsLimit);
+    int64_t now = Now();
+    if (next > now)
+    {
+        const int64_t spin = freq * 3 / 10000; // 0.3 ms
+        if (timer && next - now > spin)
+        {
+            LARGE_INTEGER due;
+            due.QuadPart = -((next - now - spin) * 10000000 / freq); // relative, 100 ns units
+            if (SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0))
+                WaitForSingleObject(timer, INFINITE);
+        }
+        while ((now = Now()) < next)
+            YieldProcessor();
+    }
+    next = next == 0 || now - next > interval ? now + interval : next + interval;
+}
+
+// The .pbr companions (Pbr.cpp): every 64 frames on main, the albedo map of each .pbr material is asked from the renderer
+// by name (IRenderer::EF_LoadTexture, slot 104 in the Mod SDK's order, which CryMT's other slots match): loaded already,
+// it is the same CTexture the material draws with. Its device texture (+0x28) is registered with the D3D12 back end
+// against the companion's _ra.dds (Dx12PbrRegister checks it is one of the back end's 2D textures); again when the device
+// texture changes (streaming). The 3D engine's material manager did not hold the imports' materials (FindMaterial gave
+// null and its map never gained them, 2026-11-19), so materials are not looked up at all.
+ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb);
+bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view);
+void Dx12PbrStats(uint64_t* binds, int* materials);
+namespace
+{
+const uint8_t* EngineEnv(); // below: gEnv where its module is at its own base
+struct PbrRegistration
+{
+    uintptr_t texture = 0;                     // the CTexture (one reference held for the run)
+    ID3D10Resource* deviceTexture = nullptr;   // what was registered
+    ID3D10ShaderResourceView* view = nullptr;  // the _ra.dds view currently registered on deviceTexture
+    int logs = 0;
+    uint64_t retryAt = 0;                      // a failed registration is tried again from this tick frame (as rarely as before: 64 frames)
+};
+std::map<std::string, PbrRegistration> g_pbrRegs; // keyed by PbrTextureKey(albedo), survives rescans without extra AddRef
+std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrViewByPath; // (path, writeTime): kept for the run
+
+uint64_t FileWriteTicks(const std::wstring& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+        return 0;
+    return (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+}
+
+// The engine's texture of this name only when something has loaded it already: CTexture::ForName's own lookup (0x3813E590,
+// reached by EF_LoadTexture 0x380FD5B0) without its create-and-load path. EF_LoadTexture used to be called here for every
+// .pbr material, which LOADED the albedo of every import in the mod (on miami 950 of nuketown's, 1.2 GB) into any level.
+// GenName 0x3813E000 (hidden CCryName return, name, flags, amount1, amount2) makes the resource name: the path plus "(%x)"
+// of flags & 0xF3000603 (flags 0 as the old call; the amounts only while the int at 0x382E9AD4 is set), .tif read as .dds
+// as EF_LoadTexture does. CBaseResource::GetResource 0x380EFA20 (class name, name, bAddRef false) looks among the
+// "CTexture" resources (0x382E7548, the class's CCryName) and returns the base at CTexture + 8. A found texture gets one
+// reference (CTexture slot 0 AddRef, as ForName does): its device texture stays valid while registered. The temporary
+// name is let go as ForName does: its count at -0xC, at zero the name table's (0x382D2640) slot 2.
+uintptr_t LoadedTextureByName(const char* name)
+{
+    char path[520];
+    if (strlen(name) >= sizeof(path) - 4)
+        return 0;
+    strcpy_s(path, name);
+    if (char* dot = strrchr(path, '.'); dot && _stricmp(dot, ".tif") == 0)
+        strcpy_s(dot, path + sizeof(path) - dot, ".dds");
+    if (!*reinterpret_cast<char* const*>(0x382E7548))
+        return 0;
+    using GenNameFn = void*(__fastcall*)(char**, const char*, uint32_t, float, float);
+    using GetResourceFn = uintptr_t(__fastcall*)(const void*, char* const*, bool);
+    char* resName = nullptr;
+    reinterpret_cast<GenNameFn>(0x3813E000)(&resName, path, 0, -1.0f, -1.0f);
+    const uintptr_t base = resName ? reinterpret_cast<GetResourceFn>(0x380EFA20)(reinterpret_cast<const void*>(0x382E7548), &resName, false) : 0;
+    if (resName)
+    {
+        int* count = reinterpret_cast<int*>(resName - 0xC);
+        if (--*count <= 0)
+            if (void* table = *reinterpret_cast<void* const*>(0x382D2640))
+                (*reinterpret_cast<void(__fastcall* const* const*)(void*, void*)>(table))[2](table, count);
+    }
+    g_pbrLookups++;
+    if (!base)
+        return 0;
+    const uintptr_t texture = base - 8;
+    (*reinterpret_cast<void(__fastcall* const* const*)(uintptr_t)>(texture))[0](texture); // AddRef
+    g_pbrFound++;
+    return texture;
+}
+
+// Every 8th frame on main: materials whose albedo is not found yet are looked up, at most 64 a tick (round robin; a whole
+// pass right after a .pbr scan, i.e. a level load); found ones get their _ra.dds registered on the albedo's device texture.
+void PbrRegisterTick()
+{
+    static uint64_t frames;
+    static int doneSerial = -1;
+    static size_t cursor;
+    if (g_levelChange || (frames++ & 7) != 0)
+        return;
+    int serial = 0;
+    const auto list = PbrMaterialList(&serial);
+    if (list.empty())
+        return;
+    if (!EngineEnv() || !*reinterpret_cast<const uintptr_t*>(EngineEnv() + 0x18)) // gEnv->pRenderer
+        return;
+    const bool wholePass = serial != doneSerial;
+    doneSerial = serial;
+    if (wholePass)
+    {
+        for (auto& kv : g_pbrRegs)
+        {
+            if (!kv.second.deviceTexture)
+                continue;
+            const PbrMaterial* cur = PbrForTexture(kv.first.c_str());
+            if (!cur || (cur->roughnessMap.empty() && cur->aoMap.empty()))
+            {
+                Dx12PbrRegister(kv.second.deviceTexture, nullptr);
+                kv.second.deviceTexture = nullptr;
+                kv.second.view = nullptr;
+            }
+        }
+    }
+    int lookups = 0;
+    for (size_t n = 0; n < list.size(); n++)
+    {
+        const PbrMaterial* m = list[(cursor + n) % list.size()];
+        if ((m->roughnessMap.empty() && m->aoMap.empty()) || m->albedo.empty())
+            continue;
+        PbrRegistration& reg = g_pbrRegs[PbrTextureKey(m->albedo.c_str())];
+        if (!reg.texture)
+        {
+            if (!wholePass && lookups >= 64)
+            {
+                cursor = (cursor + n) % list.size();
+                break;
+            }
+            lookups++;
+            reg.texture = LoadedTextureByName(m->albedo.c_str());
+            if (!reg.texture)
+                continue;
+        }
+        auto* device = *reinterpret_cast<ID3D10Resource* const*>(reg.texture + 0x28);
+        if (!device || (!wholePass && device == reg.deviceTexture && reg.view) || frames < reg.retryAt)
+            continue;
+        const std::wstring path = PbrFilePath(m->roughnessMap.empty() ? m->aoMap : m->roughnessMap);
+        const uint64_t stamp = path.empty() ? 0 : FileWriteTicks(path);
+        ID3D10ShaderResourceView*& view = g_pbrViewByPath[{path, stamp}];
+        if (device == reg.deviceTexture && view && view == reg.view)
+            continue;
+        if (!view && !path.empty())
+            view = Dx12PbrLoadDds(path.c_str(), false);
+        const bool ok = view && Dx12PbrRegister(device, view);
+        if (ok)
+        {
+            if (reg.deviceTexture != device)
+                g_pbrRegistered++;
+            reg.deviceTexture = device;
+            reg.view = view;
+        }
+        else
+            reg.retryAt = frames + 64;
+        if ((!ok && reg.logs < 3) || (ok && g_pbrRegistered <= 20))
+        {
+            reg.logs++;
+            FocusLog("frame %llu: pbr %s: %s (texture %p, device %p, view %p)", static_cast<unsigned long long>(g_frame), m->albedo.c_str(),
+                     ok ? "registered" : path.empty() ? "its _ra.dds not found" : view ? "the device texture is not the back end's" : "_ra.dds not loaded",
+                     reinterpret_cast<void*>(reg.texture), static_cast<void*>(device), static_cast<void*>(view));
+        }
+    }
+}
+} // namespace
+
+extern "C" void __fastcall TimerUpdateOnFrameStart(void* t)
+{
+    g_timer = t;
+    if (GetCurrentThreadId() == g_mainThread)
+        PbrRegisterTick();
+    if ((g_fpsLimit > 0 || g_fpsLimitAuto) && GetCurrentThreadId() == g_mainThread)
+        PaceFrame();
+    reinterpret_cast<void(__fastcall*)(void*)>(g_timerOrig[1])(t);
+}
+extern "C" float __fastcall TimerGetCurrTime(void* t, int which)
+{
+    if (g_timerSnap && GetCurrentThreadId() == g_rtTid && (which == 0 || which == 1))
+        return g_tCurr[which];
+    return reinterpret_cast<float(__fastcall*)(void*, int)>(g_timerOrig[2])(t, which);
+}
+extern "C" int64_t* __fastcall TimerGetFrameStartTime(void* t, int64_t* out, int which)
+{
+    if (g_timerSnap && GetCurrentThreadId() == g_rtTid && (which == 0 || which == 1))
+    {
+        *out = g_tStart[which];
+        return out;
+    }
+    return reinterpret_cast<int64_t*(__fastcall*)(void*, int64_t*, int)>(g_timerOrig[3])(t, out, which);
+}
+extern "C" float __fastcall TimerGetFrameTime(void* t, int which)
+{
+    if (g_timerSnap && GetCurrentThreadId() == g_rtTid && (which == 0 || which == 1))
+        return g_tFrame[which];
+    return reinterpret_cast<float(__fastcall*)(void*, int)>(g_timerOrig[6])(t, which);
+}
+extern "C" float __fastcall TimerGetRealFrameTime(void* t)
+{
+    if (g_timerSnap && GetCurrentThreadId() == g_rtTid)
+        return g_tReal;
+    return reinterpret_cast<float(__fastcall*)(void*)>(g_timerOrig[7])(t);
+}
+extern "C" float __fastcall TimerGetTimeScale(void* t)
+{
+    if (g_timerSnap && GetCurrentThreadId() == g_rtTid)
+        return g_tScale;
+    return reinterpret_cast<float(__fastcall*)(void*)>(g_timerOrig[8])(t);
+}
+extern "C" float __fastcall TimerGetFrameRate(void* t)
+{
+    if (g_timerSnap && GetCurrentThreadId() == g_rtTid)
+        return g_tRate;
+    return reinterpret_cast<float(__fastcall*)(void*)>(g_timerOrig[12])(t);
+}
+
+// Main thread, render thread idle: capture the time of the frame being queued.
+void SnapshotTimer()
+{
+    if (!g_timer)
+        return;
+    for (int w = 0; w < 2; w++)
+    {
+        g_tCurr[w] = reinterpret_cast<float(__fastcall*)(void*, int)>(g_timerOrig[2])(g_timer, w);
+        reinterpret_cast<int64_t*(__fastcall*)(void*, int64_t*, int)>(g_timerOrig[3])(g_timer, &g_tStart[w], w);
+        g_tFrame[w] = reinterpret_cast<float(__fastcall*)(void*, int)>(g_timerOrig[6])(g_timer, w);
+    }
+    g_tReal = reinterpret_cast<float(__fastcall*)(void*)>(g_timerOrig[7])(g_timer);
+    g_tScale = reinterpret_cast<float(__fastcall*)(void*)>(g_timerOrig[8])(g_timer);
+    g_tRate = reinterpret_cast<float(__fastcall*)(void*)>(g_timerOrig[12])(g_timer);
+    g_timerSnap = true;
+}
+
+// Skinning prepared on main before the flush is queued (what CryEngine 3 did with its skinning data):
+// GetSkeletonPose (vtable slot 2) is called for every character of the frame and its bone arrays are
+// copied into frame memory; the render thread then gets the copy instead of reading live characters.
+constexpr int kSkeletonPoseSlot = 2;
+constexpr size_t kQuatTSSize = 32;
+constexpr size_t kShapeDeformBytes = 128;
+using GetPoseFn = uint32_t(__fastcall*)(void*, int, const void*, void**, void**, void**, void**, float*, uint32_t*, void**);
+uintptr_t g_charGetPose;
+uintptr_t g_skinGetPose;
+struct PoseEntry
+{
+    void* skin;
+    int lod;
+    const void* matrix;
+    uint32_t bones;
+    uint32_t morph;
+    void* quats[4];
+    void* remap;
+    float shape[32];
+};
+std::vector<PoseEntry> g_poseCache;
+std::vector<uintptr_t> g_frameObjects;
+std::vector<uintptr_t> g_rtFrameObjects;
+uint64_t g_poseHits;
+uint64_t g_poseMisses;
+uint64_t g_poseMissesLate;
+uint64_t g_posePrepared;
+LateMiss g_lateMiss[kLateMissLog];
+
+// The input flags ask for the motion-blur bones (4) only inside the object motion blur pass
+// (FUN_38065C70 sets bit 24 of +0xAF8 for its duration), which runs later inside the flush. Poses are
+// always taken with them, so that pass gets a copy instead of a null array (r_MotionBlur 3+, Very High).
+constexpr uint32_t kPoseWantsMotionBlur = 4;
+constexpr uint32_t kPoseWantsSkinning = 2;
+
+// Copies of poses taken on the render thread; reset by main with the render thread idle.
+constexpr size_t kRtPoseBytes = 8u << 20;
+uint8_t* g_rtPoseMem;
+size_t g_rtPoseUsed;
+
+void* RtPoseAlloc(size_t bytes)
+{
+    bytes = (bytes + 15) & ~size_t{15};
+    if (!g_rtPoseMem)
+        g_rtPoseMem = static_cast<uint8_t*>(VirtualAlloc(nullptr, kRtPoseBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!g_rtPoseMem || g_rtPoseUsed + bytes > kRtPoseBytes)
+        return nullptr;
+    void* p = g_rtPoseMem + g_rtPoseUsed;
+    g_rtPoseUsed += bytes;
+    return p;
+}
+
+GetPoseFn OriginalGetPose(void* skin)
+{
+    const auto vt = *static_cast<uintptr_t*>(skin);
+    if (vt == kCharInstanceVtable)
+        return reinterpret_cast<GetPoseFn>(g_charGetPose);
+    if (vt == kSkinInstanceVtable)
+        return reinterpret_cast<GetPoseFn>(g_skinGetPose);
+    return reinterpret_cast<GetPoseFn>(reinterpret_cast<uintptr_t*>(vt)[kSkeletonPoseSlot]);
+}
+
+// Runs the original GetSkeletonPose for e.skin/e.lod/e.matrix and copies the bone arrays with alloc.
+// Only while main cannot touch the character: main with the render thread idle, or the render thread
+// while main is held at the preprocess barrier.
+bool CapturePose(PoseEntry& e, void* (*alloc)(size_t))
+{
+    e.morph = kPoseWantsSkinning | kPoseWantsMotionBlur;
+    void* live[4] = {};
+    e.bones = OriginalGetPose(e.skin)(e.skin, e.lod, e.matrix, &live[0], &live[1], &live[2], &live[3], e.shape, &e.morph, &e.remap);
+    // A skin attachment (CSkinInstance) returns the length of its remap table, but the arrays are the
+    // master skeleton's and the renderer reads quats[remap[i]] (0x38027180), so copy up to the highest
+    // remapped bone. Copying only e.bones left e.g. the first-person right hand reading garbage.
+    uint32_t arrayBones = e.bones;
+    if (e.remap)
+        for (uint32_t i = 0; i < e.bones; i++)
+            arrayBones = std::max<uint32_t>(arrayBones, static_cast<const uint8_t*>(e.remap)[i] + 1u);
+    for (int k = 0; k < 4; k++)
+    {
+        if (!live[k] || !e.bones)
+        {
+            e.quats[k] = live[k];
+            continue;
+        }
+        e.quats[k] = alloc(arrayBones * kQuatTSSize);
+        if (!e.quats[k])
+            return false;
+        memcpy(e.quats[k], live[k], arrayBones * kQuatTSSize);
+    }
+    return true;
+}
+
+uint32_t ReturnPose(const PoseEntry& e, void** l, void** s, void** mbl, void** mbs, float* shape, uint32_t* morph, void** remap)
+{
+    *l = e.quats[0];
+    *s = e.quats[1];
+    *mbl = e.quats[2];
+    *mbs = e.quats[3];
+    memcpy(shape, e.shape, kShapeDeformBytes);
+    *morph = e.morph;
+    *remap = e.remap;
+    return e.bones;
+}
+
+uint32_t __fastcall HookGetPose(void* skin, int lod, const void* matrix, void** l, void** s, void** mbl, void** mbs, float* shape,
+                                uint32_t* morph, void** remap)
+{
+    if (GetCurrentThreadId() != g_rtTid)
+        return OriginalGetPose(skin)(skin, lod, matrix, l, s, mbl, mbs, shape, morph, remap);
+    for (const PoseEntry& e : g_poseCache)
+        if (e.skin == skin && e.lod == lod && e.matrix == matrix)
+        {
+            g_poseHits++;
+            return ReturnPose(e, l, s, mbl, mbs, shape, morph, remap);
+        }
+    g_poseMisses++;
+    // Characters first drawn by the flush itself (shadow casters, reflections) while main is still held:
+    // take the pose now and keep it for the passes that draw them after main is released.
+    if (g_async && g_preDoneSeq.load(std::memory_order_acquire) != g_rtFrameSeq)
+    {
+        PoseEntry e{};
+        e.skin = skin;
+        e.lod = lod;
+        e.matrix = matrix;
+        if (CapturePose(e, RtPoseAlloc))
+        {
+            g_poseCache.push_back(e);
+            return ReturnPose(e, l, s, mbl, mbs, shape, morph, remap);
+        }
+    }
+    else
+    {
+        // Main is running: another render object of a character already taken this frame gets the same
+        // bone arrays (they belong to the skeleton; lod and matrix only steer CPU-side deformation).
+        for (const PoseEntry& e : g_poseCache)
+            if (e.skin == skin)
+            {
+                g_poseHits++;
+                return ReturnPose(e, l, s, mbl, mbs, shape, morph, remap);
+            }
+        if (g_poseMissesLate < kLateMissLog)
+            g_lateMiss[g_poseMissesLate] = {*static_cast<uintptr_t*>(skin), reinterpret_cast<uintptr_t>(__builtin_return_address(0)),
+                                            reinterpret_cast<uintptr_t>(matrix) - 0x14, lod};
+        g_poseMissesLate++;
+        if (g_rtEarly && g_async) // main is running its frame: no live pose (CaptureCasterCharacters took the casters' ones)
+        {
+            bool listed = false; // main takes it from the next frame on (CaptureShadowSkins)
+            for (const ShadowSkin& k : g_rtShadowSkins)
+                listed = listed || k.skin == skin;
+            if (!listed)
+                g_rtShadowSkins.push_back({skin, lod, g_frame});
+            g_shadowSkinSkips++;
+            if (g_rtFrameSeq != g_missLastSeq)
+            {
+                g_missLastSeq = g_rtFrameSeq;
+                g_missFrames++;
+            }
+            g_recentMisses[g_recentMissCount++ % 16] = {g_frame, *static_cast<const uintptr_t*>(skin), lod};
+            *l = *s = *mbl = *mbs = nullptr;
+            memset(shape, 0, kShapeDeformBytes);
+            *morph = 0;
+            *remap = nullptr;
+            return 0;
+        }
+    }
+    return OriginalGetPose(skin)(skin, lod, matrix, l, s, mbl, mbs, shape, morph, remap);
+}
+
+void* ArenaAllocPublic(size_t bytes);
+
+// Takes the poses of the characters on the given render objects that are not cached yet.
+void CaptureObjectPoses(std::vector<uintptr_t>& objects, void* (*alloc)(size_t))
+{
+    for (uintptr_t obj : objects)
+    {
+        if (IsProxy(obj)) // fill mode: the real object the flush draws (render thread idle here)
+            obj = reinterpret_cast<uintptr_t>(reinterpret_cast<ProxyObj*>(obj)->real);
+        if (!obj)
+            continue;
+        void* skin = *reinterpret_cast<void**>(obj + kObjCharInstance);
+        if (!skin)
+            continue;
+        PoseEntry e{};
+        e.skin = skin;
+        e.lod = *reinterpret_cast<uint8_t*>(obj + kObjLod);
+        e.matrix = reinterpret_cast<const void*>(obj + kObjMatrix);
+        bool seen = false;
+        for (const PoseEntry& c : g_poseCache)
+            if (c.skin == e.skin && c.lod == e.lod && c.matrix == e.matrix)
+                seen = true;
+        if (seen)
+            continue;
+        if (!CapturePose(e, alloc))
+            break;
+        g_poseCache.push_back(e);
+        g_posePrepared++;
+    }
+    objects.clear();
+}
+
+// Main, render thread idle: the shadow-only characters the last flushes listed, unless the main view has them.
+void CaptureShadowSkins()
+{
+    for (const ShadowSkin& s : g_rtShadowSkins)
+    {
+        bool known = false;
+        for (ShadowSkin& k : g_shadowSkins)
+            if (k.skin == s.skin)
+            {
+                k = s;
+                known = true;
+            }
+        if (!known)
+            g_shadowSkins.push_back(s);
+    }
+    g_rtShadowSkins.clear();
+    static const float identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    for (size_t i = 0; i < g_shadowSkins.size();)
+    {
+        const ShadowSkin& s = g_shadowSkins[i];
+        if (g_frame - s.seen > 300) // not drawn in shadows for ~5 s
+        {
+            g_shadowSkins[i] = g_shadowSkins.back();
+            g_shadowSkins.pop_back();
+            continue;
+        }
+        i++;
+        bool cached = false;
+        for (const PoseEntry& e : g_poseCache)
+            cached = cached || e.skin == s.skin;
+        if (cached)
+            continue;
+        const auto vt = *static_cast<const uintptr_t*>(s.skin);
+        if ((vt != kCharInstanceVtable && vt != kSkinInstanceVtable) ||
+            (vt == kSkinInstanceVtable && !*reinterpret_cast<void* const*>(static_cast<uint8_t*>(s.skin) + 0xE8)))
+            continue; // detached (or not a character any more)
+        PoseEntry e{};
+        e.skin = s.skin;
+        e.lod = s.lod;
+        e.matrix = identity;
+        if (!CapturePose(e, ArenaAllocPublic))
+            break;
+        g_poseCache.push_back(e);
+        g_shadowSkinCaptures++;
+    }
+}
+
+// Early barrier: the characters shadow prep will skin, taken on main before the flush is queued (render thread idle).
+// Shadow prep runs after main is released and draws casters the main view may not have drawn; their poses cannot be read
+// live then. The sun's and lamps' frustums list their casters (main gathered them): entity casters are CRenderProxy's
+// IRenderNode (vtable 0x320BBAA8, object at -8), whose slots (vector at +0x48) hold characters (CEntityObject +0x78; the
+// node's slot 3 returns one with the slot's world matrix). A character's attachments (manager embedded in
+// CCharInstance, its offset found once by the manager's vtable; attachments vector at manager +8; an attachment's object
+// at +0x110; CCHRAttachment objects hold a character at +8) are taken too: skin attachments (CSkinInstance: attachment
+// at +0xE8, null when detached) and attached characters (weapons). HookGetPose's same-skin fallback then serves the
+// flush; what is still missing gets no bones (no shadow that frame) rather than a live read.
+// CRenderProxy's IRenderNode vtable: CryEntitySystem +0xBBAA8 (the module may not sit at its preferred 0x32000000).
+constexpr uintptr_t kAttachmentManagerVtable = 0x31669D58, kChrAttachmentVtable = 0x31668FF8;
+uintptr_t RenderProxyNodeVtable()
+{
+    static const uintptr_t vt = [] {
+        const auto mod = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"CryEntitySystem.dll"));
+        return mod ? mod + 0xBBAA8 : 0;
+    }();
+    return vt;
+}
+uint64_t g_casterCharPoses, g_casterCharSeen, g_casterAttachments, g_casterNodes;
+ptrdiff_t g_charManagerOffset = -1; // CCharInstance -> its embedded CAttachmentManager
+
+void CaptureCharacter(void* ci, const float* matrix)
+{
+    const auto vt = *static_cast<const uintptr_t*>(ci);
+    if (vt != kCharInstanceVtable && vt != kSkinInstanceVtable)
+        return;
+    if (vt == kSkinInstanceVtable && !*reinterpret_cast<void* const*>(static_cast<uint8_t*>(ci) + 0xE8))
+        return; // a detached skin attachment: nothing to draw
+    g_casterCharSeen++;
+    for (const PoseEntry& e : g_poseCache)
+        if (e.skin == ci)
+            return;
+    PoseEntry e{};
+    e.skin = ci;
+    e.lod = 0;
+    e.matrix = matrix;
+    if (CapturePose(e, ArenaAllocPublic))
+    {
+        g_poseCache.push_back(e);
+        g_casterCharPoses++;
+    }
+}
+
+void CaptureCharacterTree(void* ci, const float* matrix, int depth)
+{
+    CaptureCharacter(ci, matrix);
+    if (depth > 3 || *static_cast<const uintptr_t*>(ci) != kCharInstanceVtable)
+        return;
+    auto* base = static_cast<uint8_t*>(ci);
+    if (g_charManagerOffset < 0)
+        for (ptrdiff_t o : {0x180, 0x938, 0x40, 0x88, 0x12D8})
+            if (*reinterpret_cast<const uintptr_t*>(base + o) == kAttachmentManagerVtable)
+                g_charManagerOffset = o;
+    if (g_charManagerOffset < 0)
+        return;
+    uint8_t* manager = base + g_charManagerOffset;
+    if (*reinterpret_cast<const uintptr_t*>(manager) != kAttachmentManagerVtable)
+        return;
+    auto** begin = *reinterpret_cast<uint8_t** const*>(manager + 8);
+    auto** end = *reinterpret_cast<uint8_t** const*>(manager + 0x10);
+    for (auto** a = begin; begin && a < end && a - begin < 256; a++)
+    {
+        uint8_t* att = *a;
+        if (!att)
+            continue;
+        uint8_t* obj = *reinterpret_cast<uint8_t* const*>(att + 0x110);
+        if (!obj || *reinterpret_cast<const uintptr_t*>(obj) != kChrAttachmentVtable)
+            continue;
+        void* child = *reinterpret_cast<void* const*>(obj + 8);
+        if (child)
+        {
+            g_casterAttachments++;
+            CaptureCharacterTree(child, matrix, depth + 1);
+        }
+    }
+}
+
+void CaptureCasterCharacters(uint8_t* renderer)
+{
+    if (*reinterpret_cast<const int*>(kShadowPrepGlobal) == 0)
+        return;
+    const uint8_t* list = renderer + kRdLevelLights + 16;
+    auto** lights = *reinterpret_cast<uint8_t** const*>(list);
+    const int count = *reinterpret_cast<const int*>(list + 8);
+    if (!lights)
+        return;
+    std::vector<uintptr_t> done;
+    for (int i = 0; i < count; i++)
+    {
+        uint8_t* light = lights[i];
+        if (!light || !(*reinterpret_cast<const uint32_t*>(light + kLightFlags) & 0x10))
+            continue;
+        auto** frustums = *reinterpret_cast<uint8_t** const*>(light + kLightFrustums);
+        for (int k = 0; frustums && k < 8 && frustums[k]; k++)
+        {
+            const uint8_t* casters = *reinterpret_cast<const uint8_t* const*>(frustums[k] + kFrustumCasters);
+            if (!casters)
+                continue;
+            auto** data = *reinterpret_cast<uint8_t** const*>(casters);
+            const int n = *reinterpret_cast<const int*>(casters + 8);
+            for (int c = 0; c < n && data; c++)
+            {
+                uint8_t* node = data[c];
+                if (!node || *reinterpret_cast<const uintptr_t*>(node) != RenderProxyNodeVtable())
+                    continue;
+                if (std::find(done.begin(), done.end(), reinterpret_cast<uintptr_t>(node)) != done.end())
+                    continue;
+                done.push_back(reinterpret_cast<uintptr_t>(node));
+                g_casterNodes++;
+                const uint8_t* proxy = node - 8;
+                auto** slotsBegin = *reinterpret_cast<uint8_t** const*>(proxy + 0x48);
+                auto** slotsEnd = *reinterpret_cast<uint8_t** const*>(proxy + 0x50);
+                for (int s = 0; slotsBegin && slotsBegin + s < slotsEnd && s < 64; s++)
+                {
+                    if (!slotsBegin[s] || !*reinterpret_cast<void* const*>(slotsBegin[s] + 0x78))
+                        continue;
+                    // IRenderNode slot 3 (GetEntityCharacter): the character and the slot's world matrix.
+                    float* m = static_cast<float*>(ArenaAllocPublic(48));
+                    if (!m)
+                        return;
+                    using GetCharFn = void*(__fastcall*)(void*, int, float*, bool);
+                    void* ch = reinterpret_cast<GetCharFn>((*reinterpret_cast<void***>(node))[3])(node, s, m, false);
+                    if (ch)
+                        CaptureCharacterTree(ch, m, 0);
+                }
+            }
+        }
+    }
+}
+
+// Called on main with the render thread idle, right before the frame is queued.
+void PrepareSkinning(uintptr_t renderer)
+{
+    g_poseCache.clear();
+    g_rtPoseUsed = 0;
+    CaptureObjectPoses(g_frameObjects, ArenaAllocPublic);
+    if (!g_shadowBarrier)
+    {
+        CaptureCasterCharacters(reinterpret_cast<uint8_t*>(renderer));
+        CaptureShadowSkins();
+    }
+}
+
+// Render thread, main still held: characters the flush itself put on render objects (shadow casters
+// gathered by shadow prep) are skinned only after main is released, so take their poses now.
+void CaptureRtPoses()
+{
+    if (g_async)
+        CaptureObjectPoses(g_rtFrameObjects, RtPoseAlloc);
+    else
+        g_rtFrameObjects.clear();
+}
+
+extern "C" void __fastcall DeferredCharClearModel(void* self)
+{
+    if (DeferCharacterOpsNow())
+    {
+        g_pendingReleases.push_back({g_charClearModel, self, 0});
+        g_releaseDeferred++;
+        return;
+    }
+    ForgetShadowSkin(self);
+    reinterpret_cast<void(__fastcall*)(void*)>(g_charClearModel)(self);
+}
+
+extern "C" void __fastcall DeferredSkinClearModel(void* self)
+{
+    if (DeferCharacterOpsNow())
+    {
+        g_pendingReleases.push_back({g_skinClearModel, self, 0});
+        g_releaseDeferred++;
+        return;
+    }
+    ForgetShadowSkin(self);
+    reinterpret_cast<void(__fastcall*)(void*)>(g_skinClearModel)(self);
+}
+
+// Level change: unloading frees meshes, materials and the terrain the in-flight flush may still draw, and its leak
+// check walked the material list while the render thread deleted a material (null vtable, 0x300E8F9C). Before
+// UnloadLevel and LoadLevel the render thread goes idle and the deferred calls run against the old level; frames stay
+// synchronous until 30 frames after PostLoadLevel. C3DEngine vtable 0x301D37E8: IProcess slots 0-5, then
+// SetLevelPath 6, LoadLevel 7, InitLevelForEditor 8, UnloadLevel 9, PostLoadLevel 10 (Mod SDK order, checked against
+// the known Update/RenderWorld/OnFrameStart entries).
+using UnloadLevelFn = void(__fastcall*)(void*, bool);
+using LoadLevelFn = bool(__fastcall*)(void*, const char*, const char*);
+using PostLoadLevelFn = void(__fastcall*)(void*);
+UnloadLevelFn g_origUnloadLevel;
+LoadLevelFn g_origLoadLevel;
+PostLoadLevelFn g_origPostLoadLevel;
+uint64_t g_levelChanges;
+
+void BeginLevelChange()
+{
+    if (g_mode != 2 || GetCurrentThreadId() != g_mainThread)
+        return;
+    WaitIdlePublic(297);
+    RunPendingGc();
+    RunPendingMaterialDeletes();
+    g_levelChange = true;
+}
+
+void __fastcall HookUnloadLevel(void* engine, bool force)
+{
+    BeginLevelChange();
+    g_levelChanges++;
+    g_origUnloadLevel(engine, force);
+}
+
+bool __fastcall HookLoadLevel(void* engine, const char* folder, const char* mission)
+{
+    BeginLevelChange();
+    Dx12PipelinesForLevel(folder);
+    PbrScan(); // the .pbr companions (Pbr.cpp): new imports since the last level
+    return g_origLoadLevel(engine, folder, mission);
+}
+
+// The level-loading profiler (e_profile_level_loading, default 1): C3DEngine slot 173 opens a section (pushes it
+// on one global stack, count 0x3022B944, entries 0x3022B950) and slot 174 closes it (pops, charges the parent).
+// Nothing else touches that stack, and both are reached only through the vtable. The renderer opens sections around
+// texture loads (CryRenderD3D10+0xFD5B0), which with CryMT run on the render thread while main opens its own: the
+// stack has no lock, and main's top entry was read as null (crash at Cry3DEngine+0xFC180 / +0xF501B, frame 144,
+// reports crash_20261107_225147 and crash_20261110_034114). Only the thread that loaded Cry3DEngine (main) keeps
+// profiling; other threads get the profiler's own "off" answer (start returns 0, end does nothing).
+using LoadSectionStartFn = uintptr_t(__fastcall*)(void*, void*, const char*);
+using LoadSectionEndFn = void(__fastcall*)(void*, void*);
+LoadSectionStartFn g_origLoadSectionStart;
+LoadSectionEndFn g_origLoadSectionEnd;
+DWORD g_loadProfileThread;
+
+uintptr_t __fastcall HookLoadSectionStart(void* engine, void* section, const char* name)
+{
+    if (GetCurrentThreadId() != g_loadProfileThread)
+    {
+        g_loadSectionsSkipped++;
+        return 0;
+    }
+    return g_origLoadSectionStart(engine, section, name);
+}
+
+void __fastcall HookLoadSectionEnd(void* engine, void* section)
+{
+    if (GetCurrentThreadId() == g_loadProfileThread)
+        g_origLoadSectionEnd(engine, section);
+}
+
+void __fastcall HookPostLoadLevel(void* engine)
+{
+    g_origPostLoadLevel(engine);
+    if (g_mode == 2 && GetCurrentThreadId() == g_mainThread)
+        WaitIdlePublic(298);
+    g_levelChange = false;
+    g_syncUntilFrame = g_frame + 30;
+}
+
+void RunPendingGc()
+{
+    for (const PendingOp& op : g_pendingReleases)
+    {
+        if (op.fn == g_charDeletingDtor || op.fn == g_skinDeletingDtor || op.fn == g_charClearModel || op.fn == g_skinClearModel)
+            ForgetShadowSkin(op.self);
+        reinterpret_cast<void(__fastcall*)(void*, uint64_t)>(op.fn)(op.self, op.arg);
+    }
+    g_pendingReleases.clear();
+    if (g_pendingTerrain)
+    {
+        // After a level change the recorded terrain is gone (crashed in its node loop, 0x300A7DC4): only the current one.
+        if (g_pendingTerrain == *reinterpret_cast<void* const*>(kTerrainGlobal))
+            reinterpret_cast<void(__fastcall*)(void*)>(kTerrainUnloadFn)(g_pendingTerrain);
+        else
+            g_gcDropped++;
+        g_pendingTerrain = nullptr;
+    }
+    if (g_pendingTmpPool)
+    {
+        reinterpret_cast<void(__fastcall*)(void*, char)>(kTmpPoolFn)(g_pendingTmpPool, g_pendingTmpPoolAll ? 1 : 0);
+        g_pendingTmpPool = nullptr;
+        g_pendingTmpPoolAll = false;
+    }
+}
+
+extern "C" void __fastcall DeferTerrainUnload(void* terrain)
+{
+    if (g_mode == 2 && g_async && GetCurrentThreadId() == g_mainThread)
+    {
+        g_pendingTerrain = terrain;
+        g_gcDeferred++;
+        return;
+    }
+    reinterpret_cast<void(__fastcall*)(void*)>(kTerrainUnloadFn)(terrain);
+}
+
+extern "C" void __fastcall DeferTmpPool(void* engine, char all)
+{
+    if (g_mode == 2 && g_async && GetCurrentThreadId() == g_mainThread)
+    {
+        g_pendingTmpPool = engine;
+        g_pendingTmpPoolAll = g_pendingTmpPoolAll || all;
+        g_gcDeferred++;
+        return;
+    }
+    reinterpret_cast<void(__fastcall*)(void*, char)>(kTmpPoolFn)(engine, all);
+}
+
+extern "C" void ScenePush(uintptr_t ret)
+{
+    auto* s = static_cast<PreStack*>(TlsGetValue(g_sceneTls));
+    if (!s)
+    {
+        s = static_cast<PreStack*>(calloc(1, sizeof(PreStack)));
+        TlsSetValue(g_sceneTls, s);
+    }
+    // RenderScene starts with UpdateLightSources (0x3010E8BE) and CTerrain::UpdateNodesIncrementaly
+    // (0x3010E9E1), which recycle lights and terrain nodes the previous flush still uses: fence here.
+    // In fill mode EF_StartEf (slot 112, called at 0x3010E8B5 before both) is the sync point, and the
+    // pending releases run at dispatch instead.
+    if (s->depth == 0 && GetCurrentThreadId() == g_mainThread && !g_fillOn)
+    {
+        WaitIdlePublic(297);
+        RunPendingGc();
+    }
+    // Diagnosis (the editor crash): main's scene starts with the 3D engine's lights as the engine cube left them?
+    if (s->depth == 0 && GetCurrentThreadId() == g_mainThread && g_cubeLightsAfterSet.exchange(false, std::memory_order_acq_rel))
+    {
+        const EngineLightState now = ReadEngineLights();
+        if (memcmp(&now, &g_cubeLightsAfter, sizeof(now)) != 0 && ++g_sceneAfterCubeDiff <= 12)
+            FocusLog("frame %llu: main's scene, 3D engine lights %llx %d/%d (+%d, %d) cams %llx %d/%d (the cube left %llx %d/%d (+%d, %d) cams %llx %d/%d)",
+                     static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(now.list), now.count, now.capacity, now.added,
+                     now.total, static_cast<unsigned long long>(now.cams), now.camCount, now.camCapacity,
+                     static_cast<unsigned long long>(g_cubeLightsAfter.list), g_cubeLightsAfter.count, g_cubeLightsAfter.capacity,
+                     g_cubeLightsAfter.added, g_cubeLightsAfter.total, static_cast<unsigned long long>(g_cubeLightsAfter.cams),
+                     g_cubeLightsAfter.camCount, g_cubeLightsAfter.camCapacity);
+    }
+    s->ret[s->depth++] = ret;
+}
+
+extern "C" uintptr_t ScenePop()
+{
+    auto* s = static_cast<PreStack*>(TlsGetValue(g_sceneTls));
+    const uintptr_t ret = s->ret[--s->depth];
+    if (g_sceneSync && GetCurrentThreadId() == g_mainThread)
+        WaitIdlePublic(299);
+    if (s->depth == 0 && GetCurrentThreadId() == g_mainThread)
+    {
+        EarlyFenceWait(3);
+        if (g_levelWatch)
+            LevelWatchArm(true);
+    }
+    return ret;
+}
+
+// C3DEngine::RenderWorld (0x30110E10): with CRYMT_WORLDSYNC main waits when it returns.
+DWORD g_worldTls = TLS_OUT_OF_INDEXES;
+bool g_worldSync;
+
+void CensusBegin();
+
+// Main, before its RenderWorld with the early barrier: until the last dispatched flush's shadow prep is done (or the
+// whole flush command has run).
+void WaitShadowPrep(int site = 0)
+{
+    if (g_shadowBarrier || g_mode != 2 || !g_async)
+        return;
+    g_shadowFenceChecks[site]++;
+    if (g_shadowDoneSeq.load(std::memory_order_acquire) == g_frameSeq || g_read.load(std::memory_order_acquire) > g_flushCmdIndex)
+        return;
+    const int64_t start = Now();
+    for (uint32_t spin = 0;; spin++)
+    {
+        if (g_shadowDoneSeq.load(std::memory_order_acquire) == g_frameSeq || g_read.load(std::memory_order_acquire) > g_flushCmdIndex)
+            break;
+        _mm_pause();
+        if ((spin & 0xFFF) == 0xFFF)
+            PumpSentMessages();
+    }
+    g_shadowFenceWaits[site]++;
+    g_shadowFenceTicks[site] += Now() - start;
+}
+
+extern "C" void WorldPush(uintptr_t ret)
+{
+    auto* s = static_cast<PreStack*>(TlsGetValue(g_worldTls));
+    if (!s)
+    {
+        s = static_cast<PreStack*>(calloc(1, sizeof(PreStack)));
+        TlsSetValue(g_worldTls, s);
+    }
+    if (s->depth == 0 && GetCurrentThreadId() == g_mainThread)
+    {
+        g_mainInWorld.store(true, std::memory_order_release);
+        if (g_levelWatch && !g_threadLevel)
+            LevelWatchArm(false);
+        WaitShadowPrep();
+        CheckRenderLevels();
+        CensusBegin();
+        if (g_fillOn && g_mode == 2)
+        {
+            g_fillWindow = true;
+            // The other half's proxies belong to the previous frame, whose commands ran before its dispatch.
+            g_proxyHalf ^= 1;
+            g_proxyUsed = 0;
+        }
+    }
+    s->ret[s->depth++] = ret;
+}
+
+extern "C" uintptr_t WorldPop()
+{
+    auto* s = static_cast<PreStack*>(TlsGetValue(g_worldTls));
+    const uintptr_t ret = s->ret[--s->depth];
+    if (s->depth == 0 && GetCurrentThreadId() == g_mainThread)
+        g_mainInWorld.store(false, std::memory_order_release);
+    if (g_worldSync && GetCurrentThreadId() == g_mainThread)
+        WaitIdlePublic(298);
+    return ret;
+}
+
+extern "C" void WorldThunk();
+asm(R"(
+.intel_syntax noprefix
+.text
+.globl WorldThunk
+WorldThunk:
+    push rcx
+    push rdx
+    push r8
+    push r9
+    sub rsp, 0x68
+    movups [rsp+0x20], xmm0
+    movups [rsp+0x30], xmm1
+    movups [rsp+0x40], xmm2
+    movups [rsp+0x50], xmm3
+    mov rcx, [rsp+0x88]
+    call WorldPush
+    movups xmm0, [rsp+0x20]
+    movups xmm1, [rsp+0x30]
+    movups xmm2, [rsp+0x40]
+    movups xmm3, [rsp+0x50]
+    add rsp, 0x68
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    lea rax, [rip+WorldPost]
+    mov [rsp], rax
+    movabs rax, 0x30110E10
+    jmp rax
+WorldPost:
+    sub rsp, 0x40
+    mov [rsp+0x20], rax
+    movups [rsp+0x28], xmm0
+    call WorldPop
+    mov r11, rax
+    mov rax, [rsp+0x20]
+    movups xmm0, [rsp+0x28]
+    add rsp, 0x40
+    jmp r11
+.att_syntax prefix
+)");
+
+extern "C" void SceneThunk();
+asm(R"(
+.intel_syntax noprefix
+.text
+.globl SceneThunk
+SceneThunk:
+    push rcx
+    push rdx
+    push r8
+    push r9
+    sub rsp, 0x68
+    movups [rsp+0x20], xmm0
+    movups [rsp+0x30], xmm1
+    movups [rsp+0x40], xmm2
+    movups [rsp+0x50], xmm3
+    mov rcx, [rsp+0x88]
+    call ScenePush
+    movups xmm0, [rsp+0x20]
+    movups xmm1, [rsp+0x30]
+    movups xmm2, [rsp+0x40]
+    movups xmm3, [rsp+0x50]
+    add rsp, 0x68
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    lea rax, [rip+ScenePost]
+    mov [rsp], rax
+    movabs rax, 0x3010E590
+    jmp rax
+ScenePost:
+    sub rsp, 0x40
+    mov [rsp+0x20], rax
+    movups [rsp+0x28], xmm0
+    call ScenePop
+    mov r11, rax
+    mov rax, [rsp+0x20]
+    movups xmm0, [rsp+0x28]
+    add rsp, 0x40
+    jmp r11
+.att_syntax prefix
+)");
+
+extern "C" void PreThunk();
+asm(R"(
+.intel_syntax noprefix
+.text
+.globl PreThunk
+PreThunk:
+    push rcx
+    push rdx
+    push r8
+    push r9
+    sub rsp, 0x28
+    mov rcx, [rsp+0x48]
+    call PrePush
+    add rsp, 0x28
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    lea rax, [rip+PrePost]
+    mov [rsp], rax
+    movabs rax, 0x380A6D20
+    jmp rax
+PrePost:
+    sub rsp, 0x40
+    mov [rsp+0x20], rax
+    movups [rsp+0x28], xmm0
+    mov rcx, r13
+    call PrePop
+    mov r11, rax
+    mov rax, [rsp+0x20]
+    movups xmm0, [rsp+0x28]
+    add rsp, 0x40
+    jmp r11
+.att_syntax prefix
+)");

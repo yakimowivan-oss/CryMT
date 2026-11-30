@@ -26,14 +26,15 @@ EDITS = [
     ('CryMT.cpp', '{L"CryRenderD3D10.dll", 0x47D6DBAA, 0xA9E000, 0x38000000},', '{L"CryRenderD3D10.dll", 0x49D15813, 0xAA1000, 0x38000000},', 1),
     ('CryMT.cpp', '{L"Cry3DEngine.dll", 0x47D6E566, 0x25C000, 0x30000000},', '{L"Cry3DEngine.dll", 0x49D159CA, 0x25E000, 0x30000000},', 1),
     ('CryMT.cpp', '{L"CryAnimation.dll", 0x47D6E4D7, 0x1BC000, 0x31500000},', '{L"CryAnimation.dll", 0x49D15989, 0x1BC000, 0x31500000},', 1),
-    ('CryMT.cpp', 'stamp == 0x47D6DE82', 'stamp == 0x49D15892', 2),            # CryAction
-    ('CryMT.cpp', 'stamp == 0x47D6E17A', 'stamp == 0x49D15913', 1),            # CryInput
-    ('CryMT.cpp', 'TimeDateStamp != 0x47D6E2DF', 'TimeDateStamp != 0x49D15938', 1),  # CryPhysics (same size 0x451000)
-    ('CryMT.cpp', '[0x280 / 8]', '[0x290 / 8]', 2),                          # ISystem::GetViewCamera: +2 slots in Wars
-    ('CryMT.cpp', '(tod))[4])(tod)', '(tod))[5])(tod)', 1),                  # ITimeOfDay::GetTime (ResetVariables at 3)
-    ('CryMT.cpp', '(tod))[3])(tod, hours, force)', '(tod))[4])(tod, hours, force)', 1),  # ITimeOfDay::SetTime
-    ('CryMT.cpp', 'mod + 0xBBAA8', 'mod + 0xBBAD8', 1),                      # CRenderProxy's IRenderNode vtable (RTTI)
     ('CryMT.cpp', 'is not the Crysis 1.2.1 64-bit build 6156 module', 'is not the Crysis Wars 64-bit build 6729 module', 1),
+    ('engine/console_save.inc', 'stamp == 0x47D6DE82', 'stamp == 0x49D15892', 2),            # CryAction
+    ('engine/console_save.inc', 'stamp == 0x47D6E17A', 'stamp == 0x49D15913', 1),            # CryInput
+    ('engine/console_save.inc', '[0x280 / 8]', '[0x290 / 8]', 1),                            # ISystem::GetViewCamera: +2 slots in Wars
+    ('engine/console_save.inc', '(tod))[4])(tod)', '(tod))[5])(tod)', 1),                    # ITimeOfDay::GetTime (ResetVariables at 3)
+    ('engine/console_save.inc', '(tod))[3])(tod, hours, force)', '(tod))[4])(tod, hours, force)', 1),  # ITimeOfDay::SetTime
+    ('engine/render_thread.inc', '[0x280 / 8]', '[0x290 / 8]', 1),                           # ISystem::GetViewCamera in CasterCensus
+    ('engine/locks_fences.inc', 'TimeDateStamp != 0x47D6E2DF', 'TimeDateStamp != 0x49D15938', 1),  # CryPhysics (same size 0x451000)
+    ('engine/skinning_level.inc', 'mod + 0xBBAA8', 'mod + 0xBBAD8', 1),                      # CRenderProxy's IRenderNode vtable (RTTI)
 ]
 
 
