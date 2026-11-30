@@ -504,6 +504,12 @@
                      ::CryMTConsoleCommand("crymt_pbrscan");
              },
              true, nullptr},
+            {3, "PBR: свечение (.pbr)|PBR: emissive (.pbr)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return PbrEmisOn() ? 1 : 0; }, [] { return PbrFilesOn() && PbrEmisBase() ? 1 : 0; },
+             [](int v) { g_giControl.pbrEmis = v; }, true, nullptr},
+            {3, "PBR: яркость свечения (%)|PBR: emissive scale (%)", 0, 500, 25, false, nullptr, 1.0f, "%.0f%%",
+             [] { return std::min(PbrEmisScale(), 500); }, [] { return std::min(PbrEmisScaleBase(), 500); },
+             [](int v) { g_giControl.pbrEmisScale = v; }, true, nullptr},
             {3, "Форма отражения (EnvBRDF)|Reflection shape (EnvBRDF)", 0, 4, 1, false, pct5, 0, nullptr,
              [] {
                  const int on = g_giControl.pbrEnv < 0 ? (GiBase().pbrEnv ? 1 : 0) : g_giControl.pbrEnv.load();

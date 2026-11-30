@@ -361,6 +361,52 @@
         Log("tone mapping: %s (exposure scale %.3f)", names[mode], data[1]);
     }
 
+    void UpdatePbrParams()
+    {
+        if (!m_pbrParam)
+        {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = 1;
+            d.Height = 1;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            d.SampleDesc.Count = 1;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSrvState, nullptr, __uuidof(ID3D12Resource),
+                                                      reinterpret_cast<void**>(&m_pbrParam))))
+            {
+                m_pbrParam = nullptr;
+                return;
+            }
+            m_pbrParamSrv = g_srvCpu.Alloc();
+            g.dev->CreateShaderResourceView(m_pbrParam, nullptr, m_pbrParamSrv);
+        }
+        const float scale = PbrEmisOn() ? (static_cast<float>(PbrEmisScale()) / 10000.0f) : 0.0f;
+        const float data[4] = {scale, 0.0f, 0.0f, 0.0f};
+        if (!memcmp(data, m_pbrParamLast, sizeof(data)))
+            return;
+        const UploadAlloc up = FrameUpload(256, 512);
+        if (!up.cpu)
+            return;
+        memcpy(up.cpu, data, sizeof(data));
+        m_barriers.push_back(Transition(m_pbrParam, kSrvState, D3D12_RESOURCE_STATE_COPY_DEST));
+        FlushBarriers();
+        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+        dst.pResource = m_pbrParam;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.pResource = up.res;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint.Offset = up.offset;
+        src.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 1, 256};
+        NoteCopy("pbrparams", dst, 0, 0, 0, src, nullptr);
+        m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        m_barriers.push_back(Transition(m_pbrParam, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
+        memcpy(m_pbrParamLast, data, sizeof(data));
+    }
+
     // The Forward+ test (CRYMT_FPLUS=1 or the engine page's Num1): -1 until the panel sets it.
     static bool FPlusOn()
     {
@@ -583,7 +629,10 @@
         if (info->valid && g_jitterPlaceholder)
             UpdateFrameTexture(info);
         if (info->valid)
+        {
             UpdatePostParams();
+            UpdatePbrParams();
+        }
         if (info->valid && g_fplusPlaceholder)
             UpdateFPlus(info);
         g_wantPassMatrices.store(Gi().on && ((Gi().geometry && (Gi().shadowGeometry || Gi().cubeGeometry || Gi().cubeInject)) ||

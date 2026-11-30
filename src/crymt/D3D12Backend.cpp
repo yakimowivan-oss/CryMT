@@ -26,6 +26,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -207,7 +208,9 @@ struct ResourceInfo
     uint64_t gpuWriteSerial = 0, gpuReadSerial = 0;            // staging: last main lists copying into / out of it
     uint8_t* stagingCpu = nullptr;
     bool envCube = false; // a material's environment cube map (see IsEnvCube)
-    std::atomic<ID3D10ShaderResourceView*> pbrView{nullptr};   // .pbr companion view (_ra.dds) for direct lookup
+    std::atomic<ID3D10ShaderResourceView*> pbrView{nullptr}; // .pbr companion view (_ra.dds) for direct lookup
+    struct PbrEmisBinding;
+    std::atomic<const PbrEmisBinding*> pbrEmis{nullptr}; // .pbr emissive binding (_emis.dds / scalar + 1x1 metadata)
 };
 
 ResourceInfo* Info(ID3D10Resource* r);
@@ -243,12 +246,38 @@ ID3D10ShaderResourceView* g_pbrDebugView; // 4x4 RGBA8 (R 10 = roughness 0.04, G
 std::atomic<int> g_pbrCount{0};
 uint64_t g_pbrBinds = 0; // draws that took a material's _ra.dds (stream thread)
 
+struct ResourceInfo::PbrEmisBinding
+{
+    ID3D10ShaderResourceView* texView = nullptr;  // _emis.dds (AddRef'd) or nullptr for scalar emissive
+    ID3D10ShaderResourceView* metaView = nullptr; // 1x1 R32G32B32A32_FLOAT (r*nits, g*nits, b*nits, 1 map / 2 scalar)
+};
+using PbrEmisBinding = ResourceInfo::PbrEmisBinding;
+struct PbrEmisMetaKey
+{
+    uint32_t w[4];
+    bool operator==(const PbrEmisMetaKey& o) const { return memcmp(w, o.w, sizeof(w)) == 0; }
+};
+struct PbrEmisMetaHash
+{
+    size_t operator()(const PbrEmisMetaKey& k) const
+    {
+        return static_cast<size_t>(k.w[0] * 2654435761u) ^ (static_cast<size_t>(k.w[1]) << 7) ^
+               (static_cast<size_t>(k.w[2]) << 15) ^ (static_cast<size_t>(k.w[3]) << 23);
+    }
+};
+std::unordered_map<const ResourceInfo*, std::unique_ptr<PbrEmisBinding>> g_pbrEmisBindings;
+std::vector<std::unique_ptr<PbrEmisBinding>> g_pbrEmisRetired; // kept for session so lock-free stream readers never chase freed pointers
+std::unordered_map<PbrEmisMetaKey, ID3D10ShaderResourceView*, PbrEmisMetaHash> g_pbrEmisMetaCache;
+std::atomic<int> g_pbrEmisCount{0};
+uint64_t g_pbrEmisBinds = 0;
+
 // Called from Texture12::Destroy under g_pbrLock so freed texture addresses cannot retain stale views.
 void UnregisterPbrTexture(ResourceInfo* key)
 {
     if (!key)
         return;
     key->pbrView.store(nullptr, std::memory_order_release);
+    key->pbrEmis.store(nullptr, std::memory_order_release);
     std::lock_guard<std::mutex> guard(g_pbrLock);
     const auto it = g_pbrViews.find(key);
     if (it != g_pbrViews.end())
@@ -257,6 +286,13 @@ void UnregisterPbrTexture(ResourceInfo* key)
         g_pbrViews.erase(it);
         g_pbrSerial.fetch_add(1, std::memory_order_release);
         g_pbrCount.store(static_cast<int>(g_pbrViews.size()));
+    }
+    const auto eit = g_pbrEmisBindings.find(key);
+    if (eit != g_pbrEmisBindings.end())
+    {
+        g_pbrEmisRetired.push_back(std::move(eit->second));
+        g_pbrEmisBindings.erase(eit);
+        g_pbrEmisCount.store(static_cast<int>(g_pbrEmisBindings.size()));
     }
 }
 const ResourceInfo* g_giPlaceholder; // Textures/CryMT/gi.dds, see IsGiPlaceholder
@@ -926,7 +962,7 @@ private:
         Srv12* srv[D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
         Sampler12* sampler[D3D10_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
         UINT srvEnd = 0; // highest slot ever set + 1, for hazard scans
-        uint16_t srvBoundMask = 0; // non-null slots in [0, kTableSrvs)
+        uint32_t srvBoundMask = 0; // non-null slots in [0, kTableSrvs)
         D3D12_GPU_VIRTUAL_ADDRESS cbApplied[8] = {};
         bool srvDirty = true, samplerDirty = true;
         UINT srvApplied = 0, samplerApplied = 0;
@@ -1220,6 +1256,10 @@ private:
     ID3D12Resource* m_postParam = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE m_postParamSrv{};
     float m_postParamLast[4] = {-1, -1, -1, -1};
+    // Illum's .pbr emissive parameters (UpdatePbrParams; Settings.cpp CryMT_PbrParam): 1x1 RGBA32F, x = scale (HDR per nit).
+    ID3D12Resource* m_pbrParam = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE m_pbrParamSrv{};
+    float m_pbrParamLast[4] = {-1, -1, -1, -1};
     ID3D12RootSignature* m_vfogRoot = nullptr;
     ID3D12PipelineState* m_vfogPso = nullptr;
     bool m_vfogFailed = false;
@@ -1747,11 +1787,92 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view)
     return true;
 }
 
+// Registers (or clears when color == null / intensity <= 0) the emissive map and tint*nits metadata for a diffuse texture.
+bool Dx12PbrRegisterEmissive(ID3D10Resource* diffuse, ID3D10ShaderResourceView* emisTex, const float color[3], float intensity, bool hasMap)
+{
+    using namespace dx12;
+    if (!diffuse || !g_texture2DVtable || *reinterpret_cast<void* const*>(diffuse) != g_texture2DVtable)
+        return false;
+    ResourceInfo* key = Info(diffuse);
+    if (!key)
+        return false;
+    if (!color || intensity <= 0.0f || (hasMap && !emisTex))
+    {
+        key->pbrEmis.store(nullptr, std::memory_order_release);
+        std::lock_guard<std::mutex> guard(g_pbrLock);
+        const auto it = g_pbrEmisBindings.find(key);
+        if (it != g_pbrEmisBindings.end())
+        {
+            g_pbrEmisRetired.push_back(std::move(it->second));
+            g_pbrEmisBindings.erase(it);
+            g_pbrEmisCount.store(static_cast<int>(g_pbrEmisBindings.size()));
+        }
+        return true;
+    }
+    const float meta[4] = {color[0] * intensity, color[1] * intensity, color[2] * intensity, hasMap ? 1.0f : 2.0f};
+    PbrEmisMetaKey mkey{};
+    static_assert(sizeof(mkey) == sizeof(meta));
+    memcpy(mkey.w, meta, sizeof(meta));
+    ID3D10ShaderResourceView* metaView = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(g_pbrLock);
+        const auto it = g_pbrEmisMetaCache.find(mkey);
+        if (it != g_pbrEmisMetaCache.end())
+            metaView = it->second;
+    }
+    if (!metaView && g_device)
+    {
+        D3D10_TEXTURE2D_DESC d{1, 1, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D10_USAGE_IMMUTABLE, D3D10_BIND_SHADER_RESOURCE, 0, 0};
+        D3D10_SUBRESOURCE_DATA init{meta, sizeof(meta), 0};
+        ID3D10Texture2D* tex = nullptr;
+        ID3D10ShaderResourceView* created = nullptr;
+        if (SUCCEEDED(g_device->CreateTexture2D(&d, &init, &tex)) && tex)
+        {
+            g_device->CreateShaderResourceView(tex, nullptr, &created);
+            tex->Release();
+        }
+        if (created)
+        {
+            std::lock_guard<std::mutex> guard(g_pbrLock);
+            auto [it, inserted] = g_pbrEmisMetaCache.emplace(mkey, created);
+            metaView = it->second;
+            if (!inserted)
+                created->Release();
+        }
+    }
+    if (!metaView)
+        return false;
+    ID3D10ShaderResourceView* texView = hasMap ? emisTex : nullptr;
+    std::lock_guard<std::mutex> guard(g_pbrLock);
+    const auto existing = g_pbrEmisBindings.find(key);
+    if (existing != g_pbrEmisBindings.end() && existing->second->texView == texView && existing->second->metaView == metaView)
+        return true;
+    auto bind = std::make_unique<PbrEmisBinding>();
+    bind->texView = texView;
+    bind->metaView = metaView;
+    if (texView)
+        texView->AddRef();
+    metaView->AddRef();
+    const PbrEmisBinding* raw = bind.get();
+    if (existing != g_pbrEmisBindings.end())
+        g_pbrEmisRetired.push_back(std::move(existing->second));
+    g_pbrEmisBindings[key] = std::move(bind);
+    g_pbrEmisCount.store(static_cast<int>(g_pbrEmisBindings.size()));
+    key->pbrEmis.store(raw, std::memory_order_release);
+    return true;
+}
+
 // How many draws took a .pbr view, and how many materials are registered (crymt_stats).
 void Dx12PbrStats(uint64_t* binds, int* materials)
 {
     *binds = dx12::g_pbrBinds;
     *materials = dx12::g_pbrCount.load();
+}
+
+void Dx12PbrEmisStats(uint64_t* binds, int* materials)
+{
+    *binds = dx12::g_pbrEmisBinds;
+    *materials = dx12::g_pbrEmisCount.load();
 }
 
 void Dx12SceneDone(const DlssSceneInfo* info)

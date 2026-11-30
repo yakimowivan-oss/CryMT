@@ -41,6 +41,7 @@ using namespace ce2;
 
 // D3DLayer.cpp: the D3D10 layer, the command stream and the D3D12 back end.
 void Dx12PbrStats(uint64_t* binds, int* materials); // D3D12Backend.cpp: the .pbr companions bound
+void Dx12PbrEmisStats(uint64_t* binds, int* materials); // D3D12Backend.cpp: .pbr emissive bound
 void D3DLayerOnDll(const wchar_t* name, size_t chars, uintptr_t base);
 void D3DLayerFrame(void* device);
 void D3DLayerWriteStats();
@@ -213,7 +214,7 @@ uint64_t g_windowSum;
 uint64_t g_otherEndEf;
 double g_qpcToMs;
 char g_setupLog[8192]; // 2048 was full in long editor sessions (the .pbr scan's line was lost, 2026-11-26)
-uint64_t g_pbrLookups, g_pbrFound, g_pbrRegistered; // PbrRegisterTick: albedo lookups, found loaded, _ra registrations
+uint64_t g_pbrLookups, g_pbrFound, g_pbrRegistered, g_pbrEmisRegistered; // PbrRegisterTick: albedo lookups, found loaded, _ra / emissive registrations
 
 struct TraceEntry
 {
@@ -1332,13 +1333,16 @@ void WriteStats()
                 static_cast<unsigned long long>(g_gcDeferred));
         if (PbrMaterialCount())
         {
-            uint64_t binds = 0;
-            int registered = 0;
+            uint64_t binds = 0, emisBinds = 0;
+            int registered = 0, emisRegistered = 0;
             Dx12PbrStats(&binds, &registered);
-            fprintf(f, "pbr companions: %zu materials in .pbr files, %d diffuse textures registered, %llu draws took a _ra.dds; albedo lookups %llu, "
-                       "loaded by the game %llu (only those get their _ra.dds), registrations %llu\n",
-                    PbrMaterialCount(), registered, static_cast<unsigned long long>(binds), static_cast<unsigned long long>(g_pbrLookups),
-                    static_cast<unsigned long long>(g_pbrFound), static_cast<unsigned long long>(g_pbrRegistered));
+            Dx12PbrEmisStats(&emisBinds, &emisRegistered);
+            fprintf(f, "pbr companions: %zu materials in .pbr files, %d diffuse textures registered, %llu draws took a _ra.dds; "
+                       "emissive %d registered, %llu draws; albedo lookups %llu, loaded by the game %llu, registrations %llu (emis %llu)\n",
+                    PbrMaterialCount(), registered, static_cast<unsigned long long>(binds), emisRegistered,
+                    static_cast<unsigned long long>(emisBinds), static_cast<unsigned long long>(g_pbrLookups),
+                    static_cast<unsigned long long>(g_pbrFound), static_cast<unsigned long long>(g_pbrRegistered),
+                    static_cast<unsigned long long>(g_pbrEmisRegistered));
         }
         {
             uint64_t autoAll = 0;

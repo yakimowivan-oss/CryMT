@@ -33,9 +33,9 @@
                 if (start + i < kTableSrvs)
                 {
                     if (v)
-                        st.srvBoundMask |= static_cast<uint16_t>(1u << (start + i));
+                        st.srvBoundMask |= (1u << (start + i));
                     else
-                        st.srvBoundMask &= static_cast<uint16_t>(~(1u << (start + i)));
+                        st.srvBoundMask &= ~(1u << (start + i));
                 }
             }
         }
@@ -129,7 +129,10 @@
         auto* v = static_cast<PS12*>(s);
         if (v != m_ps)
         {
-            const auto env = [](const PS12* p) { return p && (p->envCubeSlot >= 0 || p->env2DSlot >= 0); };
+            const auto env = [](const PS12* p) {
+                return p && (p->envCubeSlot >= 0 || p->env2DSlot >= 0 || p->pbrSlot >= 0 || p->pbrEmisMetaSlot >= 0 ||
+                             p->pbrParamSlot >= 0);
+            };
             if (env(v) || env(m_ps))
                 m_stage[kPS].srvDirty = true;
             Bind(m_ps, v);
@@ -219,7 +222,7 @@
                     Bind(st.srv[i], static_cast<Srv12*>(nullptr));
                     st.srvDirty = true;
                     if (i < kTableSrvs)
-                        st.srvBoundMask &= static_cast<uint16_t>(~(1u << i));
+                        st.srvBoundMask &= ~(1u << i);
                 }
     }
 

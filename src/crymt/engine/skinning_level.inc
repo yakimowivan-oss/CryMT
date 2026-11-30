@@ -60,6 +60,7 @@ void PaceFrame()
 // null and its map never gained them, 2026-11-19), so materials are not looked up at all.
 ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb);
 bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view);
+bool Dx12PbrRegisterEmissive(ID3D10Resource* diffuse, ID3D10ShaderResourceView* emisTex, const float color[3], float intensity, bool hasMap);
 void Dx12PbrStats(uint64_t* binds, int* materials);
 namespace
 {
@@ -69,11 +70,18 @@ struct PbrRegistration
     uintptr_t texture = 0;                     // the CTexture (one reference held for the run)
     ID3D10Resource* deviceTexture = nullptr;   // what was registered
     ID3D10ShaderResourceView* view = nullptr;  // the _ra.dds view currently registered on deviceTexture
+    ID3D10ShaderResourceView* emisView = nullptr; // _emis.dds (sRGB) view currently registered, or null for scalar
+    float emisColor[3] = {};
+    float emisIntensity = 0.0f;
+    bool emisHasMap = false;
+    bool raRegistered = false;
+    bool emisRegistered = false;
     int logs = 0;
     uint64_t retryAt = 0;                      // a failed registration is tried again from this tick frame (as rarely as before: 64 frames)
 };
 std::map<std::string, PbrRegistration> g_pbrRegs; // keyed by PbrTextureKey(albedo), survives rescans without extra AddRef
-std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrViewByPath; // (path, writeTime): kept for the run
+std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrViewByPath; // _ra.dds (linear): kept for the run
+std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrEmisViewByPath; // _emis.dds (sRGB): kept for the run
 
 uint64_t FileWriteTicks(const std::wstring& path)
 {
@@ -147,19 +155,31 @@ void PbrRegisterTick()
             if (!kv.second.deviceTexture)
                 continue;
             const PbrMaterial* cur = PbrForTexture(kv.first.c_str());
-            if (!cur || (cur->roughnessMap.empty() && cur->aoMap.empty()))
+            if ((!cur || !PbrHasRA(*cur)) && kv.second.raRegistered)
             {
                 Dx12PbrRegister(kv.second.deviceTexture, nullptr);
-                kv.second.deviceTexture = nullptr;
                 kv.second.view = nullptr;
+                kv.second.raRegistered = false;
             }
+            if ((!cur || !PbrHasEmissive(*cur)) && kv.second.emisRegistered)
+            {
+                Dx12PbrRegisterEmissive(kv.second.deviceTexture, nullptr, nullptr, 0.0f, false);
+                kv.second.emisView = nullptr;
+                kv.second.emisIntensity = 0.0f;
+                kv.second.emisHasMap = false;
+                kv.second.emisRegistered = false;
+            }
+            if (!kv.second.raRegistered && !kv.second.emisRegistered)
+                kv.second.deviceTexture = nullptr;
         }
     }
     int lookups = 0;
     for (size_t n = 0; n < list.size(); n++)
     {
         const PbrMaterial* m = list[(cursor + n) % list.size()];
-        if ((m->roughnessMap.empty() && m->aoMap.empty()) || m->albedo.empty())
+        const bool wantRa = PbrHasRA(*m);
+        const bool wantEmis = PbrHasEmissive(*m);
+        if ((!wantRa && !wantEmis) || m->albedo.empty())
             continue;
         PbrRegistration& reg = g_pbrRegs[PbrTextureKey(m->albedo.c_str())];
         if (!reg.texture)
@@ -175,32 +195,103 @@ void PbrRegisterTick()
                 continue;
         }
         auto* device = *reinterpret_cast<ID3D10Resource* const*>(reg.texture + 0x28);
-        if (!device || (!wholePass && device == reg.deviceTexture && reg.view) || frames < reg.retryAt)
+        if (!device || frames < reg.retryAt)
             continue;
-        const std::wstring path = PbrFilePath(m->roughnessMap.empty() ? m->aoMap : m->roughnessMap);
-        const uint64_t stamp = path.empty() ? 0 : FileWriteTicks(path);
-        ID3D10ShaderResourceView*& view = g_pbrViewByPath[{path, stamp}];
-        if (device == reg.deviceTexture && view && view == reg.view)
+        const bool devChanged = device != reg.deviceTexture;
+        const bool checkRa = wantRa && (devChanged || !reg.raRegistered || wholePass);
+        const bool checkEmis = wantEmis && (devChanged || !reg.emisRegistered || wholePass ||
+                                            reg.emisIntensity != m->intensity ||
+                                            memcmp(reg.emisColor, m->emissive, sizeof(reg.emisColor)) != 0 ||
+                                            reg.emisHasMap != (!m->emissiveMap.empty()));
+        if (!checkRa && !checkEmis)
             continue;
-        if (!view && !path.empty())
-            view = Dx12PbrLoadDds(path.c_str(), false);
-        const bool ok = view && Dx12PbrRegister(device, view);
-        if (ok)
+        bool anyFailed = false;
+        if (checkRa)
         {
-            if (reg.deviceTexture != device)
-                g_pbrRegistered++;
+            const std::wstring path = PbrFilePath(m->roughnessMap.empty() ? m->aoMap : m->roughnessMap);
+            const uint64_t stamp = path.empty() ? 0 : FileWriteTicks(path);
+            ID3D10ShaderResourceView*& view = g_pbrViewByPath[{path, stamp}];
+            if (!view && !path.empty())
+                view = Dx12PbrLoadDds(path.c_str(), false);
+            if (!devChanged && view && view == reg.view && reg.raRegistered)
+            {
+                // unchanged _ra.dds on the same device texture
+            }
+            else
+            {
+                const bool ok = view && Dx12PbrRegister(device, view);
+                if (ok)
+                {
+                    if (!reg.raRegistered || devChanged)
+                        g_pbrRegistered++;
+                    reg.view = view;
+                    reg.raRegistered = true;
+                }
+                else
+                    anyFailed = true;
+                if ((!ok && reg.logs < 3) || (ok && g_pbrRegistered <= 20))
+                {
+                    reg.logs++;
+                    FocusLog("frame %llu: pbr %s: %s (texture %p, device %p, view %p)", static_cast<unsigned long long>(g_frame),
+                             m->albedo.c_str(),
+                             ok ? "registered" : path.empty() ? "its _ra.dds not found" : view ? "the device texture is not the back end's" : "_ra.dds not loaded",
+                             reinterpret_cast<void*>(reg.texture), static_cast<void*>(device), static_cast<void*>(view));
+                }
+            }
+        }
+        if (checkEmis)
+        {
+            const bool hasMap = !m->emissiveMap.empty();
+            std::wstring emisPath;
+            ID3D10ShaderResourceView* emisView = nullptr;
+            bool mapOk = true;
+            if (hasMap)
+            {
+                emisPath = PbrFilePath(m->emissiveMap);
+                const uint64_t stamp = emisPath.empty() ? 0 : FileWriteTicks(emisPath);
+                ID3D10ShaderResourceView*& cached = g_pbrEmisViewByPath[{emisPath, stamp}];
+                if (!cached && !emisPath.empty())
+                    cached = Dx12PbrLoadDds(emisPath.c_str(), true); // _emis.dds is sRGB
+                emisView = cached;
+                mapOk = emisView != nullptr;
+            }
+            if (!devChanged && reg.emisRegistered && reg.emisView == emisView && reg.emisHasMap == hasMap &&
+                reg.emisIntensity == m->intensity && memcmp(reg.emisColor, m->emissive, sizeof(reg.emisColor)) == 0)
+            {
+                // unchanged emissive on the same device texture
+            }
+            else
+            {
+                const bool ok = mapOk && Dx12PbrRegisterEmissive(device, emisView, m->emissive, m->intensity, hasMap);
+                if (ok)
+                {
+                    if (!reg.emisRegistered || devChanged)
+                        g_pbrEmisRegistered++;
+                    reg.emisView = emisView;
+                    memcpy(reg.emisColor, m->emissive, sizeof(reg.emisColor));
+                    reg.emisIntensity = m->intensity;
+                    reg.emisHasMap = hasMap;
+                    reg.emisRegistered = true;
+                }
+                else
+                    anyFailed = true;
+                if ((!ok && reg.logs < 3) || (ok && g_pbrEmisRegistered <= 20))
+                {
+                    reg.logs++;
+                    FocusLog("frame %llu: pbr emissive %s: %s (hasMap %d, nits %.1f, device %p, view %p)",
+                             static_cast<unsigned long long>(g_frame), m->albedo.c_str(),
+                             ok ? "registered"
+                                : (hasMap && emisPath.empty()) ? "_emis.dds not found"
+                                : (hasMap && !emisView) ? "_emis.dds not loaded"
+                                : "the device texture is not the back end's",
+                             hasMap ? 1 : 0, m->intensity, static_cast<void*>(device), static_cast<void*>(emisView));
+                }
+            }
+        }
+        if (reg.raRegistered || reg.emisRegistered)
             reg.deviceTexture = device;
-            reg.view = view;
-        }
-        else
+        if (anyFailed)
             reg.retryAt = frames + 64;
-        if ((!ok && reg.logs < 3) || (ok && g_pbrRegistered <= 20))
-        {
-            reg.logs++;
-            FocusLog("frame %llu: pbr %s: %s (texture %p, device %p, view %p)", static_cast<unsigned long long>(g_frame), m->albedo.c_str(),
-                     ok ? "registered" : path.empty() ? "its _ra.dds not found" : view ? "the device texture is not the back end's" : "_ra.dds not loaded",
-                     reinterpret_cast<void*>(reg.texture), static_cast<void*>(device), static_cast<void*>(view));
-        }
     }
 }
 } // namespace

@@ -57,6 +57,34 @@
         const int live = g_giControl.pbrFiles;
         return live >= 0 ? std::min(live, 2) : base;
     }
+    static bool PbrEmisBase()
+    {
+        static const bool base = [] {
+            wchar_t v[8] = {};
+            return !GetEnvironmentVariableW(L"CRYMT_PBR_EMISSIVE", v, 8) || wcscmp(v, L"0") != 0;
+        }();
+        return base;
+    }
+    static bool PbrEmisOn()
+    {
+        if (!PbrFilesOn())
+            return false;
+        const int live = g_giControl.pbrEmis;
+        return live >= 0 ? (live != 0) : PbrEmisBase();
+    }
+    static int PbrEmisScaleBase()
+    {
+        static const int base = [] {
+            wchar_t v[16] = {};
+            return GetEnvironmentVariableW(L"CRYMT_PBR_EMISSIVE_SCALE", v, 16) ? std::min(std::max(_wtoi(v), 0), 2000) : 100;
+        }();
+        return base;
+    }
+    static int PbrEmisScale()
+    {
+        const int live = g_giControl.pbrEmisScale;
+        return live >= 0 ? std::min(std::max(live, 0), 2000) : PbrEmisScaleBase();
+    }
 
     // The ocean's reflection (reflections phases 0 and 1): 0 planar, 1 the environment cube, 2 SSR + the cube;
     // CRYMT_WATERCUBE=1/2 or the reflections page.

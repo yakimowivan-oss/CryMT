@@ -119,6 +119,8 @@ struct GiControl
     std::atomic<int> pbrEnv{-1}, specShadow{-1}, envSun{-1}; // ... its environment shape, no highlight in shadow, the
                                                              // environment's sun hidden in shadow 1 / 0; -1 as CRYMT_*
     std::atomic<int> pbrFiles{-1}; // the .pbr companions' maps (Illum) 1 / 0; -1 as CRYMT_PBR_FILES
+    std::atomic<int> pbrEmis{-1};  // .pbr emissive (_emis.dds / scalar value) on Illum: 1 / 0; -1 as CRYMT_PBR_EMISSIVE (1)
+    std::atomic<int> pbrEmisScale{-1}; // .pbr emissive nits->HDR scale percent (100 = 0.01 HDR/nit); -1 as CRYMT_PBR_EMISSIVE_SCALE (100)
     std::atomic<int> taaFeedback{-1}, taaGamma{-1}, taaSharpen{-1}; // TAA tuning, percent; -1 as CRYMT_TAA_*
     std::atomic<int> taaStatic{-1}; // ... this frame's share on still pixels whose change is the jitter's, percent (0: off)
     std::atomic<int> decals{1};        // the panel's decals row: e_decals 1 / 0 sent

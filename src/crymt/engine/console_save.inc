@@ -476,6 +476,10 @@ void RunTestCommands()
                 g_giControl.pbrLightFresnel = v, keepGi = true;
             else if (_stricmp(name, "pbrfiles") == 0) // the .pbr companions' roughness and AO on Illum 1 / 0
                 g_giControl.pbrFiles = v, keepGi = true;
+            else if (_stricmp(name, "pbremis") == 0) // .pbr emissive (_emis.dds / scalar value) on Illum 1 / 0
+                g_giControl.pbrEmis = v ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "pbremisscale") == 0) // .pbr emissive nits->HDR scale percent (100 = 0.01 HDR/nit)
+                g_giControl.pbrEmisScale = std::min(std::max(v, 0), 2000), keepGi = true;
             else if (_stricmp(name, "aa") == 0) // the anti-aliasing mode, GiControl.h kAa*: 0 none, 1 SMAA 1x, 2 the game's
                 SetAaMode(v), keepGi = true;      // edge blur, 3 both, 4 DLAA, 5 SMAA's edges, 6 SMAA on the left half
             else if (_stricmp(name, "taafeedback") == 0) // TAA: the history's share, percent (90)

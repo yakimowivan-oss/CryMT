@@ -351,15 +351,26 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
         if (const Json* em = m.Get("emissive"))
         {
             e.emissiveMap = em->Str("map");
-            if (const Json* v = em->Get("value"); v && v->kind == Json::kArray && v->items.size() >= 3)
+            const Json* v = em->Get("value");
+            if (v && v->kind == Json::kArray && v->items.size() >= 3)
+            {
                 for (int k = 0; k < 3; k++)
                     e.emissive[k] = static_cast<float>(v->items[k].number);
-            e.intensity = static_cast<float>(em->Num("intensity", m.Num("intensity", 0)));
+            }
+            else if (!e.emissiveMap.empty())
+            {
+                e.emissive[0] = e.emissive[1] = e.emissive[2] = 1.0f;
+            }
+            const bool hasIntensity = em->Get("intensity") != nullptr || m.Get("intensity") != nullptr;
+            if (hasIntensity)
+                e.intensity = static_cast<float>(em->Num("intensity", m.Num("intensity", 0)));
+            else if (!e.emissiveMap.empty() || e.emissive[0] > 0.0f || e.emissive[1] > 0.0f || e.emissive[2] > 0.0f)
+                e.intensity = 100.0f;
         }
         const std::string key = PathKey(albedo.c_str());
         const auto existing = table.find(key);
-        const bool hasMaps = !e.roughnessMap.empty() || !e.aoMap.empty();
-        if (existing != table.end() && !hasMaps && (!existing->second.roughnessMap.empty() || !existing->second.aoMap.empty()))
+        const bool hasData = PbrHasRA(e) || PbrHasEmissive(e);
+        if (existing != table.end() && !hasData && (PbrHasRA(existing->second) || PbrHasEmissive(existing->second)))
         {
             materials++;
             continue;

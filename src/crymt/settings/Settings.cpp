@@ -1375,12 +1375,19 @@ half3 CryMT_SpecFresnel(half3 spec, half3 acc, half NdotE, half specPow, half3 l
   return spec + (env - env * gloss) * w + lightsW;
 }
 
-// The material's .pbr companion (Sandbox X's importer; CryMT's Pbr.cpp finds it, the back end binds its _ra.dds here in
-// place of Textures/CryMT/pbr.dds for the draws of a material that has one): x roughness r (perceptual), y AO (indirect
-// light only), z 1 when there is one (the placeholder's alpha is under 0.5, BC5 reads alpha 1). Only Illum reads it: a
-// constant 0 mark elsewhere drops the read and the sampler (D3D10's 16 samplers).
+// The material's .pbr companion (Sandbox X's importer; CryMT's Pbr.cpp finds it): CryMT_PbrSampler receives _ra.dds
+// (R = perceptual roughness, G = AO, A = 1); CryMT_PbrEmisTex receives _emis.dds (sRGB); CryMT_PbrEmisMeta holds
+// 1x1 RGBA32F (r*nits, g*nits, b*nits, 1 = map / 2 = scalar); CryMT_PbrParam holds 1x1 RGBA32F (x = HDR per nit scale).
+// Only Illum reads them (pPass.crymtLightPbr.w = 1): a single SamplerState avoids hitting D3D10's 16-sampler limit.
 #if D3D10
-sampler2D CryMT_PbrSampler = sampler_state
+SamplerState CryMT_PbrSampState
+{
+  Filter = MIN_MAG_MIP_LINEAR;
+  AddressU = Wrap;
+  AddressV = Wrap;
+};
+
+Texture2D CryMT_PbrSampler = sampler_state
 {
   Texture = Textures/CryMT/pbr.dds;
   MinFilter = LINEAR;
@@ -1390,13 +1397,60 @@ sampler2D CryMT_PbrSampler = sampler_state
   AddressV = Wrap;
 };
 
+Texture2D CryMT_PbrEmisTex = sampler_state
+{
+  Texture = Textures/CryMT/pbr.dds;
+  MinFilter = LINEAR;
+  MagFilter = LINEAR;
+  MipFilter = LINEAR;
+  AddressU = Wrap;
+  AddressV = Wrap;
+};
+
+Texture2D CryMT_PbrEmisMeta = sampler_state
+{
+  Texture = Textures/CryMT/pbr.dds;
+  MinFilter = POINT;
+  MagFilter = POINT;
+  MipFilter = NONE;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
+Texture2D CryMT_PbrParam = sampler_state
+{
+  Texture = Textures/CryMT/pbr.dds;
+  MinFilter = POINT;
+  MagFilter = POINT;
+  MipFilter = NONE;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
 half4 CryMT_PbrRA(float2 uv)
 {
-  half4 t = tex2D(CryMT_PbrSampler, uv);
+  half4 t = CryMT_PbrSampler.Sample(CryMT_PbrSampState, uv);
   return half4(t.r, t.g, t.a > 0.5 ? 1 : 0, 0);
+}
+
+half3 CryMT_PbrEmissive(float2 uv)
+{
+  float4 meta = CryMT_PbrEmisMeta.Load(int3(0, 0, 0));
+  if (meta.w < 0.5)
+    return 0;
+  float scale = CryMT_PbrParam.Load(int3(0, 0, 0)).x;
+  if (scale <= 0)
+    return 0;
+  float3 col = meta.w > 1.5 ? meta.rgb : CryMT_PbrEmisTex.Sample(CryMT_PbrSampState, uv).rgb * meta.rgb;
+  return (half3)(col * scale);
 }
 #else
 half4 CryMT_PbrRA(float2 uv)
+{
+  return 0;
+}
+
+half3 CryMT_PbrEmissive(float2 uv)
 {
   return 0;
 }
@@ -2575,7 +2629,11 @@ std::wstring InstallGi()
                               "  pPass.cAmbientAcc.xyz *= lerp(1, pPass.crymtPbr.y, pPass.crymtPbr.z); // CryMT: the .pbr's AO on the indirect light\n"
                               "  half3 cDiffuse = ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) * pPass.cDiffuseMap.xyz;  // 3 alu\n"
                               "  if (pPass.crymtLightPbr.z > 0.5) // CryMT PBR-lite: energy conservation\n"
-                              "    cDiffuse *= CryMT_DiffuseKeep(pPass.cGlossMap.xyz * MatSpecColor.xyz, pPass.fNdotE, pPass.fSpecPow);"))) &&
+                              "    cDiffuse *= CryMT_DiffuseKeep(pPass.cGlossMap.xyz * MatSpecColor.xyz, pPass.fNdotE, pPass.fSpecPow);") &&
+                      Replace(frag, "  if (pPass.bAlphaGlow)\n  {\n    cOut.xyz += pPass.cDiffuseMap.w * pPass.cDiffuseMap.xyz * pPass.fAlphaGlow_Multiplier;\n  }\n",
+                              "  if (pPass.bAlphaGlow)\n  {\n    cOut.xyz += pPass.cDiffuseMap.w * pPass.cDiffuseMap.xyz * pPass.fAlphaGlow_Multiplier;\n  }\n"
+                              "#if D3D10\n  if (pPass.crymtLightPbr.w > 0.5)\n"
+                              "    cOut.xyz += CryMT_PbrEmissive(pPass.IN.baseTC.xy); // CryMT: .pbr emissive (_emis.dds / scalar value * nits)\n#endif\n"))) &&
                     // The terrain's and decals' parallax occlusion mapping (kPom).
                     Replace(frag, "half4 frag_shared_output(inout fragPass pPass)\n{", std::string(kPom) + "half4 frag_shared_output(inout fragPass pPass)\n{") &&
                     Replace(frag, "   \tfloat2 offsetBest = ParallaxOcclusionMap(bumpTC.xy, lodBump, viewDir, 15, dispAmount);\n",

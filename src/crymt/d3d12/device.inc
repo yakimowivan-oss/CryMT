@@ -1037,7 +1037,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     };
     if (opt2)
     {
-        for (uint32_t mask = st.srvBoundMask & ((1u << srvEnd) - 1u); mask; mask &= mask - 1)
+        const uint32_t endMask = srvEnd >= 32 ? ~0u : ((1u << srvEnd) - 1u);
+        for (uint32_t mask = st.srvBoundMask & endMask; mask; mask &= mask - 1)
         {
             const UINT i = static_cast<UINT>(__builtin_ctz(mask));
             visitSrv(i, st.srv[i]);
@@ -1084,6 +1085,30 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     }
     else
         pbrView = nullptr;
+    Srv12* pbrEmisTex = nullptr;
+    Srv12* pbrEmisMeta = nullptr;
+    if (s == kPS && st.srvDirty && m_ps && m_ps->pbrEmisMetaSlot >= 0 && g_pbrEmisCount.load(std::memory_order_relaxed) &&
+        m_ps->diffuseSlot >= 0 && m_ps->diffuseSlot < static_cast<int>(kTableSrvs) && st.srv[m_ps->diffuseSlot] && PbrEmisOn())
+    {
+        if (const PbrEmisBinding* eb = st.srv[m_ps->diffuseSlot]->info->pbrEmis.load(std::memory_order_acquire); eb && eb->metaView)
+        {
+            auto* meta = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(eb->metaView));
+            auto* tex = eb->texView ? static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(eb->texView)) : nullptr;
+            if (!isBoundOutput(meta->info) && (!tex || !isBoundOutput(tex->info)))
+            {
+                meta->Refresh();
+                Require(meta->info, kSrvState);
+                pbrEmisMeta = meta;
+                if (tex)
+                {
+                    tex->Refresh();
+                    Require(tex->info, kSrvState);
+                    pbrEmisTex = tex;
+                }
+                g_pbrEmisBinds++;
+            }
+        }
+    }
     // The table always holds all bound views (and the GI slot), so a later shader reading further slots finds them.
     if (srvEnd && st.srvDirty)
     {
@@ -1115,7 +1140,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 h = waterEnv.cpu;
             if (envSub[1].info && static_cast<int>(i) == m_ps->env2DSlot)
                 h = envSub[1].cpu;
-            if (pbrView && v->info == g_pbrPlaceholder)
+            if (pbrView && v->info == g_pbrPlaceholder && static_cast<int>(i) != m_ps->pbrEmisSlot &&
+                static_cast<int>(i) != m_ps->pbrEmisMetaSlot && static_cast<int>(i) != m_ps->pbrParamSlot)
                 h = pbrView->cpu;
             if (s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder && !isBoundOutput(m_foliageSrv->info))
                 h = m_foliageSrv->cpu;
@@ -1150,6 +1176,12 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             {
                 if (static_cast<UINT>(m_ps->postParamSlot) < kTableSrvs)
                     src[m_ps->postParamSlot] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
+                if (static_cast<UINT>(m_ps->pbrEmisSlot) < kTableSrvs)
+                    src[m_ps->pbrEmisSlot] = pbrEmisTex ? pbrEmisTex->cpu : g_nullSrv;
+                if (static_cast<UINT>(m_ps->pbrEmisMetaSlot) < kTableSrvs)
+                    src[m_ps->pbrEmisMetaSlot] = pbrEmisMeta ? pbrEmisMeta->cpu : g_nullSrv;
+                if (static_cast<UINT>(m_ps->pbrParamSlot) < kTableSrvs)
+                    src[m_ps->pbrParamSlot] = m_pbrParamSrv.ptr ? m_pbrParamSrv : g_nullSrv;
                 if (m_ps->vfogSlot >= 0)
                 {
                     const bool valid = m_vfogFrame == m_frame && m_rtv[0] && m_rtv[0]->info == m_vfogTarget && m_vfogParamSrv.ptr;
@@ -1249,6 +1281,12 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     src[i] = g_nullSrv;
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->postParamSlot)
                     src[i] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
+                if (s == kPS && m_ps && static_cast<int>(i) == m_ps->pbrEmisSlot)
+                    src[i] = pbrEmisTex ? pbrEmisTex->cpu : g_nullSrv;
+                if (s == kPS && m_ps && static_cast<int>(i) == m_ps->pbrEmisMetaSlot)
+                    src[i] = pbrEmisMeta ? pbrEmisMeta->cpu : g_nullSrv;
+                if (s == kPS && m_ps && static_cast<int>(i) == m_ps->pbrParamSlot)
+                    src[i] = m_pbrParamSrv.ptr ? m_pbrParamSrv : g_nullSrv;
                 if (s == kPS && m_ps && m_ps->vfogSlot >= 0 && (static_cast<int>(i) == m_ps->vfogSlot || static_cast<int>(i) == m_ps->vfogParamSlot))
                 {
                     const bool valid = m_vfogFrame == m_frame && m_rtv[0] && m_rtv[0]->info == m_vfogTarget && m_vfogParamSrv.ptr;

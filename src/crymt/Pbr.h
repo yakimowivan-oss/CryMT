@@ -17,6 +17,17 @@ struct PbrMaterial
     std::string shader, alphaMode;       // "Illum" (or empty in older files), "Glass", "HumanSkin", ...; "opaque" | "mask" | "blend"
 };
 
+inline bool PbrHasRA(const PbrMaterial& m)
+{
+    return !m.roughnessMap.empty() || !m.aoMap.empty();
+}
+
+inline bool PbrHasEmissive(const PbrMaterial& m)
+{
+    return m.intensity > 0.0f &&
+           (!m.emissiveMap.empty() || m.emissive[0] > 0.0f || m.emissive[1] > 0.0f || m.emissive[2] > 0.0f);
+}
+
 // Canonical lookup key for a game texture path (lower case, '/' slashes, no leading "./" or '/', no extension).
 std::string PbrTextureKey(const char* name);
 

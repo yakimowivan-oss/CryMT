@@ -848,7 +848,7 @@ constexpr UINT kRootCb[kStages] = {0, 8, 12};
 constexpr UINT kRootSrv[kStages] = {20, 22, 24};
 constexpr UINT kRootSampler[kStages] = {21, 23, 25};
 constexpr UINT kRootParams = 26;
-constexpr UINT kTableSrvs = 16;
+constexpr UINT kTableSrvs = 24;
 constexpr UINT kTableSamplers = 16;
 
 bool CreateRootSignature(SerializeRootSignatureFn serialize)

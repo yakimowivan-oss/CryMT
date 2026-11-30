@@ -964,6 +964,10 @@ public:
     int vfogSlot = -1;      // the patched fog pass's CryMT_VFogSampler texture slot (RunVfog's volume goes there)
     int vfogParamSlot = -1; // ... its CryMT_VFogParamSampler slot (the parameters, with the mark)
     int postParamSlot = -1; // the patched final HDR pass's CryMT_PostParamSampler slot (tone mapping: UpdatePostParams)
+    int pbrSlot = -1;       // CryMT_PbrSampler (_ra.dds)
+    int pbrEmisSlot = -1;   // CryMT_PbrEmisTex (_emis.dds)
+    int pbrEmisMetaSlot = -1; // CryMT_PbrEmisMeta (1x1 float4: r*nits, g*nits, b*nits, 1 map / 2 scalar)
+    int pbrParamSlot = -1;  // CryMT_PbrParam (1x1 float4: live nits->HDR scale)
     bool reflOut = false;   // SV_Target3: the patched Illum / Metal / Cloth / wet layer with their reflection's data (BindReflTargets)
     bool wetLayer = false;  // SV_Target5 besides: the wet layer (a blended pass that writes them all the same)
 
@@ -1072,6 +1076,14 @@ public:
                 vfogParamSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PostParamSampler") == 0)
                 postParamSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PbrSampler") == 0)
+                pbrSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PbrEmisTex") == 0)
+                pbrEmisSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PbrEmisMeta") == 0)
+                pbrEmisMetaSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PbrParam") == 0)
+                pbrParamSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_CBUFFER)
                 cbMask |= ((1u << b.BindCount) - 1) << b.BindPoint;
             else if (b.Type == D3D10_SIT_SAMPLER)
@@ -1119,6 +1131,13 @@ public:
             static int logged;
             if (logged++ < 6)
                 Log("fog pass shader with the GI in the fog: volume t%d, parameters t%d", vfogSlot, vfogParamSlot);
+        }
+        if (pbrEmisSlot >= 0 || pbrEmisMetaSlot >= 0 || pbrParamSlot >= 0)
+        {
+            static int logged;
+            if (logged++ < 6)
+                Log("Illum shader with PBR emissive: ra t%d, emis t%d, meta t%d, param t%d (diffuse t%d)",
+                    pbrSlot, pbrEmisSlot, pbrEmisMetaSlot, pbrParamSlot, diffuseSlot);
         }
         if (envCubeSlot >= 0 || env2DSlot >= 0)
         {
