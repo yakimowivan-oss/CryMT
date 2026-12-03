@@ -2084,22 +2084,26 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         SetupLog(ApplyFullOpacity() ? "transparent materials: the opacity's division by light passes found"
                                     : "transparent materials: the opacity's code differs, the engine's stays");
         SetupLog(ApplyLightAreas() ? "lamps in VisAreas: the engine's frame tolerance found" : "lamps in VisAreas: the code of the engine's frame tolerance differs, it stays");
+        SetupLog(ApplyLightPortal() ? "lights: Test 2 portal bypass site found (CRYMT_LIGHTPORTAL)" : "lights: Test 2 portal bypass site differs, it stays");
+        SetupLog(ApplyLightAge() ? "lights: Test 3 age window site found (CRYMT_LIGHTAGE)" : "lights: Test 3 age window site differs, it stays");
         SetupLog(ApplyLightCap() ? "lights a frame: the 3D engine's cap found (CRYMT_LIGHTCAP)" : "lights a frame: the cap's code differs, the engine's 128 stay");
-        // The light pick and hold (LightPrepareHook) are PARKED (the user, 2026-11-25: lights still blink while moving
-        // through level 123 with them; back later): the engine's own choice unless CRYMT_LIGHTPICK=1 or CRYMT_LIGHTHOLD=1.
+        // LightHold is on by default in Full (independently of LIGHTPICK, which stays parked: CRYMT_LIGHTPICK=1).
         {
             wchar_t v[8] = {};
-            const bool lightsWanted = (GetEnvironmentVariableW(L"CRYMT_LIGHTPICK", v, 8) && _wtoi(v) != 0) ||
-                                      (GetEnvironmentVariableW(L"CRYMT_LIGHTHOLD", v, 8) && _wtoi(v) != 0);
+            const bool pickWanted = GetEnvironmentVariableW(L"CRYMT_LIGHTPICK", v, 8) && _wtoi(v) != 0;
+            const bool holdWanted = LightHoldBase();
+            const bool lightsWanted = pickWanted || holdWanted;
             if (!lightsWanted)
             {
-                SetupLog("lights: the engine's own choice (CryMT's pick and hold parked: CRYMT_LIGHTPICK=1 / CRYMT_LIGHTHOLD=1)");
+                SetupLog("lights: the engine's own choice (CryMT's pick and hold off: CRYMT_LIGHTPICK=1 / CRYMT_LIGHTHOLD=1)");
                 if (!RedirectCall(kLightPrepareCall, kLightPrepareFn, reinterpret_cast<const void*>(&LightCountHook)))
                     SetupLog("lights: the light preparation's call differs, not counted");
             }
             else
-                SetupLog(RedirectLightPrepare() ? "lights: the 32 most important kept (the engine keeps 32 by address)"
-                                                : "lights: the light preparation's code differs, the engine's 32 stay");
+                SetupLog(RedirectLightPrepare()
+                             ? (pickWanted ? "lights: the 32 most important kept (the engine keeps 32 by address)"
+                                           : "lights: held at portals (engine's own 32; CRYMT_LIGHTHOLD=0 off)")
+                             : "lights: the light preparation's code differs, the engine's 32 stay");
         }
         if (EnvCubeSetting("CRYMT_LIGHTCAMCHECK", 1) != 0) // 0: the engine's own test (A/B)
             SetupLog(RedirectCall(kLightCamTestCall, kLightCamTestFn, reinterpret_cast<const void*>(&LightCamTestThunk))

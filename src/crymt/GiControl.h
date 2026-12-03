@@ -101,6 +101,8 @@ struct GiControl
     std::atomic<int> glossEnv{-1};        // A: Illum's gloss map in the reflection's level 1 / 0; -1 as CRYMT_GLOSSENV
     std::atomic<int> giLamps{24};         // tests: how many of the GI's lamps light the voxels (8 as before 2026-11-25)
     std::atomic<int> lightAreas{-1};      // lamps in VisAreas: the engine's frame tolerance (2 its own); -1 as CRYMT_LIGHTAREAS
+    std::atomic<int> lightPortal{-1};     // Test 2 portal-frustum bypass for visible VisAreas (1/0); -1 as CRYMT_LIGHTPORTAL
+    std::atomic<int> lightAge{-1};        // Test 3 DLF_THIS_AREA_ONLY nDrawFrameId age window (8..60); -1 as CRYMT_LIGHTAGE
     std::atomic<int> lightCap{-1};        // the 3D engine's lights a frame (0: its own 128); -1 as CRYMT_LIGHTCAP
     std::atomic<int> maskSun{1};          // tests: 0 the shadow mask's red taken as the sun's in rooms without it, as before
     std::atomic<int> sssFacet{-1};        // the screen-space shadows' fade on grazed surfaces, cosine x 1000; -1 as CRYMT_SSS_FACET

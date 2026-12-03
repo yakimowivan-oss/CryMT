@@ -311,6 +311,8 @@ constexpr uintptr_t kLightPrepareCall = 0x3010E8C6, kLightPrepareFn = 0x30102740
 // it was last seen at) - the 3D engine's frame id (0x3022B930, RenderWorld: GetFrameID(true), one more per pass of the scene)| <= 2:
 // 83 F8 02 cmp eax, 2; 0F 8E jle.
 constexpr uintptr_t kLightAreaCompare = 0x30120066;
+constexpr uintptr_t kLightPortalTestJump = 0x30102BB5; // 75 68 jne 0x30102c1f -> EB 68 jmp (skip portal-frustum drop for visible VisArea)
+constexpr uintptr_t kLightAgeCompare = 0x30102C94;     // 83 F8 08 cmp eax, 8 (DLF_THIS_AREA_ONLY nDrawFrameId age window)
 constexpr uintptr_t kEngineRealloc = 0x301BFF40; // void* (void* old, size_t bytes): the 3D engine's realloc (its light list grows by it)
 constexpr uintptr_t kLightCameraReserveFn = 0x300FCE30; // (the camera array, capacity, count)
 constexpr uintptr_t kSphereVisibleFn = 0x30035080; // bool (const CCamera*, const float sphere[4])

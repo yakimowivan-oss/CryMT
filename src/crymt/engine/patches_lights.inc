@@ -393,8 +393,81 @@ void PickLights(LightPickState& st, const uint8_t* lights, int real, const float
 
 // CRYMT_LIGHTLOG=2: per frame each light's stage (0 not in the engine's list, 1 in it but rejected by the engine's tests,
 // 2 passed but left out by the pick, 3 drawn); a light drawn, gone for 1..3 frames and drawn again is a blink.
+struct LightDropDiag
+{
+    const void* entity;
+    const char* tag;
+    int t1Main, sameArea, visDiff, portalCams, portalHit, areaOnly, age, allAreas;
+    uint32_t flags;
+};
+
+void GatherLightDropDiag(const uint8_t* engine, LightDropDiag* out, int count)
+{
+    const uint8_t* lights = *reinterpret_cast<const uint8_t* const*>(engine + kEngineLights);
+    if (!lights || count <= 0)
+        return;
+    const auto inView = reinterpret_cast<bool (*)(const void*, const float*)>(kSphereVisibleFn);
+    const float* cam = reinterpret_cast<const float*>(kPassCamera);
+    const float camPos[3] = {cam[3], cam[7], cam[11]};
+    const auto* eVt = *reinterpret_cast<void* const* const*>(engine);
+    const void* camVis = eVt ? reinterpret_cast<const void* (*)(const uint8_t*, const float*)>(eVt[0x380 / 8])(engine, camPos) : nullptr;
+    const int curFrame = *reinterpret_cast<const int*>(kVisAreaManagerGlobal + 0x20); // 0x3022B930
+    for (int i = 0; i < count; i++)
+    {
+        LightDropDiag& d = out[i];
+        d = {};
+        const uint8_t* l = lights + i * kLightBytesSize;
+        const uint8_t* entity = *reinterpret_cast<const uint8_t* const*>(l + kLightEntity);
+        d.entity = entity;
+        d.flags = *reinterpret_cast<const uint32_t*>(l + kLightFlags);
+        void* const* visSlot = entity ? *reinterpret_cast<void* const* const*>(entity + 0x10) : nullptr;
+        const uint8_t* lightVis = visSlot ? static_cast<const uint8_t*>(*visSlot) : nullptr;
+        const bool t0NoVis = !entity || !visSlot || !lightVis;
+        const auto* entVt = entity ? *reinterpret_cast<void* const* const*>(entity) : nullptr;
+        const bool allAreas = entVt ? reinterpret_cast<bool (*)(const void*)>(entVt[0x1C8 / 8])(entity) : false;
+        d.allAreas = allAreas ? 1 : 0;
+        const float* o = reinterpret_cast<const float*>(l + kLightOrigin);
+        const float sphere[4] = {o[0], o[1], o[2], *reinterpret_cast<const float*>(l + kLightRadius)};
+        const bool t1Main = t0NoVis ? ((d.flags & 2) != 0 || allAreas) : inView(reinterpret_cast<const void*>(kPassCamera), sphere);
+        d.t1Main = t1Main ? 1 : 0;
+        const int visFrame = lightVis ? *reinterpret_cast<const int*>(lightVis + 0xA0) : 0;
+        d.visDiff = lightVis ? (curFrame - visFrame) : -1;
+        const bool sameArea = (lightVis == camVis);
+        d.sameArea = sameArea ? 1 : 0;
+        const int portalCams = lightVis ? *reinterpret_cast<const int*>(lightVis + 0x188) : -1;
+        d.portalCams = portalCams;
+        bool portalHit = false;
+        if (lightVis && visFrame == curFrame && !sameArea && portalCams > 0)
+        {
+            const uint8_t* pc = *reinterpret_cast<const uint8_t* const*>(lightVis + 0x180);
+            for (int k = 0; pc && k < portalCams && k < 64 && !portalHit; k++)
+                portalHit = inView(pc + k * kLightCameraBytes, sphere);
+        }
+        d.portalHit = portalHit ? 1 : 0;
+        const bool t2Drop = (!t0NoVis && t1Main && visFrame == curFrame && !sameArea && !portalHit);
+        const uint32_t* rnTmp = entity ? *reinterpret_cast<const uint32_t* const*>(entity + 0x20) : nullptr;
+        const int drawFrame = rnTmp ? static_cast<int>(*rnTmp) : 0;
+        d.age = curFrame - drawFrame;
+        d.areaOnly = (d.flags & 0x400000) ? 1 : 0;
+        const bool t3Drop = (!t0NoVis && t1Main && !t2Drop && !allAreas && !sameArea && d.areaOnly && d.age > 8);
+        if (t0NoVis && !t1Main)
+            d.tag = "T0_noVis";
+        else if (!t0NoVis && !t1Main)
+            d.tag = "T1_mainCam";
+        else if (t2Drop && portalCams <= 0)
+            d.tag = "T2_portalCams0";
+        else if (t2Drop)
+            d.tag = "T2_portalMiss";
+        else if (t3Drop)
+            d.tag = "T3_age";
+        else
+            d.tag = "other";
+    }
+}
+
 uint64_t g_lightBlinks[3];
-void LogLightBlinks(const uint8_t* engine, const void* const* before, int beforeCount, const void* const* passed, int passedCount)
+void LogLightBlinks(const uint8_t* engine, const void* const* before, const LightDropDiag* beforeDiag, int beforeCount, const void* const* passed,
+                    int passedCount)
 {
     struct Track
     {
@@ -403,6 +476,7 @@ void LogLightBlinks(const uint8_t* engine, const void* const* before, int before
         int64_t lastTime;
         int lostStage;
         float at[4];
+        char lostReason[128];
     };
     static std::vector<Track> tracks;
     static uint64_t frame;
@@ -426,7 +500,7 @@ void LogLightBlinks(const uint8_t* engine, const void* const* before, int before
         auto it = std::find_if(tracks.begin(), tracks.end(), [e](const Track& t) { return t.entity == e; });
         if (it == tracks.end())
         {
-            tracks.push_back({e, frame, frame, qpc.QuadPart, 3, {}});
+            tracks.push_back({e, frame, frame, qpc.QuadPart, 3, {}, {}});
             it = tracks.end() - 1;
         }
         else if (it->lastDrawn + 1 < frame && it->lastDrawn + 61 >= frame)
@@ -438,24 +512,49 @@ void LogLightBlinks(const uint8_t* engine, const void* const* before, int before
             if (file && lines++ < 2000)
             {
                 const float* cam = reinterpret_cast<const float*>(kPassCamera);
-                fprintf(file, "frame %llu (light frame %llu): gone %llu frames %.1f ms, lost %s; light %.1f %.1f %.1f radius %.1f colour %.2f %.2f %.2f flags %x; camera %.2f %.2f %.2f; real %d of %d passed, list %d\n",
+                fprintf(file, "frame %llu (light frame %llu): gone %llu frames %.1f ms, lost %s; light %.1f %.1f %.1f radius %.1f colour %.2f %.2f %.2f flags %x; camera %.2f %.2f %.2f; real %d of %d passed, list %d%s%s\n",
                         static_cast<unsigned long long>(g_frame), static_cast<unsigned long long>(frame),
                         static_cast<unsigned long long>(frame - it->lastDrawn - 1), (qpc.QuadPart - it->lastTime) * 1000.0 / freq.QuadPart,
                         it->lostStage == 0 ? "before the list" : it->lostStage == 1 ? "in the engine's tests" : "in the pick",
                         *reinterpret_cast<const float*>(l + 4), *reinterpret_cast<const float*>(l + 8), *reinterpret_cast<const float*>(l + 12),
                         *reinterpret_cast<const float*>(l + kLightRadius), *reinterpret_cast<const float*>(l + kLightColour),
                         *reinterpret_cast<const float*>(l + kLightColour + 4), *reinterpret_cast<const float*>(l + kLightColour + 8),
-                        *reinterpret_cast<const uint32_t*>(l + kLightFlags), cam[3], cam[7], cam[11], real, passedCount, beforeCount);
+                        *reinterpret_cast<const uint32_t*>(l + kLightFlags), cam[3], cam[7], cam[11], real, passedCount, beforeCount,
+                        it->lostStage == 1 && it->lostReason[0] ? "; " : "", it->lostStage == 1 ? it->lostReason : "");
                 fflush(file);
             }
         }
         it->lastDrawn = frame;
         it->lastTime = qpc.QuadPart;
         it->lostStage = 3;
+        it->lostReason[0] = 0;
     }
     for (Track& t : tracks)
         if (t.lastDrawn + 1 == frame) // drawn the frame before, not now
-            t.lostStage = has(passed, passedCount, t.entity) ? 2 : has(before, beforeCount, t.entity) ? 1 : 0;
+        {
+            if (has(passed, passedCount, t.entity))
+            {
+                t.lostStage = 2;
+                t.lostReason[0] = 0;
+            }
+            else
+            {
+                int idx = -1;
+                for (int i = 0; i < beforeCount && idx < 0; i++)
+                    if (before[i] == t.entity)
+                        idx = i;
+                t.lostStage = idx >= 0 ? 1 : 0;
+                if (idx >= 0)
+                {
+                    const LightDropDiag& d = beforeDiag[idx];
+                    sprintf_s(t.lostReason, "reason=%s T1=%d sameA=%d visDiff=%d cams=%d pHit=%d areaOnly=%d age=%d allA=%d",
+                              d.tag ? d.tag : "other", d.t1Main, d.sameArea, d.visDiff, d.portalCams, d.portalHit, d.areaOnly, d.age,
+                              d.allAreas);
+                }
+                else
+                    t.lostReason[0] = 0;
+            }
+        }
     if (tracks.size() > 4096)
         tracks.clear();
 }
@@ -463,7 +562,18 @@ void LogLightBlinks(const uint8_t* engine, const void* const* before, int before
 // Lights the engine's portal and area tests lose for 1 to 3 frames as the camera crosses a portal (level 123, 2026-11-25: 14 in
 // one flight, with the engine's own choice of lights alike): a light that passed within the last 4 frames (or 0.1 s), whose sphere the
 // camera sees and whose entity is in the engine's list of this frame or among the level's lights, stays at the end of the real
-// lights, with its projector's camera. CRYMT_LIGHTHOLD=0 (crymt_gictl lighthold, the panel): not.
+// lights, with its projector's camera. On by default with GI (Full); CRYMT_LIGHTHOLD=0 (crymt_gictl lighthold 0): off.
+bool LightHoldBase()
+{
+    static const bool base = [] {
+        wchar_t v[8] = {};
+        if (GetEnvironmentVariableW(L"CRYMT_LIGHTHOLD", v, 8))
+            return _wtoi(v) != 0;
+        return GetEnvironmentVariableW(L"CRYMT_GI", v, 8) && _wtoi(v) != 0;
+    }();
+    return base;
+}
+
 uint64_t g_lightsHeld, g_lightHoldRefused[3];
 void HoldLights(uint8_t* engine, const void* const* before, int beforeCount)
 {
@@ -489,10 +599,7 @@ void HoldLights(uint8_t* engine, const void* const* before, int beforeCount)
             return false;
         return last + 63 < frame || (qpc.QuadPart - stamps[last % 64]) * 10 > freq.QuadPart;
     };
-    static const bool base = [] {
-        wchar_t v[8] = {};
-        return GetEnvironmentVariableW(L"CRYMT_LIGHTHOLD", v, 8) && _wtoi(v) != 0;
-    }();
+    const bool base = LightHoldBase();
     const int live = g_giControl.lightHold;
     int& total = *reinterpret_cast<int*>(engine + kEngineLightCount);
     int& real = *reinterpret_cast<int*>(engine + kEngineRealLights);
@@ -598,6 +705,8 @@ void HoldLights(uint8_t* engine, const void* const* before, int beforeCount)
     seen.erase(std::remove_if(seen.begin(), seen.end(), [](const Seen& s) { return s.frame + 64 < frame; }), seen.end());
 }
 
+void CountEngineLights(const uint8_t* engine);
+
 extern "C" void LightPrepareHook(uint8_t* engine)
 {
     static const bool blinkLog = [] {
@@ -610,8 +719,10 @@ extern "C" void LightPrepareHook(uint8_t* engine)
         original(engine);
         return;
     }
+    CountEngineLights(engine);
     ApplyFullOpacity();
     static const void* before[128];
+    static LightDropDiag beforeDiag[128];
     static const void* passed[128];
     int beforeCount = 0, passedCount = 0;
     const auto gather = [engine](const void** out, int count) {
@@ -622,6 +733,8 @@ extern "C" void LightPrepareHook(uint8_t* engine)
         return count;
     };
     beforeCount = gather(before, *reinterpret_cast<const int*>(engine + kEngineLightCount));
+    if (blinkLog)
+        GatherLightDropDiag(engine, beforeDiag, beforeCount);
     original(engine);
     int& total = *reinterpret_cast<int*>(engine + kEngineLightCount);
     int& real = *reinterpret_cast<int*>(engine + kEngineRealLights);
@@ -703,7 +816,7 @@ extern "C" void LightPrepareHook(uint8_t* engine)
             cameraCount = std::min(cameraCount, newCameras);
     }
     if (blinkLog)
-        LogLightBlinks(engine, before, beforeCount, passed, passedCount);
+        LogLightBlinks(engine, before, beforeDiag, beforeCount, passed, passedCount);
 }
 
 // The caustics pass reads whether the ocean is seen from the 3D engine, once a frame, at its first draw (kCausticsOceanCall).
@@ -959,6 +1072,82 @@ bool ApplyLightAreas()
     return true;
 }
 
+int LightPortalBase()
+{
+    static const int base = [] {
+        wchar_t v[8] = {};
+        if (GetEnvironmentVariableW(L"CRYMT_LIGHTPORTAL", v, 8))
+            return _wtoi(v) != 0 ? 1 : 0;
+        return GetEnvironmentVariableW(L"CRYMT_GI", v, 8) && _wtoi(v) != 0 ? 1 : 0;
+    }();
+    return base;
+}
+
+bool ApplyLightPortal()
+{
+    static int state = -1; // -1 not looked at, -2 another code there, 0 engine's jne, 1 bypassed jmp
+    if (state == -2)
+        return false;
+    auto* p = reinterpret_cast<uint8_t*>(kLightPortalTestJump);
+    if (state == -1)
+    {
+        if (p[0] != 0x75 || p[1] != 0x68)
+        {
+            state = -2;
+            return false;
+        }
+        DWORD old;
+        VirtualProtect(p, 2, PAGE_EXECUTE_READWRITE, &old);
+        state = 0;
+    }
+    const int want = g_giControl.lightPortal >= 0 ? (g_giControl.lightPortal.load() != 0 ? 1 : 0) : LightPortalBase();
+    if (want != state)
+    {
+        *reinterpret_cast<volatile uint8_t*>(p) = want ? 0xEB : 0x75;
+        FlushInstructionCache(GetCurrentProcess(), p, 2);
+        state = want;
+    }
+    return true;
+}
+
+int LightAgeBase()
+{
+    static const int base = [] {
+        wchar_t v[8] = {};
+        if (GetEnvironmentVariableW(L"CRYMT_LIGHTAGE", v, 8))
+            return std::min(std::max(_wtoi(v), 8), 60);
+        return GetEnvironmentVariableW(L"CRYMT_GI", v, 8) && _wtoi(v) != 0 ? 24 : 8;
+    }();
+    return base;
+}
+
+bool ApplyLightAge()
+{
+    static int state = -1; // -1 not looked at, -2 another code there, else the age limit
+    if (state == -2)
+        return false;
+    auto* p = reinterpret_cast<uint8_t*>(kLightAgeCompare);
+    if (state == -1)
+    {
+        if (p[0] != 0x83 || p[1] != 0xF8 || p[2] != 0x08 || p[3] != 0x0F || p[4] != 0x8E)
+        {
+            state = -2;
+            return false;
+        }
+        DWORD old;
+        VirtualProtect(p, 3, PAGE_EXECUTE_READWRITE, &old);
+        state = 8;
+    }
+    const int want = g_giControl.lightAge >= 8 ? std::min(g_giControl.lightAge.load(), 60) : LightAgeBase();
+    if (want != state)
+    {
+        reinterpret_cast<volatile uint8_t*>(p)[2] = static_cast<uint8_t>(want);
+        FlushInstructionCache(GetCurrentProcess(), p, 3);
+        state = want;
+    }
+    return true;
+}
+
 // The 3D engine's cap on lights a frame (kLightListCapCompare1/2: 128, then the rest dropped in the order the entities add
 // them, so which ones changes as the view moves: lamps blink on a city import with hundreds). CRYMT_LIGHTCAP=<n>
 // (128..4096; 0 the engine's 128; default 1024), crymt_gictl lightcap <n> live (main, once a frame: AddDynamicLightSource
@@ -1020,21 +1209,23 @@ bool ApplyLightCap()
 // call redirected here when CryMT's pick (LightPrepareHook) is off.
 uint64_t g_lightListFrames, g_lightListSum, g_lightListFill, g_lightListAtCap;
 int g_lightListMost;
+void CountEngineLights(const uint8_t* engine)
+{
+    const int count = *reinterpret_cast<const int*>(engine + kEngineLightCount);
+    const uint8_t* lights = *reinterpret_cast<const uint8_t* const*>(engine + kEngineLights);
+    int fill = 0;
+    for (int i = 0; lights && i < count; i++)
+        fill += (*reinterpret_cast<const uint32_t*>(lights + i * kLightBytesSize + 0x1D4) & 0x800000) != 0; // DLF_FILL_LIGHT
+    g_lightListFrames++;
+    g_lightListSum += static_cast<uint64_t>(std::max(count, 0));
+    g_lightListFill += static_cast<uint64_t>(fill);
+    g_lightListMost = std::max(g_lightListMost, count);
+    g_lightListAtCap += g_lightCapState > 0 && count > g_lightCapState;
+}
 extern "C" void LightCountHook(uint8_t* engine)
 {
     if (CryMTRenderLevel() == 0)
-    {
-        const int count = *reinterpret_cast<const int*>(engine + kEngineLightCount);
-        const uint8_t* lights = *reinterpret_cast<uint8_t* const*>(engine + kEngineLights);
-        int fill = 0;
-        for (int i = 0; lights && i < count; i++)
-            fill += (*reinterpret_cast<const uint32_t*>(lights + i * kLightBytesSize + 0x1D4) & 0x800000) != 0; // DLF_FILL_LIGHT
-        g_lightListFrames++;
-        g_lightListSum += static_cast<uint64_t>(std::max(count, 0));
-        g_lightListFill += static_cast<uint64_t>(fill);
-        g_lightListMost = std::max(g_lightListMost, count);
-        g_lightListAtCap += g_lightCapState > 0 && count > g_lightCapState;
-    }
+        CountEngineLights(engine);
     reinterpret_cast<void (*)(uint8_t*)>(kLightPrepareFn)(engine);
 }
 void WriteLightCapStats(FILE* f)

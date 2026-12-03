@@ -544,6 +544,10 @@ void RunTestCommands()
                 g_giControl.giLamps = std::min(std::max(v, 0), kGiLamps), keepGi = true;
             else if (_stricmp(name, "lightareas") == 0) // lamps in VisAreas: the engine's frame tolerance (2 its own)
                 g_giControl.lightAreas = std::min(std::max(v, 2), 60), keepGi = true;
+            else if (_stricmp(name, "lightportal") == 0) // Test 2 portal-frustum bypass 0 / 1
+                g_giControl.lightPortal = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "lightage") == 0) // Test 3 DLF_THIS_AREA_ONLY age window 8..60
+                g_giControl.lightAge = std::min(std::max(v, 8), 60), keepGi = true;
             else if (_stricmp(name, "lightcap") == 0) // the 3D engine's lights a frame (0: its own 128)
                 g_giControl.lightCap = std::min(std::max(v, 0), 4096), keepGi = true;
             else if (_stricmp(name, "masksun") == 0) // tests: 0 the shadow mask's red taken as the sun's everywhere, as before
@@ -701,6 +705,8 @@ void GiHotkeys()
 {
     ApplyFullOpacity(); // the panel's "decals, glass under >4 lights" (main, once a frame)
     ApplyLightAreas();
+    ApplyLightPortal();
+    ApplyLightAge();
     ApplyLightCap();
     ApplySsaoOff();
     if (!g_giKeys)
