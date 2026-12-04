@@ -20,7 +20,7 @@ Put them into the repository folder:
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-This builds `build\CryMT.dll`, `dbghelp.dll`, `CryMTSettings.exe`, `CryMTReport.exe`, `CryMTLauncher.exe`, `CryMTSign.exe` and `Inject.exe`. Use `-Only CryMT,Launcher` to build some of them.
+This builds `build\CryMT.dll`, `dbghelp.dll`, `CryMTReport.exe`, `CryMTLauncher.exe`, `CryMTSign.exe` and `Inject.exe`. Use `-Only CryMT,Launcher` to build some of them.
 
 ## 3. Install for testing
 
@@ -28,7 +28,7 @@ Copy the build outputs into a Crysis 1.2.1 64-bit folder that has c1-launcher v8
 
 1. `dbghelp.dll` goes into `Bin64\`.
 2. These go into `CryMT\`:
-   - `CryMT.dll`, `CryMTSettings.exe`, `CryMTReport.exe`, `CryMTLauncher.exe`;
+   - `CryMT.dll`, `CryMTReport.exe`, `CryMTLauncher.exe`;
    - `sdk/webview2/pkg/build/native/x64/WebView2Loader.dll`;
    - `src/launcher/ui` as `CryMT\ui`;
    - the Streamline runtime as `CryMT\streamline`.

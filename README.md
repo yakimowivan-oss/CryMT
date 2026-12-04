@@ -41,7 +41,7 @@ CryMT is a runtime modification. `Bin64\dbghelp.dll` loads `CryMT.dll` whenever 
 |---|---|
 | `src/crymt` | `CryMT.dll`: render thread, D3D layer, D3D12 back end, DLAA, GI, own passes |
 | `src/crymt/proxy` | `Bin64\dbghelp.dll`: loads CryMT at game start and forwards dbghelp to the system copy |
-| `src/crymt/settings` | `CryMTSettings.exe`: patches the game's own shader sources into `Game\zzCryMT.pak` |
+| `src/crymt/settings` | GI shader patcher (`--gi-install` / `--gi-remove` in `CryMTLauncher.exe`) into `Game\zzCryMT.pak` |
 | `src/crymt/report` | `CryMTReport.exe`: crash reports |
 | `src/launcher` | `CryMTLauncher.exe` (WebView2 host) and `ui/`, where `options.js` describes every setting |
 | `src/launcher/sign` | `CryMTSign.exe`: release signing (ECDSA P-256) |

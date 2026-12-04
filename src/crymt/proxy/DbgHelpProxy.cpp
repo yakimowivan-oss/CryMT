@@ -220,15 +220,18 @@ void LoadCryMT(HMODULE self)
     // GI and DLAA need CryMT's shader pak (Game\zzCryMT.pak). The launcher removes it for a run without CryMT (the
     // editor's stock mode); a later start that does not go through the launcher (a shortcut, a .cmd, the tests) then had
     // GI on and no GI at all (2026-11-15). It is put back here (from CryMT\paks\ above, else rebuilt), before the engine
-    // mounts its paks (CryMTSettings.exe --gi-install, up to a minute); CryMT.dll logs it (CRYMT_PAK_RESTORED).
+    // mounts its paks (CryMTLauncher.exe --gi-install, up to a minute); CryMT.dll logs it (CRYMT_PAK_RESTORED).
     // CRYMT_PAK_RESTORE=0: not.
     wchar_t restore[8] = {};
+    const std::wstring tool = FileExists(dir + L"CryMTLauncher.exe") ? (dir + L"CryMTLauncher.exe")
+                            : FileExists(dir + L"CryMTSettings.exe") ? (dir + L"CryMTSettings.exe")
+                                                                     : std::wstring();
     if (pakWanted &&
         !(GetEnvironmentVariableW(L"CRYMT_PAK_RESTORE", restore, 8) && wcscmp(restore, L"0") == 0) &&
         GetFileAttributesW((root + L"Game\\zzCryMT.pak").c_str()) == INVALID_FILE_ATTRIBUTES &&
-        GetFileAttributesW((dir + L"CryMTSettings.exe").c_str()) != INVALID_FILE_ATTRIBUTES)
+        !tool.empty())
     {
-        std::wstring command = L"\"" + dir + L"CryMTSettings.exe\" --gi-install";
+        std::wstring command = L"\"" + tool + L"\" --gi-install";
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         PROCESS_INFORMATION pi{};

@@ -1,40 +1,24 @@
-// CryMTSettings.exe: CryMT's settings window (CryMT\CryMT.ini, read by Bin64\dbghelp.dll at every start of
-// Bin64\Crysis.exe). Mode, borderless fullscreen, pause on focus loss, GI with its knobs; installs and removes the GI
-// shader patch (fragLib.cfi and Terrain.cfx from the game's own Shaders.pak, edited; CryMT's all-zero placeholder
-// Textures\CryMT\gi.dds) and returns the shader cache to its backup when GI is turned off. Can start the game.
+// CryX/CryMT GI shader patcher (called in-process and via --gi-install / --gi-remove by CryMTLauncher.exe).
+// Patches fragLib.cfi and Terrain.cfx (plus Water/Particles/ShadowMask/MotionBlur/ZPass) from the game's
+// Game\Shaders.pak into Game\zzCryMT.pak and CryMT\paks\*, with small placeholder Textures\CryMT\*.dds.
+#include "ShaderPatcher.h"
+
 #include <windows.h>
-#include <shellapi.h>
 #include <shlobj.h>
 
 #include <cstdio>
 #include <cwchar>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace
 {
-enum
-{
-    kModeOff = 100, kModeMt, kModeDx12, kModeDlaa,
-    kBorderless = 200, kPause, kGi,
-    kRadius = 300, kBounce, kAo, kTemporal,
-    kSave = 400, kSaveStart, kReports, kClose,
-    kStatus = 500,
-};
-
-std::wstring g_dir, g_game, g_ini;
+std::mutex g_shaderMutex;
+std::wstring g_dir, g_game;
 bool g_ru;
-HWND g_wnd;
-HFONT g_font;
 
 const wchar_t* T(const wchar_t* ru, const wchar_t* en) { return g_ru ? ru : en; }
-
-std::wstring ReadIni(const wchar_t* section, const wchar_t* key, const wchar_t* def)
-{
-    wchar_t v[64] = {};
-    GetPrivateProfileStringW(section, key, def, v, 64, g_ini.c_str());
-    return v;
-}
 
 bool Exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
@@ -2937,214 +2921,25 @@ void RemoveGi()
         RestoreTree(UserShaders(), backup);
 }
 
-// ---- window ---------------------------------------------------------------------------------------------------------
-std::wstring Text(int id)
-{
-    wchar_t t[64] = {};
-    GetDlgItemTextW(g_wnd, id, t, 64);
-    return t;
-}
-
-std::wstring Status()
-{
-    std::wstring s;
-    DWORD dummy = 0;
-    const std::wstring exe = g_game + L"Bin64\\Crysis.exe";
-    const DWORD size = GetFileVersionInfoSizeW(exe.c_str(), &dummy);
-    std::vector<BYTE> info(size);
-    wchar_t* product = nullptr;
-    wchar_t* version = nullptr;
-    UINT len = 0;
-    WORD* lang = nullptr;
-    if (size && GetFileVersionInfoW(exe.c_str(), 0, size, info.data()) &&
-        VerQueryValueW(info.data(), L"\\VarFileInfo\\Translation", reinterpret_cast<void**>(&lang), &len) && len >= 4)
-    {
-        wchar_t key[64];
-        swprintf_s(key, L"\\StringFileInfo\\%04x%04x\\ProductName", lang[0], lang[1]);
-        VerQueryValueW(info.data(), key, reinterpret_cast<void**>(&product), &len);
-        swprintf_s(key, L"\\StringFileInfo\\%04x%04x\\FileVersion", lang[0], lang[1]);
-        VerQueryValueW(info.data(), key, reinterpret_cast<void**>(&version), &len);
-    }
-    const bool c1 = product && wcsstr(product, L"C1-Launcher");
-    const bool v8 = c1 && version && (wcsstr(version, L"v8") || wcsstr(version, L"v9"));
-    s += v8 ? T(L"c1-launcher v8: есть", L"c1-launcher v8: found")
-       : c1 ? T(L"c1-launcher старше v8: CryMT ставит своё исправление памяти", L"c1-launcher older than v8: CryMT adds its own memory fix")
-            : T(L"Bin64\\Crysis.exe — не c1-launcher: с ним CryMT не проверялся", L"Bin64\\Crysis.exe is not c1-launcher: CryMT is untested with it");
-    s += L"\r\n";
-    s += Exists(g_game + L"Bin64\\dbghelp.dll") ? T(L"Загрузчик Bin64\\dbghelp.dll: есть", L"Loader Bin64\\dbghelp.dll: found")
-                                                 : T(L"Нет Bin64\\dbghelp.dll: распакуйте архив CryMT в папку игры", L"Bin64\\dbghelp.dll missing: unpack CryMT into the game folder");
-    const std::string off = ReadAll(g_dir + L"logs\\mt\\crymt_off.txt");
-    if (!off.empty())
-        s += L"\r\n" + std::wstring(T(L"Прошлый запуск: ", L"Last start: ")) + std::wstring(off.begin(), off.end());
-    return s;
-}
-
-void Load()
-{
-    const std::wstring mode = ReadIni(L"CryMT", L"Mode", L"mt");
-    CheckRadioButton(g_wnd, kModeOff, kModeDlaa, mode == L"off" ? kModeOff : mode == L"dx12" ? kModeDx12 : mode == L"dlaa" ? kModeDlaa : kModeMt);
-    CheckDlgButton(g_wnd, kBorderless, ReadIni(L"CryMT", L"Borderless", L"1") != L"0");
-    CheckDlgButton(g_wnd, kPause, ReadIni(L"CryMT", L"PauseOnFocusLoss", L"1") != L"0");
-    CheckDlgButton(g_wnd, kGi, ReadIni(L"CryMT", L"GI", L"0") != L"0");
-    SetDlgItemTextW(g_wnd, kRadius, ReadIni(L"Env", L"CRYMT_GI_RADIUS", L"2.5").c_str());
-    SetDlgItemTextW(g_wnd, kBounce, ReadIni(L"Env", L"CRYMT_GI_BOUNCE", L"1.0").c_str());
-    SetDlgItemTextW(g_wnd, kAo, ReadIni(L"Env", L"CRYMT_GI_AO", L"0.8").c_str());
-    SetDlgItemTextW(g_wnd, kTemporal, ReadIni(L"Env", L"CRYMT_GI_TEMPORAL", L"0.75").c_str());
-    SetDlgItemTextW(g_wnd, kStatus, Status().c_str());
-}
-
-bool Save()
-{
-    const wchar_t* mode = IsDlgButtonChecked(g_wnd, kModeOff) ? L"off" : IsDlgButtonChecked(g_wnd, kModeDx12) ? L"dx12" : IsDlgButtonChecked(g_wnd, kModeDlaa) ? L"dlaa" : L"mt";
-    WritePrivateProfileStringW(L"CryMT", L"Mode", mode, g_ini.c_str());
-    WritePrivateProfileStringW(L"CryMT", L"Borderless", IsDlgButtonChecked(g_wnd, kBorderless) ? L"1" : L"0", g_ini.c_str());
-    WritePrivateProfileStringW(L"CryMT", L"PauseOnFocusLoss", IsDlgButtonChecked(g_wnd, kPause) ? L"1" : L"0", g_ini.c_str());
-    const bool gi = IsDlgButtonChecked(g_wnd, kGi) != 0;
-    WritePrivateProfileStringW(L"CryMT", L"GI", gi ? L"1" : L"0", g_ini.c_str());
-    WritePrivateProfileStringW(L"Env", L"CRYMT_GI_RADIUS", Text(kRadius).c_str(), g_ini.c_str());
-    WritePrivateProfileStringW(L"Env", L"CRYMT_GI_BOUNCE", Text(kBounce).c_str(), g_ini.c_str());
-    WritePrivateProfileStringW(L"Env", L"CRYMT_GI_AO", Text(kAo).c_str(), g_ini.c_str());
-    WritePrivateProfileStringW(L"Env", L"CRYMT_GI_TEMPORAL", Text(kTemporal).c_str(), g_ini.c_str());
-    if (gi)
-    {
-        const std::wstring error = InstallGi();
-        if (!error.empty())
-        {
-            MessageBoxW(g_wnd, (std::wstring(T(L"GI не включён: ", L"GI not turned on: ")) + error).c_str(), L"CryMT", MB_ICONWARNING);
-            return false;
-        }
-    }
-    else
-        RemoveGi();
-    return true;
-}
-
-HWND Make(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id, int dpi)
-{
-    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, MulDiv(x, dpi, 96), MulDiv(y, dpi, 96), MulDiv(w, dpi, 96), MulDiv(h, dpi, 96),
-                             g_wnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
-    SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
-    return c;
-}
-
-void Build(int dpi)
-{
-    Make(L"BUTTON", T(L"Режим", L"Mode"), BS_GROUPBOX, 12, 8, 456, 118, -1, dpi);
-    Make(L"BUTTON", T(L"Выключен (оригинальная игра)", L"Off (original game)"), BS_AUTORADIOBUTTON | WS_GROUP, 24, 28, 430, 20, kModeOff, dpi);
-    Make(L"BUTTON", T(L"MT — рендер в отдельном потоке, D3D10", L"MT — render thread, D3D10"), BS_AUTORADIOBUTTON, 24, 50, 430, 20, kModeMt, dpi);
-    Make(L"BUTTON", T(L"MT + D3D12 — свой бэкенд D3D12", L"MT + D3D12 — own D3D12 back end"), BS_AUTORADIOBUTTON, 24, 72, 430, 20, kModeDx12, dpi);
-    Make(L"BUTTON", T(L"MT + D3D12 + NVIDIA DLAA (только RTX)", L"MT + D3D12 + NVIDIA DLAA (RTX only)"), BS_AUTORADIOBUTTON, 24, 94, 430, 20, kModeDlaa, dpi);
-    Make(L"BUTTON", T(L"Полный экран как окно без рамки (мгновенный Alt+Tab)", L"Fullscreen as a borderless window (instant Alt+Tab)"),
-         BS_AUTOCHECKBOX | WS_GROUP, 16, 134, 450, 20, kBorderless, dpi);
-    Make(L"BUTTON", T(L"Меню паузы при уходе из игры", L"Pause menu when switching away"), BS_AUTOCHECKBOX, 16, 156, 450, 20, kPause, dpi);
-    Make(L"BUTTON", T(L"GI (эксперимент, режимы D3D12)", L"GI (experimental, D3D12 modes)"), BS_GROUPBOX, 12, 182, 456, 108, -1, dpi);
-    Make(L"BUTTON", T(L"Включить экранный GI (ставит патч шейдеров)", L"Screen-space GI (installs the shader patch)"), BS_AUTOCHECKBOX, 24, 202, 430, 20, kGi, dpi);
-    const wchar_t* labels[4] = {T(L"Радиус, м", L"Radius, m"), T(L"Отражённый свет", L"Bounce"), T(L"Затенение", L"Occlusion"), T(L"Сглаживание по времени", L"Temporal")};
-    for (int i = 0; i < 4; i++)
-    {
-        const int x = 24 + (i % 2) * 222, y = 228 + (i / 2) * 28;
-        Make(L"STATIC", labels[i], 0, x, y + 3, 150, 20, -1, dpi);
-        Make(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, x + 152, y, 56, 22, kRadius + i, dpi);
-    }
-    Make(L"STATIC", L"", 0, 16, 298, 450, 64, kStatus, dpi);
-    Make(L"BUTTON", T(L"Сохранить и запустить Crysis", L"Save and start Crysis"), BS_DEFPUSHBUTTON | WS_GROUP, 12, 368, 200, 28, kSaveStart, dpi);
-    Make(L"BUTTON", T(L"Сохранить", L"Save"), 0, 218, 368, 90, 28, kSave, dpi);
-    Make(L"BUTTON", T(L"Отчёты", L"Reports"), 0, 314, 368, 76, 28, kReports, dpi);
-    Make(L"BUTTON", T(L"Закрыть", L"Close"), 0, 396, 368, 72, 28, kClose, dpi);
-}
-
-LRESULT CALLBACK Proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
-{
-    switch (msg)
-    {
-    case WM_COMMAND:
-        switch (LOWORD(wp))
-        {
-        case kSave:
-            if (Save())
-                SetDlgItemTextW(w, kStatus, (std::wstring(T(L"Сохранено.\r\n", L"Saved.\r\n")) + Status()).c_str());
-            return 0;
-        case kSaveStart:
-            if (Save())
-            {
-                const std::wstring bin = g_game + L"Bin64";
-                // GI needs developer mode for now: without it the engine uses the shipped parsed shader scripts.
-                ShellExecuteW(w, L"open", (bin + L"\\Crysis.exe").c_str(), L"-dx10", bin.c_str(),
-                              SW_SHOWNORMAL);
-                DestroyWindow(w);
-            }
-            return 0;
-        case kReports:
-            CreateDirectoryW((g_dir + L"reports").c_str(), nullptr);
-            ShellExecuteW(w, L"open", (g_dir + L"reports").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-            return 0;
-        case kClose:
-            DestroyWindow(w);
-            return 0;
-        }
-        break;
-    case WM_CTLCOLORSTATIC:
-        SetBkMode(reinterpret_cast<HDC>(wp), TRANSPARENT);
-        return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW));
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        return 0;
-    }
-    return DefWindowProcW(w, msg, wp, lp);
-}
 } // namespace
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show)
+std::wstring CryMTInstallGiShaders(const std::wstring& dir, const std::wstring& game, bool russian)
 {
-    SetProcessDPIAware();
-    g_ru = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
-    wchar_t path[MAX_PATH];
-    GetModuleFileNameW(nullptr, path, MAX_PATH);
-    g_dir = path;
-    g_dir.resize(g_dir.find_last_of(L'\\') + 1); // ...\CryMT\ .
-    g_game = g_dir.substr(0, g_dir.find_last_of(L'\\', g_dir.size() - 2) + 1);
-    g_ini = g_dir + L"CryMT.ini";
-    // Without the window (scripted installs, tests): --gi-install / --gi-remove; exit code 0 on success.
-    if (args && wcsstr(args, L"--gi-install"))
-    {
-        const bool done = InstallGi().empty();
-        if (!done)
-            WriteAll(g_dir + L"cache\\gi_install_error.txt", g_patchFailed);
-        return done ? 0 : 1;
-    }
-    if (args && wcsstr(args, L"--gi-remove"))
-    {
-        RemoveGi();
-        return 0;
-    }
-    HDC screen = GetDC(nullptr);
-    const int dpi = GetDeviceCaps(screen, LOGPIXELSY);
-    ReleaseDC(nullptr, screen);
-    NONCLIENTMETRICSW ncm{};
-    ncm.cbSize = sizeof(ncm);
-    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
-    g_font = CreateFontIndirectW(&ncm.lfMessageFont);
-    WNDCLASSW wc{};
-    wc.lpfnWndProc = Proc;
-    wc.hInstance = inst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
-    wc.lpszClassName = L"CryMTSettings";
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    RegisterClassW(&wc);
-    RECT r{0, 0, MulDiv(480, dpi, 96), MulDiv(408, dpi, 96)};
-    AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    g_wnd = CreateWindowW(L"CryMTSettings", L"CryMT v16", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
-                          r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
-    Build(dpi);
-    Load();
-    ShowWindow(g_wnd, show);
-    MSG m;
-    while (GetMessageW(&m, nullptr, 0, 0))
-        if (!IsDialogMessageW(g_wnd, &m))
-        {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
-    return 0;
+    std::lock_guard<std::mutex> lock(g_shaderMutex);
+    g_dir = dir;
+    g_game = game;
+    g_ru = russian;
+    g_patchFailed.clear();
+    const std::wstring err = InstallGi();
+    if (!err.empty() && !g_patchFailed.empty())
+        WriteAll(g_dir + L"cache\\gi_install_error.txt", g_patchFailed);
+    return err;
+}
+
+void CryMTRemoveGiShaders(const std::wstring& dir, const std::wstring& game)
+{
+    std::lock_guard<std::mutex> lock(g_shaderMutex);
+    g_dir = dir;
+    g_game = game;
+    RemoveGi();
 }

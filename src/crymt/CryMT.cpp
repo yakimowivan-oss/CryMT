@@ -1974,6 +1974,10 @@ uint64_t g_censusFrames;
 
 #include "engine/fill_census.inc"
 #include "engine/dlss_camera.inc"
+namespace
+{
+void GiHotkeysFallback();
+}
 #include "engine/render_thread.inc"
 #include "engine/env_cube.inc"
 #include "engine/flush_lights.inc"
@@ -2162,7 +2166,7 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         g_shadowBarrier = g_editor || !(GetEnvironmentVariableW(L"CRYMT_EARLYBARRIER", mask, 16) && wcscmp(mask, L"1") == 0);
         g_casterCensus = GetEnvironmentVariableW(L"CRYMT_CASTERCENSUS", nullptr, 0) != 0;
         if (GetEnvironmentVariableW(L"CRYMT_PAK_RESTORED", mask, 16))
-            SetupLog(wcscmp(mask, L"1") == 0 ? "GI: Game\\zzCryMT.pak was missing, the loader put it back (CryMTSettings.exe --gi-install)"
+            SetupLog(wcscmp(mask, L"1") == 0 ? "GI: Game\\zzCryMT.pak was missing, the loader put it back (CryMTLauncher.exe --gi-install)"
                                              : "GI: Game\\zzCryMT.pak is missing and could not be put back: no GI");
         // Per-thread render levels: with the early barrier always, otherwise on request (CRYMT_THREADLEVEL=1).
         const bool levelVar = GetEnvironmentVariableW(L"CRYMT_THREADLEVEL", mask, 16) != 0;

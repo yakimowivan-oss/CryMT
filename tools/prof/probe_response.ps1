@@ -6,7 +6,7 @@
 param([string[]]$Variants = @('probefast', 'probeslow'), [string]$Tag = 'pr', [int]$Width = 2560, [int]$Height = 1440)
 Set-Location D:\Games\Crysis-RE
 $Variants = @($Variants | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
-if (-not (Test-Path D:\Games\Crysis\Game\zzCryMT.pak)) { 'Game\zzCryMT.pak missing: no GI (run CryMTSettings.exe --gi-install)'; return }
+if (-not (Test-Path D:\Games\Crysis\Game\zzCryMT.pak)) { 'Game\zzCryMT.pak missing: no GI (run CryMTLauncher.exe --gi-install)'; return }
 if (Get-Process Crysis, EditorLauncher, Editor -ErrorAction SilentlyContinue) { 'game or editor running - stop'; return }
 $env:CRYMT_FPSLIMIT = '30'
 $a = '{x=-0.052,y=0,z=-0.559}'

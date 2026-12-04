@@ -1,7 +1,7 @@
 # Builds every CryMT binary with llvm-mingw into build\ (see BUILDING.md for the toolchain and the SDK headers).
 #   powershell -ExecutionPolicy Bypass -File build.ps1 [-Only CryMT,Launcher,...] [-Out <folder>]
-# Parts: CryMT (CryMT.dll), Loader (dbghelp.dll for Bin64), Settings (CryMTSettings.exe: GI shader install),
-# Report (CryMTReport.exe: crash reports), Launcher (CryMTLauncher.exe), Sign (CryMTSign.exe: release signing),
+# Parts: CryMT (CryMT.dll), Loader (dbghelp.dll for Bin64),
+# Report (CryMTReport.exe: crash reports), Launcher (CryMTLauncher.exe: UI + GI shader install), Sign (CryMTSign.exe: release signing),
 # Inject (Inject.exe: development launches).
 # Every source file is its own compiler process, as many at once as the PC has threads (one call for all files took 22 s a
 # DLL); the objects go to <Out>\obj\<part>.
@@ -12,6 +12,7 @@ $ErrorActionPreference = 'Stop'
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $root = $PSScriptRoot
 $cxx = "$root\tools\llvm\bin\x86_64-w64-mingw32-clang++.exe"
+$windres = "$root\tools\llvm\bin\x86_64-w64-mingw32-windres.exe"
 if (-not (Test-Path $cxx)) { throw "llvm-mingw not found at $cxx (BUILDING.md)" }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $common = @('-std=c++17', '-O2', '-Wall', '-Wno-unknown-pragmas', '-static')
@@ -28,10 +29,8 @@ $parts = [ordered]@{
     # Crysis Wars 6729: the same source with the Wars addresses (tools\build_wars.py makes src\crymt_wars first).
     CryMTWars = @{Out = 'CryMT_Wars.dll'; Args = $dllArgs; Src = @($dllFiles | ForEach-Object { "$root\src\crymt_wars\$_" }); Link = @('-shared') + $dllLibs}
     Loader   = @{Out = 'dbghelp.dll'; Args = @(); Src = @("$crymt\proxy\DbgHelpProxy.cpp", "$crymt\proxy\Background.cpp", "$crymt\proxy\DbgHelpStubs.S"); Link = @('-shared', '-luser32', "$crymt\proxy\DbgHelp.def")}
-    Settings = @{Out = 'CryMTSettings.exe'; Args = @('-municode'); Src = @("$crymt\settings\Settings.cpp")
-                 Link = @('-municode', '-mwindows', '-luser32', '-lgdi32', '-lshell32', '-lole32', '-lcomctl32', '-lversion')}
-    Report   = @{Out = 'CryMTReport.exe'; Args = @('-municode'); Src = @("$crymt\report\Report.cpp"); Link = @('-municode', '-mwindows', '-luser32', '-lshell32')}
-    Launcher = @{Out = 'CryMTLauncher.exe'; Args = @('-municode', "-I$root\sdk\webview2\pkg\build\native\include", "-I$launcher"); Src = @("$launcher\Launcher.cpp")
+    Report   = @{Out = 'CryMTReport.exe'; Args = @('-municode'); Src = @("$crymt\report\Report.cpp"); Rc = "$launcher\cryx.rc"; Link = @('-municode', '-mwindows', '-luser32', '-lshell32')}
+    Launcher = @{Out = 'CryMTLauncher.exe'; Args = @('-municode', "-I$root\sdk\webview2\pkg\build\native\include", "-I$launcher", "-I$crymt\settings"); Src = @("$launcher\Launcher.cpp", "$crymt\settings\Settings.cpp"); Rc = "$launcher\cryx.rc"
                  Link = @('-municode', '-mwindows', '-luser32', '-lole32', '-lshell32', '-ldwmapi', '-lversion', '-lgdi32', '-luuid', '-lwinhttp', '-lbcrypt', '-lshlwapi', '-ladvapi32')}
     Sign     = @{Out = 'CryMTSign.exe'; Args = @('-municode'); Src = @("$launcher\sign\CryMTSign.cpp"); Link = @('-municode', '-lbcrypt')}
     Inject   = @{Out = 'Inject.exe'; Args = @('-municode'); Src = @("$crymt\Inject.cpp"); Link = @('-municode')}
@@ -71,9 +70,15 @@ foreach ($name in $names) {
         if ($j.Proc.ExitCode -ne 0) { $bad++ }
     }
     $target = Join-Path $Out $parts[$name].Out
+    $resObjs = @()
+    if (-not $bad -and $parts[$name].Rc) {
+        $resObj = Join-Path $Out "obj\$name\icon.res.o"
+        & $windres -I $launcher -i $parts[$name].Rc -o $resObj -O coff 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { $bad++ } else { $resObjs += $resObj }
+    }
     if (-not $bad) {
         $log = Join-Path $Out "obj\$name\link.log"
-        $p = Start-Compiler ($common + @($mine | ForEach-Object { $_.Obj }) + $parts[$name].Link + @('-o', $target)) $log
+        $p = Start-Compiler ($common + @($mine | ForEach-Object { $_.Obj }) + $resObjs + $parts[$name].Link + @('-o', $target)) $log
         $p.WaitForExit()
         Show-Messages $log
         if ($p.ExitCode -ne 0) { $bad++ }

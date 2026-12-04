@@ -11,7 +11,7 @@ $Spots = @($Spots | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 # powershell -File passes a list as one string 'a=..,b=..': split it before each next name=
 $Variants = @($Variants | ForEach-Object { $_ -split ',(?=[^,=;]+=)' } | Where-Object { $_ })
 if (Get-Process Crysis, EditorLauncher, Editor -ErrorAction SilentlyContinue) { 'game or editor running - stop'; return }
-if (-not (Test-Path D:\Games\Crysis\Game\zzCryMT.pak)) { 'Game\zzCryMT.pak missing: no GI (run CryMTSettings.exe --gi-install)'; return }
+if (-not (Test-Path D:\Games\Crysis\Game\zzCryMT.pak)) { 'Game\zzCryMT.pak missing: no GI (run CryMTLauncher.exe --gi-install)'; return }
 # map, CamPos x y z, Angl pitch yaw (degrees) as the overlay shows them; feet = z - 1.2 (as user_spots.ps1)
 $all = @{
     y1 = @(2389, 2345, 236, -1, -1); y2 = @(2388, 2319, 236, -2, -2); y3 = @(2387, 2306, 236, -2, -2)

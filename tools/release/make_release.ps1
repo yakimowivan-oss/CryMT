@@ -30,7 +30,6 @@ $files = [ordered]@{
     'CryMT/CryMT.dll'                         = "$build\CryMT.dll"
     'CryMT/CryMT_Wars.dll'                    = "$build\CryMT_Wars.dll" # Crysis Wars 6729: the loader takes it there (build_wars.py first)
     'CryMT/CryMTLauncher.exe'                 = "$build\CryMTLauncher.exe"
-    'CryMT/CryMTSettings.exe'                 = "$build\CryMTSettings.exe"
     'CryMT/CryMTReport.exe'                   = "$build\CryMTReport.exe"
     'CryMT/WebView2Loader.dll'                = "$root\sdk\webview2\pkg\build\native\x64\WebView2Loader.dll"
     'CryMT/streamline/sl.interposer.dll'      = "$root\streamline\sl.interposer.dll"

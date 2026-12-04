@@ -88,7 +88,7 @@
         // DLAA can run: DirectX 12 with the anti-aliasing at Auto or DLAA (the old 'dlaa' mode too).
         dlaaMode: v => v.mode === 'dlaa' || (v.mode === 'dx12' && (v.aaMode === 'auto' || v.aaMode === 'dlaa')),
     };
-    const MODE_NEED = () => ({mtMode: tt('режим с CryMT', 'a CryMT mode'), dx12Mode: tt('режим DirectX 12 или DLAA', 'DirectX 12 or DLAA mode'), dlaaMode: tt('DirectX 12 со сглаживанием «Авто» или DLAA', 'DirectX 12 with the anti-aliasing at Auto or DLAA')});
+    const MODE_NEED = () => ({mtMode: tt('режим с CryX', 'a CryX mode'), dx12Mode: tt('режим DirectX 12 или DLAA', 'DirectX 12 or DLAA mode'), dlaaMode: tt('DirectX 12 со сглаживанием «Авто» или DLAA', 'DirectX 12 with the anti-aliasing at Auto or DLAA')});
     function isOn(o, v) {
         if (o.type === 'toggle') return !!v;
         if (o.type === 'select') return v !== 'off' && v !== o.offValue;
@@ -97,7 +97,7 @@
     // What has to be turned on for this option to matter (null: it works now). Launcher options always work.
     function blocker(o, vals) {
         if (o.ini[0] === 'Launcher') return null;
-        if (o.id !== 'mode' && vals.mode === 'off') return tt('режим с CryMT', 'a CryMT mode');
+        if (o.id !== 'mode' && vals.mode === 'off') return tt('режим с CryX', 'a CryX mode');
         if (o.id === 'gi' && MODES.dx12Mode(vals) && modGiOff(vals)) return tt('мод без своих шейдеров GI', 'a mod without its own GI shaders');
         if (!o.needs) return null;
         if (MODES[o.needs]) return MODES[o.needs](vals) ? null : MODE_NEED()[o.needs];
@@ -166,7 +166,7 @@
     const FEATURES = () => [
         [tt('Многопоточность', 'Multithreading'), v => v.mode !== 'off'],
         ['DirectX 12', v => MODES.dx12Mode(v)],
-        [tt('Сглаживание CryMT', 'CryMT anti-aliasing'), v => MODES.dx12Mode(v) && v.aaMode !== 'off' && v.aaMode !== 'edge'],
+        [tt('Сглаживание CryX', 'CryX anti-aliasing'), v => MODES.dx12Mode(v) && v.aaMode !== 'off' && v.aaMode !== 'edge'],
         [tt('Глобальное освещение', 'Global illumination'), v => featureOn('gi', v)],
         ['GTAO', v => featureOn('gtao', v)],
         [tt('Контактные тени', 'Contact shadows'), v => featureOn('contact', v)],
@@ -211,7 +211,7 @@
         saveSoon: () => {},
         play: () => toast(tt('В окне лаунчера: записать CryMT.ini → ', 'In the launcher window: write CryMT.ini → ') + (shadersNeeded(S.values) ? tt('поставить шейдеры GI → ', 'install the GI shaders → ') : tt('убрать шейдеры GI → ', 'remove the GI shaders → ')) +
             tt('запустить Bin64\\Crysis.exe ', 'start Bin64\\Crysis.exe ') + launchArgs(S.values)),
-        editor: () => toast(tt('В окне лаунчера: запустить редактор ', 'In the launcher window: start the editor ') + (editorCryMT(S.values) ? tt('с CryMT ', 'with CryMT ') : '') + editorArgs(S.values)),
+        editor: () => toast(tt('В окне лаунчера: запустить редактор ', 'In the launcher window: start the editor ') + (editorCryMT(S.values) ? tt('с CryX ', 'with CryX ') : '') + editorArgs(S.values)),
         drag: () => {},
         max: () => {},
         resize: () => {},
@@ -307,10 +307,10 @@
             sync();
             if (migrated.length) {
                 host.save();
-                toast(tt('Обновлены настройки CryMT: ', 'CryMT settings updated: ') + migrated.join('; '));
+                toast(tt('Обновлены настройки CryX: ', 'CryX settings updated: ') + migrated.join('; '));
             } else if (first && compatLayers()) {
                 toast(tt('Crysis.exe стоит в режиме совместимости с ', 'Crysis.exe runs in compatibility mode for ') + compatName() +
-                      tt(' — это замедляет игру с CryMT (до 8 % на тяжёлых картах)', ' — it slows the game with CryMT down (up to 8 % on heavy maps)'),
+                      tt(' — это замедляет игру с CryX (до 8 % на тяжёлых картах)', ' — it slows the game with CryX down (up to 8 % on heavy maps)'),
                       {label: tt('Снять', 'Remove'), run: fixCompat});
             }
         } else if (m.type === 'compat') {
@@ -342,7 +342,7 @@
                 Object.assign(S.upd, {state: 'available', manifest: parseManifest(m.text)});
                 if (autoAction === 'update') setTimeout(installUpdate, 500);
                 else if (S.tab !== 'news')
-                    toast(tt('Доступна CryMT v', 'CryMT v') + S.upd.manifest.version + tt('', ' is available'), {label: tt('Обновить', 'Update'), run: installUpdate});
+                    toast(tt('Доступна CryX v', 'CryX v') + S.upd.manifest.version + tt('', ' is available'), {label: tt('Обновить', 'Update'), run: installUpdate});
             } else {
                 Object.assign(S.upd, {state: 'error', error: m.error || tt('проверка не удалась', 'the check failed')});
             }
@@ -521,7 +521,7 @@
         let h = '';
         if (o.hotkey) h += tt('<kbd title="Клавиша в игре">', '<kbd title="Key in game">') + esc(o.hotkey) + '</kbd>';
         if (o.cost) h += tt('<span class="chip cost" title="Цена на видеокарте">', '<span class="chip cost" title="GPU cost">') + esc(o.cost) + '</span>';
-        if (o.shaders) h += tt('<span class="chip shd" title="Нужны шейдеры CryMT">шейдеры</span>', '<span class="chip shd" title="Needs CryMT shaders">shaders</span>');
+        if (o.shaders) h += tt('<span class="chip shd" title="Нужны шейдеры CryX">шейдеры</span>', '<span class="chip shd" title="Needs CryX shaders">shaders</span>');
         if (o.expert) h += tt('<span class="chip exp" title="Для энтузиастов">тонкая</span>', '<span class="chip exp" title="For enthusiasts">fine-tuning</span>');
         return h;
     }
@@ -617,7 +617,7 @@
         auto: C.STATUS.dlss ? tt('DLAA на этой видеокарте RTX', 'DLAA on this RTX card') : tt('SMAA T2x: для DLAA нужна NVIDIA RTX', 'SMAA T2x: DLAA needs an NVIDIA RTX'),
         dlaa: C.STATUS.dlss ? tt('NVIDIA DLAA — лучшее качество', 'NVIDIA DLAA: the best quality') : tt('Нужна NVIDIA RTX — без неё «Авто»', 'Needs an NVIDIA RTX, else Auto'),
         fsr: tt('AMD FSR 3.1, на Radeon RX 6000+ сам станет FSR 4', 'AMD FSR 3.1; FSR 4 by itself on Radeon RX 6000+'),
-        taa: tt('TAA CryMT: почти как DLAA, чуть мягче', 'CryMT\'s TAA: nearly DLAA, a little softer'),
+        taa: tt('TAA CryX: почти как DLAA, чуть мягче', 'CryX\'s TAA: nearly DLAA, a little softer'),
         smaat2x: tt('Ровные края за два кадра, листва мерцает', 'Clean edges over two frames, foliage flickers'),
         edge: tt('Размытие краёв самой игры', 'The game\'s own edge blur'),
         off: tt('Без сглаживания', 'No anti-aliasing'),
@@ -773,14 +773,14 @@
         const rows = C.OPTIONS.filter(o => o.ms && !blocker(o, vals) && o.ms(vals[o.id]) > 0);
         const ms = loadMs(vals);
         const notes = [];
-        if (vals.mode === 'off') notes.push(tt('CryMT не загружается: игра запускается как есть, со своими настройками.', 'CryMT is not loaded: the game starts as it is, with its own settings.'));
+        if (vals.mode === 'off') notes.push(tt('CryX не загружается: игра запускается как есть, со своими настройками.', 'CryX is not loaded: the game starts as it is, with its own settings.'));
         if (MODES.mtMode(vals)) notes.push(tt('Многопоточность ускоряет процессорную часть кадра; на видеокарту не влияет.', 'Multithreading speeds up the CPU part of the frame; it does not change the GPU load.'));
         if (MODES.dlaaMode(vals) && C.STATUS.gpu && !C.STATUS.dlss)
             notes.push(tt('Видеокарта ', 'The graphics card ') + C.STATUS.gpu + tt(' не поддерживает DLAA (нужна NVIDIA RTX): сглаживает SMAA T2x, остальное работает. FSR или TAA — в «Сглаживании».', ' has no DLAA (it needs an NVIDIA RTX): SMAA T2x smooths instead, the rest works. FSR or TAA: in "Anti-aliasing".'));
         const mod = modOf(vals);
         if (mod) {
             notes.push(tt('Мод «', 'Mod «') + mod.name + tt('»: игра запускается с -mod ', '»: the game starts with -mod ') + mod.name +
-                (mod.dll ? tt('. У мода своя DLL игры — CryMT с ней работает.', '. It has its own game DLL; CryMT works with it.') : '.'));
+                (mod.dll ? tt('. У мода своя DLL игры — CryX с ней работает.', '. It has its own game DLL; CryX works with it.') : '.'));
             if (modGiRisk(vals))
                 notes.push(tt('Мод меняет шейдеры, которые правит GI, а GI включён на ваш риск («GI с модом, у которого свои шейдеры GI»): GI виден только там, где мод не заменил шейдеры, возможны ошибки картинки.', 'The mod changes the shaders the GI patches and the GI is on at your own risk ("GI with a mod that has its own GI shaders"): the GI shows only where the mod kept the shaders, the picture can break.'));
             else if (mod.gi && MODES.dx12Mode(vals) && vals.gi)
@@ -791,8 +791,8 @@
         } else if (vals.mod) notes.push(tt('Мода «', 'The mod «') + vals.mod + tt('» нет в папке Mods — запуск без мода.', '» is not in the Mods folder: starting without a mod.'));
         if (msaaOff(vals))
             notes.push(tt('В настройках игры включено сглаживание MSAA', 'The game\'s MSAA anti-aliasing is on') + ' (' + C.STATUS.msaa + '). ' +
-                       tt('В режимах с DirectX 12 оно пока не поддерживается и выключается при запуске — там сглаживает CryMT («Сглаживание»). В режимах «Ваниль» и «Многопоточность» работает как обычно.',
-                          'The DirectX 12 modes do not support it yet and turn it off at start: CryMT\'s anti-aliasing works there ("Anti-aliasing"). In the Vanilla and Multithreading modes it works as usual.'));
+                       tt('В режимах с DirectX 12 оно пока не поддерживается и выключается при запуске — там сглаживает CryX («Сглаживание»). В режимах «Ваниль» и «Многопоточность» работает как обычно.',
+                          'The DirectX 12 modes do not support it yet and turn it off at start: CryX\'s anti-aliasing works there ("Anti-aliasing"). In the Vanilla and Multithreading modes it works as usual.'));
         if (shadersNeeded(vals)) notes.push(tt('GI ставит 5 файлов шейдеров (Game\\zzCryMT.pak). Со сторонними шейдерами GI не совместим — для них «Только MT» или «MT + DLAA».', 'GI installs 5 shader files (Game\\zzCryMT.pak). It does not work with third-party shaders — use «MT only» or «MT + DLAA» with them.'));
         $('#view-home .detail').innerHTML =
             tt('<h3>Сейчас: ', '<h3>Now: ') + esc(cur.preset ? cur.preset.label : tt('свои настройки', 'own settings')) + (cur.diff ? tt(' <span class="chip">изменено: ', ' <span class="chip">changed: ') + cur.diff + '</span>' : '') + '</h3>' +
@@ -805,9 +805,9 @@
         const edBtn = $('#view-home .quick .editor');
         edBtn.hidden = !C.STATUS.editor;
         edBtn.title = editorCryMT(vals)
-            ? tt('Sandbox Editor из Mod SDK с выбранным модом и CryMT (DirectX 12, GI). Без CryMT: выключите «Редактор с CryMT».',
-                 'The Mod SDK\'s Sandbox Editor with the chosen mod and CryMT (DirectX 12, GI). Without CryMT: turn off "Editor with CryMT".')
-            : tt('Sandbox Editor из Mod SDK с выбранным модом, без CryMT', 'The Mod SDK\'s Sandbox Editor with the chosen mod, without CryMT');
+            ? tt('Sandbox Editor из Mod SDK с выбранным модом и CryX (DirectX 12, GI). Без CryX: выключите «Редактор с CryX».',
+                 'The Mod SDK\'s Sandbox Editor with the chosen mod and CryX (DirectX 12, GI). Without CryX: turn off "Editor with CryX".')
+            : tt('Sandbox Editor из Mod SDK с выбранным модом, без CryX', 'The Mod SDK\'s Sandbox Editor with the chosen mod, without CryX');
     }
 
     // ---------------------------------------------------------------- advanced
@@ -985,7 +985,7 @@
     // ---------------------------------------------------------------- keys
     function buildKeys() {
         const v = $('#view-keys');
-        v.innerHTML = tt('<div class="keys-intro panel cut"><h3>Клавиши в игре</h3><p>Панель CryMT в углу экрана показывает, что включено. ', '<div class="keys-intro panel cut"><h3>Keys in game</h3><p>The CryMT panel in the corner of the screen shows what is on. ') +
+        v.innerHTML = tt('<div class="keys-intro panel cut"><h3>Клавиши в игре</h3><p>Панель CryX в углу экрана показывает, что включено. ', '<div class="keys-intro panel cut"><h3>Keys in game</h3><p>The CryX panel in the corner of the screen shows what is on. ') +
             tt('Клавиши меняют настройки на лету — для сравнения «было / стало». Изменения действуют до выхода из игры; ', 'The keys change settings on the fly, to compare before / after. Changes last until the game exits; ') +
             tt('постоянные — здесь, в лаунчере.</p><div class="keys-off warn"></div></div>', 'the lasting ones are made here, in the launcher.</p><div class="keys-off warn"></div></div>');
         const grid = el('div', 'keys');
@@ -1003,7 +1003,7 @@
     function syncKeys() {
         const kb = blocker(byId.keys, S.values);
         const off = $('#view-keys .keys-off');
-        off.textContent = kb ? tt('Сейчас клавиши не работают: нужно — ', 'The keys do not work now: needs ') + kb + '.' : S.values.keys ? '' : tt('Сейчас клавиши выключены: опция «Клавиши CryMT в игре» на главной.', 'The keys are off now: option «CryMT keys in game» on the Home tab.');
+        off.textContent = kb ? tt('Сейчас клавиши не работают: нужно — ', 'The keys do not work now: needs ') + kb + '.' : S.values.keys ? '' : tt('Сейчас клавиши выключены: опция «Клавиши CryX в игре» на главной.', 'The keys are off now: option «CryX keys in game» on the Home tab.');
         off.style.display = off.textContent ? '' : 'none';
         $$('#view-keys .key.link').forEach(k => {
             const o = byId[k.dataset.id];
@@ -1093,7 +1093,7 @@
         button(tt('Проверить файлы', 'Check files'), 'ghost', host.verify);
         button(tt('Откатить', 'Roll back'), 'ghost', host.rollback);
         button(tt('Папка игры', 'Game folder'), 'ghost', () => host.open('game'));
-        button(tt('Логи CryMT', 'CryMT logs'), 'ghost', () => host.open('logs'));
+        button(tt('Логи CryX', 'CryX logs'), 'ghost', () => host.open('logs'));
         wrap.append(list, side);
         v.append(wrap);
     }
@@ -1132,9 +1132,9 @@
                 tt('Мод: ', 'Mod: ') + esc(modOf(vals).name) + (modOf(vals).gi && MODES.dx12Mode(vals) && vals.gi ? (modGiRisk(vals) ? tt(' · GI на свой риск', ' · GI at own risk') : tt(' · GI выкл', ' · GI off')) : '') + '</span>' : '') +
             (msaaOff(vals) ? '<span class="warn" title="' + esc(tt('MSAA из настроек игры в режимах с DirectX 12 выключается (пока не поддерживается)', 'The game\'s MSAA is turned off in the DirectX 12 modes (not supported yet)')) + '">' +
                 dot('warn') + tt('MSAA выключен', 'MSAA off') + '</span>' : '') +
-            (st.lastOff ? '<span class="warn" title="' + esc(st.lastOff) + '">' + dot('warn') + tt('Прошлый запуск: CryMT был выключен</span>', 'Last start: CryMT was off</span>') : '') +
+            (st.lastOff ? '<span class="warn" title="' + esc(st.lastOff) + '">' + dot('warn') + tt('Прошлый запуск: CryX был выключен</span>', 'Last start: CryX was off</span>') : '') +
             (compatLayers() ? '<button class="linkish warn" type="button" id="compatLink" title="' +
-                esc(tt('Режим совместимости с ', 'Compatibility mode for ') + compatName() + tt(' у Bin64\\Crysis.exe замедляет игру с CryMT. Нажмите, чтобы снять (остальные флаги совместимости остаются).', ' on Bin64\\Crysis.exe slows the game with CryMT down. Click to remove it (other compatibility flags stay).')) + '">' +
+                esc(tt('Режим совместимости с ', 'Compatibility mode for ') + compatName() + tt(' у Bin64\\Crysis.exe замедляет игру с CryX. Нажмите, чтобы снять (остальные флаги совместимости остаются).', ' on Bin64\\Crysis.exe slows the game with CryX down. Click to remove it (other compatibility flags stay).')) + '">' +
                 dot('warn') + tt('Режим совместимости: ', 'Compatibility mode: ') + esc(compatName()) + tt(' — снять', ' — remove') + '</button>' : '') +
             (S.upd.state === 'available' ? '<button class="linkish" type="button" id="updLink">' + dot('acc') + tt('Есть обновление v', 'Update available: v') +
                 esc(S.upd.manifest.version) + '</button>' : '') +

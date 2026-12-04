@@ -740,7 +740,7 @@
             lines.push_back({Wide(ru ? "NumLock выключен: включите его" : "NumLock is off: turn it on"), L"", warn, warn, false});
         // The tabs: the current one in brackets.
         {
-            std::string t = "CryMT ";
+            std::string t = "CryX ";
             for (int i = 0; i < kPanelTabs; i++)
                 t += (i == tab ? "[" : " ") + PanelLang(PanelTabName(i), ru) + (i == tab ? "]" : " ");
             lines.push_back({Wide(t), L"", title, title, false});

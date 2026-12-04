@@ -2483,7 +2483,11 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
     }
     g_waitAtFrameStart = g_mainWaitTicks;
     if (GetCurrentThreadId() == g_mainThread)
+    {
         EarlyFenceWait(2);
+        if (g_depth == 0)
+            GiHotkeysFallback();
+    }
     return r;
 }
 

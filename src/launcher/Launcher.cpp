@@ -42,6 +42,7 @@
 #endif
 #include "WebView2.h"
 #include "UpdateKey.h"
+#include "ShaderPatcher.h"
 
 namespace
 {
@@ -529,7 +530,7 @@ std::wstring Status()
             launcherOk = true;
             launcherWarn = !(version && (wcsstr(version, L"v8") || wcsstr(version, L"v9")));
             if (launcherWarn)
-                launcher += T(L" + исправление памяти CryMT (меньше проверено, лучше v8)", L" + CryMT's memory fix (less tested, v8 recommended)");
+                launcher += T(L" + исправление памяти CryX (меньше проверено, лучше v8)", L" + CryX's memory fix (less tested, v8 recommended)");
         }
     }
     const std::string off = ReadAll(g_dir + L"logs\\mt\\crymt_off.txt");
@@ -587,16 +588,12 @@ DWORD RunWait(std::wstring cmd)
     return code;
 }
 
-// Shaders (CryMTSettings.exe installs or removes the GI pak; an unchanged pak is not rewritten), then the game.
+// Shaders (in-process GI pak install/remove; an unchanged pak is not rewritten), then the game.
 void Play(bool gi, const std::wstring& args, const std::wstring& after)
 {
-    std::thread([gi, args, after] {
-        std::wstring error;
-        const std::wstring settings = g_dir + L"CryMTSettings.exe";
-        if (!Exists(settings))
-            error = T(L"нет ", L"missing: ") + settings;
-        else if (const DWORD code = RunWait(L"\"" + settings + L"\" " + (gi ? L"--gi-install" : L"--gi-remove")))
-            error = std::wstring(gi ? T(L"шейдеры GI не установились", L"the GI shaders were not installed") : T(L"шейдеры GI не удалились", L"the GI shaders were not removed")) + T(L" (код ", L" (code ") + std::to_wstring(code) + L")";
+    const bool ru = !g_en;
+    std::thread([gi, ru, args, after] {
+        std::wstring error = gi ? CryMTInstallGiShaders(g_dir, g_game, ru) : (CryMTRemoveGiShaders(g_dir, g_game), std::wstring{});
         if (error.empty())
         {
             const std::wstring bin = g_game + L"Bin64";
@@ -645,7 +642,7 @@ bool LoadInto(HANDLE process, const std::wstring& path, std::wstring& error)
     SIZE_T written = 0;
     if (!remote || !WriteProcessMemory(process, remote, path.c_str(), bytes, &written) || written != bytes)
     {
-        error = T(L"не удалось передать редактору путь к загрузчику CryMT (", L"could not pass the CryMT loader's path to the editor (") + std::to_wstring(GetLastError()) + L")";
+        error = T(L"не удалось передать редактору путь к загрузчику CryX (", L"could not pass the CryX loader's path to the editor (") + std::to_wstring(GetLastError()) + L")";
         if (remote)
             VirtualFreeEx(process, remote, 0, MEM_RELEASE);
         return false;
@@ -661,7 +658,7 @@ bool LoadInto(HANDLE process, const std::wstring& path, std::wstring& error)
     }
     VirtualFreeEx(process, remote, 0, MEM_RELEASE);
     if (!loaded)
-        error = T(L"редактор не загрузил Bin64\\dbghelp.dll (загрузчик CryMT)", L"the editor did not load Bin64\\dbghelp.dll (the CryMT loader)");
+        error = T(L"редактор не загрузил Bin64\\dbghelp.dll (загрузчик CryX)", L"the editor did not load Bin64\\dbghelp.dll (the CryX loader)");
     return loaded != 0;
 }
 
@@ -672,44 +669,47 @@ bool LoadInto(HANDLE process, const std::wstring& path, std::wstring& error)
 // settings (no pause on focus loss, no save hooks, no borderless window). Ordinary starts of the editor stay stock.
 void Editor(bool gi, bool crymt, const std::wstring& args, const std::wstring& after)
 {
-    std::thread([gi, crymt, args, after] {
+    const bool ru = !g_en;
+    std::thread([gi, ru, crymt, args, after] {
         std::wstring error;
         const std::wstring bin = g_game + L"Bin64";
         const std::wstring exe = bin + (Exists(bin + L"\\EditorLauncher.exe") ? L"\\EditorLauncher.exe" : L"\\Editor.exe");
-        const std::wstring settings = g_dir + L"CryMTSettings.exe";
         if (!Exists(bin + L"\\Editor.exe"))
             error = T(L"нет Bin64\\Editor.exe (редактор ставится с Crysis Mod SDK)", L"no Bin64\\Editor.exe (the editor comes with the Crysis Mod SDK)");
         else if (crymt && !Exists(bin + L"\\dbghelp.dll"))
-            error = T(L"нет Bin64\\dbghelp.dll (загрузчик CryMT)", L"no Bin64\\dbghelp.dll (the CryMT loader)");
-        else if (!Exists(settings))
-            error = T(L"нет ", L"missing: ") + settings;
-        else if (const DWORD code = RunWait(L"\"" + settings + L"\" " + (gi ? L"--gi-install" : L"--gi-remove")))
-            error = std::wstring(gi ? T(L"шейдеры GI не установились", L"the GI shaders were not installed") : T(L"шейдеры GI не удалились", L"the GI shaders were not removed")) + T(L" (код ", L" (code ") + std::to_wstring(code) + L")";
-        else if (!crymt)
-        {
-            const auto r = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", exe.c_str(), args.c_str(), bin.c_str(), SW_SHOWNORMAL));
-            if (r <= 32)
-                error = exe.substr(g_game.size()) + T(L" не запустился (", L" did not start (") + std::to_wstring(r) + L")";
-        }
+            error = T(L"нет Bin64\\dbghelp.dll (загрузчик CryX)", L"no Bin64\\dbghelp.dll (the CryX loader)");
+        else if (gi)
+            error = CryMTInstallGiShaders(g_dir, g_game, ru);
         else
+            CryMTRemoveGiShaders(g_dir, g_game);
+        if (error.empty())
         {
-            std::wstring command = L"\"" + exe + L"\"" + (args.empty() ? L"" : L" " + args);
-            std::vector<wchar_t> environment = ChildEnvironment(L"CRYMT_EDITOR", L"1");
-            STARTUPINFOW si{sizeof(si)};
-            PROCESS_INFORMATION pi{};
-            if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, environment.data(),
-                                bin.c_str(), &si, &pi))
-                error = exe.substr(g_game.size()) + T(L" не запустился (", L" did not start (") + std::to_wstring(GetLastError()) + L")";
+            if (!crymt)
+            {
+                const auto r = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", exe.c_str(), args.c_str(), bin.c_str(), SW_SHOWNORMAL));
+                if (r <= 32)
+                    error = exe.substr(g_game.size()) + T(L" не запустился (", L" did not start (") + std::to_wstring(r) + L")";
+            }
             else
             {
-                if (!LoadInto(pi.hProcess, bin + L"\\dbghelp.dll", error) || ResumeThread(pi.hThread) == static_cast<DWORD>(-1))
+                std::wstring command = L"\"" + exe + L"\"" + (args.empty() ? L"" : L" " + args);
+                std::vector<wchar_t> environment = ChildEnvironment(L"CRYMT_EDITOR", L"1");
+                STARTUPINFOW si{sizeof(si)};
+                PROCESS_INFORMATION pi{};
+                if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, environment.data(),
+                                    bin.c_str(), &si, &pi))
+                    error = exe.substr(g_game.size()) + T(L" не запустился (", L" did not start (") + std::to_wstring(GetLastError()) + L")";
+                else
                 {
-                    if (error.empty())
-                        error = exe.substr(g_game.size()) + T(L" не продолжил запуск (", L" did not resume (") + std::to_wstring(GetLastError()) + L")";
-                    TerminateProcess(pi.hProcess, 1);
+                    if (!LoadInto(pi.hProcess, bin + L"\\dbghelp.dll", error) || ResumeThread(pi.hThread) == static_cast<DWORD>(-1))
+                    {
+                        if (error.empty())
+                            error = exe.substr(g_game.size()) + T(L" не продолжил запуск (", L" did not resume (") + std::to_wstring(GetLastError()) + L")";
+                        TerminateProcess(pi.hProcess, 1);
+                    }
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
                 }
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
             }
         }
         SendLater(L"{\"type\":\"played\",\"ok\":" + std::wstring(Bool(error.empty())) + L",\"error\":" + Json(error) + L",\"after\":" +
@@ -1057,7 +1057,7 @@ void CheckManifest(const std::wstring& url, const std::wstring& sigUrl)
         if (ok && !SignatureOk(text, sig))
         {
             ok = false;
-            error = T(L"подпись обновления не совпала с ключом CryMT — не устанавливаю", L"the update's signature does not match the CryMT key — not installing");
+            error = T(L"подпись обновления не совпала с ключом CryX — не устанавливаю", L"the update's signature does not match the CryX key — not installing");
         }
         else if (ok && !ParseManifest(text, m))
         {
@@ -1405,7 +1405,7 @@ void CreateView()
     const auto fail = [](const std::wstring& what) {
         MessageBoxW(g_wnd, (what + T(L"\n\nНужен Microsoft Edge WebView2 Runtime (есть в Windows 10 и 11 с обновлениями):\n", L"\n\nThe Microsoft Edge WebView2 Runtime is needed (part of updated Windows 10 and 11):\n")
                                    + L"https://developer.microsoft.com/microsoft-edge/webview2/").c_str(),
-                    L"CryMT", MB_ICONERROR);
+                    L"CryX", MB_ICONERROR);
         PostMessageW(g_wnd, WM_CLOSE, 0, 0);
     };
     if (!create)
@@ -1603,10 +1603,70 @@ std::wstring FolderPath(std::wstring path)
         path += L'\\';
     return path;
 }
+// Retires legacy CryMTSettings.exe left from earlier releases after an update: saves a copy into the newest rollback
+// backup so "Roll back" to v21 or older still restores it, then removes it from CryMT\.
+void RetireOldSettingsExe()
+{
+    const std::wstring oldExe = g_dir + L"CryMTSettings.exe";
+    if (!Exists(oldExe))
+        return;
+    WIN32_FIND_DATAW f;
+    FILETIME newest{};
+    std::wstring best;
+    const HANDLE h = FindFirstFileW((g_dir + L"backup\\*").c_str(), &f);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        do
+            if ((f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && f.cFileName[0] != L'.' && CompareFileTime(&f.ftLastWriteTime, &newest) > 0 &&
+                Exists(g_dir + L"backup\\" + f.cFileName + L"\\files.txt"))
+            {
+                newest = f.ftLastWriteTime;
+                best = f.cFileName;
+            }
+        while (FindNextFileW(h, &f));
+        FindClose(h);
+    }
+    if (!best.empty())
+    {
+        const std::wstring backup = g_dir + L"backup\\" + best;
+        const std::wstring listPath = backup + L"\\files.txt";
+        std::string list = ReadAll(listPath);
+        if (list.find("CryMT/CryMTSettings.exe") == std::string::npos)
+        {
+            const std::wstring copy = backup + L"\\CryMT\\CryMTSettings.exe";
+            if (MakeDirFor(copy) && CopyFileW(oldExe.c_str(), copy.c_str(), FALSE))
+            {
+                if (!list.empty() && list.back() != '\n')
+                    list += '\n';
+                list += "old CryMT/CryMTSettings.exe\n";
+                WriteAll(listPath, list);
+            }
+        }
+    }
+    DeleteFileW(oldExe.c_str());
+}
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
 {
+    if (cmd && (wcsstr(cmd, L"--gi-install") || wcsstr(cmd, L"--gi-remove")))
+    {
+        wchar_t self[MAX_PATH];
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        std::wstring dir = self;
+        dir.resize(dir.find_last_of(L'\\') + 1);
+        std::wstring game = Arg(cmd, L"--game=");
+        if (game.empty())
+        {
+            game = dir.substr(0, dir.size() - 1);
+            game.resize(game.find_last_of(L'\\') + 1);
+        }
+        game = FolderPath(game);
+        if (wcsstr(cmd, L"--gi-install"))
+            return CryMTInstallGiShaders(dir, game, PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN).empty() ? 0 : 1;
+        CryMTRemoveGiShaders(dir, game);
+        return 0;
+    }
     // One launcher at a time: a second start brings the first one forward.
     g_once = CreateMutexW(nullptr, TRUE, L"CryMTLauncherOnce");
     if (GetLastError() == ERROR_ALREADY_EXISTS && !wcsstr(cmd, L"--restarted"))
@@ -1647,6 +1707,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
             break;
         Sleep(100);
     }
+    RetireOldSettingsExe();
 
     WNDCLASSEXW wc{sizeof(wc)};
     wc.lpfnWndProc = WndProc;
@@ -1654,6 +1715,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = CreateSolidBrush(kBack);
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                               GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     wc.lpszClassName = kClass;
     RegisterClassExW(&wc);
 
@@ -1678,7 +1741,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
     if (maxed && show != SW_SHOWMINIMIZED && show != SW_MINIMIZE && show != SW_SHOWMINNOACTIVE)
         show = SW_SHOWMAXIMIZED;
     // WS_CAPTION / WS_THICKFRAME keep the shadow, the taskbar's minimise and Aero snap; WM_NCCALCSIZE hides the frame.
-    g_wnd = CreateWindowExW(0, kClass, L"CryMT", WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+    g_wnd = CreateWindowExW(0, kClass, L"CryX", WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
                             work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2, w, h, nullptr, nullptr, inst, nullptr);
     const MARGINS shadow{1, 1, 1, 1};
     DwmExtendFrameIntoClientArea(g_wnd, &shadow);

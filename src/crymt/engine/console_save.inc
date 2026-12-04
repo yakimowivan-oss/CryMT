@@ -677,6 +677,7 @@ bool g_giKeys;
 float g_giStartTime = -1.0f, g_giTimeSpeed = 0.3f;
 bool g_giKeyDown[24];
 LARGE_INTEGER g_giLastTick;
+std::atomic<ULONGLONG> g_giPreUpdateMs{0};
 
 void* TimeOfDayObject()
 {
@@ -738,12 +739,13 @@ void GiHotkeys()
     // e_gsm_cache: Cry3DEngine's CVars object (*0x3022B8E0) +0x368, a float (registered at 0x3012DDF0 with its default in
     // xmm3; read as an int it was never 1, so the old panel key sent "e_gsm_cache 1" every time). The value the loader /
     // launcher set at the start is the panel's default.
-    if (const auto cvars = *reinterpret_cast<const uintptr_t*>(0x3022B8E0))
-    {
-        g_giControl.gsmCache = *reinterpret_cast<const float*>(cvars + 0x368) > 0.5f ? 1 : 0;
-        if (g_giControl.gsmDefault < 0 && g_frame >= 120)
-            g_giControl.gsmDefault = g_giControl.gsmCache.load();
-    }
+    if (ModuleAtOwnBase(L"Cry3DEngine.dll"))
+        if (const auto cvars = *reinterpret_cast<const uintptr_t*>(0x3022B8E0))
+        {
+            g_giControl.gsmCache = *reinterpret_cast<const float*>(cvars + 0x368) > 0.5f ? 1 : 0;
+            if (g_giControl.gsmDefault < 0 && g_frame >= 120)
+                g_giControl.gsmDefault = g_giControl.gsmCache.load();
+        }
     // The panel's keys (Device::PanelKey: Num/ show / hide, Num7 / Num9 tab, Num8 / Num2 row, Num4 / Num6 value, Num5
     // default; the arrows and the value keys repeat while held) and the time of day on Num+ / Num- on any tab.
     struct Key
@@ -757,6 +759,14 @@ void GiHotkeys()
                                 {VK_SUBTRACT, -2, false},         {VK_NUMPAD0, -3, false}};
     static ULONGLONG downSince[std::size(kKeys)], lastRepeat[std::size(kKeys)];
     g_giControl.numLockOff = (GetKeyState(VK_NUMLOCK) & 1) == 0;
+    {
+        static bool logged;
+        if (!logged)
+        {
+            logged = true;
+            FocusLog("GiHotkeys active (editor=%d, numLockOff=%d)", g_editor ? 1 : 0, g_giControl.numLockOff.load() ? 1 : 0);
+        }
+    }
     const bool focus = GameHasFocus();
     const ULONGLONG ms = GetTickCount64();
     for (size_t i = 0; i < std::size(kKeys); i++)
@@ -798,6 +808,15 @@ void GiHotkeys()
         }
         FocusLog("frame %llu: panel key %d", static_cast<unsigned long long>(g_frame), kKeys[i].vk);
     }
+}
+
+void GiHotkeysFallback()
+{
+    if (!g_giKeys)
+        return;
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_giPreUpdateMs.load(std::memory_order_relaxed) > 50)
+        GiHotkeys();
 }
 
 // CRYMT_GI_TIMESWEEP=from,to,frames (tests): the time of day goes from `from` to `to` hours over world frames 0..frames
@@ -991,6 +1010,7 @@ bool HookPreUpdate(void* framework, bool engineFocus, unsigned int flags)
     }
     RunTestCommands();
     RecordHotkeys();
+    g_giPreUpdateMs.store(GetTickCount64(), std::memory_order_relaxed);
     GiHotkeys();
     TimeSweep();
     Capture10Install();

@@ -75,7 +75,7 @@ The engine merges only copies of one mesh chunk into a batch, so nearly every ob
 
 ## Global illumination
 
-`CryMTSettings.exe --gi-install` patches the player's own shader sources from `Game\Shaders.pak` into `Game\zzCryMT.pak`: fragLib, Terrain, ShadowMaskGen, CommonZPass and Particles. Small placeholder textures in that pak are swapped by the back end for its own results:
+`CryMTLauncher.exe --gi-install` patches the player's own shader sources from `Game\Shaders.pak` into `Game\zzCryMT.pak`: fragLib, Terrain, ShadowMaskGen, CommonZPass and Particles. Small placeholder textures in that pak are swapped by the back end for its own results:
 
 - the GI term, sampled in the ambient;
 - a frame texture with the jitter, sun and camera;
