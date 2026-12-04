@@ -1,12 +1,12 @@
-CryX (formerly CryMT) v21 for Crysis (2007): multithreaded rendering, DirectX 12, anti-aliasing of your choice, global illumination
-===================================================================================================================================
+CryMT v21 for Crysis (2007): multithreaded rendering, DirectX 12, anti-aliasing of your choice, global illumination
+=================================================================================================================
 
 What it is
 ----------
-CryX (internal name: CryMT) is a runtime modification of Crysis 1.2.1 (64-bit). It was made by reverse engineering
+CryMT is a runtime modification of Crysis 1.2.1 (64-bit). It was made by reverse engineering
 the shipped game binaries, without engine source code.
 
-Bin64\dbghelp.dll loads CryMT.dll whenever Bin64\Crysis.exe starts, and CryX then changes how
+Bin64\dbghelp.dll loads CryMT.dll whenever Bin64\Crysis.exe starts, and CryMT then changes how
 the engine works, in memory only. No game file is replaced. The exception is the DirectX 12
 modes: they add a Game\zzCryMT.pak with edits to the game's shaders (a small pak without GI,
 the full one with GI).
@@ -28,12 +28,12 @@ Requirements
     itself. Warhead and Remastered are not supported.
   * c1-launcher as Bin64\Crysis.exe (GOG installs it): https://github.com/ccomrade/c1-launcher/releases
     v7 (GOG's) and v8 both work. Only v8 fixes the 64-bit game's crashes with memory above
-    4 GB; with an older one CryX applies its own fix.
+    4 GB; with an older one CryMT applies its own fix.
   * Windows 10/11 64-bit. The launcher needs the Microsoft Edge WebView2 Runtime, which is
     already part of an updated Windows 10 or 11.
   * DLAA needs an NVIDIA RTX card. Everything else works on any DirectX 12 card.
   * The Windows Vista compatibility mode (GOG's installer sets it) slows the game down with
-    CryX. The launcher finds it and offers to remove it.
+    CryMT. The launcher finds it and offers to remove it.
 
 Install
 -------
@@ -43,16 +43,16 @@ Install
 Mods: put the mod into the game's Mods folder and pick it on the launcher's home page (Mod).
 Play starts the game with -mod <name>. If the mod changes the shaders the GI patches, the GI
 is off for it. The Editor button (with the Mod SDK installed) opens the Sandbox Editor with the
-chosen mod and with CryX (DirectX 12, the GI and DLAA in the main viewport); the launcher's
-"Editor with CryX" switch turns CryX off for the editor. An editor started outside the
-launcher runs without CryX.
+chosen mod and with CryMT (DirectX 12, the GI and DLAA in the main viewport); the launcher's
+"Editor with CryMT" switch turns CryMT off for the editor. An editor started outside the
+launcher runs without CryMT.
 
 Starting the game the usual way (Steam, shortcut, a mod's .bat) works too. It then uses
 CryMT\CryMT.ini, which the launcher writes.
 
 Modes
 -----
-  Vanilla      - the game as it is; CryX is not loaded.
+  Vanilla      - the game as it is; CryMT is not loaded.
   MT only      - multithreading on the stock renderer, the picture unchanged
                  (fine for mods with their own shaders).
   MT + DX12    - our DirectX 12 renderer, the picture as in the original; anti-aliasing of your choice.
@@ -65,14 +65,8 @@ The launcher takes builds from the releases of https://github.com/yakimowivan-os
 (Updates tab; test builds in the Test channel).
   * Before installing, it checks the signature of the file list and the SHA-256 of every file.
   * Replaced files are kept in CryMT\backup, so "Rollback" brings the previous version back.
-  * An update never overwrites CryMT.ini. When CryX changes one of its own defaults, the
+  * An update never overwrites CryMT.ini. When CryMT changes one of its own defaults, the
     launcher fixes the old line once and says so.
-
-If something goes wrong
------------------------
-  * If the game closes abnormally, a window pops up and a report is saved in CryMT\reports.
-  * If CryX turns itself off (different game version, no c1-launcher, DX9), the reason is shown
-    in the game window's title and in CryMT\logs\mt\crymt_off.txt.
 
 Uninstall
 ---------
@@ -80,7 +74,7 @@ Delete Bin64\dbghelp.dll, the CryMT folder and Game\zzCryMT.pak.
 
 License
 -------
-CryX (CryMT) is licensed under the GNU GPL 3.0. Source: https://github.com/yakimowivan-oss/CryMT
+CryMT is licensed under the GNU GPL 3.0. Source: https://github.com/yakimowivan-oss/CryMT
 Third-party components and their licenses are listed in CryMT\licenses.
 
 Crysis is (c) Crytek. The archive contains no game files; you need your own legal copy.

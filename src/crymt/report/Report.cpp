@@ -203,9 +203,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
         text += russian ? L"\nИгра перед этим зависла (crymt_hang.txt).\n" : L"\nThe game had stopped responding (crymt_hang.txt).\n";
     text += russian ? L"\nОтчёт сохранён:\n" : L"\nThe report was saved to:\n";
     text += zipped ? zip : folder;
-    text += russian ? L"\n\nПришлите его автору CryX (Discord или GitHub). Открыть папку с отчётом?"
-                    : L"\n\nPlease send it to the CryX author (Discord or GitHub). Open the report folder?";
-    if (MessageBoxW(nullptr, text.c_str(), L"CryX", MB_YESNO | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) == IDYES)
+    text += russian ? L"\n\nПришлите его автору CryMT (Discord или GitHub). Открыть папку с отчётом?"
+                    : L"\n\nPlease send it to the CryMT author (Discord or GitHub). Open the report folder?";
+    if (MessageBoxW(nullptr, text.c_str(), L"CryMT", MB_YESNO | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) == IDYES)
     {
         const std::wstring args = L"/select,\"" + (zipped ? zip : folder) + L"\"";
         ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);

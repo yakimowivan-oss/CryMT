@@ -1,4 +1,4 @@
-// CryX/CryMT GI shader patcher (called in-process and via --gi-install / --gi-remove by CryMTLauncher.exe).
+// CryMT GI shader patcher (called in-process and via --gi-install / --gi-remove by CryMTLauncher.exe).
 // Patches fragLib.cfi and Terrain.cfx (plus Water/Particles/ShadowMask/MotionBlur/ZPass) from the game's
 // Game\Shaders.pak into Game\zzCryMT.pak and CryMT\paks\*, with small placeholder Textures\CryMT\*.dds.
 #include "ShaderPatcher.h"

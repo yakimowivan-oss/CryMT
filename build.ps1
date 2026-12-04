@@ -29,8 +29,8 @@ $parts = [ordered]@{
     # Crysis Wars 6729: the same source with the Wars addresses (tools\build_wars.py makes src\crymt_wars first).
     CryMTWars = @{Out = 'CryMT_Wars.dll'; Args = $dllArgs; Src = @($dllFiles | ForEach-Object { "$root\src\crymt_wars\$_" }); Link = @('-shared') + $dllLibs}
     Loader   = @{Out = 'dbghelp.dll'; Args = @(); Src = @("$crymt\proxy\DbgHelpProxy.cpp", "$crymt\proxy\Background.cpp", "$crymt\proxy\DbgHelpStubs.S"); Link = @('-shared', '-luser32', "$crymt\proxy\DbgHelp.def")}
-    Report   = @{Out = 'CryMTReport.exe'; Args = @('-municode'); Src = @("$crymt\report\Report.cpp"); Rc = "$launcher\cryx.rc"; Link = @('-municode', '-mwindows', '-luser32', '-lshell32')}
-    Launcher = @{Out = 'CryMTLauncher.exe'; Args = @('-municode', "-I$root\sdk\webview2\pkg\build\native\include", "-I$launcher", "-I$crymt\settings"); Src = @("$launcher\Launcher.cpp", "$crymt\settings\Settings.cpp"); Rc = "$launcher\cryx.rc"
+    Report   = @{Out = 'CryMTReport.exe'; Args = @('-municode'); Src = @("$crymt\report\Report.cpp"); Rc = "$launcher\crymt.rc"; Link = @('-municode', '-mwindows', '-luser32', '-lshell32')}
+    Launcher = @{Out = 'CryMTLauncher.exe'; Args = @('-municode', "-I$root\sdk\webview2\pkg\build\native\include", "-I$launcher", "-I$crymt\settings"); Src = @("$launcher\Launcher.cpp", "$crymt\settings\Settings.cpp"); Rc = "$launcher\crymt.rc"
                  Link = @('-municode', '-mwindows', '-luser32', '-lole32', '-lshell32', '-ldwmapi', '-lversion', '-lgdi32', '-luuid', '-lwinhttp', '-lbcrypt', '-lshlwapi', '-ladvapi32')}
     Sign     = @{Out = 'CryMTSign.exe'; Args = @('-municode'); Src = @("$launcher\sign\CryMTSign.cpp"); Link = @('-municode', '-lbcrypt')}
     Inject   = @{Out = 'Inject.exe'; Args = @('-municode'); Src = @("$crymt\Inject.cpp"); Link = @('-municode')}

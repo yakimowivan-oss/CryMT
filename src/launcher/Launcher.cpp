@@ -530,7 +530,7 @@ std::wstring Status()
             launcherOk = true;
             launcherWarn = !(version && (wcsstr(version, L"v8") || wcsstr(version, L"v9")));
             if (launcherWarn)
-                launcher += T(L" + исправление памяти CryX (меньше проверено, лучше v8)", L" + CryX's memory fix (less tested, v8 recommended)");
+                launcher += T(L" + исправление памяти CryMT (меньше проверено, лучше v8)", L" + CryMT's memory fix (less tested, v8 recommended)");
         }
     }
     const std::string off = ReadAll(g_dir + L"logs\\mt\\crymt_off.txt");
@@ -642,7 +642,7 @@ bool LoadInto(HANDLE process, const std::wstring& path, std::wstring& error)
     SIZE_T written = 0;
     if (!remote || !WriteProcessMemory(process, remote, path.c_str(), bytes, &written) || written != bytes)
     {
-        error = T(L"не удалось передать редактору путь к загрузчику CryX (", L"could not pass the CryX loader's path to the editor (") + std::to_wstring(GetLastError()) + L")";
+        error = T(L"не удалось передать редактору путь к загрузчику CryMT (", L"could not pass the CryMT loader's path to the editor (") + std::to_wstring(GetLastError()) + L")";
         if (remote)
             VirtualFreeEx(process, remote, 0, MEM_RELEASE);
         return false;
@@ -658,7 +658,7 @@ bool LoadInto(HANDLE process, const std::wstring& path, std::wstring& error)
     }
     VirtualFreeEx(process, remote, 0, MEM_RELEASE);
     if (!loaded)
-        error = T(L"редактор не загрузил Bin64\\dbghelp.dll (загрузчик CryX)", L"the editor did not load Bin64\\dbghelp.dll (the CryX loader)");
+        error = T(L"редактор не загрузил Bin64\\dbghelp.dll (загрузчик CryMT)", L"the editor did not load Bin64\\dbghelp.dll (the CryMT loader)");
     return loaded != 0;
 }
 
@@ -677,7 +677,7 @@ void Editor(bool gi, bool crymt, const std::wstring& args, const std::wstring& a
         if (!Exists(bin + L"\\Editor.exe"))
             error = T(L"нет Bin64\\Editor.exe (редактор ставится с Crysis Mod SDK)", L"no Bin64\\Editor.exe (the editor comes with the Crysis Mod SDK)");
         else if (crymt && !Exists(bin + L"\\dbghelp.dll"))
-            error = T(L"нет Bin64\\dbghelp.dll (загрузчик CryX)", L"no Bin64\\dbghelp.dll (the CryX loader)");
+            error = T(L"нет Bin64\\dbghelp.dll (загрузчик CryMT)", L"no Bin64\\dbghelp.dll (the CryMT loader)");
         else if (gi)
             error = CryMTInstallGiShaders(g_dir, g_game, ru);
         else
@@ -1057,7 +1057,7 @@ void CheckManifest(const std::wstring& url, const std::wstring& sigUrl)
         if (ok && !SignatureOk(text, sig))
         {
             ok = false;
-            error = T(L"подпись обновления не совпала с ключом CryX — не устанавливаю", L"the update's signature does not match the CryX key — not installing");
+            error = T(L"подпись обновления не совпала с ключом CryMT — не устанавливаю", L"the update's signature does not match the CryMT key — not installing");
         }
         else if (ok && !ParseManifest(text, m))
         {
@@ -1405,7 +1405,7 @@ void CreateView()
     const auto fail = [](const std::wstring& what) {
         MessageBoxW(g_wnd, (what + T(L"\n\nНужен Microsoft Edge WebView2 Runtime (есть в Windows 10 и 11 с обновлениями):\n", L"\n\nThe Microsoft Edge WebView2 Runtime is needed (part of updated Windows 10 and 11):\n")
                                    + L"https://developer.microsoft.com/microsoft-edge/webview2/").c_str(),
-                    L"CryX", MB_ICONERROR);
+                    L"CryMT", MB_ICONERROR);
         PostMessageW(g_wnd, WM_CLOSE, 0, 0);
     };
     if (!create)
@@ -1741,7 +1741,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
     if (maxed && show != SW_SHOWMINIMIZED && show != SW_MINIMIZE && show != SW_SHOWMINNOACTIVE)
         show = SW_SHOWMAXIMIZED;
     // WS_CAPTION / WS_THICKFRAME keep the shadow, the taskbar's minimise and Aero snap; WM_NCCALCSIZE hides the frame.
-    g_wnd = CreateWindowExW(0, kClass, L"CryX", WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+    g_wnd = CreateWindowExW(0, kClass, L"CryMT", WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
                             work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2, w, h, nullptr, nullptr, inst, nullptr);
     const MARGINS shadow{1, 1, 1, 1};
     DwmExtendFrameIntoClientArea(g_wnd, &shadow);
