@@ -494,6 +494,8 @@ void RunTestCommands()
                 g_giControl.decalLog = true, keepGi = true;
             else if (_stricmp(name, "fullopacity") == 0) // opacity under more than 4 lights kept 1 / the engine's 0
                 g_giControl.fullOpacity = v, keepGi = true;
+            else if (_stricmp(name, "cbufferveg") == 0) // e_cbuffer vs vegetation/sprites: 0 engine, 1 skip veg, 2 skip veg + octree pad, 3 skip nodes
+                g_giControl.cbufferVeg = std::min(std::max(v, 0), 3), keepGi = true;
             else if (_stricmp(name, "lighthold") == 0) // lights lost at portals held 1 / 0
                 g_giControl.lightHold = v, keepGi = true;
             else if (_stricmp(name, "lightpick") == 0) // more than 32 lights in view: the most important kept 1 / the engine's 0
@@ -1366,6 +1368,8 @@ void CryMTSetAaMode(int mode) { SetAaMode(mode); }
 bool CryMTIsEditor() { return g_editor; }
 int CryMTFullOpacityBase() { return FullOpacityBase(); }
 int CryMTFullOpacity() { return FullOpacityNow(); }
+int CryMTCBufferVegBase() { return CBufferVegBase(); }
+int CryMTCBufferVegMode() { return CBufferVegMode(); }
 
 extern "C" void __cdecl FenceHook(int reason)
 {

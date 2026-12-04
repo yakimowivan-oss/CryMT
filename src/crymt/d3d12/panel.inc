@@ -185,6 +185,7 @@
                                               "TAA: ИСТОРИЯ (ОТЛАДКА)|TAA: HISTORY (DEBUG)"};
         static const char* const dlssCompare[] = {"ВЫКЛ|OFF", "СПРАВА K|RIGHT: K", "СПРАВА J|RIGHT: J", "СПРАВА L|RIGHT: L", "СПРАВА M|RIGHT: M",
                                                   "СПРАВА F|RIGHT: F", "СПРАВА E|RIGHT: E"};
+        static const char* const cbufferVegNames[] = {"Движок|Engine", "Без растит.|Skip veg", "Без растит. + запас|Skip veg + pad", "Без узлов|Skip nodes"};
         static const std::vector<PanelItem> items = {
             // GI
             {0, "GI|GI", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.enabled ? 1 : 0; }, [] { return 1; },
@@ -634,6 +635,8 @@
                  g_giControl.gsmCache = v;
              },
              true, [](bool ru) { return std::string(g_giControl.gsmCache < 0 ? "?" : g_giControl.gsmCache ? (ru ? "ВКЛ" : "ON") : (ru ? "ВЫКЛ" : "OFF")); }},
+            {4, "Отсечение растит. (cbuffer)|Vegetation culling (cbuffer)", 0, 3, 1, true, cbufferVegNames, 0, nullptr,
+             [] { return CryMTCBufferVegMode(); }, [] { return CryMTCBufferVegBase(); }, [](int v) { g_giControl.cbufferVeg = v; }, true, nullptr},
             {4, "DLAA в копиях кадра|DLAA into the frame's copies", 0, 1, 1, true, onOff, 0, nullptr,
              [] { return g_giControl.fixCopies ? 1 : 0; },
              [] {

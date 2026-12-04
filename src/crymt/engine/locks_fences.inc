@@ -34,6 +34,36 @@ void* MakeHookThunk(uintptr_t original, void (*hookFn)(int), int arg)
     return p;
 }
 
+// Generates "call hook(r13d), then tail-jump to original" with all argument registers and stack args intact.
+void* MakeRenderObjTypeThunk(uintptr_t original, void (*hookFn)(int))
+{
+    auto* p = static_cast<uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    uint8_t* c = p;
+    auto put = [&](std::initializer_list<uint8_t> bytes) {
+        for (uint8_t b : bytes)
+            *c++ = b;
+    };
+    put({0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x48, 0x83, 0xEC, 0x68});  // push rcx,rdx,r8,r9; sub rsp,0x68
+    put({0x0F, 0x11, 0x44, 0x24, 0x20, 0x0F, 0x11, 0x4C, 0x24, 0x30}); // movups [rsp+0x20],xmm0; [rsp+0x30],xmm1
+    put({0x0F, 0x11, 0x54, 0x24, 0x40, 0x0F, 0x11, 0x5C, 0x24, 0x50}); // movups [rsp+0x40],xmm2; [rsp+0x50],xmm3
+    put({0x44, 0x89, 0xE9});                                            // mov ecx, r13d (GetRenderNodeType)
+    put({0x48, 0xB8});                                                  // movabs rax, hook
+    const auto hook = reinterpret_cast<uint64_t>(hookFn);
+    memcpy(c, &hook, 8);
+    c += 8;
+    put({0xFF, 0xD0});                                                  // call rax
+    put({0x0F, 0x10, 0x44, 0x24, 0x20, 0x0F, 0x10, 0x4C, 0x24, 0x30});
+    put({0x0F, 0x10, 0x54, 0x24, 0x40, 0x0F, 0x10, 0x5C, 0x24, 0x50});
+    put({0x48, 0x83, 0xC4, 0x68, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59}); // add rsp,0x68; pop r9,r8,rdx,rcx
+    put({0x48, 0xB8});                                                  // movabs rax, original
+    memcpy(c, &original, 8);
+    c += 8;
+    put({0xFF, 0xE0});                                                  // jmp rax
+    DWORD old;
+    VirtualProtect(p, 4096, PAGE_EXECUTE_READ, &old);
+    return p;
+}
+
 // Generates "wait for the render thread on main, then jump to original".
 void* MakeFenceThunk(uintptr_t original, int reason)
 {

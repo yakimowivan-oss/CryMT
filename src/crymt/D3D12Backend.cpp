@@ -57,6 +57,8 @@ void CryMTSetTimeOfDay(float hours);           // CryMT.cpp, main thread: the pa
 void CryMTSetAaMode(int mode);                  // CryMT.cpp, main thread: the panel's anti-aliasing mode
 int CryMTFullOpacity();                         // CryMT.cpp: opacity under more than 4 lights kept, now and by default
 int CryMTFullOpacityBase();
+int CryMTCBufferVegMode();                      // CryMT.cpp: e_cbuffer vegetation/sprite culling mode (0..3)
+int CryMTCBufferVegBase();
 bool CryMTIsEditor();                           // CryMT.cpp: an editor hosts the engine (Editor.exe, CRYMT_EDITOR=1)
 bool CryMTEnvBox(uint32_t seq, float* out);     // CryMT.cpp EnvBoxUpdate: the box projection's data of a face (24 floats)
 GiControl g_giControl;

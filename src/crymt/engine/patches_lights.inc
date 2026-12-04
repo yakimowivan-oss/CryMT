@@ -1350,6 +1350,79 @@ struct LdrNotification
     ULONG size;
 };
 
+void* MakeRenderObjTypeThunk(uintptr_t original, void (*hookFn)(int));
+
+// Software coverage buffer vs vegetation/sprites (2026-12-04): COcculsionCuller draws at 256x256, so on wide
+// viewports (5120x1440) bushes and far tree sprites retested every 8th frame get falsely culled for 1-2 frames.
+// Mode: 0 engine, 1 skip CVegetation, 2 skip CVegetation + conservative octree AABB pad, 3 skip octree nodes too.
+thread_local int t_cbRenderObjType = -1;
+
+void NoteRenderObjType(int type) { t_cbRenderObjType = type; }
+
+int CBufferVegBase()
+{
+    static const int base = [] {
+        wchar_t v[8] = {};
+        return GetEnvironmentVariableW(L"CRYMT_CBUFFER_VEG", v, 8) ? std::min(std::max(_wtoi(v), 0), 3) : 2;
+    }();
+    return base;
+}
+
+int CBufferVegMode()
+{
+    const int v = g_giControl.cbufferVeg.load(std::memory_order_relaxed);
+    return v >= 0 ? std::min(std::max(v, 0), 3) : CBufferVegBase();
+}
+
+bool __fastcall CoverageVisibleHook(void* cb, const float* aabb, int objType, float dist)
+{
+    const int nodeType = objType == 4 ? t_cbRenderObjType : -1;
+    if (objType == 4)
+        t_cbRenderObjType = -1;
+    const int cat = objType == 4 ? (nodeType == 2 ? 0 : 1) : (objType == 2 || objType == 3 ? 2 : 3);
+    g_cbOcclCalls[cat].fetch_add(1, std::memory_order_relaxed);
+    const int mode = CBufferVegMode();
+    if (mode >= 1 && cat == 0)
+    {
+        g_cbOcclSkipped[0].fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (mode == 3 && cat == 2)
+    {
+        g_cbOcclSkipped[2].fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    using CbufIsVisibleFn = bool(__fastcall*)(void*, const float*, int, float);
+    bool visible;
+    if (mode == 2 && cat == 2 && aabb)
+    {
+        float box[6];
+        memcpy(box, aabb, sizeof(box));
+        const float pad = std::max(0.5f, dist * 0.03f);
+        box[0] -= pad;
+        box[1] -= pad;
+        box[2] -= pad;
+        box[3] += pad;
+        box[4] += pad;
+        box[5] += pad;
+        visible = reinterpret_cast<CbufIsVisibleFn>(kCbufIsVisibleFn)(cb, box, objType, dist);
+    }
+    else
+        visible = reinterpret_cast<CbufIsVisibleFn>(kCbufIsVisibleFn)(cb, aabb, objType, dist);
+    if (!visible)
+        g_cbOcclCulled[cat].fetch_add(1, std::memory_order_relaxed);
+    return visible;
+}
+
+bool InstallCBufferVegPatch()
+{
+    void* thunk = MakeRenderObjTypeThunk(kIsBoxOccludedFn, &NoteRenderObjType);
+    if (!thunk)
+        return false;
+    return RedirectCall(kRenderObjOcclCall, kIsBoxOccludedFn, thunk) &&
+           RedirectCall(kIsBoxOcclCbufCall, kCbufIsVisibleFn, reinterpret_cast<const void*>(&CoverageVisibleHook));
+}
+
 } // namespace
 
 // Replaces whole, position-independent first instructions of fn (expect, 5..16 bytes) with a jump to hook through a

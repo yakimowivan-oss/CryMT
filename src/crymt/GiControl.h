@@ -189,6 +189,7 @@ struct GiControl
     std::atomic<int> cpuOpt{1}; // CPU hot-path + SRV table deduplication (crymt_gictl cpuopt 0/1; 1 default)
     std::atomic<int> cpuOpt2{1}; // CPU bundle 2: Hold L1, recorder filter, ZListOwn plain res, 2K SRV cache, StreamBind, L1 PSO/PBR (crymt_gictl cpuopt2 0/1; 1 default)
     std::atomic<int> rtOpt{1}; // RT engine hot-paths: CommitConstants, SetTexturesRT, CbWrite + SliceHeap batching (crymt_gictl rtopt 0/1; 1 default)
+    std::atomic<int> cbufferVeg{-1}; // e_cbuffer vs vegetation/sprites: 0 engine, 1 skip CVegetation, 2 skip CVegetation + octree AABB pad, 3 skip octree nodes too; -1 as CRYMT_CBUFFER_VEG
 };
 extern GiControl g_giControl;
 

@@ -566,6 +566,10 @@ constexpr uintptr_t kAddDynamicLightSize = 0x752;
 // frame, the rest dropped in the order the entities add them (which changes as the view moves: fill lights blinking on
 // miami). Two "cmp eax, imm32" (3D 80 00 00 00); the list itself grows by kEngineRealloc.
 constexpr uintptr_t kLightListCapCompare1 = 0x300FD0F3, kLightListCapCompare2 = 0x300FD10F;
+// Software coverage buffer occlusion in Cry3DEngine (e_cbuffer=1): CObjManager::RenderObject calls IsBoxOccluded with
+// IRenderNode::GetRenderNodeType() in r13d (2 = CVegetation, 1 = CBrush), which calls CCoverageBuffer::IsObjectVisible.
+constexpr uintptr_t kRenderObjOcclCall = 0x300EE7A9, kIsBoxOccludedFn = 0x300EAB10;
+constexpr uintptr_t kIsBoxOcclCbufCall = 0x300EAF11, kCbufIsVisibleFn = 0x301402F0;
 // CGameSerialize::SaveGame (CryAction FUN_3069E460) ends with the save object's Complete(true) (slot 7, CXmlSaveGame
 // 0x306A7A70): the write (CXMLRichSaveGame slot 12 0x30791B40) and the object's deletion. The call sequence at
 // 0x306A08FE: mov rax,[rbx]; mov dl,1; mov rcx,rbx; call [rax+0x38]; the result goes to edi at 0x306A091C.

@@ -1280,6 +1280,8 @@ DWORD WINAPI TitleMain(void*)
 
 void DlssWriteStats(FILE* f);
 void ReportNvidiaQuery(); // below: once, what the driver changed in the renderer's NVIDIA query
+int CBufferVegMode();
+std::atomic<uint64_t> g_cbOcclCalls[4], g_cbOcclCulled[4], g_cbOcclSkipped[4];
 
 void WriteStats()
 {
@@ -1525,6 +1527,14 @@ void WriteStats()
         for (int i = 0; i < 8 && g_syncUnderLockCount[i]; i++)
             fprintf(f, " %d x%llu", g_syncUnderLockReason[i], static_cast<unsigned long long>(g_syncUnderLockCount[i]));
         fprintf(f, "\n");
+        fprintf(f, "cbuffer occlusion: mode=%d veg=%llu/%llu (skipped %llu) obj=%llu/%llu octree=%llu/%llu (skipped %llu) other=%llu/%llu\n",
+                CBufferVegMode(),
+                static_cast<unsigned long long>(g_cbOcclCulled[0].load()), static_cast<unsigned long long>(g_cbOcclCalls[0].load()),
+                static_cast<unsigned long long>(g_cbOcclSkipped[0].load()),
+                static_cast<unsigned long long>(g_cbOcclCulled[1].load()), static_cast<unsigned long long>(g_cbOcclCalls[1].load()),
+                static_cast<unsigned long long>(g_cbOcclCulled[2].load()), static_cast<unsigned long long>(g_cbOcclCalls[2].load()),
+                static_cast<unsigned long long>(g_cbOcclSkipped[2].load()),
+                static_cast<unsigned long long>(g_cbOcclCulled[3].load()), static_cast<unsigned long long>(g_cbOcclCalls[3].load()));
         fprintf(f, "particle destructions deferred=%llu, inner render flags:", static_cast<unsigned long long>(g_particleDeferred));
         for (int i = 0; i < 8 && g_innerFlagCount[i]; i++)
             fprintf(f, " %x x%llu", g_innerFlagValue[i], static_cast<unsigned long long>(g_innerFlagCount[i]));
@@ -2090,6 +2100,8 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         SetupLog(ApplyLightPortal() ? "lights: Test 2 portal bypass site found (CRYMT_LIGHTPORTAL)" : "lights: Test 2 portal bypass site differs, it stays");
         SetupLog(ApplyLightAge() ? "lights: Test 3 age window site found (CRYMT_LIGHTAGE)" : "lights: Test 3 age window site differs, it stays");
         SetupLog(ApplyLightCap() ? "lights a frame: the 3D engine's cap found (CRYMT_LIGHTCAP)" : "lights a frame: the cap's code differs, the engine's 128 stay");
+        SetupLog(InstallCBufferVegPatch() ? "cbuffer occlusion: vegetation/sprite filter installed (CRYMT_CBUFFER_VEG)"
+                                          : "cbuffer occlusion: call site mismatch, not patched");
         // LightHold is on by default in Full (independently of LIGHTPICK, which stays parked: CRYMT_LIGHTPICK=1).
         {
             wchar_t v[8] = {};
