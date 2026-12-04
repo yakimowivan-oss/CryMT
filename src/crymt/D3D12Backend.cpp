@@ -16,8 +16,9 @@
 #include <dxgi1_6.h>
 
 #include <algorithm>
-#include <cmath>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
@@ -2206,11 +2207,11 @@ void Dx12WriteStats(FILE* f, double frames)
     {
         std::lock_guard<std::mutex> guard(g_pipes.lock);
         fprintf(f, "  pipelines ahead: %llu recipes on disk, %llu created by %d workers (%.1f ms), %llu taken ready, %llu waited for (%.1f ms), %llu claimed "
-                   "from the queue, %llu created at draw (%llu failed), %zu still queued; created in the background at draw %llu, draws skipped meanwhile %llu\n",
+                   "from the queue, %llu created at draw (%llu failed), %zu still queued; created in the background at draw %llu, waited ready %llu (%.1f ms), draws skipped meanwhile %llu\n",
                 static_cast<unsigned long long>(g_pipes.onDisk), static_cast<unsigned long long>(g_pipes.precreated), g_pipes.workers, g_pipes.workerMs,
                 static_cast<unsigned long long>(g_pipes.taken), static_cast<unsigned long long>(g_pipes.waited), g_pipes.waitMs,
                 static_cast<unsigned long long>(g_pipes.claimed), static_cast<unsigned long long>(g_pipes.created), static_cast<unsigned long long>(g_pipes.failed),
-                g_pipes.queue.size(), static_cast<unsigned long long>(g_pipes.deferred), static_cast<unsigned long long>(g_pipes.deferredDraws));
+                g_pipes.queue.size(), static_cast<unsigned long long>(g_pipes.deferred), static_cast<unsigned long long>(g_pipes.asyncWaitedReady), g_pipes.asyncWaitMs, static_cast<unsigned long long>(g_pipes.deferredDraws));
         fprintf(f, "  pipelines by level: session %u, %llu queued ahead (menus + %llu level loads), %zu (pipeline, level) uses noted\n", g_pipes.session,
                 static_cast<unsigned long long>(g_pipes.queuedAhead), static_cast<unsigned long long>(g_pipes.levelSets), g_pipes.usedNow.size());
         fprintf(f, "  CryMT's shaders: %u from the disk cache, %u compiled\n", g_shaderCacheHits.load(), g_shaderCacheMisses.load());

@@ -2157,12 +2157,10 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         }
         wchar_t mask[16] = {};
         int fences = GetEnvironmentVariableW(L"CRYMT_FENCE", mask, 16) ? _wtoi(mask) : 0;
-        // The early release (main let go when preprocess is done, before shadow prep; per-thread render levels and the
-        // casters' poses taken on main make it safe): on by default since 2026-11-18 (18 bench runs clean, MT +4..+12 %).
-        // It dropped the sun's shadow for single frames until 2026-11-21: main's next UpdateLightSources refilled the
-        // frustums' caster lists in place while shadow prep still drew them (now copied, FlushLightsBegin).
-        // CRYMT_EARLYBARRIER=0 keeps the barrier. Not in the editor.
-        g_shadowBarrier = g_editor || (GetEnvironmentVariableW(L"CRYMT_EARLYBARRIER", mask, 16) && wcscmp(mask, L"0") == 0);
+        // Off by default since 2026-12-04: main's work between RenderScene's return and AI/entity update raced shadow prep,
+        // dropping player shadows (mine demo #1) and local lamp shadows (mine demo #3 frame 909) for single frames, while
+        // saving ~0% in MT/DX12 and ~4% in Full. CRYMT_EARLYBARRIER=1 turns it back on (never in the editor).
+        g_shadowBarrier = g_editor || !(GetEnvironmentVariableW(L"CRYMT_EARLYBARRIER", mask, 16) && wcscmp(mask, L"1") == 0);
         g_casterCensus = GetEnvironmentVariableW(L"CRYMT_CASTERCENSUS", nullptr, 0) != 0;
         if (GetEnvironmentVariableW(L"CRYMT_PAK_RESTORED", mask, 16))
             SetupLog(wcscmp(mask, L"1") == 0 ? "GI: Game\\zzCryMT.pak was missing, the loader put it back (CryMTSettings.exe --gi-install)"

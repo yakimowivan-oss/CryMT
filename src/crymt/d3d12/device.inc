@@ -552,7 +552,7 @@ ID3D12PipelineState* Device::Pso(bool indexed)
     r.dsv = k.dsv;
     r.samples = {samples, quality};
     const PsoName name = NameOf(r);
-    if (g_asyncPipelines && indexed && r.depth.DepthEnable)
+    if (g_asyncPipelines && indexed && r.depth.DepthEnable && r.numRtv > 0)
     {
         const std::vector<uint8_t>* code[3] = {&m_vs->code, m_gs ? &m_gs->code : nullptr, m_ps ? &m_ps->code : nullptr};
         bool pending = false;

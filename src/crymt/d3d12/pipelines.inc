@@ -523,6 +523,7 @@ struct PipelineStore
         ID3D12PipelineState* pso;
         State state;
         bool record = false; // queued at draw time: its pipeline record goes to the file once created
+        uint64_t waitedFrame = UINT64_MAX;
         std::vector<Use> uses; // from the file: on which levels it was drawn, the last session each
     };
 
@@ -537,6 +538,10 @@ struct PipelineStore
     DWORD savedAt = 0;
     uint64_t onDisk = 0, precreated = 0, taken = 0, waited = 0, claimed = 0, created = 0, failed = 0;
     uint64_t deferred = 0, deferredDraws = 0; // pipelines created in the background at draw time, draws skipped meanwhile
+    uint64_t waitBudgetFrame = UINT64_MAX;
+    double waitBudgetUsedMs = 0.0;
+    uint64_t asyncWaitedReady = 0;
+    double asyncWaitMs = 0.0;
     double waitMs = 0, workerMs = 0;
     int workers = 0, activeWorkers = 0;
     bool opened = false;
@@ -632,6 +637,7 @@ uint64_t QueueLevelLocked(uint32_t level)
 }
 
 extern bool g_asyncPipelines;
+extern int g_asyncWaitMs;
 DWORD WINAPI PipelineWorker(void*)
 {
     std::unique_lock<std::mutex> lk(g_pipes.lock);
@@ -678,6 +684,8 @@ void OpenPipelines()
     {
         wchar_t value[8] = {};
         g_asyncPipelines = !(GetEnvironmentVariableW(L"CRYMT_ASYNCPSO", value, 8) && wcscmp(value, L"0") == 0);
+        if (GetEnvironmentVariableW(L"CRYMT_ASYNCPSO_WAIT", value, 8))
+            g_asyncWaitMs = std::max(0, std::min(50, _wtoi(value)));
     }
     std::vector<uint8_t> data;
     HANDLE file = CreateFileW(PipelineFile().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -938,11 +946,12 @@ void PublishPipeline(const PsoName& name, const PsoRecipe& r, ID3D12PipelineStat
 // (UE5's PSO precaching skips draws; Crysis' own r_ShadersAsyncCompiling skipped objects while their shader compiled).
 // Full-screen passes and the HUD (no depth test) still create theirs at once. The new recipe goes to the file as usual.
 bool g_asyncPipelines = true;
+int g_asyncWaitMs = 3; // CRYMT_ASYNCPSO_WAIT (ms, 0..50; 0: skip at once)
 std::atomic<uint64_t> g_presented{0}; // frames presented (CRYMT_PSOLOG: when a pipeline was missing)
 
 void EnsurePipelineWorker()
 {
-    if (g_pipes.activeWorkers >= 2)
+    if (g_pipes.activeWorkers >= std::max(2, g_pipes.workers))
         return;
     g_pipes.activeWorkers++;
     if (HANDLE t = CreateThread(nullptr, 0, PipelineWorker, nullptr, 0, nullptr))
@@ -951,36 +960,61 @@ void EnsurePipelineWorker()
         g_pipes.activeWorkers--;
 }
 
-// Context thread: the pipeline if it is ready (pending false); else it is queued at the front and pending is true.
+// Context thread: the pipeline if it is ready (pending false); else it is queued at the front, briefly waited for
+// within a small per-frame budget, and if still not ready pending is true.
 ID3D12PipelineState* TakePipelineAsync(const PsoName& name, const PsoRecipe& r, const std::vector<uint8_t>* const code[3],
                                        const std::vector<D3D12_INPUT_ELEMENT_DESC>* layout, bool& pending)
 {
-    std::lock_guard<std::mutex> guard(g_pipes.lock);
+    std::unique_lock<std::mutex> lk(g_pipes.lock);
     pending = true;
     auto it = g_pipes.entries.find(name);
     if (it == g_pipes.entries.end())
     {
         RecordShadersAndLayout(r, code, layout);
-        PipelineStore::Entry e{r, nullptr, PipelineStore::kQueued};
-        e.record = true;
-        g_pipes.entries.emplace(name, e);
+        PipelineStore::Entry entry{r, nullptr, PipelineStore::kQueued};
+        entry.record = true;
+        it = g_pipes.entries.emplace(name, std::move(entry)).first;
         g_pipes.queue.push_front(name);
         g_pipes.deferred++;
         EnsurePipelineWorker();
-        g_pipes.deferredDraws++;
         static const bool psoLog = GetEnvironmentVariableW(L"CRYMT_PSOLOG", nullptr, 0) != 0;
         if (psoLog && g_pipes.deferred <= 400) // diagnostics: which draws wait for a new pipeline, and when
             Log("pipeline missing at frame %llu: vs %016llx ps %016llx rtv0 %d dsv %d depth %d/%d blend %d cull %d\n",
                 static_cast<unsigned long long>(g_presented.load()), static_cast<unsigned long long>(r.vs), static_cast<unsigned long long>(r.ps),
                 static_cast<int>(r.rtv[0]), static_cast<int>(r.dsv), r.depth.DepthEnable, static_cast<int>(r.depth.DepthFunc),
                 r.blend.RenderTarget[0].BlendEnable, static_cast<int>(r.raster.CullMode));
-        return nullptr;
     }
-    PipelineStore::Entry& e = it->second;
-    if (e.state == PipelineStore::kQueued)
+    else if (it->second.state == PipelineStore::kQueued)
     {
         g_pipes.queue.push_front(name); // the stale queue position is skipped by the worker
         EnsurePipelineWorker();
+    }
+    PipelineStore::Entry& e = it->second;
+    if (e.state != PipelineStore::kReady && g_asyncWaitMs > 0)
+    {
+        const uint64_t curFrame = g_presented.load(std::memory_order_relaxed);
+        if (curFrame != g_pipes.waitBudgetFrame)
+        {
+            g_pipes.waitBudgetFrame = curFrame;
+            g_pipes.waitBudgetUsedMs = 0.0;
+        }
+        if (e.waitedFrame != curFrame && g_pipes.waitBudgetUsedMs < g_asyncWaitMs * 2.0)
+        {
+            const double remMs = std::min(static_cast<double>(g_asyncWaitMs), g_asyncWaitMs * 2.0 - g_pipes.waitBudgetUsedMs);
+            LARGE_INTEGER t0, t1, freq;
+            QueryPerformanceCounter(&t0);
+            g_pipes.readyCv.wait_for(lk, std::chrono::microseconds(static_cast<int64_t>(remMs * 1000.0)),
+                                     [&] { return e.state == PipelineStore::kReady; });
+            QueryPerformanceCounter(&t1);
+            QueryPerformanceFrequency(&freq);
+            const double dtMs = (t1.QuadPart - t0.QuadPart) * 1000.0 / freq.QuadPart;
+            g_pipes.waitBudgetUsedMs += dtMs;
+            g_pipes.asyncWaitMs += dtMs;
+            if (e.state == PipelineStore::kReady)
+                g_pipes.asyncWaitedReady++;
+            else
+                e.waitedFrame = curFrame;
+        }
     }
     if (e.state != PipelineStore::kReady)
     {
