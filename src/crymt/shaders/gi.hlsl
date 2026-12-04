@@ -293,7 +293,7 @@ float3 LoadL1(int level, float3 X)
 // cells of voxParams.x * 2^(l + m)); past the outer level's edge it stops. A sample whose footprint still reaches the
 // plane of the surface the cone starts from (Ps, Ns) counts only for the part above it: near starts would otherwise take
 // the surface's own cells as light and occlusion (open sand got brighter).
-float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, bool plane, bool surface, float3 Ps, float3 Ns, float seed)
+float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, bool plane, bool surface, float3 Ps, float3 Ns, float seed, bool occOnly)
 {
     float vs = voxParams.x;
     float3 light = 0;
@@ -322,48 +322,59 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
         // Within 8 cells of the level's edge the next level is blended in (it takes over at the edge).
         float edge = level < 3 && InGrid(level + 1, X, diameter * 0.5) ? saturate(EdgeCells(level, X, diameter * 0.5) / 8) : 1;
         float mip = clamp(lod - level, 1, 4);
-        float4 v = SampleGrid(level, X, mip);
-        // Opacity per axis (CRYMT_GI_MIPOPACITY=4): a wall stops what crosses it. From a surface (Ps, Ns) the axis along
-        // its normal counts only once the sample is clear of it by half its size: a coarse cell around a cone from the
-        // ground holds the ground, opaque across, which darkened open ground; the far wall or the ceiling count fully.
-        // The test takes the cell actually read (vs * 2^(level + mip)) when it is wider than the cone (visAreas[kProbeOptions]
-        // .z, CRYMT_GI_CELLAXES): past level 0's 16 m a cone from 0.5 m off its surface reads 1-4 m cells that hold that
-        // surface, and the cone's own width (0.6 m there) let them count: the cones' occlusion took 90% of the ambient at
-        // 32-75 m with almost no light back (mine yard, 2026-11-15).
         const float footprint = visAreas[kProbeOptions].z > 0.5 ? max(diameter, vs * exp2(level + mip)) : diameter;
         float3 axes = surface ? lerp(1, saturate(2 * dot(X - Ps, Ns) / footprint - 1), Ns * Ns) : 1;
-        if (((uint)options & 64) != 0)
-            v.a = dot(dir * dir * axes, SampleDir(level, X, mip));
-        if (edge < 1)
-        {
-            float mip1 = clamp(lod - level - 1, 1, 4);
-            float4 w = SampleGrid(level + 1, X, mip1);
-            if (((uint)options & 64) != 0)
-                w.a = dot(dir * dir * axes, SampleDir(level + 1, X, mip1));
-            v = lerp(w, v, edge);
-        }
-        // CRYMT_GI_DIRLIGHT 2: the six directions' faces turned to the cone; 1: colour x (1 - g.dir) (out towards -dir).
-        if (visAreas[0].z > 1.5)
-        {
-            float3 c6 = SixToward(level, X, mip, dir);
-            if (edge < 1)
-                c6 = lerp(SixToward(level + 1, X, clamp(lod - level - 1, 1, 4), dir), c6, edge);
-            v.rgb = c6;
-        }
-        else if (visAreas[0].z > 0.5)
-        {
-            float3 gl = SampleL1(level, X, mip);
-            if (edge < 1)
-                gl = lerp(SampleL1(level + 1, X, clamp(lod - level - 1, 1, 4)), gl, edge);
-            v.rgb *= max(1 - dot(gl, dir), 0);
-        }
         float above = plane ? saturate((dot(X - Ps, Ns) - diameter * 0.5) / (diameter * 0.5)) : 1;
-        light += (1 - blocked) * v.rgb * above * RoomWeight(X, diameter * 0.5);
+        float va = 0;
+        if (occOnly && ((uint)options & 64) != 0)
+        {
+            va = dot(dir * dir * axes, SampleDir(level, X, mip));
+            if (edge < 1)
+            {
+                float mip1 = clamp(lod - level - 1, 1, 4);
+                float wa = dot(dir * dir * axes, SampleDir(level + 1, X, mip1));
+                va = lerp(wa, va, edge);
+            }
+        }
+        else
+        {
+            float4 v = SampleGrid(level, X, mip);
+            if (((uint)options & 64) != 0)
+                v.a = dot(dir * dir * axes, SampleDir(level, X, mip));
+            if (edge < 1)
+            {
+                float mip1 = clamp(lod - level - 1, 1, 4);
+                float4 w = SampleGrid(level + 1, X, mip1);
+                if (((uint)options & 64) != 0)
+                    w.a = dot(dir * dir * axes, SampleDir(level + 1, X, mip1));
+                v = lerp(w, v, edge);
+            }
+            va = v.a;
+            if (!occOnly)
+            {
+                // CRYMT_GI_DIRLIGHT 2: the six directions' faces turned to the cone; 1: colour x (1 - g.dir) (out towards -dir).
+                if (visAreas[0].z > 1.5)
+                {
+                    float3 c6 = SixToward(level, X, mip, dir);
+                    if (edge < 1)
+                        c6 = lerp(SixToward(level + 1, X, clamp(lod - level - 1, 1, 4), dir), c6, edge);
+                    v.rgb = c6;
+                }
+                else if (visAreas[0].z > 0.5)
+                {
+                    float3 gl = SampleL1(level, X, mip);
+                    if (edge < 1)
+                        gl = lerp(SampleL1(level + 1, X, clamp(lod - level - 1, 1, 4)), gl, edge);
+                    v.rgb *= max(1 - dot(gl, dir), 0);
+                }
+                light += (1 - blocked) * v.rgb * above * RoomWeight(X, diameter * 0.5);
+            }
+        }
         // Distant cover (hills, forest tens of metres away) took the ambient of open ground: occlusion counts fully up
         // to occRange.x, fading out by occRange.y (Crytek's cone max length is 12 m); indoors the cover is near.
         float near = occRange.x > 0 ? saturate((occRange.x - d) / (occRange.x * 0.5)) : 1;
-        occ += (1 - blocked) * v.a * above * near;
-        blocked += (1 - blocked) * v.a * above;
+        occ += (1 - blocked) * va * above * near;
+        blocked += (1 - blocked) * va * above;
         d += diameter * 0.6;
     }
     return float4(light, occ);
@@ -778,12 +789,13 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
     // its last update every frame (hot), one that has not changed for 8 updates in a row half as often (calm: the rays go
     // where the light moves). The offset texel's w: > 0 the hot frames left, <= 0 minus the calm updates (to -8).
     // visAreas[kProbeOptions].x, CRYMT_GI_PROBEFAST.
-    const uint probeOption = (uint)visAreas[kProbeOptions].x; // 1 the faster response, + 2 the probes frozen (diagnosis), + 4 (filter)
+    const uint probeOption = (uint)visAreas[kProbeOptions].x; // 1 the faster response, + 2 the probes frozen (diagnosis), + 4 (filter), + 8 (giOpt), + 16 (wake)
     const bool frozen = (probeOption & 2) != 0;
     const bool fast = (probeOption & 1) != 0;
+    const bool wake = (probeOption & 16) != 0;
     const float hot = fast ? offsetHot.w : 0;
-    const bool calm = hot < -7.5;
-    const uint base = (4u << c) - 1u; // every 4th, 8th, 16th, 32nd, 64th frame; calm probes half as often
+    const bool calm = !wake && hot < -7.5;
+    const uint base = wake ? 3u : ((4u << c) - 1u); // every 4th, 8th, 16th, 32nd, 64th frame; calm probes half as often
     const uint period = calm ? base * 2 + 1 : base;
     const bool due = !valid || (!frozen && (hot > 0.5 || (((uint)slot + (uint)frame) & period) == 0));
     float4 ray = 0;
@@ -881,7 +893,7 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
     const float var = valid ? lerp(varPrev, dev * dev, 0.1) : noise * noise;
     const float fastL = valid ? lerp(oldFast, meanL, 0.4) : meanL;
     const bool drift = fast && valid && abs(fastL - oldL) > 2.5 * sigma + 0.05 * max(fastL, oldL) + 0.002;
-    float4 light = valid ? lerp(fresh, old, drift ? 0.7 : 0.95) : fresh;
+    float4 light = valid ? lerp(fresh, old, (drift || wake) ? 0.6 : 0.95) : fresh;
     if (drift)
     {
         light.rgb *= clamp(fastL / max(dot(light.rgb, kLumP), 1e-4), 0.25, 4);
@@ -1087,6 +1099,7 @@ void trace(uint3 id : SV_DispatchThreadID)
             // Far (options & 4, CRYMT_GI_FARPROBES): with the probes there, past 32 m their occlusion too (from 16 m on,
             // blended) and no cones traced; the cones keep the near occlusion the probes miss (a probe hangs up to a
             // spacing off the surface).
+            const bool giOpt = ((uint)visAreas[kProbeOptions].x & 8u) != 0;
             const bool farProbes = ((uint)options & 4) != 0 && probeIn >= 1 && P.z > 32;
             if (!farProbes && (probeIn < 1 || probeLightOnly))
             {
@@ -1095,7 +1108,9 @@ void trace(uint3 id : SV_DispatchThreadID)
                 // wholly above at z 0.5); the ground a wall's lower cones meet is no lost sky, its light still comes as
                 // bounce. Without it open walls came out x0.6 of no GI past the probes (mine walk test, 2026-11-15).
                 const bool skyOcc = visAreas[kProbeOptions].y > 0.5;
-                float4 cone = ConeTrace(O, Nw, 0.577, start, voxParams.z, false, true, Pw, Nw, noise);
+                const bool occOnly = giOpt && probeIn >= 1 && probeLightOnly;
+                const float coneReach = (occOnly && occRange.x > 0) ? min(voxParams.z, occRange.x) : voxParams.z;
+                float4 cone = ConeTrace(O, Nw, 0.577, start, coneReach, false, true, Pw, Nw, noise, occOnly);
                 float occWeight = skyOcc ? saturate(0.5 + Nw.z) : 1;
                 farLight = cone.rgb;
                 farOcc = cone.a * occWeight;
@@ -1103,7 +1118,7 @@ void trace(uint3 id : SV_DispatchThreadID)
                 {
                     float a = (c + noise) * 1.5707963;
                     float3 dir = normalize(Nw * 0.5 + (T * cos(a) + B * sin(a)) * 0.866);
-                    cone = ConeTrace(O, dir, 0.577, start, voxParams.z, false, true, Pw, Nw, noise + c * 0.25);
+                    cone = ConeTrace(O, dir, 0.577, start, coneReach, false, true, Pw, Nw, noise + c * 0.25, occOnly);
                     const float sky = skyOcc ? saturate(0.5 + dir.z) : 1;
                     farLight += cone.rgb * 0.5;
                     farOcc += cone.a * 0.5 * sky;
@@ -1172,12 +1187,12 @@ void trace(uint3 id : SV_DispatchThreadID)
             {
                 float3 On = Pw + Nw * (voxParams.x * voxParams2.y);
                 float nearStart = voxParams.x * voxParams2.z;
-                float near = ConeTrace(On, Nw, 0.577, nearStart, 2.0, true, true, Pw, Nw, noise).a;
+                float near = ConeTrace(On, Nw, 0.577, nearStart, 2.0, true, true, Pw, Nw, noise, giOpt).a;
                 [unroll] for (int k = 0; k < 4; k++)
                 {
                     float a = (k + noise + 0.5) * 1.5707963;
                     float3 dir = normalize(Nw * 0.5 + (T * cos(a) + B * sin(a)) * 0.866);
-                    near += ConeTrace(On, dir, 0.577, nearStart, 2.0, true, true, Pw, Nw, noise + k * 0.25).a * 0.5;
+                    near += ConeTrace(On, dir, 0.577, nearStart, 2.0, true, true, Pw, Nw, noise + k * 0.25, giOpt).a * 0.5;
                 }
                 farOcc = 1 - (1 - farOcc) * (1 - saturate(near / 3 * voxParams2.w));
             }
@@ -1414,7 +1429,7 @@ void camera(uint3 id : SV_DispatchThreadID)
     float r = sqrt(saturate(1 - z * z));
     float phi = k * 2.39996323 + frac(FramePhase() * 0.618034) * 6.2831853;
     float3 dir = float3(r * cos(phi), r * sin(phi), z);
-    cameraCones[id.x] = ConeTrace(eye, dir, 0.577, voxParams.x * 2, voxParams.z, false, false, eye, dir, frac(FramePhase() * 0.618034 + k * 0.1));
+    cameraCones[id.x] = ConeTrace(eye, dir, 0.577, voxParams.x * 2, voxParams.z, false, false, eye, dir, frac(FramePhase() * 0.618034 + k * 0.1), false);
     GroupMemoryBarrierWithGroupSync();
     if (id.x != 0)
         return;
@@ -1906,14 +1921,14 @@ void pvolume(uint3 id : SV_DispatchThreadID)
     float3 P = (first + float3(lid - tile * dims.xy, z) + 0.5) * cell;
     float3 up = float3(0, 0, 1), T = float3(1, 0, 0), B = float3(0, 1, 0);
     float start = voxParams.x * 2;
-    float4 cone = ConeTrace(P, up, 0.577, start, voxParams.z, false, false, P, up, 0.5);
+    float4 cone = ConeTrace(P, up, 0.577, start, voxParams.z, false, false, P, up, 0.5, false);
     float occ = cone.a;
     float3 light = cone.rgb;
     [unroll] for (int c = 0; c < 4; c++)
     {
         float a = (c + 0.5) * 1.5707963;
         float3 dir = normalize(up * 0.5 + (T * cos(a) + B * sin(a)) * 0.866);
-        cone = ConeTrace(P, dir, 0.577, start, voxParams.z, false, false, P, up, 0.5 + c * 0.25);
+        cone = ConeTrace(P, dir, 0.577, start, voxParams.z, false, false, P, up, 0.5 + c * 0.25, false);
         occ += cone.a * 0.5;
         light += cone.rgb * 0.5;
     }

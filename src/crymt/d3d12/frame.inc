@@ -215,6 +215,8 @@
         data[49] = static_cast<float>(g_giControl.waterTest.load()); // .y: 1 the mirrored ray as it was (A/B)
         data[50] = WaterFarSky() == 1 ? 1.0f : 0.0f;                 // .z: the far water's sky from the cube
         m_hizNearOverFar = info->farZ > 0 ? info->nearZ / info->farZ : 0.0f;
+        if (info->nearZ > 0)
+            m_giNearZ = info->nearZ;
         // The sun for RunSss: its clip position through the unjittered view-projection (a direction: w 0), moved by the
         // frame's jitter as the depth was drawn (the image shifted +x right, +y down: x + 2 shiftU w, y - 2 shiftV w).
         m_sssSun = info->sun[3] > 0;

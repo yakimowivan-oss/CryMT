@@ -586,6 +586,12 @@ void RunTestCommands()
                 g_giControl.cpuOpt2 = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
             else if (_stricmp(name, "rtopt") == 0) // RT engine hot-paths (1 default, 0 baseline over bundles 1+2)
                 g_giControl.rtOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
+            else if (_stricmp(name, "giopt") == 0) // Full GI optimisation (occOnly cones + skip idle L1 with 6-dir): 1 / 0
+                g_giControl.giOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
+            else if (_stricmp(name, "todvox") == 0) // relight off-screen voxels on sun / time-of-day change: 1 / 0
+                g_giControl.todVox = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
+            else if (_stricmp(name, "probeview") == 0) // probe debug view: 0 off, 1..5 cascades 0..4, 6 cascade 0 distances
+                g_giControl.probeView = std::min(std::max(v, 0), 6), keepGi = true, activateGi = false;
             else
                 known = false;
             if (activateGi)

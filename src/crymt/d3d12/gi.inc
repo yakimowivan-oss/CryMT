@@ -269,6 +269,7 @@
                 memcpy(f + 4 + k * 40, m_giVisAreas[k], sizeof(m_giVisAreas[k]));
             f[(kVisFloat4s - 1) * 4 + 0] = (Gi().probeFast ? 1.0f : 0.0f) + (g_giControl.giTest & 1 ? 2.0f : 0.0f) + // [161].x: the probes'
                                            (GiHistRange() ? 4.0f : 0.0f) + // + 4: the GI's history by the distances around (filter)
+                                           (g_giControl.giOpt != 0 ? 8.0f : 0.0f) + (m_probeWakeFrames > 0 ? 16.0f : 0.0f) +
                                            32.0f * GiLeafTemporal() + 32768.0f * GiLeafLoose() + // + 32 x the leaves' history %, + 2^15 x
                                            524288.0f * GtaoLeafLoose(); // the filter's tolerance among leaves, + 2^19 x GTAO blur's
                                                                          // faster response (probes), + 2 frozen (diagnosis)
@@ -588,6 +589,8 @@
             }
             m_probeAtlasState[m_probeCur] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             m_probeCur ^= 1;
+            if (m_probeWakeFrames > 0)
+                m_probeWakeFrames--;
             m_stats.giProbeRuns++;
             m_list->SetPipelineState(m_giPso);
             m_list->SetComputeRootDescriptorTable(1, gpu);

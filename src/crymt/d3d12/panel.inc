@@ -131,6 +131,9 @@
         static const char* const outdoor[] = {"50%", "70%", "100%", "150%", "200%"};
         static const char* const baked[] = {"ДВИЖОК|ENGINE", "GI"};
         static const char* const view[] = {"ВЫКЛ|OFF", "КАРКАС|WIRE", "СПЛОШНОЙ|SOLID"};
+        static const char* const probeViewNames[] = {"ВЫКЛ|OFF", "КАСКАД 0 (0.5 М)|CASCADE 0 (0.5 M)", "КАСКАД 1 (1 М)|CASCADE 1 (1 M)",
+                                                     "КАСКАД 2 (2 М)|CASCADE 2 (2 M)", "КАСКАД 3 (4 М)|CASCADE 3 (4 M)", "КАСКАД 4 (8 М)|CASCADE 4 (8 M)",
+                                                     "ДИСТАНЦИИ (К0)|DISTANCES (C0)"};
         static const char* const geometry[] = {"ВЫКЛ|OFF", "ВКЛ|ON", "ВКЛ + ЛИСТВА|ON + FOLIAGE"};
         static const char* const opacity[] = {"ЭКРАН И ГЕОМЕТРИЯ|SCREEN+GEOMETRY", "ГЕОМЕТРИЯ|GEOMETRY"};
         static const char* const cellLight[] = {"ОДИН ЦВЕТ|ONE COLOUR", "ЦВЕТ + НАПРАВЛЕНИЕ|COLOUR + DIRECTION",
@@ -389,6 +392,8 @@
             // Voxels
             {2, "Вид вокселей|Voxel view", 0, 2, 1, true, view, 0, nullptr, [] { return g_giControl.view.load(); }, [] { return 0; },
              [](int v) { g_giControl.view = v; }, true, nullptr},
+            {2, "Пробы GI|GI probes", 0, 6, 1, true, probeViewNames, 0, nullptr, [] { return g_giControl.probeView.load(); }, [] { return 0; },
+             [](int v) { g_giControl.probeView = v; }, true, nullptr},
             {2, "Геометрия в вокселях|Geometry in voxels", 0, 2, 1, true, geometry, 0, nullptr,
              [] {
                  const int v = g_giControl.geometry;

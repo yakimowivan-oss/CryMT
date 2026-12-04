@@ -15,6 +15,8 @@ ALL = {
     'kGiShader': (['trace', 'filter', 'motion', 'upsample', 'camera', 'exposure', 'sanitize', 'sanitizeOut', 'gtao', 'gtaoBlur',
                    'gtaoApply', 'pvolume', 'envmap', 'probes'], 'cs_5_0'),
     'kVoxShader': (['update', 'view', 'downsample', 'light', 'roof', 'inject'], 'cs_5_0'),
+    'kProbeViewShader': (['vsSphere', 'vsLine'], 'vs_5_0'),
+    'kProbeViewShader ': (['psSphere', 'psLine'], 'ps_5_0'),
     'kVoxGeomShader': (['voxelize'], 'ps_5_0'),
     'kVfogShader': (['vfog'], 'cs_5_0'),
     'kHizShader': (['hizInit', 'hizDown'], 'cs_5_0'),

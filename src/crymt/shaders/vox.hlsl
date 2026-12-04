@@ -195,6 +195,9 @@ void update(uint3 id : SV_DispatchThreadID)
         if ((occupancy[id] >> 8) != (uint)abs(mode))
             occupancy[id] = 0;
     }
+    if (track && (voxFlags & 4))
+        seen[id] = seen[id] & ~1u; // allow light pass to relight off-screen cells on sun / TOD shift
+    bool onScreenColour = false;
     // The z-prepass draws voxelized into this level (RunVoxelGeometry): the stamp of the last frame that drew into the
     // cell; a recent one makes it solid, also where the screen never showed the surface (undersides, backs).
     // Kept (mode < 0, CRYMT_GI_GEOMPERSIST): any stamp, until the screen shows the cell empty or it leaves the grid;
@@ -298,6 +301,7 @@ void update(uint3 id : SV_DispatchThreadID)
                             v.a = lerp(v.a, foliageTex.SampleLevel(pointClamp, uv, 0) >= 0.5 ? 0.5 : 1, 0.5);
                         if (track)
                             seen[id] = 1;
+                        onScreenColour = true;
                     }
                 }
                 else if (side < tolerance + 2 * voxelSize && !foliage && !geomOnly && foliageTex.SampleLevel(pointClamp, uv, 0) < 0.5)
@@ -316,10 +320,18 @@ void update(uint3 id : SV_DispatchThreadID)
                         v.a = lerp(v.a, 1, 0.5);
                         if (track)
                             seen[id] = 1;
+                        onScreenColour = true;
                     }
                 }
             }
         }
+    }
+    if (!track && (voxFlags & 8) && !onScreenColour && !entered && v.a > 0.01)
+    {
+        v.rgb *= 0.15;
+        if (voxFlags & 2)
+            [unroll] for (int f2 = 0; f2 < 6; f2++)
+                SixStore(f2, id, SixLoad(f2, id) * 0.15);
     }
     if (geomOnly)
         v.a = stamped ? (foliage ? lerp(v.a, stampA, 0.3) : stampA) : v.a * 0.5; // no stamp: gone within a few updates
@@ -417,24 +429,28 @@ void light(uint3 id : SV_DispatchThreadID)
         roof += (1 - roof) * voxels[Wrap(c)].a;
         p.z += 1;
     }
-    const float3 sunPart = albedoSun * facing * (1 - cover);
+    const float sunPart = albedoSun * facing * (1 - cover);
     const float3 rest = sky * (1 - roof) + surface * LampLight(cell, N, flat, g, n);
-    if (voxFlags & 1)
+    const float lightBlend = (voxFlags & 4) ? 0.75 : 0.25;
+    if (voxFlags & 3)
     {
-        // CRYMT_GI_DIRLIGHT 1: the sun on the side towards it only (a thin wall: its outer face), the sky and the lamps on
-        // both: the cell sends rest + sun out towards the sun's side and rest away from it.
+        // CRYMT_GI_DIRLIGHT 1 / 2: the sun on the side towards it only (a thin wall: its outer face), the sky and the
+        // lamps on both; decoupled so 6-direction mode skips idle L1 writes when giOpt is on.
         const float3 target = rest + 0.5 * sunPart;
-        const float lt = Luma(target);
         const float3 side = flat ? L : N * (dot(N, L) >= 0 ? 1 : -1);
-        const float3 dirT = lt > 1e-5 ? side * (0.5 * Luma(sunPart) / lt) : 0;
-        v.rgb = lerp(v.rgb, target, 0.25);
-        l1Grid[id] = float4(lerp(l1Grid[id].xyz, dirT, 0.25), 0);
+        v.rgb = lerp(v.rgb, target, lightBlend);
+        if (voxFlags & 1)
+        {
+            const float lt = Luma(target);
+            const float3 dirT = lt > 1e-5 ? side * (0.5 * Luma(sunPart) / lt) : 0;
+            l1Grid[id] = float4(lerp(l1Grid[id].xyz, dirT, lightBlend), 0);
+        }
         if (voxFlags & 2) // six directions: the sun into the faces turned to the lit side, the rest into all
             [unroll] for (int f = 0; f < 6; f++)
-                SixStore(f, id, lerp(SixLoad(f, id), rest + sunPart * saturate(2 * dot(side, kSixAxis[f])), 0.25));
+                SixStore(f, id, lerp(SixLoad(f, id), rest + sunPart * saturate(2 * dot(side, kSixAxis[f])), lightBlend));
     }
     else
-        v.rgb = lerp(v.rgb, sunPart + rest, 0.25);
+        v.rgb = lerp(v.rgb, sunPart + rest, lightBlend);
     voxels[id] = v;
 }
 

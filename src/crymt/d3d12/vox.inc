@@ -139,9 +139,14 @@
         g.dev->CreateUnorderedAccessView(mip < 0 || level < 0 ? nullptr : m_voxL1[level], nullptr, &ud, at);
     }
 
-    // The voxel passes' b2 (voxFlags): bit 0 the cells' light direction (L1) is kept (CRYMT_GI_DIRLIGHT 1 and 2), bit 1
-    // the six directions too (2, once made).
-    uint32_t VoxFlags() const { return (Gi().dirLight >= 1 ? 1u : 0u) | (Gi().dirLight == 2 && m_voxSixReady ? 2u : 0u); }
+    // The voxel passes' b2 (voxFlags): bit 0 the cells' light direction (L1) is kept (CRYMT_GI_DIRLIGHT 1, or 2 when
+    // giOpt is off), bit 1 the six directions too (2, once made); bit 2 relight impulse, bit 3 darker transition.
+    uint32_t VoxFlags() const
+    {
+        const bool six = Gi().dirLight == 2 && m_voxSixReady;
+        const bool l1 = Gi().dirLight == 1 || (six && g_giControl.giOpt == 0);
+        return (l1 ? 1u : 0u) | (six ? 2u : 0u);
+    }
     // What the GI's cones use (visAreas[0].z): 0 one colour, 1 L1, 2 six directions.
     int ConeDirMode() const { return Gi().dirLight == 2 && m_voxSixReady ? 2 : Gi().dirLight >= 1 ? 1 : 0; }
 
@@ -1516,6 +1521,43 @@
         }
         if (Gi().dirLight == 2)
             EnsureVoxSix();
+        const int curDirLight = Gi().dirLight;
+        if (curDirLight == 1 && m_voxPrevDirLight != 1)
+            for (auto& level : m_voxPrevGrid)
+                for (int& v : level)
+                    v = -(1 << 28);
+        m_voxPrevDirLight = curDirLight;
+        if (g_giControl.todVox != 0)
+        {
+            const float curLit = m_giSun[3] > 0 ? 1.0f : 0.0f;
+            const float curLum = curLit * (0.2126f * m_giSun[4] + 0.7152f * m_giSun[5] + 0.0722f * m_giSun[6]);
+            if (!m_voxSunRefValid)
+            {
+                memcpy(m_voxSunRef, m_giSun, sizeof(m_voxSunRef));
+                m_voxSunRefValid = true;
+            }
+            else
+            {
+                const float refLit = m_voxSunRef[3] > 0 ? 1.0f : 0.0f;
+                const float refLum = refLit * (0.2126f * m_voxSunRef[4] + 0.7152f * m_voxSunRef[5] + 0.0722f * m_voxSunRef[6]);
+                const float dirDot = m_giSun[0] * m_voxSunRef[0] + m_giSun[1] * m_voxSunRef[1] + m_giSun[2] * m_voxSunRef[2];
+                const bool shifted = (curLit != refLit) || fabsf(curLum - refLum) > std::max(0.15f, 0.25f * std::max(curLum, refLum)) ||
+                                     (curLit > 0 && refLit > 0 && dirDot < 0.985f);
+                if (shifted)
+                {
+                    m_voxRelightMask = 0xFu;
+                    m_voxRelightDarker = curLum < refLum * 0.7f || (refLit > 0 && curLit == 0);
+                    m_probeWakeFrames = 24;
+                    memcpy(m_voxSunRef, m_giSun, sizeof(m_voxSunRef));
+                }
+            }
+        }
+        else
+        {
+            m_voxRelightMask = 0;
+            m_voxRelightDarker = false;
+            m_voxSunRefValid = false;
+        }
         // Geometry stamps (frames + 1, kept within float precision for the constants); the update takes the last three.
         const uint32_t stamp = static_cast<uint32_t>(m_giFrame & 0xFFFFFF) + 1;
         m_voxStreamDraws = static_cast<uint32_t>(m_voxDraws.size());
@@ -1563,12 +1605,14 @@
         nu.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         FlushBarriers();
         m_list->SetComputeRootSignature(m_voxRoot);
-        m_list->SetComputeRoot32BitConstant(3, VoxFlags(), 0);
         UINT table = 0;
         for (int l = 0; l < kVoxLevels; l++)
         {
             if (!update[l])
                 continue;
+            const bool relight = (m_voxRelightMask & (1u << l)) != 0;
+            const uint32_t levelFlags = VoxFlags() | (relight ? 4u : 0u) | (relight && m_voxRelightDarker ? 8u : 0u);
+            m_list->SetComputeRoot32BitConstant(3, levelFlags, 0);
             const float vs = Gi().voxelSize * static_cast<float>(1 << l);
             for (int i = 0; i < 3; i++)
             {
@@ -1698,6 +1742,8 @@
                 m_list->ResourceBarrier(2, both);
             }
             memcpy(m_voxPrevGrid[l], m_voxGrid[l], sizeof(m_voxGrid[l]));
+            if (relight)
+                m_voxRelightMask &= ~(1u << l);
         }
         m_voxValid = true;
         m_stats.voxPasses++;

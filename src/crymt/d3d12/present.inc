@@ -468,6 +468,7 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         m_sceneBackbuffer = backbuffer;
         if (m_panelChain == chain)
             RunSmaa(backbuffer, false);
+        RunProbeView(backbuffer);
         RunVoxelView(backbuffer);
     }
     // Only the scene's window (the editor presents several), and with CRYMT_CAPTURE_STREAM_HUD only frames with the HUD.

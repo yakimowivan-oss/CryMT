@@ -426,6 +426,9 @@ constexpr UINT kVoxTable = 23; // descriptors per table: t0..t2, u0..u19 (u6/u7 
 const char* const kVoxShader =
 #include "shaders/vox.hlsl"
     ;
+const char* const kProbeViewShader =
+#include "shaders/probeview.hlsl"
+    ;
 
 // GI geometry (Device::RunVoxelGeometry): the frame's z-prepass draws again, with their own vertex shaders and inputs,
 // but the camera's view-projection in their constant buffer replaced by an orthographic projection of the level-0 grid
@@ -553,6 +556,7 @@ public:
 #include "d3d12/cube.inc"
 #include "d3d12/gi.inc"
 #include "d3d12/vox.inc"
+#include "d3d12/probeview.inc"
 #include "d3d12/panel.inc"
 
     // At present: the voxel debug view (CRYMT_GI_VOXELVIEW or Num2) and the GI test keys' panel, drawn into the finished
@@ -1302,6 +1306,21 @@ private:
     D3D12_RESOURCE_STATES m_probeAtlasState[2] = {D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
     int m_probeCur = 0;                             // the one written next
     bool m_probeFailed = false;
+    int m_probeWakeFrames = 0;                      // frames to keep probes awake after a sun / time-of-day shift
+    ID3D12RootSignature* m_probeViewRoot = nullptr;
+    ID3D12PipelineState* m_probeViewPso = nullptr;
+    ID3D12PipelineState* m_probeLinePso = nullptr;
+    DXGI_FORMAT m_probeViewFormat = DXGI_FORMAT_UNKNOWN;
+    bool m_probeViewFailed = false;
+    D3D12_CPU_DESCRIPTOR_HANDLE m_probeRtvCpu{};
+    ID3D12Resource* m_probeDsvRes = nullptr;
+    UINT m_probeDsvW = 0, m_probeDsvH = 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE m_probeDsvCpu{};
+    int m_voxPrevDirLight = -1;
+    float m_voxSunRef[7] = {};
+    bool m_voxSunRefValid = false;
+    uint32_t m_voxRelightMask = 0;
+    bool m_voxRelightDarker = false;
     ID3D12Resource* m_vox[kVoxLevels] = {};       // voxel grid levels (kVoxShader), unordered access but in the GI passes
     ID3D12Resource* m_voxDir[kVoxLevels] = {};    // their opacity per axis, RGBA8 at grid mips 1..4 (CRYMT_GI_MIPOPACITY=4)
     ID3D12Resource* m_voxL1[kVoxLevels] = {};     // their light's direction, RGBA8 SNORM with the grid's mips (CRYMT_GI_DIRLIGHT 1)
@@ -1378,6 +1397,7 @@ private:
     float m_giView[16] = {}, m_giProj[16] = {}; // the frame's main camera (GiCamera)
     float m_giCamPos[4] = {}, m_giPrevCamPos[4] = {}; // its place (DlssSceneInfo::camPos), and the previous GI pass's
     float m_giPrevView[16] = {}, m_giPrevProj[16] = {}, m_giPrevToWorld[16] = {}; // the last GI pass's camera
+    float m_giNearZ = 0.25f;
     bool m_giHaveCamera = false;
     // The object motion blur pass's target this frame (r_MotionBlur 3, Very High): RGBA16F, full size, drawn before
     // the scene is done: (now - before) * a distance fade in screen units, distance / far, object id.
