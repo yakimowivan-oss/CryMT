@@ -1533,8 +1533,7 @@ void WriteStats()
                 static_cast<unsigned long long>(g_freesDeferred), static_cast<unsigned long long>(g_posePrepared),
                 static_cast<unsigned long long>(g_poseHits), static_cast<unsigned long long>(g_poseMisses),
                 static_cast<unsigned long long>(g_poseMissesLate));
-        if (!g_shadowBarrier)
-            PrintShadowSkins(f);
+        PrintShadowSkins(f);
         for (uint64_t i = 0; i < std::min(g_poseMissesLate, kLateMissLog); i++)
             fprintf(f, "  late pose miss: skin vtable %llx caller %llx object %llx lod %d\n",
                     static_cast<unsigned long long>(g_lateMiss[i].vtable), static_cast<unsigned long long>(g_lateMiss[i].ret),

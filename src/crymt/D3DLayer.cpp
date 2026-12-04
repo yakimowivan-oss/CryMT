@@ -451,6 +451,63 @@ constexpr uint32_t kOpWrap = 0xFFFF;
 // are counted to check that.
 DWORD g_recorderThread;
 uint64_t g_recorderSwitches;
+CRITICAL_SECTION g_recordLock;
+bool g_recordLockReady = false;
+std::atomic<DWORD> g_recordOwner{0};
+std::atomic<uint64_t> g_recordContention{0};
+std::atomic<uint64_t> g_streamBadHeaders{0};
+
+DWORD RecordLock(int op, const void* ret)
+{
+    if (!g_recordLockReady)
+        return 0;
+    if (!TryEnterCriticalSection(&g_recordLock))
+    {
+        const uint64_t c = g_recordContention.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (c <= 16)
+        {
+            const DWORD owner = g_recordOwner.load(std::memory_order_relaxed);
+            HMODULE mod = nullptr;
+            char modLine[160] = {};
+            if (ret && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                          reinterpret_cast<LPCWSTR>(ret), &mod) &&
+                mod)
+            {
+                wchar_t wmod[MAX_PATH] = {};
+                if (GetModuleFileNameW(mod, wmod, MAX_PATH))
+                {
+                    const wchar_t* slash = wcsrchr(wmod, L'\\');
+                    const wchar_t* name = slash ? slash + 1 : wmod;
+                    char mname[96] = {};
+                    WideCharToMultiByte(CP_UTF8, 0, name, -1, mname, sizeof(mname), nullptr, nullptr);
+                    snprintf(modLine, sizeof(modLine), " (%s+0x%llx)", mname,
+                             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ret) - reinterpret_cast<uintptr_t>(mod)));
+                }
+            }
+            char line[280];
+            snprintf(line, sizeof(line), "concurrent stream record: tid=%lu owner=%lu op=%d ret=%p%s",
+                     static_cast<unsigned long>(GetCurrentThreadId()), static_cast<unsigned long>(owner), op, ret, modLine);
+            Trace(line);
+        }
+        EnterCriticalSection(&g_recordLock);
+    }
+    return g_recordOwner.exchange(GetCurrentThreadId(), std::memory_order_relaxed);
+}
+
+void RecordUnlock(DWORD prevOwner)
+{
+    if (!g_recordLockReady)
+        return;
+    g_recordOwner.store(prevOwner, std::memory_order_relaxed);
+    LeaveCriticalSection(&g_recordLock);
+}
+
+struct RecordGuard
+{
+    DWORD prev;
+    RecordGuard(int op, const void* ret) : prev(RecordLock(op, ret)) {}
+    ~RecordGuard() { RecordUnlock(prev); }
+};
 
 inline void NoteRecorder()
 {
@@ -651,8 +708,11 @@ void StreamSync(int reason)
         g_syncWaits[reason]++;
         g_syncWaitTicks[reason] += t1.QuadPart - t0.QuadPart;
     }
-    if (GetCurrentThreadId() == g_recorderThread)
-        ReleaseHeld(reason == kSyncAsyncGetData && HoldKeepOn());
+    {
+        RecordGuard g(0x2000 + reason, __builtin_return_address(0));
+        if (GetCurrentThreadId() == g_recorderThread)
+            ReleaseHeld(reason == kSyncAsyncGetData && HoldKeepOn());
+    }
 }
 
 // Recording: a command is a header, then 8-byte argument words, then copied arrays.
@@ -660,6 +720,7 @@ struct Recorder
 {
     uint8_t* base;
     uint32_t used;
+    DWORD prevOwner;
     void Word(uint64_t v)
     {
         memcpy(base + used, &v, 8);
@@ -677,13 +738,14 @@ std::vector<uint32_t>* g_trace;
 
 Recorder Begin(int op, uint32_t bytes)
 {
+    const DWORD prev = RecordLock(op, __builtin_return_address(0));
     NoteRecorder();
     if (g_trace)
         g_trace->push_back(static_cast<uint32_t>(op) | std::min<uint32_t>(bytes, 0xFFFF) << 16);
     if (g_held.size() >= kMaxHeld) // between commands, so no object of an unfinished command is released
         StreamSync(kSyncHeldFull);
     bytes = (bytes + sizeof(CmdHeader) + 7) & ~7u;
-    Recorder r{StreamReserve(bytes), sizeof(CmdHeader)};
+    Recorder r{StreamReserve(bytes), sizeof(CmdHeader), prev};
     auto* h = reinterpret_cast<CmdHeader*>(r.base);
     h->op = static_cast<uint32_t>(op);
     h->bytes = bytes;
@@ -700,6 +762,7 @@ void End(const Recorder& r)
         g_publishedSeen = pos;
         StreamPublish();
     }
+    RecordUnlock(r.prevOwner);
 }
 
 void Hold(const void* object)
@@ -1139,6 +1202,7 @@ HRESULT STDMETHODCALLTYPE StreamBufferMap(ID3D10Buffer* buffer, D3D10_MAP type, 
     {
         if (type == D3D10_MAP_WRITE_DISCARD)
         {
+            RecordGuard g(0x3000, __builtin_return_address(0));
             Dx12Discard dd;
             if (Dx12DiscardNow(buffer, &dd))
             {
@@ -1158,6 +1222,7 @@ HRESULT STDMETHODCALLTYPE StreamBufferMap(ID3D10Buffer* buffer, D3D10_MAP type, 
         }
         else if (type == D3D10_MAP_WRITE_NO_OVERWRITE && g_directNoOverwriteOn)
         {
+            RecordGuard g(0x3001, __builtin_return_address(0));
             if (void* p = Dx12ProducerMemory(buffer))
             {
                 NoteRecorder();
@@ -1169,31 +1234,42 @@ HRESULT STDMETHODCALLTYPE StreamBufferMap(ID3D10Buffer* buffer, D3D10_MAP type, 
             }
         }
     }
-    if (type == D3D10_MAP_WRITE_DISCARD && data && g_ringMapCount < kMaxRingMaps)
+    if (type == D3D10_MAP_WRITE_DISCARD && data)
     {
-        NoteRecorder();
-        D3D10_BUFFER_DESC desc;
-        buffer->GetDesc(&desc);
-        const uint32_t size = (desc.ByteWidth + 15) & ~15u;
-        uint64_t start = g_dataWrite;
-        if (start % kDataBytes + size > kDataBytes)
-            start += kDataBytes - start % kDataBytes;
-        while (start + size - g_dataReadSeen > kDataBytes)
+        RecordGuard g(0x3002, __builtin_return_address(0));
+        if (g_ringMapCount < kMaxRingMaps)
         {
-            g_dataReadSeen = g_dataRead.load(std::memory_order_acquire);
-            if (start + size - g_dataReadSeen > kDataBytes)
+            NoteRecorder();
+            D3D10_BUFFER_DESC desc;
+            buffer->GetDesc(&desc);
+            const uint32_t size = (desc.ByteWidth + 15) & ~15u;
+            uint64_t start = g_dataWrite;
+            if (start % kDataBytes + size > kDataBytes)
+                start += kDataBytes - start % kDataBytes;
+            while (start + size - g_dataReadSeen > kDataBytes)
             {
-                StreamPublish();
-                _mm_pause();
+                g_dataReadSeen = g_dataRead.load(std::memory_order_acquire);
+                if (start + size - g_dataReadSeen > kDataBytes)
+                {
+                    StreamPublish();
+                    _mm_pause();
+                }
             }
+            g_dataWrite = start + size;
+            g_ringMaps[g_ringMapCount++] = {buffer, start, desc.ByteWidth};
+            *data = g_data + start % kDataBytes;
+            return S_OK;
         }
-        g_dataWrite = start + size;
-        g_ringMaps[g_ringMapCount++] = {buffer, start, desc.ByteWidth};
-        *data = g_data + start % kDataBytes;
-        return S_OK;
     }
     if (type == D3D10_MAP_WRITE_NO_OVERWRITE)
-        StreamWaitFor(LastUpload(buffer), kSyncBufferNoOverwrite);
+    {
+        uint64_t up = 0;
+        {
+            RecordGuard g(0x3003, __builtin_return_address(0));
+            up = LastUpload(buffer);
+        }
+        StreamWaitFor(up, kSyncBufferNoOverwrite);
+    }
     else
         StreamSync(kSyncBufferMap);
     return BufferOriginals(buffer).map(buffer, type, flags, data);
@@ -1206,6 +1282,7 @@ bool IsDirectBufferImpl(ID3D10Buffer* buffer)
 
 void* FastCbDiscardImpl(ID3D10Buffer* buffer)
 {
+    RecordGuard g(0x3004, __builtin_return_address(0));
     if (!g_directMaps || g_censusOn)
         return nullptr;
     Dx12Discard dd;
@@ -1222,25 +1299,28 @@ void* FastCbDiscardImpl(ID3D10Buffer* buffer)
 
 void STDMETHODCALLTYPE StreamBufferUnmap(ID3D10Buffer* buffer)
 {
-    for (int i = 0; i < g_ringMapCount; i++)
     {
-        if (g_ringMaps[i].buffer != buffer)
-            continue;
-        const RingMap m = g_ringMaps[i];
-        memmove(&g_ringMaps[i], &g_ringMaps[i + 1], (g_ringMapCount - i - 1) * sizeof(RingMap));
-        g_ringMapCount--;
-        const uint64_t freeTo = g_ringMapCount ? g_ringMaps[0].start : g_dataWrite;
-        Recorder r = Begin(kOpUpload, 32);
-        Hold(buffer);
-        r.Word(reinterpret_cast<uint64_t>(buffer));
-        r.Word(m.start);
-        r.Word(m.size);
-        r.Word(freeTo);
-        End(r);
-        NoteUpload(buffer, g_recordPos.load(std::memory_order_relaxed));
-        g_ringUploads++;
-        g_ringBytes += m.size;
-        return;
+        RecordGuard g(0x3005, __builtin_return_address(0));
+        for (int i = 0; i < g_ringMapCount; i++)
+        {
+            if (g_ringMaps[i].buffer != buffer)
+                continue;
+            const RingMap m = g_ringMaps[i];
+            memmove(&g_ringMaps[i], &g_ringMaps[i + 1], (g_ringMapCount - i - 1) * sizeof(RingMap));
+            g_ringMapCount--;
+            const uint64_t freeTo = g_ringMapCount ? g_ringMaps[0].start : g_dataWrite;
+            Recorder r = Begin(kOpUpload, 32);
+            Hold(buffer);
+            r.Word(reinterpret_cast<uint64_t>(buffer));
+            r.Word(m.start);
+            r.Word(m.size);
+            r.Word(freeTo);
+            End(r);
+            NoteUpload(buffer, g_recordPos.load(std::memory_order_relaxed));
+            g_ringUploads++;
+            g_ringBytes += m.size;
+            return;
+        }
     }
     BufferOriginals(buffer).unmap(buffer);
 }
@@ -1328,6 +1408,7 @@ void STDMETHODCALLTYPE R_UpdateSubresource(ID3D10Device1* self, ID3D10Resource* 
         reinterpret_cast<Fn>(const_cast<void*>(static_cast<const void*>(kWrapVtable[34])))(self, dst, sub, box, data, rowPitch, depthPitch); // counts, syncs, calls
         return;
     }
+    RecordGuard g(34, __builtin_return_address(0));
     g_wrapCalls[34]++;
     g_updatesAsync++;
     NoteRecorder();
@@ -1600,9 +1681,23 @@ DWORD WINAPI StreamMain(void*)
         // Everything published so far, with the read position stored every few commands and at the end.
         const uint64_t avail = g_streamWrite.load(std::memory_order_acquire);
         uint64_t pos = read;
+        uint32_t prevOp = 0, prevBytes = 0;
         for (int n = 1; pos < avail; n++)
         {
-            const auto* h = reinterpret_cast<const CmdHeader*>(g_stream + pos % kStreamBytes);
+            const size_t off = pos % kStreamBytes;
+            const auto* h = reinterpret_cast<const CmdHeader*>(g_stream + off);
+            if (h->bytes < sizeof(CmdHeader) || h->bytes > kStreamBytes - off)
+            {
+                g_streamBadHeaders.fetch_add(1, std::memory_order_relaxed);
+                char line[220];
+                snprintf(line, sizeof(line), "stream corrupt header: pos=%llu avail=%llu off=%zu op=0x%x bytes=%u prevOp=0x%x prevBytes=%u",
+                         static_cast<unsigned long long>(pos), static_cast<unsigned long long>(avail), off, h->op, h->bytes, prevOp, prevBytes);
+                Trace(line);
+                pos = avail;
+                break;
+            }
+            prevOp = h->op;
+            prevBytes = h->bytes;
             if (h->op != kOpWrap)
             {
                 Execute(h);
@@ -1699,17 +1794,20 @@ HRESULT STDMETHODCALLTYPE StreamPresent(IDXGISwapChain* self, UINT sync, UINT fl
         return g_presentOriginal(self, sync, flags);
     }
     StreamWaitFor(g_presentIndex >= static_cast<uint64_t>(g_presentQueue) ? g_presentPos[(g_presentIndex - g_presentQueue) % 4] : 0, kSyncPresent);
-    NoteRecorder();
-    Recorder r = Begin(kOpPresent, 24);
-    Hold(self);
-    r.Word(reinterpret_cast<uint64_t>(self));
-    r.Word(sync);
-    r.Word(flags);
-    End(r);
-    g_lastPresentPos = g_recordPos.load(std::memory_order_relaxed);
-    g_presentPos[g_presentIndex++ % 4] = g_lastPresentPos;
-    g_presentsAsync++;
-    StreamPublish();
+    {
+        RecordGuard g(kOpPresent, __builtin_return_address(0));
+        NoteRecorder();
+        Recorder r = Begin(kOpPresent, 24);
+        Hold(self);
+        r.Word(reinterpret_cast<uint64_t>(self));
+        r.Word(sync);
+        r.Word(flags);
+        End(r);
+        g_lastPresentPos = g_recordPos.load(std::memory_order_relaxed);
+        g_presentPos[g_presentIndex++ % 4] = g_lastPresentPos;
+        g_presentsAsync++;
+        StreamPublish();
+    }
     return g_presentResult.load(std::memory_order_acquire);
 }
 
@@ -1764,13 +1862,19 @@ void STDMETHODCALLTYPE StreamQueryBegin(ID3D10Asynchronous* query)
 
 void STDMETHODCALLTYPE StreamQueryEnd(ID3D10Asynchronous* query)
 {
-    Recorder r = Begin(kOpQueryEnd, 8);
-    Hold(query);
-    r.Word(reinterpret_cast<uint64_t>(query));
-    End(r);
-    if (uint64_t* pos = QueryEndSlot(query, true))
-        *pos = g_recordPos.load(std::memory_order_relaxed);
-    else
+    bool full = false;
+    {
+        RecordGuard g(kOpQueryEnd, __builtin_return_address(0));
+        Recorder r = Begin(kOpQueryEnd, 8);
+        Hold(query);
+        r.Word(reinterpret_cast<uint64_t>(query));
+        End(r);
+        if (uint64_t* pos = QueryEndSlot(query, true))
+            *pos = g_recordPos.load(std::memory_order_relaxed);
+        else
+            full = true;
+    }
+    if (full)
         StreamSync(kSyncAsyncEnd); // table full (40 queries in Crysis): the old way for this one
 }
 
@@ -1869,9 +1973,13 @@ bool TextureMapToRing(void* texture, UINT sub, void* out)
     if (size64 > kDataBytes / 4)
         return false;
     m.size = static_cast<uint32_t>(size64);
-    NoteRecorder();
-    m.start = RingReserve(m.size);
-    g_ringMaps[g_ringMapCount++] = m;
+    {
+        RecordGuard g(0x3006, __builtin_return_address(0));
+        NoteRecorder();
+        m.start = RingReserve(m.size);
+        g_ringMaps[g_ringMapCount++] = m;
+        g_texMapsAsync++;
+    }
     uint8_t* p = g_data + m.start % kDataBytes;
     if (dim == D3D10_RESOURCE_DIMENSION_TEXTURE1D)
         *static_cast<void**>(out) = p;
@@ -1879,32 +1987,34 @@ bool TextureMapToRing(void* texture, UINT sub, void* out)
         *static_cast<D3D10_MAPPED_TEXTURE2D*>(out) = {p, m.rowPitch};
     else
         *static_cast<D3D10_MAPPED_TEXTURE3D*>(out) = {p, m.rowPitch, m.depthPitch};
-    g_texMapsAsync++;
     return true;
 }
 
 void STDMETHODCALLTYPE StreamTextureUnmap(void* texture, UINT sub)
 {
-    for (int i = 0; i < g_ringMapCount; i++)
     {
-        const RingMap& e = g_ringMaps[i];
-        if (!e.texture || e.buffer != reinterpret_cast<ID3D10Buffer*>(texture) || e.sub != sub)
-            continue;
-        const RingMap m = e;
-        memmove(&g_ringMaps[i], &g_ringMaps[i + 1], (g_ringMapCount - i - 1) * sizeof(RingMap));
-        g_ringMapCount--;
-        const uint64_t freeTo = g_ringMapCount ? g_ringMaps[0].start : g_dataWrite;
-        Recorder r = Begin(kOpTexUpload, 56);
-        Hold(texture);
-        r.Word(reinterpret_cast<uint64_t>(texture));
-        r.Word(m.start);
-        r.Word(freeTo);
-        r.Word(m.sub | static_cast<uint64_t>(m.rowBytes) << 32);
-        r.Word(m.rowPitch | static_cast<uint64_t>(m.rows) << 32);
-        r.Word(m.slices | static_cast<uint64_t>(m.depthPitch) << 32);
-        r.Word(0);
-        End(r);
-        return;
+        RecordGuard g(kOpTexUpload, __builtin_return_address(0));
+        for (int i = 0; i < g_ringMapCount; i++)
+        {
+            const RingMap& e = g_ringMaps[i];
+            if (!e.texture || e.buffer != reinterpret_cast<ID3D10Buffer*>(texture) || e.sub != sub)
+                continue;
+            const RingMap m = e;
+            memmove(&g_ringMaps[i], &g_ringMaps[i + 1], (g_ringMapCount - i - 1) * sizeof(RingMap));
+            g_ringMapCount--;
+            const uint64_t freeTo = g_ringMapCount ? g_ringMaps[0].start : g_dataWrite;
+            Recorder r = Begin(kOpTexUpload, 56);
+            Hold(texture);
+            r.Word(reinterpret_cast<uint64_t>(texture));
+            r.Word(m.start);
+            r.Word(freeTo);
+            r.Word(m.sub | static_cast<uint64_t>(m.rowBytes) << 32);
+            r.Word(m.rowPitch | static_cast<uint64_t>(m.rows) << 32);
+            r.Word(m.slices | static_cast<uint64_t>(m.depthPitch) << 32);
+            r.Word(0);
+            End(r);
+            return;
+        }
     }
     StreamSync(kSyncTextureUnmap);
     if (const TextureVtable* o = TextureOriginals(texture))
@@ -2008,14 +2118,23 @@ HRESULT STDMETHODCALLTYPE StreamQueryGetData(ID3D10Asynchronous* query, void* da
         StreamSync(kSyncAsyncGetData);
         return g_queryGetData(query, data, size, flags);
     }
-    const uint64_t* pos = QueryEndSlot(query, false);
-    if (!pos)
+    uint64_t endPos = 0;
+    bool hasEnd = false;
+    {
+        RecordGuard g(0x3007, __builtin_return_address(0));
+        if (const uint64_t* pos = QueryEndSlot(query, false))
+        {
+            endPos = *pos;
+            hasEnd = true;
+        }
+    }
+    if (!hasEnd)
     {
         if (caller)
             caller->notEnded++;
         return S_FALSE; // never ended through the stream
     }
-    if (g_readSeen < *pos && (g_readSeen = g_streamRead.load(std::memory_order_acquire)) < *pos)
+    if (g_readSeen < endPos && (g_readSeen = g_streamRead.load(std::memory_order_acquire)) < endPos)
     {
         // Occlusion results (8 bytes; CREOcclusionQuery reads one a frame with DONOTFLUSH and keeps its old value while
         // not ready) waited for the stream as well: with the stream thread far behind the producer they came frames
@@ -2027,7 +2146,7 @@ HRESULT STDMETHODCALLTYPE StreamQueryGetData(ID3D10Asynchronous* query, void* da
             return GetEnvironmentVariableW(L"CRYMT_QUERYWAIT", v, 8) && wcscmp(v, L"0") != 0;
         }();
         if (size == 8 && waitOcclusion)
-            StreamWaitFor(*pos, kSyncOcclusionGetData);
+            StreamWaitFor(endPos, kSyncOcclusionGetData);
         else
         {
             g_queryBehind++;
@@ -2039,14 +2158,18 @@ HRESULT STDMETHODCALLTYPE StreamQueryGetData(ID3D10Asynchronous* query, void* da
     }
     uint64_t flushSerial = 0;
     const HRESULT hr = Dx12QueryPoll(query, data, size, flags, &flushSerial);
-    if (flushSerial > g_queryFlushSerial)
+    if (flushSerial)
     {
-        g_queryFlushSerial = flushSerial;
-        g_queryFlushes++;
-        Recorder r = Begin(kOpQueryFlush, 8);
-        r.Word(flushSerial);
-        End(r);
-        StreamPublish();
+        RecordGuard g(kOpQueryFlush, __builtin_return_address(0));
+        if (flushSerial > g_queryFlushSerial)
+        {
+            g_queryFlushSerial = flushSerial;
+            g_queryFlushes++;
+            Recorder r = Begin(kOpQueryFlush, 8);
+            r.Word(flushSerial);
+            End(r);
+            StreamPublish();
+        }
     }
     if (caller && hr == S_FALSE)
         caller->notDone++;
@@ -2406,6 +2529,11 @@ void BuildStreamVtable()
 
 void StartStream(ID3D10Device1* device)
 {
+    if (!g_recordLockReady)
+    {
+        InitializeCriticalSectionAndSpinCount(&g_recordLock, 4000);
+        g_recordLockReady = true;
+    }
     {
         wchar_t v[8] = {};
         g_asyncPresent = !(GetEnvironmentVariableW(L"CRYMT_ASYNCPRESENT", v, 8) && wcscmp(v, L"0") == 0);
@@ -2837,9 +2965,9 @@ void D3DLayerDrawPacket(const uint8_t* packet, uint32_t bytes, void* const* obje
 {
     if (g_streamDevice)
     {
+        Recorder r = Begin(kOpDrawPacket, bytes);
         for (int i = 0; i < count; i++)
             Hold(objects[i]);
-        Recorder r = Begin(kOpDrawPacket, bytes);
         r.Bytes(packet, bytes);
         End(r);
     }
@@ -2945,9 +3073,10 @@ void D3DLayerWriteStats()
         LARGE_INTEGER freq;
         QueryPerformanceFrequency(&freq);
         const double ms = 1000.0 / static_cast<double>(freq.QuadPart);
-        fprintf(f, "command stream: %.1f commands/frame, stream thread busy %.3f ms/frame, recorder thread changes %.2f/frame\n",
+        fprintf(f, "command stream: %.1f commands/frame, stream thread busy %.3f ms/frame, recorder thread changes %.2f/frame, concurrent records %llu, bad headers %llu\n",
                 g_streamCommands / frames, (g_streamBusyTicks.load(std::memory_order_relaxed) - g_streamBusyTicksBase) * ms / frames,
-                g_recorderSwitches / frames);
+                g_recorderSwitches / frames, static_cast<unsigned long long>(g_recordContention.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_streamBadHeaders.load(std::memory_order_relaxed)));
         fprintf(f, "data ring: %.1f uploads/frame, %.1f KB/frame; publishes %.1f/frame; holds %.1f/frame, objects held and released %.1f/frame, kept held at a frame's sync %.1f/frame (keep %s)\n",
                 g_ringUploads / frames, g_ringBytes / 1024.0 / frames, g_streamPublishes / frames, g_holds / frames, g_heldTotal / frames,
                 g_heldKept / frames, HoldKeepOn() ? "on" : "off");
