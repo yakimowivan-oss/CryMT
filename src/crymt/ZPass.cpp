@@ -3123,7 +3123,7 @@ bool MeshBox(uintptr_t re, float* box)
             return false;
     return true;
 }
-bool g_zGroups, g_zGroupVerify, g_zGroupsAll; // all: also groups the engine would instance (drawn one by one by us)
+bool g_zGroups, g_zGroupVerify, g_zGroupsAll; // forceall (diagnostics): also groups the engine would instance (1 and legacy "all" leave them to instancing)
 // The payload carries the object pointers and the stream thread computes the values (CRYMT_ZGROUPVERIFY compares them
 // with the render thread's: 0 of 7409 differed on mine). CRYMT_ZGROUPVALUES=1: the render thread computes them and the
 // payload carries the values (safe even if the engine refilled the objects before the stream thread runs; costs it
@@ -4161,7 +4161,9 @@ void Install()
     g_zGroupVerify = g_zown && GetEnvironmentVariableW(L"CRYMT_ZGROUPVERIFY", nullptr, 0) != 0;
     const bool groupsVar = on(L"CRYMT_ZGROUPS");
     g_zGroups = g_zown && (g_zGroupVerify || groupsVar);
-    g_zGroupsAll = g_zGroups && groupsVar && _wcsicmp(text, L"all") == 0;
+    // 2026-12-07: CRYMT_ZGROUPS=all in existing CryMT.ini split the first item off instanced vegetation groups before
+    // reject(3), mismatching CRYMT_TEXRELAX instanced general pass under wind bending and causing 1-frame white flashes.
+    g_zGroupsAll = g_zGroups && groupsVar && _wcsicmp(text, L"forceall") == 0;
     g_zGroupRelax = g_zGroups && on(L"CRYMT_ZGROUPRELAX");
     g_zGroupDefer = !on(L"CRYMT_ZGROUPVALUES");
     g_loopGroupVerify = g_packets && GetEnvironmentVariableW(L"CRYMT_LOOPGROUPVERIFY", nullptr, 0) != 0;

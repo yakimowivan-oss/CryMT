@@ -240,7 +240,7 @@ window.CRYMT = (function () {
         // ---- engine
         {id: 'zown', section: 'engine', label: L('Свой z-проход', 'Own z-prepass'), type: 'toggle', def: true, expert: true, needs: 'dx12Mode',
          ini: [['Env', 'CRYMT_ZOWN'], ['Env', 'CRYMT_ZPACKETS'], ['Env', 'CRYMT_ZGROUPS'], ['Env', 'CRYMT_ZGROUPRELAX']],
-         codec: {write: v => (v ? ['1', '1', 'all', '1'] : [null, null, null, null]), read: a => t(a[0]) != null},
+         codec: {write: v => (v ? ['1', '1', '1', '1'] : [null, null, null, null]), read: a => t(a[0]) != null},
          hint: L('Проход глубины записывается вне потока рендера, объекты одного меша — одной пачкой. Выключать только при проблемах (строки удаляются: значение 0 не выключает).', 'The depth pass is recorded off the render thread, objects of one mesh in one batch. Turn off only if there are problems (the lines are removed: a value of 0 does not turn it off).'), affects: L('FPS, нагрузка на поток рендера', 'FPS, render thread load')},
         {id: 'texrelax', section: 'engine', label: L('Пачки с разными текстурами', 'Batches with different textures'), type: 'toggle', def: true, expert: true, needs: 'dx12Mode',
          ini: ['Env', 'CRYMT_TEXRELAX'], codec: present,
