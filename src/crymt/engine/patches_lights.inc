@@ -1423,6 +1423,33 @@ bool InstallCBufferVegPatch()
            RedirectCall(kIsBoxOcclCbufCall, kCbufIsVisibleFn, reinterpret_cast<const void*>(&CoverageVisibleHook));
 }
 
+bool InstallCBufferShadowsPatch()
+{
+    auto* p = reinterpret_cast<uint8_t*>(kCbufShadowsSite);
+    static constexpr uint8_t kHead[10] = {0x44, 0x8B, 0x70, 0x08, 0x89, 0x50, 0x08, 0x48, 0x8B, 0x05};
+    static constexpr uint8_t kTail[14] = {0x83, 0xB8, 0x64, 0x01, 0x00, 0x00, 0x00, 0x44, 0x89, 0x74, 0x24, 0x40, 0x74, 0x76};
+    if (memcmp(p, kHead, sizeof(kHead)) != 0 || memcmp(p + 14, kTail, sizeof(kTail)) != 0)
+        return false;
+    // rax already holds g_pCVars from the single predecessor (0x3010D3E4 / Wars 0x3010D494).
+    // Move `mov [rax+8], edx` after the e_hw_occlusion_culling_objects==0 jump so software cbuffer
+    // never zeroes CVars->e_shadows; HW occlusion culling (if ever enabled) keeps exact original behavior.
+    static constexpr uint8_t kPatch[28] = {
+        0x44, 0x8B, 0x70, 0x08,                   // mov r14d, dword ptr [rax + 8]
+        0x44, 0x89, 0x74, 0x24, 0x40,             // mov dword ptr [rsp + 0x40], r14d
+        0x83, 0xB8, 0x64, 0x01, 0x00, 0x00, 0x00, // cmp dword ptr [rax + 0x164], 0
+        0x0F, 0x84, 0x7C, 0x00, 0x00, 0x00,       // je +0x7c (site + 0x92: 0x3010D899 / Wars 0x3010D949)
+        0x89, 0x50, 0x08,                         // mov dword ptr [rax + 8], edx
+        0x90, 0x90, 0x90                          // nop; nop; nop
+    };
+    DWORD old;
+    if (!VirtualProtect(p, sizeof(kPatch), PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    memcpy(p, kPatch, sizeof(kPatch));
+    VirtualProtect(p, sizeof(kPatch), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, sizeof(kPatch));
+    return true;
+}
+
 } // namespace
 
 // Replaces whole, position-independent first instructions of fn (expect, 5..16 bytes) with a jump to hook through a

@@ -2102,6 +2102,9 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         SetupLog(ApplyLightCap() ? "lights a frame: the 3D engine's cap found (CRYMT_LIGHTCAP)" : "lights a frame: the cap's code differs, the engine's 128 stay");
         SetupLog(InstallCBufferVegPatch() ? "cbuffer occlusion: vegetation/sprite filter installed (CRYMT_CBUFFER_VEG)"
                                           : "cbuffer occlusion: call site mismatch, not patched");
+        if (EnvCubeSetting("CRYMT_CBUFSHADOWS", 1) != 0) // 0: engine zeroes e_shadows during software cbuffer pass (A/B)
+            SetupLog(InstallCBufferShadowsPatch() ? "cbuffer occlusion: e_shadows kept during software pass (CRYMT_CBUFSHADOWS)"
+                                                  : "cbuffer occlusion: e_shadows site mismatch, not patched");
         // LightHold is on by default in Full (independently of LIGHTPICK, which stays parked: CRYMT_LIGHTPICK=1).
         {
             wchar_t v[8] = {};

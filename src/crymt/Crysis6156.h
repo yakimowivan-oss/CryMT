@@ -570,6 +570,11 @@ constexpr uintptr_t kLightListCapCompare1 = 0x300FD0F3, kLightListCapCompare2 = 
 // IRenderNode::GetRenderNodeType() in r13d (2 = CVegetation, 1 = CBrush), which calls CCoverageBuffer::IsObjectVisible.
 constexpr uintptr_t kRenderObjOcclCall = 0x300EE7A9, kIsBoxOccludedFn = 0x300EAB10;
 constexpr uintptr_t kIsBoxOcclCbufCall = 0x300EAF11, kCbufIsVisibleFn = 0x301402F0;
+// RenderPotentialOccludersIntoCoverageBuffer (0x3010D270, e_cbuffer=1, e_cbuffer_hw=0) saves CVars->e_shadows
+// ([rax+8]) and sets it to 0 at 0x3010D80B before checking e_hw_occlusion_culling_objects ([rax+0x164]==0); on
+// main during CRYMT_FILL=1 that races FlushSprites (CryRenderD3D10 0x380C07A8), which reads e_shadows->GetIVal()
+// and binds s_ptexWhite instead of s_ptexShadowMask for 1 frame (shadowed bush/tree sprites flash bright).
+constexpr uintptr_t kCbufShadowsSite = 0x3010D807;
 // CGameSerialize::SaveGame (CryAction FUN_3069E460) ends with the save object's Complete(true) (slot 7, CXmlSaveGame
 // 0x306A7A70): the write (CXMLRichSaveGame slot 12 0x30791B40) and the object's deletion. The call sequence at
 // 0x306A08FE: mov rax,[rbx]; mov dl,1; mov rcx,rbx; call [rax+0x38]; the result goes to edi at 0x306A091C.
