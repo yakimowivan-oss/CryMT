@@ -257,6 +257,7 @@ struct GiControl
     std::atomic<int> envContact{1};    // contact-hardening mip modulation from BoxProject hit distance 1 / off 0
     std::atomic<int> voxNormals{1};    // Stage 2B: geometric voxel normals for thin walls / roofs 1 / gradient only 0
     std::atomic<int> probeHiRes0{1};   // Stage 2B: 14x14 (12x12 + border, cos^24) depth tile for probe cascade 0 1 / 8x8 0
+    std::atomic<int> voxCascFix{1};    // Adaptive cone start/step/self-occ per cascade + L3 L2-projection & thin backfill 1 / old 0
 };
 extern GiControl g_giControl;
 

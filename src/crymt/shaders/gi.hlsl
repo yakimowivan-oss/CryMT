@@ -350,6 +350,23 @@ float3 LoadSixToward(int level, float3 X, float3 dir)
            w2.z * LoadSixFace(level, dir.z > 0 ? 5 : 4, c);
 }
 
+// Effective voxel cell size at Pw with smooth 8-cell blend across cascade boundaries 0->1->2->3.
+float LocalVoxelSize(float3 Pw)
+{
+    float vs0 = voxParams.x;
+    int lvl = 0;
+    [unroll] for (int k = 0; k < 3; k++)
+        if (lvl == k && !InGrid(k, Pw, 0))
+            lvl++;
+    float lvs = vs0 * exp2((float)lvl);
+    if (lvl < 3)
+    {
+        float edge = saturate(EdgeCells(lvl, Pw, 0) / 8.0);
+        lvs = lerp(lvs * 2.0, lvs, edge);
+    }
+    return lvs;
+}
+
 // The cone samples the finest grid level that holds it and has a mip as coarse as its diameter (mip m of level l has
 // cells of voxParams.x * 2^(l + m)); past the outer level's edge it stops. A sample whose footprint still reaches the
 // plane of the surface the cone starts from (Ps, Ns) counts only for the part above it: near starts would otherwise take
@@ -357,14 +374,16 @@ float3 LoadSixToward(int level, float3 X, float3 dir)
 float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, bool plane, bool surface, float3 Ps, float3 Ns, float seed, bool occOnly)
 {
     float vs = voxParams.x;
+    const bool cascFix = ((uint)options & (1u << 28)) != 0;
     float3 light = 0;
     float blocked = 0, occ = 0, d = start; // blocked: what the light behind passes; occ: the occlusion handed back
     // The gap before the first sample, through level 0's cells (mip 0, half a cell a step): a wall nearer than the
     // start stops the cone there. Else a cone from a ceiling or floor next to a wall started behind the wall and
     // brought the light and openness of the other side (bright bands along the edges of rooms). Not for the near
     // cones (they start within a cell of their surface).
+    const float gapEnd = cascFix ? min(start, vs * 3.0) : start;
     if (start > vs * 1.5 && InGrid(0, O, start))
-        [loop] for (float t = vs * 0.5; t < start && blocked < 0.95; t += vs * 0.5)
+        [loop] for (float t = vs * 0.5; t < gapEnd && blocked < 0.95; t += vs * 0.5)
         {
             float a = SampleGrid(0, O + dir * t, 0).a;
             occ += (1 - blocked) * a;
@@ -383,9 +402,19 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
         // Within 8 cells of the level's edge the next level is blended in (it takes over at the edge).
         float edge = level < 3 && InGrid(level + 1, X, diameter * 0.5) ? saturate(EdgeCells(level, X, diameter * 0.5) / 8) : 1;
         float mip = clamp(lod - level, 1, 4);
-        const float footprint = visAreas[kProbeOptions].z > 0.5 ? max(diameter, vs * exp2(level + mip)) : diameter;
+        float cellSize = vs * exp2(level + mip);
+        if (cascFix && edge < 1)
+        {
+            float mip1 = clamp(lod - level - 1, 1, 4);
+            cellSize = lerp(vs * exp2(level + 1 + mip1), cellSize, edge);
+        }
+        const float footprint = (cascFix || visAreas[kProbeOptions].z > 0.5) ? max(diameter, cellSize) : diameter;
         float3 axes = surface ? lerp(1, saturate(2 * dot(X - Ps, Ns) / footprint - 1), Ns * Ns) : 1;
-        float above = plane ? saturate((dot(X - Ps, Ns) - diameter * 0.5) / (diameter * 0.5)) : 1;
+        float coarseExcess = cascFix ? saturate((cellSize - diameter) / max(diameter * 0.5, 1e-4)) : 0.0;
+        float surfClear = (surface && coarseExcess > 0.0)
+            ? lerp(1.0, saturate((dot(X - Ps, Ns) - 0.35 * cellSize) / (0.9 * cellSize)), coarseExcess)
+            : 1.0;
+        float above = (plane ? saturate((dot(X - Ps, Ns) - diameter * 0.5) / (diameter * 0.5)) : 1) * surfClear;
         float va = 0;
         if (occOnly && ((uint)options & 64) != 0)
         {
@@ -436,7 +465,7 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
         float near = occRange.x > 0 ? saturate((occRange.x - d) / (occRange.x * 0.5)) : 1;
         occ += (1 - blocked) * va * above * near;
         blocked += (1 - blocked) * va * above;
-        d += diameter * 0.6;
+        d += (cascFix ? max(diameter, cellSize) : diameter) * 0.6;
     }
     return float4(light, occ);
 }
@@ -1242,8 +1271,10 @@ void trace(uint3 id : SV_DispatchThreadID)
             }
             float3 T = normalize(cross(abs(Nw.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0), Nw));
             float3 B = cross(Nw, T);
-            float3 O = Pw + (leafTrace ? normalize(float3(0, 0, 0.5) + toEye * 0.5) : Nw) * (voxParams.x * 2);
-            float start = voxParams.x * 2;
+            const bool cascFix = ((uint)options & (1u << 28)) != 0;
+            const float lvs = cascFix ? LocalVoxelSize(Pw) : voxParams.x;
+            float3 O = Pw + (leafTrace ? normalize(float3(0, 0, 0.5) + toEye * 0.5) : Nw) * (lvs * 2.0);
+            float start = lvs * 2.0;
             const int area = VisAreaAt(Pw);
             if (area >= 0 && visAreas[0].y > 0.5)
                 SetRoom(area);

@@ -477,6 +477,9 @@
             {2, "Геометрические нормали|Geometric normals", 0, 1, 1, true, onOff, 0, nullptr,
              [] { return g_giControl.voxNormals != 0 ? 1 : 0; }, [] { return 1; },
              [](int v) { g_giControl.voxNormals = v ? 1 : 0; }, true, nullptr},
+            {2, "Плавные каскады (без пятен)|Smooth cascades (no blotches)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return g_giControl.voxCascFix != 0 ? 1 : 0; }, [] { return 1; },
+             [](int v) { g_giControl.voxCascFix = v ? 1 : 0; }, true, nullptr},
             {2, "2-й отскок от проб|2nd bounce from probes", 0, 3, 1, false, voxBounceNames, 0, nullptr,
              [] {
                  const int v = g_giControl.voxBounce >= 0 ? g_giControl.voxBounce.load() : GiBase().voxBounce;

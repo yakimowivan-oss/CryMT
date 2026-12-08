@@ -153,14 +153,15 @@
         g.dev->CreateUnorderedAccessView(mip < 0 || level < 0 ? nullptr : m_voxL1[level], nullptr, &ud, at);
     }
 
-    // The voxel passes' b2 (voxFlags): bit 0 L1, bit 1 six dirs, bit 2 relight, bit 3 darker, bit 4 geom normals, bit 5 hiRes0 depth.
+    // The voxel passes' b2 (voxFlags): bit 0 L1, bit 1 six dirs, bit 2 relight, bit 3 darker, bit 4 geom normals, bit 5 hiRes0 depth, bit 6 cascFix.
     uint32_t VoxFlags() const
     {
         const bool six = Gi().dirLight == 2 && m_voxSixReady;
         const bool l1 = Gi().dirLight == 1 || (six && g_giControl.giOpt == 0);
         const bool gn = g_giControl.voxNormals.load() != 0;
         const bool hi0 = g_giControl.probeHiRes0.load() != 0;
-        return (l1 ? 1u : 0u) | (six ? 2u : 0u) | (gn ? 16u : 0u) | (hi0 ? 32u : 0u);
+        const bool cf = g_giControl.voxCascFix.load() != 0;
+        return (l1 ? 1u : 0u) | (six ? 2u : 0u) | (gn ? 16u : 0u) | (hi0 ? 32u : 0u) | (cf ? 64u : 0u);
     }
 
     void VoxNormUav(D3D12_CPU_DESCRIPTOR_HANDLE at, int level)
@@ -1631,10 +1632,12 @@
         const int curVoxBounce = g_giControl.voxBounce.load() >= 0 ? g_giControl.voxBounce.load() : Gi().voxBounce;
         const int curVoxNormals = g_giControl.voxNormals.load();
         const int curProbeHiRes0 = g_giControl.probeHiRes0.load();
+        const int curVoxCascFix = g_giControl.voxCascFix.load();
         if ((m_prevVoxSky >= 0 && curVoxSky != m_prevVoxSky) || (m_prevVoxSun >= 0 && curVoxSun != m_prevVoxSun) ||
             (m_prevVoxBounce >= 0 && curVoxBounce != m_prevVoxBounce) ||
             (m_prevVoxNormals >= 0 && curVoxNormals != m_prevVoxNormals) ||
-            (m_prevProbeHiRes0 >= 0 && curProbeHiRes0 != m_prevProbeHiRes0))
+            (m_prevProbeHiRes0 >= 0 && curProbeHiRes0 != m_prevProbeHiRes0) ||
+            (m_prevVoxCascFix >= 0 && curVoxCascFix != m_prevVoxCascFix))
         {
             m_voxRelightMask = 0xFu;
             m_probeWakeFrames = 16;
@@ -1644,6 +1647,7 @@
         m_prevVoxBounce = curVoxBounce;
         m_prevVoxNormals = curVoxNormals;
         m_prevProbeHiRes0 = curProbeHiRes0;
+        m_prevVoxCascFix = curVoxCascFix;
         if (g_giControl.todVox != 0)
         {
             const float curLit = m_giSun[3] > 0 ? 1.0f : 0.0f;
@@ -1714,6 +1718,22 @@
             for (int c = 0; c < picked; c++)
                 Require(m_sunMaps[picks[c].index].view->info, kSrvState);
         }
+        // Level 0 every frame, level 1 every 2nd, level 2 every 4th, level 3 every 8th (or forced on relight).
+        bool update[kVoxLevels] = {VoxUpdates(0), VoxUpdates(1), VoxUpdates(2), VoxUpdates(3)};
+        for (int l = 0; l < kVoxLevels; l++)
+            update[l] = (update[l] || ((m_voxRelightMask & (1u << l)) != 0)) && !(g_giControl.giTest & (16 << l)); // diagnosis: the level frozen
+        int grid2Now[3] = {m_voxPrevGrid[2][0], m_voxPrevGrid[2][1], m_voxPrevGrid[2][2]};
+        if (update[2])
+        {
+            const float vs2 = Gi().voxelSize * 4.0f;
+            for (int i = 0; i < 3; i++)
+            {
+                const float q = toWorld[12 + i] / vs2;
+                const int cell = static_cast<int>(q) - (static_cast<float>(static_cast<int>(q)) > q ? 1 : 0);
+                grid2Now[i] = cell - kVoxN / 2;
+            }
+        }
+        const bool projL2ToL3 = srvIn && curVoxCascFix != 0 && m_voxPrevGrid[2][0] > -(1 << 20);
         // Per-level b1 constant buffer (VoxLamps + sun cascades + coarse grid bounds/flags), allocated before FlushBarriers.
         const uint32_t lampCount = (geometry && Gi().lampLight > 0) ? std::min<uint32_t>(m_giLampCount, static_cast<uint32_t>(g_giControl.giLamps.load())) : 0;
         constexpr uint32_t kColour = kGiLamps * 4, kDir = kGiLamps * 8, kCount = kGiLamps * 12;
@@ -1774,14 +1794,17 @@
                     il[1] = (srvIn && hadSixBefore && m_voxSixReady) ? 1 : 0;
                     il[2] = curVoxSun != 0 ? 1 : 0;
                     il[3] = g_giControl.voxInherit != 0 ? 1 : 0;
+                    if (l == 3 && projL2ToL3)
+                    {
+                        fl[kCoarseGrid + 2 * 4 + 0] = static_cast<float>(grid2Now[0]);
+                        fl[kCoarseGrid + 2 * 4 + 1] = static_cast<float>(grid2Now[1]);
+                        fl[kCoarseGrid + 2 * 4 + 2] = static_cast<float>(grid2Now[2]);
+                        fl[kCoarseGrid + 2 * 4 + 3] = 1.0f;
+                    }
                 }
                 b1Base = up.res->GetGPUVirtualAddress() + up.offset;
             }
         }
-        // Level 0 every frame, level 1 every 2nd, level 2 every 4th, level 3 every 8th (the first frames: all of them).
-        bool update[kVoxLevels] = {VoxUpdates(0), VoxUpdates(1), VoxUpdates(2), VoxUpdates(3)};
-        for (int l = 0; l < kVoxLevels; l++)
-            update[l] = update[l] && !(g_giControl.giTest & (16 << l)); // diagnosis: the level frozen
         UINT tables = 0;
         for (int l = 0; l < kVoxLevels; l++)
             tables += update[l] ? kVoxMips : 0; // the update, then one table per mip (u0 the level below, u2 the level)
@@ -1877,6 +1900,19 @@
                                     g.dev->CreateShaderResourceView(m_voxSix[l + 1][f], &vd, at(b + 11 + f));
                             }
                         }
+                        else if (l == 3 && projL2ToL3)
+                        {
+                            vd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                            g.dev->CreateShaderResourceView(m_vox[2], &vd, at(b + 8));
+                            vd.Format = DXGI_FORMAT_R8G8B8A8_SNORM;
+                            g.dev->CreateShaderResourceView(m_voxL1[2], &vd, at(b + 10));
+                            if (hadSixBefore && m_voxSixReady)
+                            {
+                                vd.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+                                for (int f = 0; f < 6; f++)
+                                    g.dev->CreateShaderResourceView(m_voxSix[2][f], &vd, at(b + 11 + f));
+                            }
+                        }
                     }
                     if (curVoxBounce > 0 && probeSrv && probeDepthSrv)
                     {
@@ -1944,7 +1980,29 @@
             uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             uav.UAV.pResource = m_vox[l];
             m_list->ResourceBarrier(1, &uav);
+            if (l == 3 && projL2ToL3)
+            {
+                std::vector<D3D12_RESOURCE_BARRIER> pb;
+                pb.reserve(8);
+                pb.push_back(Transition(m_vox[2], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                pb.push_back(Transition(m_voxL1[2], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                if (hadSixBefore && m_voxSixReady)
+                    for (int f = 0; f < 6; f++)
+                        pb.push_back(Transition(m_voxSix[2][f], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                m_list->ResourceBarrier(static_cast<UINT>(pb.size()), pb.data());
+            }
             m_list->Dispatch(kVoxN / 4, kVoxN / 4, kVoxN / 4);
+            if (l == 3 && projL2ToL3)
+            {
+                std::vector<D3D12_RESOURCE_BARRIER> pb;
+                pb.reserve(8);
+                pb.push_back(Transition(m_vox[2], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                pb.push_back(Transition(m_voxL1[2], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                if (hadSixBefore && m_voxSixReady)
+                    for (int f = 0; f < 6; f++)
+                        pb.push_back(Transition(m_voxSix[2][f], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                m_list->ResourceBarrier(static_cast<UINT>(pb.size()), pb.data());
+            }
             m_list->ResourceBarrier(1, &uav);
             // Every update of the geometry's levels, also without sun and lamps (a pass that ran only while a lamp was
             // in the frame's list rewrote these cells and left them as they were by turns: flicker in mine).

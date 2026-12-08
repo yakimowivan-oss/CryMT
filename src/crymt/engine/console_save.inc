@@ -664,6 +664,8 @@ void RunTestCommands()
                 g_giControl.voxNormals = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "probehires0") == 0) // Stage 2B 14x14 cascade-0 DDGI depth tiles 1 / 8x8 0
                 g_giControl.probeHiRes0 = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "voxcascfix") == 0) // Adaptive cascade cone start/step/self-occ + L3 backfill/projection 1 / old 0
+                g_giControl.voxCascFix = v != 0 ? 1 : 0, keepGi = true;
             else
                 known = false;
             if (activateGi)

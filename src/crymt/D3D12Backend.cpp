@@ -1446,7 +1446,7 @@ private:
     float m_giSun[8] = {};                        // the last scene's sun (DlssSceneInfo::sun): towards it, valid, colour
     float m_giSkyColor[3] = {};                   // g_PS_SkyColor read from scene shader constants for voxel sky lighting
     bool m_giSkyValid = false;
-    int m_prevVoxSky = -1, m_prevVoxSun = -1, m_prevVoxBounce = -1, m_prevVoxNormals = -1, m_prevProbeHiRes0 = -1; // live switch tracking for auto voxel relight
+    int m_prevVoxSky = -1, m_prevVoxSun = -1, m_prevVoxBounce = -1, m_prevVoxNormals = -1, m_prevProbeHiRes0 = -1, m_prevVoxCascFix = -1; // live switch tracking for auto voxel relight
     float m_giLamps[kGiLamps][12] = {};                  // and its lamps (DlssSceneInfo::lamps)
     uint32_t m_giLampCount = 0;
     float m_giVisAreas[16][40] = {};              // and the VisAreas near the camera (DlssSceneInfo::visAreas)

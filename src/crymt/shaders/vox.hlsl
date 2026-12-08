@@ -247,6 +247,7 @@ void update(uint3 id : SV_DispatchThreadID)
         }
     }
     bool track = prevGridMin.w > 0; // the geometry's levels keep which cells the screen coloured
+    const bool cascFix = (voxFlags & 64u) != 0;
     uint accPos = 0, accNeg = 0;
     if (track && entered)
     {
@@ -330,7 +331,13 @@ void update(uint3 id : SV_DispatchThreadID)
                         surfN = N;
                     }
                 }
-                if (side < -tolerance)
+                float frontTol = tolerance;
+                if (cascFix && !track && dot(surfN, surfN) > 0)
+                {
+                    float3 nW = float3(dot(surfN, toWorldX.xyz), dot(surfN, toWorldY.xyz), dot(surfN, toWorldZ.xyz));
+                    frontTol = min(dot(abs(nW), 0.5) + 0.08, 0.87) * voxelSize;
+                }
+                if (side < -frontTol)
                 {
                     // Seen through: halved, unless the voxelized geometry says something is there (thin things - a
                     // fence, a pole, branches - the screen sees past: halved here, set again by the next voxelization,
@@ -370,13 +377,16 @@ void update(uint3 id : SV_DispatchThreadID)
                             v.rgb = v.a > 0.01 ? lerp(v.rgb, c, 0.25 * trust) : c * trust;
                         // A leaf on screen (the foliage mask) is no wall: half open at most, as the stamps have it.
                         if (!foliage && !geomOnly)
-                            v.a = lerp(v.a, foliageTex.SampleLevel(pointClamp, uv, 0) >= 0.5 ? 0.5 : 1, 0.5);
+                        {
+                            const float targA = foliageTex.SampleLevel(pointClamp, uv, 0) >= 0.5 ? 0.5 : 1.0;
+                            v.a = (cascFix && !track && v.a < 0.05) ? (targA * 0.85) : lerp(v.a, targA, 0.5);
+                        }
                         if (track)
                             seen[id] = 1;
                         onScreenColour = true;
                     }
                 }
-                else if (side < tolerance + 2 * voxelSize && !foliage && !geomOnly && foliageTex.SampleLevel(pointClamp, uv, 0) < 0.5)
+                else if (side < tolerance + ((cascFix && !track) ? (0.5 * voxelSize) : (2.0 * voxelSize)) && !foliage && !geomOnly && foliageTex.SampleLevel(pointClamp, uv, 0) < 0.5)
                 {
                     // Just behind a solid visible surface: the inside of the ground, a wall, a rock, filled with the
                     // surface's colour. The screen gave a surface one layer of cells, in steps along a slope with
@@ -402,10 +412,55 @@ void update(uint3 id : SV_DispatchThreadID)
                             ScreenL1(id, v, surfN, c, trust);
                         else
                             v.rgb = v.a > 0.01 ? lerp(v.rgb, c, 0.25 * trust) : c * trust;
-                        v.a = lerp(v.a, 1, 0.5);
+                        v.a = (cascFix && !track && v.a < 0.05) ? 0.85 : lerp(v.a, 1, 0.5);
                         if (track)
                             seen[id] = 1;
                         onScreenColour = true;
+                    }
+                }
+            }
+        }
+    }
+    if (cascFix && voxExtraFlags.x == 3 && coarseGrid[2].w > 0.5)
+    {
+        const float3 cWorld = (cell + 0.5) * voxelSize;
+        const float vs2 = voxelSize * 0.5;
+        const float3 g2 = coarseGrid[2].xyz;
+        if (all(cWorld > (g2 + 2.0) * vs2) && all(cWorld < (g2 + n - 2.0) * vs2))
+        {
+            const float3 uvw2 = cWorld / (vs2 * n);
+            const float4 v2 = coarseVox[1].SampleLevel(linearWrap, uvw2, 1);
+            const float a2 = saturate(v2.a * 2.0);
+            if (a2 > 0.05)
+            {
+                const float invA = 1.0 / max(v2.a, 1e-4);
+                const float3 rgb2 = clamp(v2.rgb * invA, 0, 8);
+                v.a = max(v.a, a2);
+                if (!onScreenColour)
+                {
+                    v.rgb = rgb2;
+                    if (voxFlags & 1)
+                        l1Grid[id] = coarseL1.SampleLevel(linearWrap, uvw2, 1);
+                    if (voxFlags & 2)
+                    {
+                        if (voxExtraFlags.y != 0)
+                            [unroll] for (int f4 = 0; f4 < 6; f4++)
+                            {
+                                float3 s2;
+                                [forcecase] switch (f4)
+                                {
+                                case 0: s2 = coarseSix[0].SampleLevel(linearWrap, uvw2, 1); break;
+                                case 1: s2 = coarseSix[1].SampleLevel(linearWrap, uvw2, 1); break;
+                                case 2: s2 = coarseSix[2].SampleLevel(linearWrap, uvw2, 1); break;
+                                case 3: s2 = coarseSix[3].SampleLevel(linearWrap, uvw2, 1); break;
+                                case 4: s2 = coarseSix[4].SampleLevel(linearWrap, uvw2, 1); break;
+                                default: s2 = coarseSix[5].SampleLevel(linearWrap, uvw2, 1); break;
+                                }
+                                SixStore(f4, id, clamp(s2 * invA, 0, 8));
+                            }
+                        else
+                            [unroll] for (int f5 = 0; f5 < 6; f5++)
+                                SixStore(f5, id, rgb2);
                     }
                 }
             }
