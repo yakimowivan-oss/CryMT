@@ -469,7 +469,11 @@
              [] { return g_giControl.voxSun != 0 ? 1 : 0; }, [] { return 1; },
              [](int v) { g_giControl.voxSun = v; }, true, nullptr},
             {2, "2-й отскок от проб|2nd bounce from probes", 0, 3, 1, false, voxBounceNames, 0, nullptr,
-             [] { return std::min(std::max((g_giControl.voxBounce.load() + 7) / 15, 0), 3); }, [] { return 0; },
+             [] {
+                 const int v = g_giControl.voxBounce >= 0 ? g_giControl.voxBounce.load() : GiBase().voxBounce;
+                 return std::min(std::max((v + 7) / 15, 0), 3);
+             },
+             [] { return std::min(std::max((GiBase().voxBounce + 7) / 15, 0), 3); },
              [](int v) { g_giControl.voxBounce = v * 15; }, true, nullptr},
             {2, "Плотность листвы в вокселях|Voxel foliage opacity", 0, 3, 1, false, voxFoliageNames, 0, nullptr,
              [] {
@@ -526,6 +530,15 @@
             {3, "Проекция по комнате (VisArea)|Box projection (VisArea)", 0, 1, 1, true, onOff, 0, nullptr,
              [] { const int v = g_giControl.envBox; return v < 0 ? EnvBoxBase() : v; }, [] { return EnvBoxBase(); },
              [](int v) { g_giControl.envBox = v; }, true, nullptr},
+            {3, "Пул проб комнат (VisArea)|Room probe pool (VisArea)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return g_giControl.envPool != 0 ? 1 : 0; }, [] { return 1; },
+             [](int v) { g_giControl.envPool = v ? 1 : 0; }, true, nullptr},
+            {3, "GI комнаты в кубкарте|Room GI in the cube", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return g_giControl.envRoomGi != 0 ? 1 : 0; }, [] { return 1; },
+             [](int v) { g_giControl.envRoomGi = v ? 1 : 0; }, true, nullptr},
+            {3, "Контактная резкость бокса|Box contact hardening", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return g_giControl.envContact != 0 ? 1 : 0; }, [] { return 1; },
+             [](int v) { g_giControl.envContact = v ? 1 : 0; }, true, nullptr},
             // The objects' view distance in the cube in a room (CryMT.cpp EnvCubeViewDistSet): the engine's recursive passes
             // show a prop to 10 % of its own distance (the stand's far wall tiles missing in the cube).
             {3, "Дальность объектов в кубкарте (в помещении)|Objects' distance in the cube (indoors)", 0, 4, 1, false, cubeRoomDist, 0, nullptr,

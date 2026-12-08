@@ -45,7 +45,7 @@
         bool opacityGeometry = true;  // the cells' opacity from the voxelized geometry only, the screen gives only their colour
                                       // (levels with geometry; the coarsest keeps the screen); CRYMT_GI_OCCUPANCY=screen: also
                                       // from the screen (before 2026-11-10: 12 x the cells coming and going on a still camera)
-        float foliageOpacity = 0.5f;  // CRYMT_GI_FOLIAGE: an alpha-tested material's cell opacity (by leaf shape with materials)
+        float foliageOpacity = 0.25f; // CRYMT_GI_FOLIAGE: an alpha-tested material's cell opacity (by leaf shape with materials)
         bool materials = true;        // CRYMT_GI_MATERIALS=0: geometry without textures (no albedo, no alpha test)
         float coneLift = 0.5f, coneStart = 1; // CRYMT_GI_CONELIFT, CRYMT_GI_CONESTART: the near cones', cells of level 0
         float nearOcclusion = 0;           // CRYMT_GI_NEAROCC: strength of the near occlusion cones (0 none; Num3 sets 1)
@@ -82,8 +82,9 @@
         int envShape = 100;                // CRYMT_PBR_ENV_STRENGTH: ... the environment BRDF's strength, percent (0 25 50 75 100)
         int suitEnv = 0;                   // CRYMT_SUIT_ENV (4 8 16 32): the nanosuit's reflection strength, as a level 0..3 (x4 .. x32);
                                            // default x8 (the user, 2026-11-18)
-        bool farProbes = true;             // CRYMT_GI_FARPROBES=0: the cones' occlusion everywhere (with the probes past 32 m:
+        bool farProbes = false;            // CRYMT_GI_FARPROBES=0: the cones' occlusion everywhere (with the probes past 32 m:
                                            // their occlusion, no cones traced there)
+        int voxBounce = 0;                 // 2nd bounce percent (0..50) from DDGI probes into vox.hlsl::light()
         bool skyOcclusion = false;         // CRYMT_GI_SKYOCC=1: the cones' occlusion from their part above the horizon only (the
                                            // engine's ambient is the sky; the ground below is bounce, not lost sky)
         bool probeFast = true;             // CRYMT_GI_PROBEFAST=0: GI v2's probes at their fixed pace (no faster response to a

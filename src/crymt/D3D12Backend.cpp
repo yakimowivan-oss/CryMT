@@ -60,7 +60,6 @@ int CryMTFullOpacityBase();
 int CryMTCBufferVegMode();                      // CryMT.cpp: e_cbuffer vegetation/sprite culling mode (0..3)
 int CryMTCBufferVegBase();
 bool CryMTIsEditor();                           // CryMT.cpp: an editor hosts the engine (Editor.exe, CRYMT_EDITOR=1)
-bool CryMTEnvBox(uint32_t seq, float* out);     // CryMT.cpp EnvBoxUpdate: the box projection's data of a face (24 floats)
 bool CryMTGetWaterTerrain(uint32_t& inOutSerial, int outOrigin[2], float* out128x128, bool& outChanged);
 GiControl g_giControl;
 
@@ -1526,6 +1525,7 @@ private:
     Srv12* m_envCubeAll = nullptr;            // the cube for fragLib's reflection on every material
     Srv12* m_engineCube = nullptr;            // the engine-captured cube (EngineCube), RGBK
     ID3D10Resource* m_engineCubeRes = nullptr; // its texture (the view keeps it)
+    ID3D10Resource* m_engineCubeDrawRes = nullptr; // active RTV resource captured during "CryMT engine cube" draws
     uint32_t m_engineCubeSerial = ~0u;          // g_engineCubeSerial when EngineCube last took the lock
     UINT m_drawsThisFrame = 0, m_drawsLastFrame = 0; // the engine's draws a frame (the automatic submit size)
     std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> m_pbrViews; // g_pbrViews as of m_pbrViewsSerial
@@ -1535,9 +1535,14 @@ private:
     // came; each face is decoded, turned to D3D's layout and mixed in when the engine has drawn it.
     TextureCore m_hdrCube{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_hdrCubeSrv{}, m_hdrCubeUav[12]{};
+    TextureCore m_rawPool{}, m_hdrPool{}, m_ldrPool{}, m_ldrPoolOwn{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_hdrPoolSrv{}, m_hdrPoolUav[kEnvPoolSlots][12]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_ldrPoolSrv{}, m_ldrPoolOwnSrv{}, m_ldrPoolUav[kEnvPoolSlots][12]{}, m_ldrPoolOwnUav[kEnvPoolSlots][12]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_nullSrv2DArr{}, m_nullSrvCube{}, m_nullSrvCubeArr{};
     TextureCore m_cubeGi, m_cubeGiMean; // the cube faces' GI texture, the main view's mean GI (RunCubeGi)
     D3D12_CPU_DESCRIPTOR_HANDLE m_cubeGiSrv{};
     ID3D12PipelineState* m_cubeGiPso[2] = {};
+    ID3D12PipelineState* m_cubeGiProbePso = nullptr;
     uint64_t m_cubeGiFrame = ~0ull;
     double m_cubeGiTime = 0;
     ID3D12RootSignature* m_cubeRoot = nullptr;
@@ -1557,7 +1562,16 @@ private:
     bool m_env2DFailed = false, m_ldr2DReady = false;
     D3D12_CPU_DESCRIPTOR_HANDLE m_ldrCubeSrv{}, m_ldrCubeUav[12]{}, m_ldrCubeOwnSrv{}, m_ldrCubeOwnUav[12]{};
     bool m_ldrCubeReady = false;
-    float m_envBox[24] = {};      // the box projection's data for the materials' cubes' last level (the "CryMT env box" mark)
+    bool m_ldrPoolReady = false;
+    EnvPoolPacket m_envPoolPkt{};
+    uint32_t m_envPoolEpoch = 0;
+    int m_activeFwdSlot = 0;
+    EnvCubeDrawInfo m_cubeDrawInfo{};
+    uint32_t m_poolSlotGen[kEnvPoolSlots] = {};
+    uint8_t m_rawFaceMask[kEnvPoolSlots] = {};
+    bool m_poolFaceValid[kEnvPoolSlots][6] = {};
+    bool m_poolSlotReady[kEnvPoolSlots] = {};
+    float m_giEye[3] = {};
     float m_matSsrBoxH[16] = {};  // ... the materials' SSR's way from a pixel to its point (WaterPrevFrame; matssr.hlsl boxH)
     bool m_cubeFailed = false;
     bool m_hdrFaceValid[6] = {};

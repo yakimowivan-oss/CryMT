@@ -185,17 +185,31 @@ struct EnvBoxShape
     float yaw;  // radians: the box's x axis in the world's xy
 };
 constexpr int kEnvBoxRing = 16;
-float g_envBoxRing[kEnvBoxRing][24];
+EnvPoolPacket g_envBoxRing[kEnvBoxRing];
 std::atomic<uint32_t> g_envBoxRingSeq[kEnvBoxRing];
 uint32_t g_envBoxSeq;
 
-// The back end at the "CryMT env box <n>" mark: entry n of the ring (24 floats), false when it was written over.
-bool CryMTEnvBox(uint32_t seq, float* out)
+EnvCubeDrawInfo g_envDrawRing[kEnvBoxRing];
+std::atomic<uint32_t> g_envDrawRingSeq[kEnvBoxRing];
+uint32_t g_envDrawSeq;
+
+// The back end at the "CryMT env box <n>" mark: entry n of the ring, false when overwritten.
+bool CryMTEnvBox(uint32_t seq, EnvPoolPacket* out)
 {
     std::atomic<uint32_t>& slot = g_envBoxRingSeq[seq % kEnvBoxRing];
     if (slot.load(std::memory_order_acquire) != seq)
         return false;
-    memcpy(out, g_envBoxRing[seq % kEnvBoxRing], sizeof(g_envBoxRing[0]));
+    memcpy(out, &g_envBoxRing[seq % kEnvBoxRing], sizeof(EnvPoolPacket));
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return slot.load(std::memory_order_relaxed) == seq;
+}
+
+bool CryMTEnvCubeDrawInfo(uint32_t seq, EnvCubeDrawInfo* out)
+{
+    std::atomic<uint32_t>& slot = g_envDrawRingSeq[seq % kEnvBoxRing];
+    if (slot.load(std::memory_order_acquire) != seq)
+        return false;
+    memcpy(out, &g_envDrawRing[seq % kEnvBoxRing], sizeof(EnvCubeDrawInfo));
     std::atomic_thread_fence(std::memory_order_acquire);
     return slot.load(std::memory_order_relaxed) == seq;
 }
@@ -216,8 +230,144 @@ void EnvBoxCanon(EnvBoxShape& b)
     }
 }
 
+bool PointInVisArea2D(const float* a, float px, float py, float* outMinEdge = nullptr)
+{
+    const int np = std::min(static_cast<int>(a[6]), 16);
+    bool inside = false;
+    float minD2 = 1e30f;
+    for (int k = 0, j = np - 1; k < np; j = k++)
+    {
+        const float xk = a[8 + 2 * k], yk = a[9 + 2 * k], xj = a[8 + 2 * j], yj = a[9 + 2 * j];
+        if ((yk > py) != (yj > py) && px < (xj - xk) * (py - yk) / (yj - yk) + xk)
+            inside = !inside;
+        if (outMinEdge)
+        {
+            const float ex = xj - xk, ey = yj - yk;
+            const float len2 = ex * ex + ey * ey;
+            const float t = len2 > 1e-6f ? std::min(std::max(((px - xk) * ex + (py - yk) * ey) / len2, 0.0f), 1.0f) : 0.0f;
+            const float dx = px - (xk + ex * t), dy = py - (yk + ey * t);
+            minD2 = std::min(minD2, dx * dx + dy * dy);
+        }
+    }
+    if (outMinEdge)
+        *outMinEdge = sqrtf(minD2);
+    return inside;
+}
+
+bool EnvBoxFromVisArea(const float* a, EnvBoxShape& out)
+{
+    const int np = std::min(static_cast<int>(a[6]), 16);
+    if (np < 3)
+        return false;
+    float bestArea = 1e30f;
+    EnvBoxShape box{};
+    for (int k = 0; k < np; k++)
+    {
+        const int j = (k + 1) % np;
+        float ux = a[8 + 2 * j] - a[8 + 2 * k], uy = a[9 + 2 * j] - a[9 + 2 * k];
+        const float len = sqrtf(ux * ux + uy * uy);
+        if (len < 0.01f)
+            continue;
+        ux /= len;
+        uy /= len;
+        float u0 = 1e30f, u1 = -1e30f, v0 = 1e30f, v1 = -1e30f;
+        for (int m = 0; m < np; m++)
+        {
+            const float x = a[8 + 2 * m], y = a[9 + 2 * m];
+            const float u = x * ux + y * uy, v = y * ux - x * uy;
+            u0 = std::min(u0, u);
+            u1 = std::max(u1, u);
+            v0 = std::min(v0, v);
+            v1 = std::max(v1, v);
+        }
+        const float area = (u1 - u0) * (v1 - v0);
+        if (area < bestArea)
+        {
+            bestArea = area;
+            const float cu = 0.5f * (u0 + u1), cv = 0.5f * (v0 + v1);
+            box.c[0] = cu * ux - cv * uy;
+            box.c[1] = cu * uy + cv * ux;
+            box.h[0] = 0.5f * (u1 - u0);
+            box.h[1] = 0.5f * (v1 - v0);
+            box.yaw = atan2f(uy, ux);
+        }
+    }
+    if (bestArea >= 1e29f)
+        return false;
+    box.c[2] = 0.5f * (a[4] + a[5]);
+    box.h[2] = 0.5f * (a[5] - a[4]);
+    EnvBoxCanon(box);
+    out = box;
+    return true;
+}
+
+void EnvRoomProbePos(const float* a, const EnvBoxShape& box, float outPos[3])
+{
+    const float spanZ = a[5] - a[4];
+    if (spanZ < 0.8f)
+        outPos[2] = box.c[2];
+    else
+        outPos[2] = std::min(std::max(std::min(a[4] + 1.65f, box.c[2]), a[4] + 0.4f), a[5] - 0.4f);
+
+    if (PointInVisArea2D(a, box.c[0], box.c[1]))
+    {
+        outPos[0] = box.c[0];
+        outPos[1] = box.c[1];
+        return;
+    }
+    const int np = std::min(static_cast<int>(a[6]), 16);
+    float cx = 0, cy = 0;
+    for (int k = 0; k < np; k++)
+    {
+        cx += a[8 + 2 * k];
+        cy += a[9 + 2 * k];
+    }
+    cx /= std::max(np, 1);
+    cy /= std::max(np, 1);
+    if (PointInVisArea2D(a, cx, cy))
+    {
+        outPos[0] = cx;
+        outPos[1] = cy;
+        return;
+    }
+    float bestDist = -1.0f;
+    outPos[0] = box.c[0];
+    outPos[1] = box.c[1];
+    for (int iy = 1; iy <= 5; iy++)
+        for (int ix = 1; ix <= 5; ix++)
+        {
+            const float px = a[0] + (a[2] - a[0]) * (ix / 6.0f);
+            const float py = a[1] + (a[3] - a[1]) * (iy / 6.0f);
+            float ed = 0.0f;
+            if (PointInVisArea2D(a, px, py, &ed) && ed > bestDist)
+            {
+                bestDist = ed;
+                outPos[0] = px;
+                outPos[1] = py;
+            }
+        }
+}
+
+float RoomLampSignatureLocked(const float boxAabb[6])
+{
+    float sig = 0.0f;
+    const float pad = 2.0f;
+    for (int i = 0; i < g_lampSnapCount; i++)
+    {
+        const float* l = g_lampSnap[i];
+        const float r = l[3];
+        if (l[0] + r < boxAabb[0] - pad || l[0] - r > boxAabb[2] + pad ||
+            l[1] + r < boxAabb[1] - pad || l[1] - r > boxAabb[3] + pad ||
+            l[2] + r < boxAabb[4] - pad || l[2] - r > boxAabb[5] + pad)
+            continue;
+        const float lum = 0.2126f * l[4] + 0.7152f * l[5] + 0.0722f * l[6];
+        sig += lum * std::min(r, 20.0f) * 0.25f;
+    }
+    return sig;
+}
+
 // The VisArea the point stands in (in its outline and height range; the smallest when several hold it) as a box.
-bool EnvBoxRoom(const float p[3], EnvBoxShape& out)
+bool EnvBoxRoom(const float p[3], EnvBoxShape& out, int* outIdx = nullptr, float outProbe[3] = nullptr)
 {
     bool found = false;
     float bestVolume = 1e30f;
@@ -227,75 +377,127 @@ bool EnvBoxRoom(const float p[3], EnvBoxShape& out)
         const float* a = g_visSnap[i];
         if (p[0] < a[0] || p[0] > a[2] || p[1] < a[1] || p[1] > a[3] || p[2] < a[4] || p[2] > a[5])
             continue;
-        const int np = std::min(static_cast<int>(a[6]), 16);
-        bool inside = false;
-        for (int k = 0, j = np - 1; k < np; j = k++)
-        {
-            const float xk = a[8 + 2 * k], yk = a[9 + 2 * k], xj = a[8 + 2 * j], yj = a[9 + 2 * j];
-            if ((yk > p[1]) != (yj > p[1]) && p[0] < (xj - xk) * (p[1] - yk) / (yj - yk) + xk)
-                inside = !inside;
-        }
+        if (!PointInVisArea2D(a, p[0], p[1]))
+            continue;
         const float volume = (a[2] - a[0]) * (a[3] - a[1]) * (a[5] - a[4]);
-        if (!inside || volume >= bestVolume)
+        if (volume >= bestVolume)
             continue;
-        // The outline's smallest enclosing rectangle: one of its sides lies along an edge of the outline's hull; the
-        // outline's own edges are tried (exact for rectangles and convex outlines, a fair box for the rest).
-        float bestArea = 1e30f;
         EnvBoxShape box{};
-        for (int k = 0; k < np; k++)
-        {
-            const int j = (k + 1) % np;
-            float ux = a[8 + 2 * j] - a[8 + 2 * k], uy = a[9 + 2 * j] - a[9 + 2 * k];
-            const float len = sqrtf(ux * ux + uy * uy);
-            if (len < 0.01f)
-                continue;
-            ux /= len;
-            uy /= len;
-            float u0 = 1e30f, u1 = -1e30f, v0 = 1e30f, v1 = -1e30f;
-            for (int m = 0; m < np; m++)
-            {
-                const float x = a[8 + 2 * m], y = a[9 + 2 * m];
-                const float u = x * ux + y * uy, v = y * ux - x * uy;
-                u0 = std::min(u0, u);
-                u1 = std::max(u1, u);
-                v0 = std::min(v0, v);
-                v1 = std::max(v1, v);
-            }
-            const float area = (u1 - u0) * (v1 - v0);
-            if (area < bestArea)
-            {
-                bestArea = area;
-                const float cu = 0.5f * (u0 + u1), cv = 0.5f * (v0 + v1);
-                box.c[0] = cu * ux - cv * uy;
-                box.c[1] = cu * uy + cv * ux;
-                box.h[0] = 0.5f * (u1 - u0);
-                box.h[1] = 0.5f * (v1 - v0);
-                box.yaw = atan2f(uy, ux);
-            }
-        }
-        if (bestArea >= 1e29f)
+        if (!EnvBoxFromVisArea(a, box))
             continue;
-        box.c[2] = 0.5f * (a[4] + a[5]);
-        box.h[2] = 0.5f * (a[5] - a[4]);
-        EnvBoxCanon(box);
         out = box;
         bestVolume = volume;
         found = true;
+        if (outIdx)
+            *outIdx = i;
+        if (outProbe)
+            EnvRoomProbePos(a, box, outProbe);
     }
     ReleaseSRWLockShared(&g_lampLock);
     return found;
 }
 
-// Each flush (EnvCubeUpdate on the render thread, main held): the box against this frame's camera (the cube's centre; the
-// materials' points are camera-relative too, so half floats hold it to a centimetre) and its mark. The data (8 floats):
-// the strength (0 none), the yaw (radians), the half extents x y z, the box centre minus the camera x y z.
-// Returns whether the camera stands in a room (a VisArea), with the switch on or off (the cube's view distance there).
-bool EnvBoxUpdate(const float cam[3])
+struct EnvPoolSlotState
 {
-    static const int base = EnvCubeSetting("CRYMT_ENVBOX", 1) != 0 ? 1 : 0;
-    const int setting = g_giControl.envBox.load();
-    const bool on = (setting >= 0 ? setting : base) != 0;
-    static EnvBoxShape cur, from, to, target; // target: the room as found (canonical), to: its form nearest the morph's start
+    bool allocated = false;
+    bool ready = false;
+    bool dirty = false;
+    bool isRoom = false;
+    bool provisional = false;
+    int visIdx = -1;
+    int nextFace = 0;
+    int facesDrawn = 0;
+    uint32_t allocGen = 0;
+    uint64_t lastUsedFlush = 0;
+    uint64_t lastStartFlush = 0;
+    float aabb[6] = {};
+    EnvBoxShape box{};
+    float probePos[3] = {};
+    float lampSig = 0.0f;
+};
+EnvPoolSlotState g_envPool[kEnvPoolSlots];
+uint32_t g_envPoolEpoch = 1;
+static uint32_t g_envPoolNextSlotGen = 1;
+
+void ResetEnvPoolState()
+{
+    for (int s = 0; s < kEnvPoolSlots; s++)
+        g_envPool[s] = {};
+    g_envPoolEpoch++;
+}
+
+int FindPoolSlotForRoom(const EnvBoxShape& box)
+{
+    for (int s = 1; s < kEnvPoolSlots; s++)
+    {
+        if (!g_envPool[s].allocated || !g_envPool[s].isRoom)
+            continue;
+        if (std::fabs(g_envPool[s].box.c[0] - box.c[0]) < 0.15f && std::fabs(g_envPool[s].box.c[1] - box.c[1]) < 0.15f &&
+            std::fabs(g_envPool[s].box.c[2] - box.c[2]) < 0.15f && std::fabs(g_envPool[s].box.h[0] - box.h[0]) < 0.15f &&
+            std::fabs(g_envPool[s].box.h[1] - box.h[1]) < 0.15f && std::fabs(g_envPool[s].box.h[2] - box.h[2]) < 0.15f)
+            return s;
+    }
+    return -1;
+}
+
+int AllocPoolSlotForRoom(int visIdx, const float aabb[6], const EnvBoxShape& box, const float probePos[3], float lampSig, uint64_t flushNow,
+                         int keepSlot)
+{
+    int slot = FindPoolSlotForRoom(box);
+    if (slot > 0)
+    {
+        g_envPool[slot].lastUsedFlush = flushNow;
+        g_envPool[slot].visIdx = visIdx;
+        return slot;
+    }
+    int best = -1;
+    uint64_t bestUsed = UINT64_MAX;
+    for (int s = 1; s < kEnvPoolSlots; s++)
+    {
+        if (!g_envPool[s].allocated)
+        {
+            best = s;
+            break;
+        }
+        if (s == keepSlot)
+            continue;
+        if (g_envPool[s].lastUsedFlush < bestUsed)
+        {
+            bestUsed = g_envPool[s].lastUsedFlush;
+            best = s;
+        }
+    }
+    if (best < 1)
+        best = 1;
+    EnvPoolSlotState& st = g_envPool[best];
+    st = {};
+    st.allocated = true;
+    st.isRoom = true;
+    st.dirty = true;
+    st.allocGen = ++g_envPoolNextSlotGen;
+    st.visIdx = visIdx;
+    st.lastUsedFlush = flushNow;
+    st.lastStartFlush = flushNow;
+    memcpy(st.aabb, aabb, sizeof(st.aabb));
+    st.box = box;
+    memcpy(st.probePos, probePos, sizeof(st.probePos));
+    st.lampSig = lampSig;
+    return best;
+}
+
+// Each flush (EnvCubeUpdate on the render thread, main held): updates pool slot metadata and builds the EnvPoolPacket
+// (slot 0 outdoor + slots 1..5 VisArea rooms, or legacy morphing single box when envPool==0). Returns whether the active
+// render camera/slot is inside a VisArea room.
+bool EnvBoxUpdate(const float cam[3], bool envPoolOn, bool envBoxOn, bool envRoomGiOn, bool envContactOn, uint64_t flushNow, int& outCamSlot)
+{
+    outCamSlot = 0;
+    EnvPoolPacket pkt{};
+    pkt.envPoolOn = envPoolOn ? 1 : 0;
+    pkt.envContactOn = envContactOn ? 1 : 0;
+    pkt.envRoomGiOn = envRoomGiOn ? 1 : 0;
+    pkt.activeFwdSlot = 0;
+
+    static EnvBoxShape cur, from, to, target;
     static float strength;
     static bool have;
     static int64_t last, morphStart;
@@ -307,86 +509,232 @@ bool EnvBoxUpdate(const float cam[3])
     const int64_t now = Now();
     const float dt = last ? static_cast<float>(std::min((now - last) / freq, 0.25)) : 0.0f;
     last = now;
-    EnvBoxShape room{};
-    const bool inRoom = EnvBoxRoom(cam, room);
-    if (!on)
+
+    if (!envPoolOn)
     {
-        have = false;
-        strength = 0;
-    }
-    else if (inRoom)
-    {
-        bool same = have;
-        for (int k = 0; k < 3 && same; k++)
-            same = std::fabs(room.c[k] - target.c[k]) < 0.01f && std::fabs(room.h[k] - target.h[k]) < 0.01f;
-        same = same && std::fabs(room.yaw - target.yaw) < 1e-3f;
-        if (!same)
+        EnvBoxShape room{};
+        const bool inRoom = EnvBoxRoom(cam, room);
+        if (!envBoxOn)
         {
-            g_envBoxChanges++;
-            target = room;
-            if (!have || strength < 0.01f)
-                cur = from = room; // nothing shown yet: no morph, only the fade in
-            else
+            have = false;
+            strength = 0;
+        }
+        else if (inRoom)
+        {
+            bool same = have;
+            for (int k = 0; k < 3 && same; k++)
+                same = std::fabs(room.c[k] - target.c[k]) < 0.01f && std::fabs(room.h[k] - target.h[k]) < 0.01f;
+            same = same && std::fabs(room.yaw - target.yaw) < 1e-3f;
+            if (!same)
             {
-                from = cur;
-                constexpr float kQuarter = 1.5707963f;
-                for (int turn = -1; turn <= 1; turn += 2)
+                g_envBoxChanges++;
+                target = room;
+                if (!have || strength < 0.01f)
+                    cur = from = room;
+                else
                 {
-                    EnvBoxShape alt = target;
-                    alt.yaw += turn * kQuarter;
-                    std::swap(alt.h[0], alt.h[1]);
-                    if (std::fabs(alt.yaw - from.yaw) < std::fabs(room.yaw - from.yaw))
-                        room = alt;
+                    from = cur;
+                    constexpr float kQuarter = 1.5707963f;
+                    for (int turn = -1; turn <= 1; turn += 2)
+                    {
+                        EnvBoxShape alt = target;
+                        alt.yaw += turn * kQuarter;
+                        std::swap(alt.h[0], alt.h[1]);
+                        if (std::fabs(alt.yaw - from.yaw) < std::fabs(room.yaw - from.yaw))
+                            room = alt;
+                    }
+                }
+                to = room;
+                have = true;
+                morphStart = now;
+            }
+            const float s = static_cast<float>(std::min((now - morphStart) / freq / 0.5, 1.0));
+            const float e = s * s * (3 - 2 * s);
+            for (int k = 0; k < 3; k++)
+            {
+                cur.c[k] = from.c[k] + (to.c[k] - from.c[k]) * e;
+                cur.h[k] = from.h[k] + (to.h[k] - from.h[k]) * e;
+            }
+            cur.yaw = from.yaw + (to.yaw - from.yaw) * e;
+            strength = std::min(strength + dt / 0.3f, 1.0f);
+        }
+        else
+            strength = std::max(strength - dt / 0.3f, 0.0f);
+        if (have && strength > 0.001f)
+        {
+            pkt.fwdBox[0] = std::min(strength, 1.0f);
+            pkt.fwdBox[1] = cur.yaw;
+            for (int k = 0; k < 3; k++)
+            {
+                pkt.fwdBox[2 + k] = cur.h[k];
+                pkt.fwdBox[5 + k] = cur.c[k] - cam[k];
+            }
+            g_envBoxFacesIn++;
+        }
+        else
+            g_envBoxFacesOut++;
+    }
+    else
+    {
+        struct CandRoom
+        {
+            float dist;
+            int idx;
+            float aabb[6];
+            EnvBoxShape box;
+            float probe[3];
+            float lampSig;
+        };
+        CandRoom cands[4];
+        int candCount = 0;
+        int camIdx = -1;
+        float camBestVol = 1e30f;
+        EnvBoxShape camBox{};
+        float camProbe[3] = {};
+        float camAabb[6] = {};
+        float camLampSig = 0.0f;
+
+        AcquireSRWLockShared(&g_lampLock);
+        for (int i = 0; i < g_visSnapCount; i++)
+        {
+            const float* a = g_visSnap[i];
+            const float dx = std::max({a[0] - cam[0], cam[0] - a[2], 0.0f});
+            const float dy = std::max({a[1] - cam[1], cam[1] - a[3], 0.0f});
+            const float dz = std::max({a[4] - cam[2], cam[2] - a[5], 0.0f});
+            const float d = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (d > 25.0f)
+                continue;
+            const bool inside = d == 0.0f && PointInVisArea2D(a, cam[0], cam[1]);
+            EnvBoxShape box{};
+            if (!EnvBoxFromVisArea(a, box))
+                continue;
+            float pPos[3] = {};
+            EnvRoomProbePos(a, box, pPos);
+            const float sig = RoomLampSignatureLocked(a);
+            if (inside)
+            {
+                const float vol = (a[2] - a[0]) * (a[3] - a[1]) * (a[5] - a[4]);
+                if (vol < camBestVol)
+                {
+                    camBestVol = vol;
+                    camIdx = i;
+                    camBox = box;
+                    memcpy(camProbe, pPos, sizeof(camProbe));
+                    memcpy(camAabb, a, sizeof(camAabb));
+                    camLampSig = sig;
                 }
             }
-            to = room;
-            have = true;
-            morphStart = now;
+            else if (candCount < 4)
+            {
+                CandRoom cr{d, i, {}, box, {}, sig};
+                memcpy(cr.aabb, a, sizeof(cr.aabb));
+                memcpy(cr.probe, pPos, sizeof(cr.probe));
+                cands[candCount++] = cr;
+            }
+            else
+            {
+                int worst = 0;
+                for (int w = 1; w < 4; w++)
+                    if (cands[w].dist > cands[worst].dist)
+                        worst = w;
+                if (d < cands[worst].dist)
+                {
+                    CandRoom cr{d, i, {}, box, {}, sig};
+                    memcpy(cr.aabb, a, sizeof(cr.aabb));
+                    memcpy(cr.probe, pPos, sizeof(cr.probe));
+                    cands[worst] = cr;
+                }
+            }
         }
-        const float s = static_cast<float>(std::min((now - morphStart) / freq / 0.5, 1.0));
-        const float e = s * s * (3 - 2 * s);
-        for (int k = 0; k < 3; k++)
+        for (int s = 1; s < kEnvPoolSlots; s++)
+            if (g_envPool[s].allocated && g_envPool[s].isRoom && !g_envPool[s].dirty && flushNow >= g_envPool[s].lastStartFlush + 30)
+            {
+                const float sigNow = RoomLampSignatureLocked(g_envPool[s].aabb);
+                const float diff = std::fabs(sigNow - g_envPool[s].lampSig);
+                if (diff > 0.4f && diff > 0.2f * std::max(g_envPool[s].lampSig, 0.5f))
+                {
+                    g_envPool[s].lampSig = sigNow;
+                    g_envPool[s].dirty = true;
+                    g_envPool[s].nextFace = 0;
+                    g_envPool[s].facesDrawn = 0;
+                }
+            }
+        ReleaseSRWLockShared(&g_lampLock);
+
+        std::sort(cands, cands + candCount, [](const CandRoom& a, const CandRoom& b) { return a.dist < b.dist; });
+        int camSlot = 0;
+        if (camIdx >= 0)
+            camSlot = AllocPoolSlotForRoom(camIdx, camAabb, camBox, camProbe, camLampSig, flushNow, -1);
+        for (int c = 0; c < candCount; c++)
+            AllocPoolSlotForRoom(cands[c].idx, cands[c].aabb, cands[c].box, cands[c].probe, cands[c].lampSig, flushNow, camSlot);
+        outCamSlot = camSlot;
+
+        static int prevCamSlot = -1;
+        if (camSlot != prevCamSlot)
         {
-            cur.c[k] = from.c[k] + (to.c[k] - from.c[k]) * e;
-            cur.h[k] = from.h[k] + (to.h[k] - from.h[k]) * e;
+            prevCamSlot = camSlot;
+            g_envBoxChanges++;
+            if (camSlot > 0)
+            {
+                const EnvBoxShape& tb = g_envPool[camSlot].box;
+                FocusLog("frame %llu: env pool room slot %d: centre %.2f %.2f %.2f, half %.2f %.2f %.2f, yaw %.1f deg (probe %.1f %.1f %.1f, cam %.1f %.1f %.1f)",
+                         static_cast<unsigned long long>(g_frame), camSlot, tb.c[0], tb.c[1], tb.c[2], tb.h[0], tb.h[1], tb.h[2],
+                         tb.yaw * 57.29578f, g_envPool[camSlot].probePos[0], g_envPool[camSlot].probePos[1], g_envPool[camSlot].probePos[2],
+                         cam[0], cam[1], cam[2]);
+            }
         }
-        cur.yaw = from.yaw + (to.yaw - from.yaw) * e;
-        strength = std::min(strength + dt / 0.3f, 1.0f);
-    }
-    else
-        strength = std::max(strength - dt / 0.3f, 0.0f);
-    float d[24] = {};
-    if (have && strength > 0.001f)
-    {
-        d[0] = std::min(strength, 1.0f);
-        d[1] = cur.yaw;
-        for (int k = 0; k < 3; k++)
+
+        if (envBoxOn && camSlot > 0 && g_envPool[camSlot].allocated)
         {
-            d[2 + k] = cur.h[k];
-            d[5 + k] = cur.c[k] - cam[k];
+            const EnvPoolSlotState& st = g_envPool[camSlot];
+            pkt.activeFwdSlot = st.ready ? camSlot : 0;
+            if (st.ready)
+            {
+                pkt.fwdBox[0] = 1.0f;
+                pkt.fwdBox[1] = st.box.yaw;
+                for (int k = 0; k < 3; k++)
+                {
+                    pkt.fwdBox[2 + k] = st.box.h[k];
+                    pkt.fwdBox[5 + k] = st.box.c[k] - cam[k];
+                    pkt.fwdBox[8 + k] = st.probePos[k] - cam[k];
+                }
+                pkt.fwdBox[11] = 1.0f;
+            }
+            g_envBoxFacesIn++;
         }
-        g_envBoxFacesIn++;
+        else
+            g_envBoxFacesOut++;
+
+        for (int s = 0; s < kEnvPoolSlots; s++)
+        {
+            const EnvPoolSlotState& st = g_envPool[s];
+            if (!st.allocated || !st.ready)
+                continue;
+            EnvPoolSlotMeta& m = pkt.slots[s];
+            for (int k = 0; k < 3; k++)
+            {
+                m.probeRelCam[k] = st.probePos[k] - cam[k];
+                m.boxRelCam[k] = st.box.c[k] - cam[k];
+                m.halfExt[k] = st.box.h[k];
+            }
+            m.kind = st.isRoom ? 2.0f : 1.0f;
+            m.yaw = st.box.yaw;
+            m.volume = std::max(st.box.h[0] * st.box.h[1] * st.box.h[2], 1e-3f);
+        }
+        if (camSlot > 0)
+            target = camBox;
     }
-    else
-        g_envBoxFacesOut++;
+
     const uint32_t seq = ++g_envBoxSeq;
     std::atomic<uint32_t>& slot = g_envBoxRingSeq[seq % kEnvBoxRing];
     slot.store(~0u, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_release);
-    memcpy(g_envBoxRing[seq % kEnvBoxRing], d, sizeof(d));
+    memcpy(&g_envBoxRing[seq % kEnvBoxRing], &pkt, sizeof(pkt));
     slot.store(seq, std::memory_order_release);
-    char mark[32];
-    snprintf(mark, sizeof(mark), "CryMT env box %u", seq);
+    char mark[48];
+    snprintf(mark, sizeof(mark), "CryMT env box %u e%u", seq, g_envPoolEpoch);
     D3DLayerPassName(mark);
-    static uint64_t logged;
-    if (have && logged < 8 && g_envBoxChanges > logged)
-    {
-        logged = g_envBoxChanges;
-        FocusLog("frame %llu: env box: centre %.2f %.2f %.2f, half %.2f %.2f %.2f, yaw %.1f deg (camera %.1f %.1f %.1f)",
-                 static_cast<unsigned long long>(g_frame), target.c[0], target.c[1], target.c[2], target.h[0], target.h[1], target.h[2],
-                 target.yaw * 57.29578f, cam[0], cam[1], cam[2]);
-    }
-    return inRoom;
+    return outCamSlot > 0 || (!envPoolOn && strength > 0.5f);
 }
 
 // The objects' view distance in the cube's faces: the engine's e_recursion_view_dist_ratio (Cry3DEngine's CVars object,
@@ -473,59 +821,169 @@ void EnvCubeUpdate()
     }
     const float cam[3] = {*reinterpret_cast<const float*>(renderer + kRdCameraX), *reinterpret_cast<const float*>(renderer + kRdCameraX + 0x10),
                           *reinterpret_cast<const float*>(renderer + kRdCameraX + 0x20)};
-    // The box projection every flush (its data is the room's box against this frame's camera), a face drawn or not.
-    const bool inRoom = EnvBoxUpdate(cam);
-    if (flushes++ % rate != 0)
-        return;
-    // One face a call, always (entry +1 set, the face at +8 cycles): the engine's six-face pass would draw them all into
-    // one slice (kTextureRtv). After a jump the faces start again from 0; the water reads the cube once it has six.
-    static int facesDrawn;
-    if (g_envCubeRefill)
+    const bool envPoolOn = g_giControl.envPool.load() != 0;
+    const bool envRoomGiOn = g_giControl.envRoomGi.load() != 0;
+    const bool envContactOn = g_giControl.envContact.load() != 0;
+    static const int boxBase = EnvCubeSetting("CRYMT_ENVBOX", 1) != 0 ? 1 : 0;
+    const int boxSet = g_giControl.envBox.load();
+    const bool envBoxOn = (boxSet >= 0 ? boxSet : boxBase) != 0;
+    static int prevPoolOn = -1, prevRoomGiOn = -1;
+    if ((prevPoolOn >= 0 && prevPoolOn != (envPoolOn ? 1 : 0)) || (prevRoomGiOn >= 0 && prevRoomGiOn != (envRoomGiOn ? 1 : 0)))
     {
-        g_envCubeRefill = false;
-        facesDrawn = 0;
+        ResetEnvPoolState();
+        g_envCubeRefill = true;
     }
+    prevPoolOn = envPoolOn ? 1 : 0;
+    prevRoomGiOn = envRoomGiOn ? 1 : 0;
+
+    // The box projection & pool metadata every flush, a face drawn or not.
+    int camSlot = 0;
+    const bool inRoom = EnvBoxUpdate(cam, envPoolOn, envBoxOn, envRoomGiOn, envContactOn, flushes, camSlot);
+    flushes++;
+
+    static int facesDrawn;
     static float lastHours = -1.0f;
-    const float dx = cam[0] - g_envCubePos[0], dy = cam[1] - g_envCubePos[1], dz = cam[2] - g_envCubePos[2];
-    // A jump of the time of day (the panel's Num+ / Num-, a script) redraws the whole cube too; the fast time's small steps
-    // are mixed in (the back end's blending).
     const float hours = g_giControl.timeOfDay;
     const float hourStep = hours >= 0 && lastHours >= 0 ? std::fabs(hours - lastHours) : 0.0f;
     const bool timeJump = std::min(hourStep, 24.0f - hourStep) > 0.1f;
     lastHours = hours;
-    // Under the ocean (the camera below its level) the water is seen from below: its reflections look down at the sea
-    // floor, so the -Z face is drawn, and crossing the level draws the whole cube again.
     const auto* terrain = *reinterpret_cast<const uint8_t* const*>(kTerrainGlobal);
     const float ocean = terrain ? *reinterpret_cast<const float*>(terrain + kTerrainOceanLevel) : -1e9f;
     const bool underwater = cam[2] < ocean;
     static bool wasUnderwater;
     const bool waterCrossed = underwater != wasUnderwater;
     wasUnderwater = underwater;
-    if (dx * dx + dy * dy + dz * dz > jump * jump || timeJump || waterCrossed)
+
+    if (g_envCubeRefill)
     {
-        *reinterpret_cast<int*>(entry + 8) = 0;
+        g_envCubeRefill = false;
         facesDrawn = 0;
-        if (++g_envCubeFull <= 10)
-            FocusLog("frame %llu: engine cube moved to %.1f %.1f %.1f: all faces again", static_cast<unsigned long long>(g_frame), cam[0], cam[1],
-                     cam[2]);
+        ResetEnvPoolState();
     }
-    entry[1] = 1;
-    *reinterpret_cast<int*>(0x382E984C) = 0; // the renderer's "all faces next time" (FUN_380D4F00 clears it after a render)
-    // The -Z face is drawn in its turn (CRYMT_ENVCUBE_DOWN, default 1 since 2026-11-25: the materials reflect the ground, and
-    // one drawn only after moves kept what the moment after the move had shown). 0: drawn again once the camera is
-    // CRYMT_ENVCUBE_DOWNMOVE metres (4) from where it was last drawn: the cube follows the camera face by face, so a walk
-    // never counted as a jump and the down face kept the start's ground for the whole game (the user, island 2026-11-13:
-    // a hut's floor in the cube on the beach).
-    static const int downBase = EnvCubeSetting("CRYMT_ENVCUBE_DOWN", 1) != 0 ? 1 : 0;
-    static const float downMove = static_cast<float>(std::max(EnvCubeSetting("CRYMT_ENVCUBE_DOWNMOVE", 4), 1));
-    static float downPos[3] = {1e9f, 1e9f, 1e9f};
-    const float ddx = cam[0] - downPos[0], ddy = cam[1] - downPos[1], ddz = cam[2] - downPos[2];
-    const bool downMoved = ddx * ddx + ddy * ddy + ddz * ddz > downMove * downMove;
-    const bool downOn = (g_giControl.envCubeDown >= 0 ? g_giControl.envCubeDown.load() : downBase) != 0 || underwater || downMoved;
-    if (*reinterpret_cast<int*>(entry + 8) == 5 && facesDrawn >= 6 && !downOn)
-        *reinterpret_cast<int*>(entry + 8) = 0;
-    if (*reinterpret_cast<int*>(entry + 8) == 5) // the down face is drawn now
-        memcpy(downPos, cam, sizeof(downPos));
+
+    int renderSlot = 0;
+    float renderPos[3] = {cam[0], cam[1], cam[2]};
+    bool renderFresh = false;
+    bool renderIsRoom = inRoom;
+    int renderFace = 0;
+
+    if (!envPoolOn)
+    {
+        if ((flushes - 1) % rate != 0)
+            return;
+        const float dx = cam[0] - g_envCubePos[0], dy = cam[1] - g_envCubePos[1], dz = cam[2] - g_envCubePos[2];
+        if (dx * dx + dy * dy + dz * dz > jump * jump || timeJump || waterCrossed)
+        {
+            *reinterpret_cast<int*>(entry + 8) = 0;
+            facesDrawn = 0;
+            if (++g_envCubeFull <= 10)
+                FocusLog("frame %llu: engine cube moved to %.1f %.1f %.1f: all faces again", static_cast<unsigned long long>(g_frame), cam[0],
+                         cam[1], cam[2]);
+        }
+        entry[1] = 1;
+        *reinterpret_cast<int*>(0x382E984C) = 0;
+        static const int downBase = EnvCubeSetting("CRYMT_ENVCUBE_DOWN", 1) != 0 ? 1 : 0;
+        static const float downMove = static_cast<float>(std::max(EnvCubeSetting("CRYMT_ENVCUBE_DOWNMOVE", 4), 1));
+        static float downPos[3] = {1e9f, 1e9f, 1e9f};
+        const float ddx = cam[0] - downPos[0], ddy = cam[1] - downPos[1], ddz = cam[2] - downPos[2];
+        const bool downMoved = ddx * ddx + ddy * ddy + ddz * ddz > downMove * downMove;
+        const bool downOn = (g_giControl.envCubeDown >= 0 ? g_giControl.envCubeDown.load() : downBase) != 0 || underwater || downMoved;
+        if (*reinterpret_cast<int*>(entry + 8) == 5 && facesDrawn >= 6 && !downOn)
+            *reinterpret_cast<int*>(entry + 8) = 0;
+        if (*reinterpret_cast<int*>(entry + 8) == 5)
+            memcpy(downPos, cam, sizeof(downPos));
+        renderSlot = 0;
+        renderFresh = facesDrawn < 6;
+        renderIsRoom = inRoom;
+        renderFace = std::min(std::max(*reinterpret_cast<const int*>(entry + 8), 0), 5);
+    }
+    else
+    {
+        EnvPoolSlotState& s0 = g_envPool[0];
+        if (!s0.allocated)
+        {
+            s0.allocated = true;
+            s0.isRoom = false;
+            s0.dirty = true;
+            s0.allocGen = ++g_envPoolNextSlotGen;
+            s0.nextFace = 0;
+            s0.facesDrawn = 0;
+            if (camSlot > 0 && g_envPool[camSlot].allocated)
+            {
+                s0.probePos[0] = cam[0];
+                s0.probePos[1] = cam[1];
+                s0.probePos[2] = g_envPool[camSlot].aabb[5] + 2.5f;
+                s0.provisional = true;
+            }
+            else
+            {
+                memcpy(s0.probePos, cam, sizeof(s0.probePos));
+                s0.provisional = false;
+            }
+        }
+        else if (camSlot == 0)
+        {
+            const float dx0 = cam[0] - s0.probePos[0], dy0 = cam[1] - s0.probePos[1], dz0 = cam[2] - s0.probePos[2];
+            if (s0.provisional || dx0 * dx0 + dy0 * dy0 + dz0 * dz0 > 16.0f * 16.0f || waterCrossed)
+            {
+                memcpy(s0.probePos, cam, sizeof(s0.probePos));
+                s0.provisional = false;
+                s0.dirty = true;
+                s0.nextFace = 0;
+                s0.facesDrawn = 0;
+            }
+        }
+        if (timeJump)
+        {
+            for (int s = 0; s < kEnvPoolSlots; s++)
+                if (g_envPool[s].allocated)
+                {
+                    g_envPool[s].dirty = true;
+                    g_envPool[s].nextFace = 0;
+                    g_envPool[s].facesDrawn = 0;
+                }
+        }
+        int pick = -1;
+        if (camSlot > 0 && g_envPool[camSlot].allocated && (!g_envPool[camSlot].ready || g_envPool[camSlot].dirty))
+            pick = camSlot;
+        else if (!s0.ready || s0.dirty)
+            pick = 0;
+        else
+        {
+            uint64_t bestUsed = 0;
+            for (int s = 1; s < kEnvPoolSlots; s++)
+                if (g_envPool[s].allocated && (!g_envPool[s].ready || g_envPool[s].dirty) && g_envPool[s].lastUsedFlush >= bestUsed)
+                {
+                    bestUsed = g_envPool[s].lastUsedFlush;
+                    pick = s;
+                }
+        }
+        const bool urgent = pick >= 0;
+        if (urgent)
+        {
+            if (rate > 1 && (flushes - 1) % rate != 0)
+                return;
+        }
+        else
+        {
+            const uint64_t idlePeriod = static_cast<uint64_t>(std::max(rate * 6, 12));
+            if ((flushes - 1) % idlePeriod != 0)
+                return;
+            pick = camSlot > 0 ? camSlot : 0;
+        }
+        EnvPoolSlotState& st = g_envPool[pick];
+        if (st.nextFace == 0)
+            st.lastStartFlush = flushes;
+        renderSlot = pick;
+        memcpy(renderPos, st.probePos, sizeof(renderPos));
+        renderFresh = !st.ready;
+        renderIsRoom = st.isRoom;
+        renderFace = st.nextFace % 6;
+        *reinterpret_cast<int*>(entry + 8) = renderFace;
+        entry[1] = 1;
+        *reinterpret_cast<int*>(0x382E984C) = 0;
+    }
+
     // The face's render target view: made anew for this face (the engine keeps the first one for all).
     if (auto* ct = *reinterpret_cast<uint8_t**>(texture + 0x98))
         if (auto*& rtv = *reinterpret_cast<ID3D10RenderTargetView**>(ct + kTextureRtv))
@@ -535,9 +993,9 @@ void EnvCubeUpdate()
         }
     for (int k = 0; k < 3; k++)
     {
-        g_envCubePos[k] = cam[k];
-        reinterpret_cast<float*>(entry + 0x24)[k] = cam[k];
-        reinterpret_cast<float*>(entry + 0x30)[k] = cam[k];
+        g_envCubePos[k] = renderPos[k];
+        reinterpret_cast<float*>(entry + 0x24)[k] = renderPos[k];
+        reinterpret_cast<float*>(entry + 0x30)[k] = renderPos[k];
     }
     void*& element = *reinterpret_cast<void**>(renderer + kRdRendElement);
     void* const savedElement = element;
@@ -672,9 +1130,24 @@ void EnvCubeUpdate()
     // The back end lets the encode pass read its source (Device::ReleaseOutput) and takes the face into its HDR copy at the
     // end, replacing the old one while the cube is new here (fresh). " f<n>": the engine's face this render draws (entry +8),
     // for the back end's culling per face.
+    const uint32_t drawSeq = ++g_envDrawSeq;
+    {
+        EnvCubeDrawInfo di{};
+        di.slot = renderSlot;
+        di.face = renderFace;
+        di.fresh = renderFresh;
+        di.isRoom = renderIsRoom;
+        di.envRoomGiOn = envRoomGiOn;
+        di.slotGen = envPoolOn ? g_envPool[renderSlot].allocGen : 1u;
+        memcpy(di.probeWorldPos, renderPos, sizeof(di.probeWorldPos));
+        std::atomic<uint32_t>& ds = g_envDrawRingSeq[drawSeq % kEnvBoxRing];
+        ds.store(~0u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        g_envDrawRing[drawSeq % kEnvBoxRing] = di;
+        ds.store(drawSeq, std::memory_order_release);
+    }
     char cubeMark[48];
-    snprintf(cubeMark, sizeof(cubeMark), "%s f%d", facesDrawn < 6 ? "CryMT engine cube fresh" : "CryMT engine cube",
-             std::min(std::max(*reinterpret_cast<const int*>(entry + 8), 0), 5));
+    snprintf(cubeMark, sizeof(cubeMark), "CryMT engine cube q%u%s f%d", drawSeq, renderFresh ? " fresh" : "", renderFace);
     D3DLayerPassName(cubeMark);
     const EngineLightState lightsIn = ReadEngineLights();
     g_cubeLightIdCount = 0;
@@ -888,7 +1361,7 @@ void EnvCubeUpdate()
     }
     g_cubeRendering = true;
     float savedViewDist = 0;
-    float* const viewDistAt = EnvCubeViewDistSet(inRoom, savedViewDist); // the objects' distance in a room's faces
+    float* const viewDistAt = EnvCubeViewDistSet(renderIsRoom, savedViewDist); // the objects' distance in a room's faces
     reinterpret_cast<uint64_t(__fastcall*)(uint8_t*, uint32_t, uint64_t, char)>(kEnvCubeRenderFn)(entry, drawFlags, ~0ull, 0);
     if (viewDistAt)
     {
@@ -1067,7 +1540,23 @@ void EnvCubeUpdate()
     // faces until the new ones come: better than none; the back end's HDR copy swaps them face by face).
     static ID3D10Resource* filledObject;
     facesDrawn++;
-    if (facesDrawn >= 6)
+    if (envPoolOn)
+    {
+        EnvPoolSlotState& st = g_envPool[renderSlot];
+        st.nextFace = (st.nextFace + 1) % 6;
+        st.facesDrawn++;
+        if (st.facesDrawn >= 6)
+        {
+            st.ready = true;
+            st.dirty = false;
+        }
+    }
+    bool anySlotFilled = !envPoolOn && facesDrawn >= 6;
+    if (envPoolOn)
+        for (int s = 0; s < kEnvPoolSlots; s++)
+            if (g_envPool[s].ready)
+                anySlotFilled = true;
+    if (anySlotFilled)
         filledObject = object;
     Dx12EngineEnvCube(filledObject == object ? lastCube : nullptr);
 }

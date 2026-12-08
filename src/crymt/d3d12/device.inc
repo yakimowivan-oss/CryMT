@@ -155,11 +155,29 @@ void Device::PassName(const char* text)
     // at once into the materials' cubes' last levels' alpha (RunCubeBoxData; again after each encode).
     if (!strncmp(text, "CryMT env box ", 14))
     {
-        float data[24];
+        EnvPoolPacket pkt{};
         m_stats.envBoxMarks++;
-        if (CryMTEnvBox(static_cast<uint32_t>(strtoul(text + 14, nullptr, 10)), data))
+        const uint32_t seq = static_cast<uint32_t>(strtoul(text + 14, nullptr, 10));
+        const char* eMark = strstr(text + 14, " e");
+        const uint32_t epoch = eMark ? static_cast<uint32_t>(strtoul(eMark + 2, nullptr, 10)) : m_envPoolEpoch;
+        if (CryMTEnvBox(seq, &pkt))
         {
-            memcpy(m_envBox, data, sizeof(data));
+            if (epoch != 0 && epoch != m_envPoolEpoch)
+            {
+                m_envPoolEpoch = epoch;
+                memset(m_poolSlotGen, 0, sizeof(m_poolSlotGen));
+                memset(m_rawFaceMask, 0, sizeof(m_rawFaceMask));
+                memset(m_poolFaceValid, 0, sizeof(m_poolFaceValid));
+                memset(m_poolSlotReady, 0, sizeof(m_poolSlotReady));
+                memset(m_hdrFaceValid, 0, sizeof(m_hdrFaceValid));
+                m_ldrPoolReady = false;
+                m_ldrCubeReady = false;
+                m_activeFwdSlot = 0;
+            }
+            m_envPoolPkt = pkt;
+            const int wantSlot = (pkt.activeFwdSlot >= 0 && pkt.activeFwdSlot < kEnvPoolSlots) ? pkt.activeFwdSlot : 0;
+            if (wantSlot != m_activeFwdSlot && m_poolSlotReady[wantSlot])
+                SyncActiveForwardCube(wantSlot);
             if (EnvEngineOn())
                 RunCubeBoxData();
         }
@@ -176,21 +194,34 @@ void Device::PassName(const char* text)
         return;
     }
     // CryMT.cpp EnvCubeUpdate marks the engine's cube render in stream order (with or without pass names).
-    // "CryMT engine cube" (a face mixed in), "... fresh" (it replaces the old one), "... end" (the HDR copy takes it).
-    // A start mark may end in " f<n>": the engine's face this render draws (the culling per face).
+    // "CryMT engine cube q<seq>[ fresh] f<face>" (or legacy), "... end" (the HDR copy takes it).
     const char* cubeRest = strncmp(text, "CryMT engine cube", 17) == 0 ? text + 17 : nullptr;
-    const char* cubeF = cubeRest ? strrchr(cubeRest, 'f') : nullptr;
-    const int cubeFace = cubeF && cubeF > cubeRest && cubeF[-1] == ' ' && cubeF[1] >= '0' && cubeF[1] <= '5' && !cubeF[2] ? cubeF[1] - '0' : -1;
-    const size_t cubeBase = cubeRest ? (cubeFace >= 0 ? static_cast<size_t>(cubeF - 1 - cubeRest) : strlen(cubeRest)) : 0;
-    const bool cubeFreshMark = cubeRest && cubeBase == 6 && !strncmp(cubeRest, " fresh", 6);
-    if (cubeRest && (cubeBase == 0 || cubeFreshMark || !strcmp(cubeRest, " end")))
+    const bool cubeIsEnd = cubeRest && !strcmp(cubeRest, " end");
+    uint32_t cubeDrawSeq = 0;
+    const char* cubeAfterQ = cubeRest;
+    if (cubeRest && !cubeIsEnd && cubeRest[0] == ' ' && cubeRest[1] == 'q' && cubeRest[2] >= '0' && cubeRest[2] <= '9')
     {
-        const bool end = !strcmp(cubeRest, " end");
+        char* afterQ = nullptr;
+        cubeDrawSeq = static_cast<uint32_t>(strtoul(cubeRest + 2, &afterQ, 10));
+        cubeAfterQ = afterQ;
+    }
+    const char* cubeF = (cubeAfterQ && !cubeIsEnd) ? strrchr(cubeAfterQ, 'f') : nullptr;
+    const int cubeFace = cubeF && cubeF > cubeAfterQ && cubeF[-1] == ' ' && cubeF[1] >= '0' && cubeF[1] <= '5' && !cubeF[2] ? cubeF[1] - '0' : -1;
+    const size_t cubeBase = (cubeAfterQ && !cubeIsEnd) ? (cubeFace >= 0 ? static_cast<size_t>(cubeF - 1 - cubeAfterQ) : strlen(cubeAfterQ)) : 0;
+    const bool cubeFreshMark = cubeAfterQ && !cubeIsEnd && cubeBase == 6 && !strncmp(cubeAfterQ, " fresh", 6);
+    if (cubeRest && (cubeIsEnd || cubeBase == 0 || cubeFreshMark))
+    {
+        const bool end = cubeIsEnd;
         if (!end)
         {
             m_engineCubeFresh = cubeFreshMark;
             m_engineCubeLastFace = -1;
             m_engineCubeFace = cubeFace;
+            m_engineCubeDrawRes = nullptr;
+            (void)EngineCube();
+            m_cubeDrawInfo = {};
+            if (cubeDrawSeq > 0)
+                CryMTEnvCubeDrawInfo(cubeDrawSeq, &m_cubeDrawInfo);
         }
         m_engineCubePass = !end;
         m_psoDirty = true; // its culling (EngineCubeCull)
@@ -205,8 +236,9 @@ void Device::PassName(const char* text)
         }
         if (end && m_engineCubeLastFace >= 0 && (EngineCubeOn() || EnvEngineOn()))
         {
+            const int drawSlot = (m_cubeDrawInfo.slot >= 0 && m_cubeDrawInfo.slot < kEnvPoolSlots) ? m_cubeDrawInfo.slot : 0;
             PassName("CryMT cube HDR");
-            RunCubeUpdate(m_engineCubeLastFace, m_engineCubeFresh);
+            RunCubeUpdate(m_engineCubeLastFace, m_engineCubeFresh, drawSlot);
             PassNameEnd();
         }
         // The face's solid draws into the GI's geometry levels now, while their buffers hold what the face drew.

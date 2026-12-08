@@ -3,6 +3,8 @@
 R"CRYMT(
 Texture2DArray<float4> ldr : register(t0);
 TextureCube<float4> prev : register(t1);
+TextureCubeArray<float4> prevArr : register(t2);
+Texture2D<float4> probeAtlas : register(t3);
 SamplerState linearClamp : register(s0);
 RWTexture2DArray<float4> dst : register(u0);
 RWTexture2DArray<float4> dst2 : register(u1);
@@ -47,6 +49,9 @@ void cubeDecode(uint3 id : SV_DispatchThreadID)
 {
   if (id.x >= size || id.y >= size)
     return;
+  uint rawMask = size0;
+  if (rawMask != 0 && (rawMask & (1u << id.z)) == 0)
+    return;
   float2 st = (id.xy + 0.5) / size * 2 - 1;
   float3 d = CubeDir(id.z, st.x, st.y);
   float3 hdr = 0;
@@ -59,6 +64,8 @@ void cubeDecode(uint3 id : SV_DispatchThreadID)
     float margin = 1 - 1 / k, sum = 0;
     for (uint g = 0; g < 6; g++)
     {
+      if (rawMask != 0 && (rawMask & (1u << g)) == 0)
+        continue;
       float3 a = g == 0 ? float3(d.x, -d.z, -d.y) : g == 1 ? float3(-d.x, d.z, -d.y) : g == 2 ? float3(d.y, d.x, d.z)
                : g == 3 ? float3(-d.y, d.x, -d.z) : g == 4 ? float3(d.z, d.x, -d.y) : float3(-d.z, -d.x, -d.y);
       if (a.x <= 0)
@@ -71,7 +78,9 @@ void cubeDecode(uint3 id : SV_DispatchThreadID)
         sum += w;
       }
     }
-    hdr /= max(sum, 1e-5);
+    if (sum <= 0)
+      return;
+    hdr /= sum;
   }
   float3 old = blend < 1 ? dst[id].rgb : hdr;
   dst[id] = float4(lerp(old, hdr, blend), 1);
@@ -98,8 +107,9 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
   float2 st = (id.xy + 0.5) / size * 2 - 1;
   float3 n = normalize(CubeDir(id.z, st.x, st.y));
   float3 c;
+  const float cubeSlot = box[5].x;
   if (alpha <= 0)
-    c = prev.SampleLevel(linearClamp, n, 0).rgb;
+    c = prevArr.SampleLevel(linearClamp, float4(n, cubeSlot), 0).rgb;
   else
   {
     float3 up = abs(n.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0);
@@ -123,7 +133,7 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
         float d = cosT * cosT * (a2 - 1) + 1;
         float pdf = a2 / (3.14159265 * d * d) / 4; // D(h) n.h / (4 v.h), v = n
         float lod = max(0.5 * log2(1 / (32 * pdf + 1e-4) / texelSa) + 1, 0);
-        sum += prev.SampleLevel(linearClamp, l, lod).rgb * nl;
+        sum += prevArr.SampleLevel(linearClamp, float4(l, cubeSlot), lod).rgb * nl;
         weight += nl;
       }
     }
@@ -157,35 +167,115 @@ void cubeGiMean(uint3 id : SV_DispatchThreadID)
     dst2[uint3(0, 0, 0)] = old.a >= 0 && all(old < 100) ? lerp(old, sum / n, blend) : sum / n;
 }
 
+// Local GI + sky occlusion at a fixed Env Probe center from the DDGI probe atlas (removes 3-30x indoor cube overbright).
+[numthreads(1, 1, 1)]
+void cubeGiProbe(uint3 id : SV_DispatchThreadID)
+{
+  const float3 probeWorldPos = box[0].xyz;
+  const bool isRoomSlot = box[0].w > 0.5;
+  const float3 giEye = box[1].xyz;
+  const float probeStrength = box[1].w;
+  const float occMul = box[2].x;
+  const float indoorOccStr = box[2].y;
+  const float outdoorOccStr = box[2].z;
+  const float ambientFloor = box[2].w;
+  const bool hasProbes = box[3].x > 0.5;
+  float4 pMean = 0;
+  float weights = 0;
+  if (hasProbes)
+  {
+    const int3 kPN = int3(32, 32, 16);
+    for (int c = 0; c < 5; c++)
+    {
+      const float sp = 0.5 * (float)(1 << c);
+      const int3 origin = (int3)floor(giEye / sp) - kPN / 2;
+      const float3 g = probeWorldPos / sp - 0.5 - origin;
+      const float3 room = min(g, (float3)(kPN - 1) - g);
+      if (min(room.x, min(room.y, room.z)) < 1.0)
+        continue;
+      const int3 base = (int3)floor(g);
+      const float3 f = g - base;
+      [unroll] for (int i = 0; i < 8; i++)
+      {
+        const int3 off = int3(i & 1, (i >> 1) & 1, i >> 2);
+        const int3 wc = origin + base + off;
+        const int3 ps = wc & (kPN - 1);
+        const int slot = ps.x + ps.y * 32 + ps.z * 1024;
+        const float4 st = probeAtlas.Load(int3(1024 * c + (slot & 127), 1024 + (slot >> 7), 0));
+        if (st.w < 1.0 || any(st.xyz != (float3)(wc & 1023)))
+          continue;
+        const int2 tile = int2(slot & 127, slot >> 7) * 8 + int2(1024 * c, 0) + 1;
+        const float4 avgOct = 0.25 * (probeAtlas.Load(int3(tile + int2(1, 1), 0)) +
+                                      probeAtlas.Load(int3(tile + int2(4, 1), 0)) +
+                                      probeAtlas.Load(int3(tile + int2(1, 4), 0)) +
+                                      probeAtlas.Load(int3(tile + int2(4, 4), 0)));
+        const float3 tri = lerp(1.0 - f, f, (float3)off);
+        const float w = tri.x * tri.y * tri.z;
+        pMean += avgOct * w;
+        weights += w;
+      }
+      if (weights > 1e-4)
+        break;
+    }
+  }
+  const float4 pVal = weights > 1e-4 ? pMean / weights : 0;
+  float3 rgb;
+  float share;
+  if (isRoomSlot)
+  {
+    const float effOcc = weights > 1e-4 ? max(pVal.a * occMul, 0.72) : 0.90;
+    const float o = saturate(saturate(effOcc) * indoorOccStr);
+    share = o * (1.0 - ambientFloor * o);
+    rgb = weights > 1e-4 ? max(pVal.rgb * probeStrength, 0) : float3(0.03, 0.03, 0.03);
+  }
+  else
+  {
+    const float effOcc = weights > 1e-4 ? pVal.a * occMul : 0.0;
+    const float o = saturate(saturate(effOcc) * outdoorOccStr);
+    share = weights > 1e-4 ? min(o * (1.0 - ambientFloor * o), 0.45) : 0.0;
+    rgb = weights > 1e-4 ? max(pVal.rgb * probeStrength, 0) : 0.0;
+  }
+  dst2[uint3(0, 0, 0)] = float4(rgb, saturate(share));
+}
+
 // The cube faces' GI texture (the GI on; the engine's faces take it by screen position, 64x64): that mean everywhere but
-// the top-left texel, the shaders' control (0: the engine's own forms of what the GI's flags switch).
+// the top-left texel, the shaders' control (texel (0,0).w = -4 marks envRoomGi active for #elif D3D10 in CryMT_GIAmbient).
 [numthreads(8, 8, 1)]
 void cubeGi(uint3 id : SV_DispatchThreadID)
 {
   float4 v = dst2[uint3(0, 0, 0)];
-  dst[uint3(id.xy, 0)] = all(id.xy == 0) ? 0 : max(v, 0);
+  dst[uint3(id.xy, 0)] = all(id.xy == 0) ? float4(0, 0, 0, box[0].x > 0.5 ? -4.0 : 0.0) : max(v, 0);
 }
 
 // The materials' copies' data for their shaders (RunCubeBoxData): in the ALPHA of the last two levels, their colour kept
 // (shaders reading the cube at the hardware's own level reach those levels on bumpy edges). face 0: the last level (1 x 1),
-// a value a face (box[0].xyzw faces 0..3, box[1].xy faces 4, 5); face 1: the level before (2 x 2), face +X's texels (0,0),
-// (1,0), (0,1) (box[2].xyz). fragLib's CryMT_CubeData and matssr.hlsl read them.
+// a value a face (box[0].xyzw faces 0..3, box[1].xy faces 4, 5); face 1: the level before (2 x 2), face +X holds box center B
+// (box[2].xyz), face -X holds probe center C (box[3].xyz) and mark (box[3].w) at texels (0,0), (1,0), (0,1), (1,1).
 [numthreads(2, 2, 1)]
 void cubeData(uint3 id : SV_DispatchThreadID)
 {
-  float v;
+  float v = 1.0;
+  bool writeIt = false;
   if (face == 0)
   {
-    if (any(id.xy != 0))
-      return;
-    v = id.z == 0 ? box[0].x : id.z == 1 ? box[0].y : id.z == 2 ? box[0].z : id.z == 3 ? box[0].w : id.z == 4 ? box[1].x : box[1].y;
+    if (all(id.xy == 0))
+    {
+      writeIt = true;
+      v = id.z == 0 ? box[0].x : id.z == 1 ? box[0].y : id.z == 2 ? box[0].z : id.z == 3 ? box[0].w : id.z == 4 ? box[1].x : box[1].y;
+    }
   }
-  else
+  else if (id.z == 0 && !all(id.xy == 1))
   {
-    if (id.z != 0 || all(id.xy == 1))
-      return;
+    writeIt = true;
     v = id.y == 1 ? box[2].z : id.x == 1 ? box[2].y : box[2].x;
   }
+  else if (id.z == 1)
+  {
+    writeIt = true;
+    v = id.y == 1 ? (id.x == 1 ? box[3].w : box[3].z) : (id.x == 1 ? box[3].y : box[3].x);
+  }
+  if (!writeIt)
+    return;
   dst[id] = float4(dst[id].rgb, v);
   dst2[id] = float4(dst2[id].rgb, v);
 }
@@ -196,6 +286,6 @@ void cubeDown(uint3 id : SV_DispatchThreadID)
   if (id.x >= size || id.y >= size)
     return;
   float2 st = (id.xy + 0.5) / size * 2 - 1;
-  dst[id] = prev.SampleLevel(linearClamp, CubeDir(id.z, st.x, st.y), 0);
+  dst[id] = prevArr.SampleLevel(linearClamp, float4(CubeDir(id.z, st.x, st.y), box[5].x), 0);
 }
 )CRYMT"

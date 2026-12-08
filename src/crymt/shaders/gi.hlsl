@@ -1104,7 +1104,7 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
         const float chebyshev = dist <= m.x ? 1 : variance / (variance + over * over);
         if (visAreas[0].w > 0) // negative: no visibility test (CRYMT_GI_PROBEVIS=0, to measure what it stops)
             w *= max(chebyshev * chebyshev * chebyshev, leakFix ? 0.001 : 0.05);
-        if (leakFix && probeRoom >= 0 && !InVisArea(probeRoom, probePos))
+        if (leakFix && (probeRoom >= 0 ? !InVisArea(probeRoom, probePos) : VisAreaAt(probePos) >= 0))
             w *= 0.002;
         // Tiny weights crushed (DDGI): a sliver of a probe's weight no longer lifts a dark corner.
         if (w < 0.2)

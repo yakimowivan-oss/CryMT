@@ -1497,6 +1497,15 @@ const char* const kGiAmbient = R"(  // custom ambient pass
 #if !%_RT_FOG
   pPass.cAmbientAcc.xyz = CryMT_GIAmbient(pPass.cAmbientAcc.xyz, pPass.IN.screenProj);
   pPass.crymtSkyGi = CryMT_GIAmbient(pPass.crymtSkyGi, pPass.IN.screenProj);
+#elif D3D10
+  {
+    half crymtCubeGiOn = tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).w < -1.0 ? 1.0 : 0.0;
+    half4 crymtCubeGi = tex2Dlod(CryMT_GISampler, float4(0.5, 0.5, 0, 0));
+    half crymtCubeShare = saturate(crymtCubeGi.w) * crymtCubeGiOn;
+    half3 crymtCubeAdd = crymtCubeGi.xyz * crymtCubeGiOn;
+    pPass.cAmbientAcc.xyz = pPass.cAmbientAcc.xyz * (1.0 - crymtCubeShare) + crymtCubeAdd;
+    pPass.crymtSkyGi = pPass.crymtSkyGi * (1.0 - crymtCubeShare) + crymtCubeAdd;
+  }
 #endif)";
 
 std::string g_patchFailed; // the text the last failed Replace looked for (--gi-install writes it to cache\\gi_install_error.txt)
@@ -1588,7 +1597,11 @@ float3 CryMT_BoxDir(samplerCUBE s, float3 R, float3 toPoint)
   float3 h = float3(texCUBElod(s, float4(0, 1, 0, 16)).a, texCUBElod(s, float4(0, -1, 0, 16)).a, texCUBElod(s, float4(0, 0, 1, 16)).a);
   float3 B = float3(texCUBElod(s, float4(1, 0.5, 0.5, L - 1)).a, texCUBElod(s, float4(1, 0.5, -0.5, L - 1)).a,
                     texCUBElod(s, float4(1, -0.5, 0.5, L - 1)).a);
-  return CryMT_BoxProject(R, toPoint, B, float2(cos(yaw), sin(yaw)), h, 0, saturate(strength), 1);
+  float cMark = texCUBElod(s, float4(-1, -0.5, -0.5, L - 1)).a;
+  float3 C = cMark < -7.5 ? float3(texCUBElod(s, float4(-1, 0.5, 0.5, L - 1)).a,
+                                   texCUBElod(s, float4(-1, 0.5, -0.5, L - 1)).a,
+                                   texCUBElod(s, float4(-1, -0.5, 0.5, L - 1)).a) : float3(0, 0, 0);
+  return CryMT_BoxProject(R, toPoint, B, float2(cos(yaw), sin(yaw)), h, C, saturate(strength), 1);
 }
 #endif
 )";

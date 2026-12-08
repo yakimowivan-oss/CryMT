@@ -283,15 +283,18 @@
             if (errors)
                 errors->Release();
         }
-        // One layout for the three passes: t0..t8, then u0 (the compute passes').
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 9, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 9}};
-        D3D12_ROOT_PARAMETER params[2]{};
+        // One layout for the three passes: t0..t9, then u0 (the compute passes'), plus b1 (EnvPoolCb).
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 10, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 10}};
+        D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.Num32BitValues = 32; // 14, 2 unused, the box projection's pixel-to-point rows (boxH)
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {2, ranges};
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        params[2].Descriptor.ShaderRegister = 1;
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_STATIC_SAMPLER_DESC samplers[2]{};
         for (int i = 0; i < 2; i++)
         {
@@ -302,7 +305,7 @@
             samplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         }
         D3D12_ROOT_SIGNATURE_DESC rd{};
-        rd.NumParameters = 2;
+        rd.NumParameters = 3;
         rd.pParameters = params;
         rd.NumStaticSamplers = 2;
         rd.pStaticSamplers = samplers;
@@ -639,7 +642,38 @@
             return;
         }
         RunSsrBlur(); // once a frame
-        constexpr UINT kTable = 10; // t0..t8, u0
+        const UploadAlloc poolUp = FrameUpload(512, 256);
+        const bool poolReady = m_ldrPoolReady && m_ldrPoolSrv.ptr != 0;
+        const bool poolActive = m_envPoolPkt.envPoolOn != 0 && poolReady;
+        if (poolUp.cpu)
+        {
+            auto* f = reinterpret_cast<float*>(poolUp.cpu);
+            memset(f, 0, 512);
+            f[0] = poolActive ? 1.0f : 0.0f;
+            f[1] = m_envPoolPkt.envContactOn ? 1.0f : 0.0f;
+            f[2] = static_cast<float>(m_activeFwdSlot);
+            for (int s = 0; s < kEnvPoolSlots; s++)
+            {
+                const EnvPoolSlotMeta& m = m_envPoolPkt.slots[s];
+                float* sp = f + 4 + s * 4;
+                float* sb = f + 4 + kEnvPoolSlots * 4 + s * 4;
+                float* se = f + 4 + kEnvPoolSlots * 8 + s * 4;
+                sp[0] = m.probeRelCam[0];
+                sp[1] = m.probeRelCam[1];
+                sp[2] = m.probeRelCam[2];
+                sp[3] = m_poolSlotReady[s] ? m.kind : 0.0f;
+                sb[0] = m.boxRelCam[0];
+                sb[1] = m.boxRelCam[1];
+                sb[2] = m.boxRelCam[2];
+                sb[3] = m.yaw;
+                se[0] = m.halfExt[0];
+                se[1] = m.halfExt[1];
+                se[2] = m.halfExt[2];
+                se[3] = m.volume;
+            }
+        }
+        const D3D12_GPU_VIRTUAL_ADDRESS poolCbGpu = poolUp.res ? (poolUp.res->GetGPUVirtualAddress() + poolUp.offset) : 0;
+        constexpr UINT kTable = 11; // t0..t9, u0
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         while (!m_srvRing.TryAlloc(3 * kTable, cpu, gpu))
@@ -652,12 +686,13 @@
         const bool blur = m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr;
         const bool smooth = MatSsrSmooth() != 0;
         const bool giOk = Gi().on && m_giRunFrame == m_frame && m_giCpu.ptr != 0;
+        const D3D12_CPU_DESCRIPTOR_HANDLE poolSrv = poolReady ? m_ldrPoolSrv : NullSrvCubeArray();
         for (UINT pass = 0; pass < 3; pass++)
         {
             const D3D12_CPU_DESCRIPTOR_HANDLE views[kTable] = {m_reflSrv[0]->cpu, m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv,
                                                                blur ? m_ssrBlurSrv : m_ssrPrevSrv,
                                                                pass == 0 ? m_ssrHitSrv[1] : m_ssrHitSrv[pass == 2 && smooth ? 1 : 0],
-                                                               giOk ? m_giCpu : g_nullSrv,
+                                                               giOk ? m_giCpu : g_nullSrv, poolSrv,
                                                                m_ssrHitUav[pass == 1 ? 1 : 0]};
             for (UINT i = 0; i < kTable; i++)
                 g.dev->CopyDescriptorsSimple(1, {cpu.ptr + (pass * kTable + i) * g.srvInc}, views[i], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -666,6 +701,8 @@
         Require(m_reflSrv[1]->info, kSrvState);
         Require(&m_hiz, kSrvState);
         Require(&m_ldrCube, kSrvState);
+        if (poolReady)
+            Require(&m_ldrPool, kSrvState);
         if (blur)
             Require(&m_ssrBlur, kSrvState);
         Require(&m_ssrHit[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -682,6 +719,8 @@
         k[31] = giOk ? static_cast<float>(MatSsrSpecOcc()) : 0.0f; // boxH[3].w: cubemap specular occlusion mode
         m_list->SetComputeRootSignature(m_matSsrRoot);
         m_list->SetComputeRoot32BitConstants(0, 32, k, 0);
+        if (poolCbGpu)
+            m_list->SetComputeRootConstantBufferView(2, poolCbGpu);
         m_list->SetComputeRootDescriptorTable(1, gpu);
         m_list->SetPipelineState(m_matSsrCs[0]);
         m_list->Dispatch((m_reflW + 7) / 8, (m_reflH + 7) / 8, 1);
@@ -715,6 +754,8 @@
         m_list->SetGraphicsRootSignature(m_matSsrRoot);
         m_list->SetPipelineState(m_matSsrPso);
         m_list->SetGraphicsRoot32BitConstants(0, 32, k, 0);
+        if (poolCbGpu)
+            m_list->SetGraphicsRootConstantBufferView(2, poolCbGpu);
         m_list->SetGraphicsRootDescriptorTable(1, {gpu.ptr + 2 * kTable * g.srvInc});
         const D3D12_VIEWPORT viewport = {0, 0, static_cast<float>(m_reflW), static_cast<float>(m_reflH), 0, 1};
         const D3D12_RECT scissor = {0, 0, static_cast<LONG>(m_reflW), static_cast<LONG>(m_reflH)};

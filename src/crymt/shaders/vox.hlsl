@@ -513,7 +513,7 @@ void light(uint3 id : SV_DispatchThreadID)
     if (any(id >= (uint)n))
         return;
     float4 v = voxels[id];
-    if (v.a < 0.5 || ((seen[id] & 1) != 0 && worldToPrevClip[2].z == 0))
+    if (v.a < 0.1 || ((seen[id] & 1) != 0 && worldToPrevClip[2].z == 0))
         return;
     float3 L = worldToPrevClip[0].xyz;
     int3 g = (int3)gridMin.xyz;

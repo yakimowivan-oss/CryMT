@@ -466,6 +466,9 @@
         // History reprojection: this view to the world, then the previous view and projection. A camera cut has none.
         float toWorld[16], reproj[16];
         RigidInverse(m_giView, toWorld);
+        m_giEye[0] = toWorld[12];
+        m_giEye[1] = toWorld[13];
+        m_giEye[2] = toWorld[14];
         const bool resetBefore = m_giReset;
         const double jump = CameraJump(m_giView, m_giCamPos, m_giPrevView, m_giPrevCamPos);
         if (jump > 10.0)

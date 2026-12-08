@@ -1581,7 +1581,7 @@
         m_voxPrevDirLight = curDirLight;
         const int curVoxSky = g_giControl.voxSky.load();
         const int curVoxSun = g_giControl.voxSun.load();
-        const int curVoxBounce = g_giControl.voxBounce.load();
+        const int curVoxBounce = g_giControl.voxBounce.load() >= 0 ? g_giControl.voxBounce.load() : Gi().voxBounce;
         if ((m_prevVoxSky >= 0 && curVoxSky != m_prevVoxSky) || (m_prevVoxSun >= 0 && curVoxSun != m_prevVoxSun) ||
             (m_prevVoxBounce >= 0 && curVoxBounce != m_prevVoxBounce))
         {

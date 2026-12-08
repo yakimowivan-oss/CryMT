@@ -19,6 +19,7 @@ TextureCube<float4> cube : register(t5);      // the materials' cube
 Texture2D<float4> blurScene : register(t6);   // the previous frame's scene halved level by level (RunSsrBlur), 6 levels
 Texture2D<float4> hitTex : register(t7);      // resolve: trace's, ps: resolve's result (the scene x weight, weight)
 Texture2D<float4> giTex : register(t8);       // full-size GI (a = giShare + 2 * flags) for cubemap specular occlusion
+TextureCubeArray<float4> cubePool : register(t9); // 6-slot LRU Env Probe pool (slot 0 outdoor, 1..5 VisArea rooms)
 RWTexture2D<float4> outHit : register(u0);
 SamplerState pointClamp : register(s0);
 SamplerState linearClamp : register(s1);
@@ -44,21 +45,35 @@ cbuffer Constants : register(b0)
     float4 boxH[4];    // ps, the box projection: a pixel's point from s = (u w, v w, w): its offset from the camera (world) is
                        // s.x boxH[0] + s.y boxH[1] + s.z boxH[2] + boxH[3] (xyz); w unused
 };
+cbuffer EnvPoolCb : register(b1)
+{
+    float4 envHeader;    // x: pool active (1/0), y: contact hardening (1/0), z: activeFwdSlot, w: unused
+    float4 slotProbe[6]; // xyz: probeRelCam, w: slot kind (0 invalid, 1 outdoor, 2 room)
+    float4 slotBox[6];   // xyz: boxRelCam, w: yaw
+    float4 slotExt[6];   // xyz: halfExt, w: volume
+};
 
 // The box projection (Settings.cpp kEnvBoxDecl, CryMT_BoxProject; the cube's last level holds the camera room's box): the
 // cube read in the direction fragLib read it, so the part the material took is the part taken away.
-float3 BoxProject(float3 R, float3 P, float3 B, float2 cs, float3 h, float3 C, float strength, float margin)
+float3 BoxProjectHit(float3 R, float3 P, float3 B, float2 cs, float3 h, float3 C, float strength, float margin, out float wOut, out float tExitOut)
 {
     const float3 r = normalize(R);
     float3 q = P - B;
     q.xy = float2(cs.x * q.x + cs.y * q.y, cs.x * q.y - cs.y * q.x);
     const float3 rb = float3(cs.x * r.x + cs.y * r.y, cs.x * r.y - cs.y * r.x, r.z);
-    const float w = strength * saturate(1 - length(max(abs(q) - h, 0)) / max(margin, 0.01));
+    wOut = strength * saturate(1 - length(max(abs(q) - h, 0)) / max(margin, 0.01));
     const float3 sg = rb >= 0 ? float3(1, 1, 1) : float3(-1, -1, -1);
     const float3 tExit = (h - sg * q) / max(abs(rb), 1e-5);
     const float t = max(min(min(tExit.x, tExit.y), tExit.z), 0);
+    tExitOut = t;
     const float3 d = normalize(P + r * t - C);
-    return w > 0 ? normalize(lerp(r, d, w)) : R;
+    return wOut > 0 ? normalize(lerp(r, d, wOut)) : R;
+}
+
+float3 BoxProject(float3 R, float3 P, float3 B, float2 cs, float3 h, float3 C, float strength, float margin)
+{
+    float wDummy, tDummy;
+    return BoxProjectHit(R, P, B, cs, h, C, strength, margin, wDummy, tDummy);
 }
 
 void vs(uint id : SV_VertexID, out float4 pos : SV_Position)
@@ -408,7 +423,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
     if (kMax <= 0)
         return 0;
     const float4 h = hitTex.Load(p);
-    if (h.a <= 0 && lightFree < 0.5 && firstMode < 1.5)
+    if (h.a <= 0 && lightFree < 0.5 && firstMode < 1.5 && envHeader.x < 0.5)
         return 0;
     const float4 rd = reflDir.Load(p);
     if (debug > 0.5) // the weapon's hits cyan, the world's magenta
@@ -429,18 +444,65 @@ float4 ps(float4 position : SV_Position) : SV_Target
     if (m < -7.5 && boxStrength >= 0.002)
     {
         const float yaw = cube.SampleLevel(linearClamp, float3(-1, 0, 0), 16).a;
-        const float3 h = float3(cube.SampleLevel(linearClamp, float3(0, 1, 0), 16).a, cube.SampleLevel(linearClamp, float3(0, -1, 0), 16).a,
-                                cube.SampleLevel(linearClamp, float3(0, 0, 1), 16).a);
+        const float3 bHalf = float3(cube.SampleLevel(linearClamp, float3(0, 1, 0), 16).a, cube.SampleLevel(linearClamp, float3(0, -1, 0), 16).a,
+                                    cube.SampleLevel(linearClamp, float3(0, 0, 1), 16).a);
         const float3 B = float3(cube.SampleLevel(linearClamp, float3(1, 0.5, 0.5), L - 1).a, cube.SampleLevel(linearClamp, float3(1, 0.5, -0.5), L - 1).a,
                                 cube.SampleLevel(linearClamp, float3(1, -0.5, 0.5), L - 1).a);
-        cubeDir = BoxProject(rd.xyz, H, B, float2(cos(yaw), sin(yaw)), h, 0, saturate(boxStrength), 1);
+        const float cMark = cube.SampleLevel(linearClamp, float3(-1, -0.5, -0.5), L - 1).a;
+        const float3 C = cMark < -7.5 ? float3(cube.SampleLevel(linearClamp, float3(-1, 0.5, 0.5), L - 1).a,
+                                               cube.SampleLevel(linearClamp, float3(-1, 0.5, -0.5), L - 1).a,
+                                               cube.SampleLevel(linearClamp, float3(-1, -0.5, 0.5), L - 1).a) : 0;
+        cubeDir = BoxProject(rd.xyz, H, B, float2(cos(yaw), sin(yaw)), bHalf, C, saturate(boxStrength), 1);
     }
-    const float3 cubeSeen = max(cube.SampleLevel(linearClamp, cubeDir, kr.a * 6).rgb, 0);
+    const float3 cubeFwd = max(cube.SampleLevel(linearClamp, cubeDir, kr.a * 6).rgb, 0);
     // Lagarde & de Rousiers 2014 specular occlusion for cubemap fallback only (does not dim direct sun/lamp highlights).
     const float specOccMode = boxH[3].w;
     const float first = rd.w >= 1.5;
     float specOcc = 1.0;
     const float rough = saturate(kr.a);
+    float3 cubeTarget = cubeFwd;
+    float roomWeight = 0.0;
+    if (envHeader.x > 0.5 && first < 0.5 && zP > 0)
+    {
+        int bestRoom = -1;
+        float bestVol = 1e30;
+        float bestW = 0.0;
+        float bestT = 10.0;
+        float3 bestDir = rd.xyz;
+        [unroll] for (int s = 1; s < 6; s++)
+        {
+            if (slotProbe[s].w < 1.5)
+                continue;
+            float w = 0.0, tExit = 0.0;
+            const float2 cs = float2(cos(slotBox[s].w), sin(slotBox[s].w));
+            const float3 d = BoxProjectHit(rd.xyz, H, slotBox[s].xyz, cs, slotExt[s].xyz, slotProbe[s].xyz, 1.0, 1.0, w, tExit);
+            if (w > 0.01 && slotExt[s].w < bestVol)
+            {
+                bestVol = slotExt[s].w;
+                bestRoom = s;
+                bestW = w;
+                bestT = tExit;
+                bestDir = d;
+            }
+        }
+        const float3 baseCol = slotProbe[0].w > 0.5 ? max(cubePool.SampleLevel(linearClamp, float4(rd.xyz, 0.0), rough * 6.0).rgb, 0) : cubeFwd;
+        if (bestRoom > 0)
+        {
+            float targetLod = rough * 6.0;
+            if (envHeader.y > 0.5)
+            {
+                const float3 he = slotExt[bestRoom].xyz;
+                const float roomScale = max(min(he.x, min(he.y, he.z)) * 2.0, 1.0);
+                const float contactRough = rough * clamp(sqrt(max(bestT, 0.02) / roomScale), 0.35, 1.25);
+                targetLod = lerp(targetLod, contactRough * 6.0, bestW);
+            }
+            const float3 roomCol = max(cubePool.SampleLevel(linearClamp, float4(bestDir, (float)bestRoom), targetLod).rgb, 0);
+            cubeTarget = lerp(baseCol, roomCol, bestW);
+            roomWeight = bestW;
+        }
+        else
+            cubeTarget = baseCol;
+    }
     if (specOccMode > 0.5)
     {
         const int3 gp = (p.x == 0 && p.y == 0) ? int3(1, 0, 0) : p;
@@ -465,6 +527,8 @@ float4 ps(float4 position : SV_Position) : SV_Target
         specOcc = saturate(pow(max(NdotV + ao, 1e-4), exp2(-16.0 * rough - 1.0)) - 1.0 + ao);
         if (specOccMode > 1.5)
             specOcc *= specOcc;
+        if (roomWeight > 0.01)
+            specOcc = lerp(specOcc, sqrt(specOcc), roomWeight * 0.35);
     }
     // Never more taken away than the cube's part added (k cube): the pixel cannot go below what it was without it.
     // So without B, and for the first-person view's stock materials unless its setting (firstMode) says B: their reflectance
@@ -474,9 +538,10 @@ float4 ps(float4 position : SV_Position) : SV_Target
     if (!asB)
     {
         const float s0 = min(strength, 1);
-        const float3 baseDiff = (h.rgb - cubeSeen * h.a) * kr.rgb * strength;
-        const float3 occDiff = specOccMode > 0.5 ? cubeSeen * (1 - h.a * s0) * kr.rgb * (1 - specOcc) : 0;
-        return float4(max(baseDiff - occDiff, -kr.rgb * cubeSeen), 0);
+        const float3 targetCube = envHeader.x > 0.5 ? cubeTarget : cubeFwd;
+        const float3 baseDiff = (h.rgb - targetCube * h.a) * kr.rgb * strength + (targetCube - cubeFwd) * (1 - h.a * s0) * kr.rgb;
+        const float3 occDiff = specOccMode > 0.5 ? targetCube * (1 - h.a * s0) * kr.rgb * (1 - specOcc) : 0;
+        return float4(max(baseDiff - occDiff, -kr.rgb * cubeFwd), 0);
     }
     // B: the engine's reflection is its LDR cube x the light on the surface x the reflectance: up to 4 x the reflectance in
     // the sun, next to nothing in the dark. In its place the scene's own brightness (the hits, the cube brought back to it)
@@ -495,9 +560,9 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const float reflMax = max(reflectance.r, max(reflectance.g, reflectance.b));
     const float mirrorKeep = saturate((0.18 - rough) / 0.18) * saturate((reflMax - 0.08) / 0.5) * 0.65;
     const float cubeOcc = lerp(specOcc, 1.0, mirrorKeep);
-    const float3 cubeScene = -2 * log(max(1 - cubeSeen, 0.004)) / max(encScale, 0.01);
+    const float3 cubeScene = -2 * log(max(1 - cubeTarget, 0.004)) / max(encScale, 0.01);
     const float s = min(strength, 1);
     const float3 all = reflectance * (h.rgb * s + cubeScene * (1 - h.a * s) * dark * cubeOcc);
-    return float4(max(all - kr.rgb * cubeSeen, -kr.rgb * cubeSeen), 0);
+    return float4(max(all - kr.rgb * cubeFwd, -kr.rgb * cubeFwd), 0);
 }
 )CRYMT"

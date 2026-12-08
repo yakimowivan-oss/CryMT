@@ -43,6 +43,42 @@ inline bool AaEdge(int mode)
 // off (r_SSAO 0, 0.25 ms; the user 2026-11-26: as the original or better without paying for both).
 constexpr int kLeafAoDefault = 3;
 
+constexpr int kEnvPoolSlots = 6; // slot 0 = global outdoor probe, slots 1..5 = VisArea room LRU cache
+
+struct EnvPoolSlotMeta
+{
+    float probeRelCam[3]; // fixed probe capture world pos minus this frame's cam
+    float kind;           // 0 = invalid/not ready, 1 = outdoor (slot 0), 2 = room (slots 1..5)
+    float boxRelCam[3];   // OBB center minus this frame's cam
+    float yaw;            // canonical yaw in radians
+    float halfExt[3];     // OBB half extents hx, hy, hz
+    float volume;         // hx * hy * hz (smallest enclosing room wins)
+};
+
+struct EnvPoolPacket
+{
+    float fwdBox[12]; // [0] strength, [1] yaw, [2..4] halfExt, [5..7] boxCenter-cam, [8..10] probePos-cam, [11] hasProbeC (1/0)
+    int activeFwdSlot; // 0..5: slot copied to 1-cube m_ldrCube/m_ldrCubeOwn for fragLib
+    int envPoolOn;     // 0 or 1
+    int envContactOn;  // 0 or 1
+    int envRoomGiOn;   // 0 or 1
+    EnvPoolSlotMeta slots[kEnvPoolSlots];
+};
+
+struct EnvCubeDrawInfo
+{
+    int slot;
+    int face;
+    bool fresh;
+    bool isRoom;
+    bool envRoomGiOn;
+    uint32_t slotGen;
+    float probeWorldPos[3];
+};
+
+bool CryMTEnvBox(uint32_t seq, EnvPoolPacket* out);
+bool CryMTEnvCubeDrawInfo(uint32_t seq, EnvCubeDrawInfo* out);
+
 struct GiControl
 {
     std::atomic<bool> active{false};
@@ -209,13 +245,18 @@ struct GiControl
     std::atomic<int> voxSky{1};        // off-screen voxels sky color from g_PS_SkyColor 1 / sun*skyFill 0
     std::atomic<int> voxSun{1};        // sun cascades + coarse-level march fallback in vox.hlsl::light() 1 / single level 0
     std::atomic<int> probeLeak{1};     // DDGI Chebyshev floor 0.001 + VisArea penalty + relocation hysteresis reset 1 / old 0
-    std::atomic<int> voxBounce{0};     // 2nd bounce into vox.hlsl::light() from DDGI probes, percent 0..50 (0 off by default)
+    std::atomic<int> voxBounce{-1};    // 2nd bounce into vox.hlsl::light() from DDGI probes, percent 0..50 (-1 = GiSettings::voxBounce)
     std::atomic<int> giBend{1};        // giBendTex wind reprojection in gi.hlsl::filter() 1 / camera reproj only 0
     std::atomic<int> giLeafNorm{1};    // stable cone/probe orientation on foliage mask in gi.hlsl::trace() 1 / depth normal 0
     std::atomic<int> foliageOpacity{-1}; // voxel foliage opacity percent (5..100), -1 as GiSettings::foliageOpacity
     std::atomic<int> voxInherit{1};    // entered voxel cells inherit from level l+1 1 / zero 0
     std::atomic<int> probeInit{1};     // new (!valid) probes inherit from cascade c+1 + 1-probe warmup margin 1 / old 0
     std::atomic<int> matSsrSpecOcc{1}; // Lagarde cubemap specular occlusion in matssr.hlsl: 0 off, 1 on, 2 strong
+    std::atomic<int> envPool{1};       // cached LRU pool of VisArea room Env Probes (TextureCubeArray) 1 / single cam cube 0
+    std::atomic<int> envRoomGi{1};     // local DDGI probe GI at fixed room probe center inside cube render 1 / old 0
+    std::atomic<int> envContact{1};    // contact-hardening mip modulation from BoxProject hit distance 1 / off 0
+    std::atomic<int> voxNormals{1};    // Stage 2B: geometric voxel normals for thin walls / roofs 1 / gradient only 0
+    std::atomic<int> probeHiRes0{1};   // Stage 2B: 14x14 (12x12 + border, cos^24) depth tile for probe cascade 0 1 / 8x8 0
 };
 extern GiControl g_giControl;
 

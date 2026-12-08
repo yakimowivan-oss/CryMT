@@ -701,8 +701,14 @@
                 m_ombDiagCount++;
         }
         m_stats.draws++;
-        if (m_engineCubeRes && m_rtv[0] && m_rtv[0]->resource == m_engineCubeRes)
+        const bool isEngineCubeDraw =
+            (m_engineCubeRes && m_rtv[0] && m_rtv[0]->resource == m_engineCubeRes) ||
+            (m_engineCubePass && m_rtv[0] && m_rtv[0]->info && !m_rtv[0]->info->buffer &&
+             static_cast<const TextureCore*>(m_rtv[0]->info)->depthOrArray == 6 &&
+             (static_cast<const TextureCore*>(m_rtv[0]->info)->misc & D3D10_RESOURCE_MISC_TEXTURECUBE));
+        if (isEngineCubeDraw)
         {
+            m_engineCubeDrawRes = m_rtv[0]->resource;
             m_stats.engineCubeDraws++;
             const D3D10_RENDER_TARGET_VIEW_DESC& d = m_rtv[0]->desc;
             const UINT face = d.ViewDimension == D3D10_RTV_DIMENSION_TEXTURE2DARRAY ? d.Texture2DArray.FirstArraySlice : 0;

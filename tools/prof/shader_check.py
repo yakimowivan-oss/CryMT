@@ -22,7 +22,7 @@ ALL = {
     'kWaterShadowShader': (['waterShadow'], 'cs_5_0'),
     'kWaterFluidShader': (['initStep', 'fluxStep', 'heightStep', 'foamStep', 'build'], 'cs_5_0'),
     'kHizShader': (['hizInit', 'hizDown'], 'cs_5_0'),
-    'kCubeShader': (['cubeDecode', 'cubeDown', 'cubePrefilter', 'cubeGiMean', 'cubeGi'], 'cs_5_0'),
+    'kCubeShader': (['cubeDecode', 'cubeDown', 'cubePrefilter', 'cubeGiMean', 'cubeGi', 'cubeGiProbe', 'cubeData'], 'cs_5_0'),
     'kEnv2DShader': (['env2d'], 'cs_5_0'),
     'kDepthAlignShader': (['AlignDepth'], 'cs_5_0'),
     'kBendSssShader': (['main'], 'cs_5_0'),

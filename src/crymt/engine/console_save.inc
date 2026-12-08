@@ -628,10 +628,16 @@ void RunTestCommands()
                 g_giControl.voxSun = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "probeleak") == 0) // probe anti-leak (Chebyshev 0.001 + VisArea + relocation reset) 1 / old 0
                 g_giControl.probeLeak = v != 0 ? 1 : 0;
-            else if (_stricmp(name, "voxbounce") == 0) // voxel 2nd bounce from DDGI probes (0..50% or 0..0.5)
+            else if (_stricmp(name, "voxbounce") == 0) // voxel 2nd bounce from DDGI probes (0..50% or 0..0.5; <0 resets to default)
             {
-                const int pct = (value > 0.0f && value <= 1.0f) ? static_cast<int>(value * 100.0f + 0.5f) : v;
-                g_giControl.voxBounce = std::min(std::max(pct, 0), 50), keepGi = true;
+                if (v < 0)
+                    g_giControl.voxBounce = -1;
+                else
+                {
+                    const int pct = (value > 0.0f && value <= 1.0f) ? static_cast<int>(value * 100.0f + 0.5f) : v;
+                    g_giControl.voxBounce = std::min(std::max(pct, 0), 50);
+                }
+                keepGi = true;
             }
             else if (_stricmp(name, "gibend") == 0) // giBendTex wind reprojection in gi.hlsl::filter() 1 / 0
                 g_giControl.giBend = v != 0 ? 1 : 0, keepGi = true;
@@ -648,6 +654,16 @@ void RunTestCommands()
                 g_giControl.probeInit = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "matssrspecocc") == 0) // Lagarde cubemap specular occlusion: 0 off, 1 on, 2 strong
                 g_giControl.matSsrSpecOcc = std::min(std::max(v, 0), 2), keepGi = true;
+            else if (_stricmp(name, "envpool") == 0) // LRU pool of VisArea room env probes 1 / cam cube 0
+                g_giControl.envPool = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "envroomgi") == 0) // local DDGI probe GI at fixed room probe center inside cube 1 / old 0
+                g_giControl.envRoomGi = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "envcontact") == 0) // BoxProject contact-hardening mip modulation 1 / off 0
+                g_giControl.envContact = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "voxnormals") == 0) // Stage 2B geometric voxel normals 1 / off 0
+                g_giControl.voxNormals = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "probehires0") == 0) // Stage 2B 14x14 cascade-0 DDGI depth tiles 1 / 8x8 0
+                g_giControl.probeHiRes0 = v != 0 ? 1 : 0, keepGi = true;
             else
                 known = false;
             if (activateGi)
