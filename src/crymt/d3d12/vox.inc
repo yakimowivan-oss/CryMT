@@ -23,18 +23,19 @@
                 Log("voxel shader %s: %s", entries[i], errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
                 return false;
             }
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 20, 0, 0, 3}};
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kVoxUavBase, 0, 0, 0},
+                                            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 20, 0, 0, kVoxUavBase}};
         D3D12_ROOT_PARAMETER params[4]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.Num32BitValues = kVoxConstants;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {2, ranges};
-        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; // b1: the lamps (light)
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; // b1: the lamps + sun cascades + coarse grid info
         params[2].Descriptor.ShaderRegister = 1;
         params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; // b2: voxFlags (VoxFlags())
         params[3].Constants.ShaderRegister = 2;
         params[3].Constants.Num32BitValues = 1;
-        D3D12_STATIC_SAMPLER_DESC samplers[2]{};
+        D3D12_STATIC_SAMPLER_DESC samplers[4]{};
         for (int i = 0; i < 2; i++)
         {
             samplers[i].Filter = i ? D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_POINT;
@@ -42,10 +43,19 @@
             samplers[i].MaxLOD = D3D12_FLOAT32_MAX;
             samplers[i].ShaderRegister = i;
         }
+        samplers[2].Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+        samplers[2].AddressU = samplers[2].AddressV = samplers[2].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        samplers[2].ComparisonFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        samplers[2].MaxLOD = D3D12_FLOAT32_MAX;
+        samplers[2].ShaderRegister = 2;
+        samplers[3].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        samplers[3].AddressU = samplers[3].AddressV = samplers[3].AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        samplers[3].MaxLOD = D3D12_FLOAT32_MAX;
+        samplers[3].ShaderRegister = 3;
         D3D12_ROOT_SIGNATURE_DESC rd{};
         rd.NumParameters = 4;
         rd.pParameters = params;
-        rd.NumStaticSamplers = 2;
+        rd.NumStaticSamplers = 4;
         rd.pStaticSamplers = samplers;
         ID3DBlob* blob = nullptr;
         if (FAILED(g_serializeRoot(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
@@ -204,14 +214,38 @@
         g.dev->CreateUnorderedAccessView(mip < 0 ? nullptr : m_voxDir[level], nullptr, &ud, at);
     }
 
-    void NullSrv(D3D12_CPU_DESCRIPTOR_HANDLE at)
+    void NullSrv(D3D12_CPU_DESCRIPTOR_HANDLE at, DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM)
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC nd{};
-        nd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        nd.Format = fmt;
         nd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         nd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         nd.Texture2D.MipLevels = 1;
         g.dev->CreateShaderResourceView(nullptr, &nd, at);
+    }
+
+    void NullSrv3d(D3D12_CPU_DESCRIPTOR_HANDLE at, DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC nd{};
+        nd.Format = fmt;
+        nd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        nd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        nd.Texture3D.MipLevels = 1;
+        g.dev->CreateShaderResourceView(nullptr, &nd, at);
+    }
+
+    template <typename AtFn>
+    void ClearVoxExtraSrvs(AtFn&& at)
+    {
+        for (int i = 3; i < 7; i++)
+            NullSrv(at(i), DXGI_FORMAT_R32_FLOAT);
+        for (int i = 7; i < 10; i++)
+            NullSrv3d(at(i), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        NullSrv3d(at(10), DXGI_FORMAT_R8G8B8A8_SNORM);
+        for (int i = 11; i < 17; i++)
+            NullSrv3d(at(i), DXGI_FORMAT_R11G11B10_FLOAT);
+        NullSrv(at(17), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        NullSrv(at(18), DXGI_FORMAT_R16G16B16A16_FLOAT);
     }
 
     // The constants both voxel passes share: the camera (worldToView, toWorld), projection, grid.
@@ -1140,18 +1174,19 @@
             sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             g.dev->CreateShaderResourceView(colour->res, &sd, at(b + 1));
             NullSrv(at(b + 2));
-            VoxUav(at(b + 3), 0, l);
-            OccupancyUav(at(b + 4), l);
-            VoxUav(at(b + 5), -1);
-            SeenUav(at(b + 6), l);
-            AlbedoUav(at(b + 7), l);
-            VoxUav(at(b + 8), -1);
-            L1Uav(at(b + 9), 0, l);
-            L1Uav(at(b + 10), -1);
+            ClearVoxExtraSrvs([&](int idx) { return at(b + idx); });
+            VoxUav(at(b + kVoxUavBase + 0), 0, l);
+            OccupancyUav(at(b + kVoxUavBase + 1), l);
+            VoxUav(at(b + kVoxUavBase + 2), -1);
+            SeenUav(at(b + kVoxUavBase + 3), l);
+            AlbedoUav(at(b + kVoxUavBase + 4), l);
+            VoxUav(at(b + kVoxUavBase + 5), -1);
+            L1Uav(at(b + kVoxUavBase + 6), 0, l);
+            L1Uav(at(b + kVoxUavBase + 7), -1);
             for (int f = 0; f < 6; f++)
             {
-                SixUav(at(b + 11 + f), f, 0, l);
-                SixUav(at(b + 17 + f), f, -1);
+                SixUav(at(b + kVoxUavBase + 8 + f), f, 0, l);
+                SixUav(at(b + kVoxUavBase + 14 + f), f, -1);
             }
         }
         // The face's depth to distance: clip.w = s z (s = +-1 the projection's handedness), d = A s + B / distance.
@@ -1512,13 +1547,30 @@
     }
 
     // Inside RunGi: this frame's depth and the previous frame's colour into the grid.
-    void RunVoxelUpdate(TextureCore* depth, const D3D12_SHADER_RESOURCE_VIEW_DESC& depthSrv, const float* toWorld, const float* reproj)
+    void RunVoxelUpdate(TextureCore* depth, const D3D12_SHADER_RESOURCE_VIEW_DESC& depthSrv, const float* toWorld, const float* reproj,
+                        bool srvIn = false, ID3D12Resource* probeSrv = nullptr, ID3D12Resource* probeDepthSrv = nullptr)
     {
         if (!EnsureVox())
         {
+            if (srvIn)
+            {
+                std::vector<D3D12_RESOURCE_BARRIER> rb;
+                for (int l = 0; l < kVoxLevels; l++)
+                {
+                    if (m_vox[l])
+                        rb.push_back(Transition(m_vox[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    if (m_voxL1[l])
+                        rb.push_back(Transition(m_voxL1[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    for (int f = 0; f < 6 && m_voxSixReady && m_voxSix[l][f]; f++)
+                        rb.push_back(Transition(m_voxSix[l][f], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                }
+                if (!rb.empty())
+                    m_list->ResourceBarrier(static_cast<UINT>(rb.size()), rb.data());
+            }
             GiStamp(4);
             return;
         }
+        const bool hadSixBefore = m_voxSixReady;
         if (Gi().dirLight == 2)
             EnsureVoxSix();
         const int curDirLight = Gi().dirLight;
@@ -1527,6 +1579,18 @@
                 for (int& v : level)
                     v = -(1 << 28);
         m_voxPrevDirLight = curDirLight;
+        const int curVoxSky = g_giControl.voxSky.load();
+        const int curVoxSun = g_giControl.voxSun.load();
+        const int curVoxBounce = g_giControl.voxBounce.load();
+        if ((m_prevVoxSky >= 0 && curVoxSky != m_prevVoxSky) || (m_prevVoxSun >= 0 && curVoxSun != m_prevVoxSun) ||
+            (m_prevVoxBounce >= 0 && curVoxBounce != m_prevVoxBounce))
+        {
+            m_voxRelightMask = 0xFu;
+            m_probeWakeFrames = 16;
+        }
+        m_prevVoxSky = curVoxSky;
+        m_prevVoxSun = curVoxSun;
+        m_prevVoxBounce = curVoxBounce;
         if (g_giControl.todVox != 0)
         {
             const float curLit = m_giSun[3] > 0 ? 1.0f : 0.0f;
@@ -1564,29 +1628,101 @@
         RunVoxelGeometry(toWorld, stamp);
         GiStamp(4);
         const bool geometry = Gi().geometry && m_voxOcc[0];
-        // The lamps for the light pass (b1), uploaded before any state is set (an upload may start a new list).
-        D3D12_GPU_VIRTUAL_ADDRESS lamps = 0;
-        const uint32_t lampCount = Gi().lampLight > 0 ? std::min<uint32_t>(m_giLampCount, static_cast<uint32_t>(g_giControl.giLamps.load())) : 0;
-        if (geometry)
+        // Sun shadow cascades for off-screen voxel light (same m_sunMaps pool as vfog).
+        struct VoxSunPick
         {
-            // positions, colours, directions (kGiLamps float4s each), the count: vox.hlsl's VoxLamps
-            constexpr uint32_t kColour = kGiLamps * 4, kDir = kGiLamps * 8, kCount = kGiLamps * 12, kBytes = (kCount + 4) * 4;
-            const UploadAlloc up = FrameUpload((kBytes + 255) & ~255u, 256);
+            int index;
+            double width;
+        };
+        VoxSunPick picks[kSunMaps];
+        int picked = 0;
+        const double eye[3] = {toWorld[12], toWorld[13], toWorld[14]};
+        if (geometry && curVoxSun != 0 && m_giSun[3] > 0.0f)
+        {
+            for (int i = 0; i < kSunMaps; i++)
+            {
+                SunMap& sm = m_sunMaps[i];
+                if (sm.view && sm.frame + 600 < m_frame)
+                    DropSunMap(sm);
+                if (!sm.view || !sm.view->info->res || sm.view->info == m_giSceneDepth || (m_dsv && sm.view->info == m_dsv->info))
+                    continue;
+                double w = sm.mv[15], sx = 0;
+                for (int r = 0; r < 3; r++)
+                {
+                    w += eye[r] * sm.mv[r * 4 + 3];
+                    sx += static_cast<double>(sm.mv[r * 4]) * sm.mv[r * 4];
+                }
+                if (!(w > 0) || !(sx > 0))
+                    continue;
+                picks[picked++] = {i, w / std::sqrt(sx)};
+            }
+            std::sort(picks, picks + picked, [](const VoxSunPick& a, const VoxSunPick& b) { return a.width < b.width; });
+            picked = std::min(picked, kVfogCascades);
+            for (int c = 0; c < picked; c++)
+                Require(m_sunMaps[picks[c].index].view->info, kSrvState);
+        }
+        // Per-level b1 constant buffer (VoxLamps + sun cascades + coarse grid bounds/flags), allocated before FlushBarriers.
+        const uint32_t lampCount = (geometry && Gi().lampLight > 0) ? std::min<uint32_t>(m_giLampCount, static_cast<uint32_t>(g_giControl.giLamps.load())) : 0;
+        constexpr uint32_t kColour = kGiLamps * 4, kDir = kGiLamps * 8, kCount = kGiLamps * 12;
+        constexpr uint32_t kSunCas = kCount + 4, kSunInfo = kSunCas + 64, kSunBias = kSunInfo + 4, kSunFar = kSunBias + 4;
+        constexpr uint32_t kCoarseGrid = kSunFar + 4, kExtraFlags = kCoarseGrid + 16, kB1Floats = kExtraFlags + 4;
+        constexpr uint32_t kB1Stride = ((kB1Floats * 4) + 255u) & ~255u;
+        D3D12_GPU_VIRTUAL_ADDRESS b1Base = 0;
+        {
+            const UploadAlloc up = FrameUpload(kVoxLevels * kB1Stride, 256);
             if (up.cpu)
             {
-                auto* f = reinterpret_cast<float*>(up.cpu);
-                memset(f, 0, kBytes);
+                auto* base = reinterpret_cast<uint8_t*>(up.cpu);
+                memset(base, 0, kVoxLevels * kB1Stride);
+                auto* f0 = reinterpret_cast<float*>(base);
                 for (uint32_t k = 0; k < lampCount; k++)
                 {
                     const float* s = m_giLamps[k];
-                    memcpy(f + k * 4, s, 4 * sizeof(float)); // position, radius
+                    memcpy(f0 + k * 4, s, 4 * sizeof(float));
                     for (int i = 0; i < 3; i++)
-                        f[kColour + k * 4 + i] = s[4 + i] * Gi().lampLight; // colour
-                    f[kColour + k * 4 + 3] = s[7];                          // cosine of the half angle
-                    memcpy(f + kDir + k * 4, s + 8, 3 * sizeof(float));     // direction
+                        f0[kColour + k * 4 + i] = s[4 + i] * Gi().lampLight;
+                    f0[kColour + k * 4 + 3] = s[7];
+                    memcpy(f0 + kDir + k * 4, s + 8, 3 * sizeof(float));
                 }
-                f[kCount] = static_cast<float>(lampCount);
-                lamps = up.res->GetGPUVirtualAddress() + up.offset;
+                f0[kCount] = static_cast<float>(lampCount);
+                for (int c = 0; c < picked; c++)
+                {
+                    const SunMap& sm = m_sunMaps[picks[c].index];
+                    for (int j = 0; j < 4; j++)
+                    {
+                        double t = sm.mv[12 + j];
+                        for (int r = 0; r < 3; r++)
+                            t += eye[r] * sm.mv[r * 4 + j];
+                        const double scale = j == 2 ? 1.0 / sm.lightFar : 1.0;
+                        for (int r = 0; r < 3; r++)
+                            f0[kSunCas + c * 16 + r * 4 + j] = static_cast<float>(sm.mv[r * 4 + j] * scale);
+                        f0[kSunCas + c * 16 + 12 + j] = static_cast<float>(t * scale);
+                    }
+                    f0[kSunBias + c] = static_cast<float>((0.12 * picks[c].width / 1024.0) / sm.lightFar);
+                    f0[kSunFar + c] = static_cast<float>(1.0 / sm.lightFar);
+                }
+                const bool useProbeBounce = (curVoxBounce > 0 && probeSrv && probeDepthSrv);
+                f0[kSunInfo] = static_cast<float>(picked);
+                f0[kSunInfo + 2] = useProbeBounce ? std::min(curVoxBounce, 50) / 100.0f : 0.0f;
+                for (int l = 0; l < kVoxLevels; l++)
+                {
+                    if (l > 0)
+                        memcpy(base + l * kB1Stride, base, kB1Floats * sizeof(float));
+                    auto* fl = reinterpret_cast<float*>(base + l * kB1Stride);
+                    for (int k = 0; k < kVoxLevels; k++)
+                    {
+                        fl[kCoarseGrid + k * 4 + 0] = static_cast<float>(m_voxPrevGrid[k][0]);
+                        fl[kCoarseGrid + k * 4 + 1] = static_cast<float>(m_voxPrevGrid[k][1]);
+                        fl[kCoarseGrid + k * 4 + 2] = static_cast<float>(m_voxPrevGrid[k][2]);
+                        fl[kCoarseGrid + k * 4 + 3] = (srvIn && k > l && m_voxPrevGrid[k][0] > -(1 << 20)) ? 1.0f : 0.0f;
+                    }
+                    auto* il = reinterpret_cast<int32_t*>(fl + kExtraFlags);
+                    il[0] = l;
+                    il[1] = (srvIn && hadSixBefore && m_voxSixReady) ? 1 : 0;
+                    il[2] = curVoxSun != 0 ? 1 : 0;
+                    il[3] = g_giControl.voxInherit != 0 ? 1 : 0;
+                }
+                b1Base = up.res->GetGPUVirtualAddress() + up.offset;
             }
         }
         // Level 0 every frame, level 1 every 2nd, level 2 every 4th, level 3 every 8th (the first frames: all of them).
@@ -1596,9 +1732,10 @@
         UINT tables = 0;
         for (int l = 0; l < kVoxLevels; l++)
             tables += update[l] ? kVoxMips : 0; // the update, then one table per mip (u0 the level below, u2 the level)
-        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
-        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        VoxTable(cpu, gpu, tables);
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        if (tables > 0)
+            VoxTable(cpu, gpu, tables);
         const auto at = [&](int i) { return D3D12_CPU_DESCRIPTOR_HANDLE{cpu.ptr + i * g.srvInc}; };
         D3D12_UNORDERED_ACCESS_VIEW_DESC nu{};
         nu.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -1608,11 +1745,24 @@
         UINT table = 0;
         for (int l = 0; l < kVoxLevels; l++)
         {
+            if (srvIn)
+            {
+                std::vector<D3D12_RESOURCE_BARRIER> lb;
+                lb.reserve(8);
+                lb.push_back(Transition(m_vox[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                lb.push_back(Transition(m_voxL1[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                if (hadSixBefore && m_voxSixReady)
+                    for (int f = 0; f < 6; f++)
+                        lb.push_back(Transition(m_voxSix[l][f], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                m_list->ResourceBarrier(static_cast<UINT>(lb.size()), lb.data());
+            }
             if (!update[l])
                 continue;
             const bool relight = (m_voxRelightMask & (1u << l)) != 0;
             const uint32_t levelFlags = VoxFlags() | (relight ? 4u : 0u) | (relight && m_voxRelightDarker ? 8u : 0u);
             m_list->SetComputeRoot32BitConstant(3, levelFlags, 0);
+            if (b1Base)
+                m_list->SetComputeRootConstantBufferView(2, b1Base + static_cast<UINT64>(l) * kB1Stride);
             const float vs = Gi().voxelSize * static_cast<float>(1 << l);
             for (int i = 0; i < 3; i++)
             {
@@ -1639,36 +1789,83 @@
                     g.dev->CreateShaderResourceView(m_foliageSrv->info->res, nullptr, at(b + 2));
                 else
                     NullSrv(at(b + 2));
-                VoxUav(at(b + 3), t == 0 ? 0 : static_cast<int>(t) - 1, l);
+                ClearVoxExtraSrvs([&](int idx) { return at(b + idx); });
                 if (t == 0)
-                    OccupancyUav(at(b + 4), geometry && l < kVoxGeomLevels ? l : -1); // the update's u1 (a null 3D view without geometry)
-                else
-                    g.dev->CreateUnorderedAccessView(nullptr, nullptr, &nu, at(b + 4));
-                VoxUav(at(b + 5), t == 0 ? -1 : static_cast<int>(t), l);
+                {
+                    for (int c = 0; c < picked; c++)
+                    {
+                        const auto* smTex = static_cast<const TextureCore*>(m_sunMaps[picks[c].index].view->info);
+                        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+                        sd.Format = DepthSrvFormat(smTex->format);
+                        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        sd.Texture2D.MipLevels = 1;
+                        g.dev->CreateShaderResourceView(smTex->res, &sd, at(b + 3 + c));
+                    }
+                    if (srvIn)
+                    {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC vd{};
+                        vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                        vd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        vd.Texture3D.MipLevels = kVoxMips;
+                        for (int k = l + 1; k < kVoxLevels; k++)
+                        {
+                            vd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                            g.dev->CreateShaderResourceView(m_vox[k], &vd, at(b + 7 + (k - 1)));
+                        }
+                        if (l + 1 < kVoxLevels)
+                        {
+                            vd.Format = DXGI_FORMAT_R8G8B8A8_SNORM;
+                            g.dev->CreateShaderResourceView(m_voxL1[l + 1], &vd, at(b + 10));
+                            if (hadSixBefore && m_voxSixReady)
+                            {
+                                vd.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+                                for (int f = 0; f < 6; f++)
+                                    g.dev->CreateShaderResourceView(m_voxSix[l + 1][f], &vd, at(b + 11 + f));
+                            }
+                        }
+                    }
+                    if (curVoxBounce > 0 && probeSrv && probeDepthSrv)
+                    {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC pd{};
+                        pd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                        pd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        pd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        pd.Texture2D.MipLevels = 1;
+                        g.dev->CreateShaderResourceView(probeSrv, &pd, at(b + 17));
+                        g.dev->CreateShaderResourceView(probeDepthSrv, &pd, at(b + 18));
+                    }
+                }
+                VoxUav(at(b + kVoxUavBase + 0), t == 0 ? 0 : static_cast<int>(t) - 1, l);
                 if (t == 0)
-                    SeenUav(at(b + 6), geometry && l < kVoxGeomLevels ? l : -1); // the update's and light's u3
+                    OccupancyUav(at(b + kVoxUavBase + 1), geometry && l < kVoxGeomLevels ? l : -1); // the update's u1 (a null 3D view without geometry)
                 else
-                    DirUav(at(b + 6), t >= 2 ? static_cast<int>(t) - 2 : -1, l); // the downsample's dirSrc
+                    g.dev->CreateUnorderedAccessView(nullptr, nullptr, &nu, at(b + kVoxUavBase + 1));
+                VoxUav(at(b + kVoxUavBase + 2), t == 0 ? -1 : static_cast<int>(t), l);
                 if (t == 0)
-                    AlbedoUav(at(b + 7), geometry && l < kVoxGeomLevels ? l : -1); // the light's u4
+                    SeenUav(at(b + kVoxUavBase + 3), geometry && l < kVoxGeomLevels ? l : -1); // the update's and light's u3
                 else
-                    DirUav(at(b + 7), static_cast<int>(t) - 1, l); // the downsample's dirDst
+                    DirUav(at(b + kVoxUavBase + 3), t >= 2 ? static_cast<int>(t) - 2 : -1, l); // the downsample's dirSrc
+                if (t == 0)
+                    AlbedoUav(at(b + kVoxUavBase + 4), geometry && l < kVoxGeomLevels ? l : -1); // the light's u4
+                else
+                    DirUav(at(b + kVoxUavBase + 4), static_cast<int>(t) - 1, l); // the downsample's dirDst
                 if (t == 0 && l == 0)
                 {
                     D3D12_UNORDERED_ACCESS_VIEW_DESC rd{};
                     rd.Format = DXGI_FORMAT_R8_UNORM;
                     rd.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
                     rd.Texture3D.WSize = static_cast<UINT>(-1);
-                    g.dev->CreateUnorderedAccessView(m_voxRoof, nullptr, &rd, at(b + 8)); // the roof pass's u5
+                    g.dev->CreateUnorderedAccessView(m_voxRoof, nullptr, &rd, at(b + kVoxUavBase + 5)); // the roof pass's u5
                 }
                 else
-                    VoxUav(at(b + 8), -1);
-                L1Uav(at(b + 9), t == 0 ? 0 : static_cast<int>(t) - 1, l); // u6: the level's light direction (downsample: the mip below)
-                L1Uav(at(b + 10), t == 0 ? -1 : static_cast<int>(t), l);   // u7: the downsample's mip
+                    VoxUav(at(b + kVoxUavBase + 5), -1);
+                L1Uav(at(b + kVoxUavBase + 6), t == 0 ? 0 : static_cast<int>(t) - 1, l); // u6: the level's light direction (downsample: the mip below)
+                L1Uav(at(b + kVoxUavBase + 7), t == 0 ? -1 : static_cast<int>(t), l);   // u7: the downsample's mip
                 for (int f = 0; f < 6; f++)
                 {
-                    SixUav(at(b + 11 + f), f, t == 0 ? 0 : static_cast<int>(t) - 1, l); // u8..u13: the six directions (the mip below)
-                    SixUav(at(b + 17 + f), f, t == 0 ? -1 : static_cast<int>(t), l);   // u14..u19: the downsample's mip
+                    SixUav(at(b + kVoxUavBase + 8 + f), f, t == 0 ? 0 : static_cast<int>(t) - 1, l); // u8..u13: the six directions (the mip below)
+                    SixUav(at(b + kVoxUavBase + 14 + f), f, t == 0 ? -1 : static_cast<int>(t), l);   // u14..u19: the downsample's mip
                 }
             }
             float c[kVoxConstants] = {};
@@ -1694,18 +1891,23 @@
             m_list->ResourceBarrier(1, &uav);
             // Every update of the geometry's levels, also without sun and lamps (a pass that ran only while a lamp was
             // in the frame's list rewrote these cells and left them as they were by turns: flicker in mine).
-            if (geometry && lamps && l < kVoxGeomLevels && Gi().sunAlbedo > 0)
+            if (geometry && b1Base && l < kVoxGeomLevels && Gi().sunAlbedo > 0)
             {
-                // Sunlight for the geometry's cells: sun direction, colour and albedo in place of worldToPrevClip;
-                // the lamps in b1.
+                // Sunlight for the geometry's cells: sun direction, colour, albedo and real sky colour in place of worldToPrevClip;
+                // the lamps and sun cascades in b1.
                 float lc[kVoxConstants];
                 memcpy(lc, c, sizeof(lc));
                 const float lit = m_giSun[3] > 0 ? 1.0f : 0.0f;
-                const float sun[12] = {m_giSun[0], m_giSun[1], m_giSun[2], 0, m_giSun[4] * lit, m_giSun[5] * lit, m_giSun[6] * lit, 0,
-                                       Gi().sunAlbedo, Gi().skyFill, Gi().lampTest ? 1.0f : 0.0f, static_cast<float>(Gi().sunMarch)};
+                const bool useSky = curVoxSky != 0 && m_giSkyValid;
+                const float skyScale = Gi().skyFill / 0.15f;
+                const float skyR = useSky ? m_giSkyColor[0] * skyScale : m_giSun[4] * lit * Gi().skyFill;
+                const float skyG = useSky ? m_giSkyColor[1] * skyScale : m_giSun[5] * lit * Gi().skyFill;
+                const float skyB = useSky ? m_giSkyColor[2] * skyScale : m_giSun[6] * lit * Gi().skyFill;
+                const float sun[16] = {m_giSun[0], m_giSun[1], m_giSun[2], 0, m_giSun[4] * lit, m_giSun[5] * lit, m_giSun[6] * lit, 0,
+                                       Gi().sunAlbedo, Gi().skyFill, Gi().lampTest ? 1.0f : 0.0f, static_cast<float>(Gi().sunMarch),
+                                       skyR, skyG, skyB, 0};
                 memcpy(lc + 16, sun, sizeof(sun));
                 m_list->SetComputeRoot32BitConstants(0, kVoxConstants, lc, 0);
-                m_list->SetComputeRootConstantBufferView(2, lamps);
                 m_list->SetPipelineState(m_voxPsoLight);
                 m_list->Dispatch(kVoxN / 4, kVoxN / 4, kVoxN / 4);
                 m_list->ResourceBarrier(1, &uav);

@@ -620,6 +620,21 @@ bool Device::Apply(bool indexed)
 
 bool Device::ApplyOnce(bool indexed)
 {
+    if (m_ps && m_ps->fogSlot[5] >= 0 && m_giInScene)
+    {
+        if (const float* sky = PsFogConstant(5, 12))
+        {
+            if (std::isfinite(sky[0]) && std::isfinite(sky[1]) && std::isfinite(sky[2]) &&
+                sky[0] >= 0.0f && sky[1] >= 0.0f && sky[2] >= 0.0f &&
+                sky[0] < 1e4f && sky[1] < 1e4f && sky[2] < 1e4f)
+            {
+                m_giSkyColor[0] = sky[0];
+                m_giSkyColor[1] = sky[1];
+                m_giSkyColor[2] = sky[2];
+                m_giSkyValid = true;
+            }
+        }
+    }
     // The first draw of a frame that reads the GI placeholder (the general pass, after the z-prepass) runs the GI pass.
     // Only inside the scene: a pass after the scene was handed over (SceneDone) that reads it would otherwise run it with
     // its own depth and the old camera, and the next frame's scene would get that GI, a frame late.

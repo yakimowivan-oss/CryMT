@@ -115,6 +115,7 @@
         return env;
     }
     static int GlossEnv() { return g_giControl.glossEnv >= 0 ? g_giControl.glossEnv.load() : GlossEnvBase(); }
+    static int MatSsrSpecOcc() { return g_giControl.matSsrSpecOcc >= 0 ? std::min(g_giControl.matSsrSpecOcc.load(), 2) : 1; }
 
     // The first-person weapon and hands (CRYMT_MATSSR_WEAPON): 0 none, 1 exact (only directions that land on the screen),
     // 2 the screen as a probe (default: off-screen directions take the nearest screen point, blurred and weaker the
@@ -282,8 +283,8 @@
             if (errors)
                 errors->Release();
         }
-        // One layout for the three passes: t0..t7, then u0 (the compute passes').
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 8}};
+        // One layout for the three passes: t0..t8, then u0 (the compute passes').
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 9, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 9}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.Num32BitValues = 32; // 14, 2 unused, the box projection's pixel-to-point rows (boxH)
@@ -638,7 +639,7 @@
             return;
         }
         RunSsrBlur(); // once a frame
-        constexpr UINT kTable = 9; // t0..t7, u0
+        constexpr UINT kTable = 10; // t0..t8, u0
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         while (!m_srvRing.TryAlloc(3 * kTable, cpu, gpu))
@@ -650,11 +651,13 @@
         }
         const bool blur = m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr;
         const bool smooth = MatSsrSmooth() != 0;
+        const bool giOk = Gi().on && m_giRunFrame == m_frame && m_giCpu.ptr != 0;
         for (UINT pass = 0; pass < 3; pass++)
         {
             const D3D12_CPU_DESCRIPTOR_HANDLE views[kTable] = {m_reflSrv[0]->cpu, m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv,
                                                                blur ? m_ssrBlurSrv : m_ssrPrevSrv,
                                                                pass == 0 ? m_ssrHitSrv[1] : m_ssrHitSrv[pass == 2 && smooth ? 1 : 0],
+                                                               giOk ? m_giCpu : g_nullSrv,
                                                                m_ssrHitUav[pass == 1 ? 1 : 0]};
             for (UINT i = 0; i < kTable; i++)
                 g.dev->CopyDescriptorsSimple(1, {cpu.ptr + (pass * kTable + i) * g.srvInc}, views[i], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -676,6 +679,7 @@
                        MatSsrEnc() ? 1.0f : 0.0f, static_cast<float>(MatSsrFirst()),
                        MatSsrSky() && m_hizNearOverFar > 0 ? 1.0f : 0.0f, m_hizNearOverFar * 1.02f}; // the sky: near / w <= near / far
         memcpy(&k[16], m_matSsrBoxH, sizeof(m_matSsrBoxH)); // the box projection (the ps reads its cube's data as fragLib does)
+        k[31] = giOk ? static_cast<float>(MatSsrSpecOcc()) : 0.0f; // boxH[3].w: cubemap specular occlusion mode
         m_list->SetComputeRootSignature(m_matSsrRoot);
         m_list->SetComputeRoot32BitConstants(0, 32, k, 0);
         m_list->SetComputeRootDescriptorTable(1, gpu);

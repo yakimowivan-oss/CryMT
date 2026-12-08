@@ -622,6 +622,32 @@ void RunTestCommands()
                 g_giControl.todVox = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
             else if (_stricmp(name, "probeview") == 0) // probe debug view: 0 off, 1..5 cascades 0..4, 6 cascade 0 distances
                 g_giControl.probeView = std::min(std::max(v, 0), 6), keepGi = true, activateGi = false;
+            else if (_stricmp(name, "voxsky") == 0) // voxel sky fill from g_PS_SkyColor 1 / sun*skyFill 0
+                g_giControl.voxSky = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "voxsun") == 0) // voxel sun shadow cascades + coarse march fallback 1 / single level 0
+                g_giControl.voxSun = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "probeleak") == 0) // probe anti-leak (Chebyshev 0.001 + VisArea + relocation reset) 1 / old 0
+                g_giControl.probeLeak = v != 0 ? 1 : 0;
+            else if (_stricmp(name, "voxbounce") == 0) // voxel 2nd bounce from DDGI probes (0..50% or 0..0.5)
+            {
+                const int pct = (value > 0.0f && value <= 1.0f) ? static_cast<int>(value * 100.0f + 0.5f) : v;
+                g_giControl.voxBounce = std::min(std::max(pct, 0), 50), keepGi = true;
+            }
+            else if (_stricmp(name, "gibend") == 0) // giBendTex wind reprojection in gi.hlsl::filter() 1 / 0
+                g_giControl.giBend = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "gileafnorm") == 0) // stable foliage orientation in gi.hlsl::trace() 1 / 0
+                g_giControl.giLeafNorm = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "foliageopacity") == 0) // voxel foliage opacity (5..100% or 0.05..1.0)
+            {
+                const int pct = (value > 0.0f && value <= 1.0f) ? static_cast<int>(value * 100.0f + 0.5f) : v;
+                g_giControl.foliageOpacity = std::min(std::max(pct, 5), 100), keepGi = true;
+            }
+            else if (_stricmp(name, "voxinherit") == 0) // entered voxel cells inherit from level l+1 1 / zero 0
+                g_giControl.voxInherit = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "probeinit") == 0) // new (!valid) probes inherit from c+1 + 1-probe edge margin 1 / 0
+                g_giControl.probeInit = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "matssrspecocc") == 0) // Lagarde cubemap specular occlusion: 0 off, 1 on, 2 strong
+                g_giControl.matSsrSpecOcc = std::min(std::max(v, 0), 2), keepGi = true;
             else
                 known = false;
             if (activateGi)

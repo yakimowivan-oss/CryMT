@@ -487,6 +487,10 @@
         g.geometry = b.voxels && geometry > 0;
         g.geometryFoliage = geometry == 2;
         g.nearOcclusion = geometry > 0 ? (b.nearOcclusion > 0 ? b.nearOcclusion : 1.0f) : 0.0f;
+        if (g_giControl.foliageOpacity > 0)
+            g.foliageOpacity = std::min(std::max(g_giControl.foliageOpacity / 100.0f, 0.05f), 1.0f);
+        else
+            g.foliageOpacity = b.foliageOpacity;
         // Voxels page Num0: where the cells' opacity comes from.
         if (g_giControl.voxOpacity < 0)
             g_giControl.voxOpacity = b.opacityGeometry ? 1 : 0;

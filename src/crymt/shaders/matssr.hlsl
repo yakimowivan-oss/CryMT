@@ -18,6 +18,7 @@ Texture2D<float4> prevScene : register(t4);   // the previous frame's finished s
 TextureCube<float4> cube : register(t5);      // the materials' cube
 Texture2D<float4> blurScene : register(t6);   // the previous frame's scene halved level by level (RunSsrBlur), 6 levels
 Texture2D<float4> hitTex : register(t7);      // resolve: trace's, ps: resolve's result (the scene x weight, weight)
+Texture2D<float4> giTex : register(t8);       // full-size GI (a = giShare + 2 * flags) for cubemap specular occlusion
 RWTexture2D<float4> outHit : register(u0);
 SamplerState pointClamp : register(s0);
 SamplerState linearClamp : register(s1);
@@ -417,6 +418,14 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const float m = cube.SampleLevel(linearClamp, float3(1, 0, 0), 16).a;
     const float L = floor(-m);
     const float boxStrength = (-m - L) / 0.99;
+    const float zP = hiz.Load(p);
+    float3 H = 0; // world offset from camera
+    if (rd.w < 1.5 && zP > 0)
+    {
+        const float wP = F(7).z / zP;
+        const float3 s3 = float3((p.xy + 0.5) / screenSize * wP, wP);
+        H = s3.x * boxH[0].xyz + s3.y * boxH[1].xyz + s3.z * boxH[2].xyz + boxH[3].xyz;
+    }
     if (m < -7.5 && boxStrength >= 0.002)
     {
         const float yaw = cube.SampleLevel(linearClamp, float3(-1, 0, 0), 16).a;
@@ -424,25 +433,51 @@ float4 ps(float4 position : SV_Position) : SV_Target
                                 cube.SampleLevel(linearClamp, float3(0, 0, 1), 16).a);
         const float3 B = float3(cube.SampleLevel(linearClamp, float3(1, 0.5, 0.5), L - 1).a, cube.SampleLevel(linearClamp, float3(1, 0.5, -0.5), L - 1).a,
                                 cube.SampleLevel(linearClamp, float3(1, -0.5, 0.5), L - 1).a);
-        float3 H = 0; // the first-person view (its own depth range): at the camera
-        const float zP = hiz.Load(p);
-        if (rd.w < 1.5 && zP > 0)
-        {
-            const float wP = F(7).z / zP;
-            const float3 s3 = float3((p.xy + 0.5) / screenSize * wP, wP);
-            H = s3.x * boxH[0].xyz + s3.y * boxH[1].xyz + s3.z * boxH[2].xyz + boxH[3].xyz;
-        }
         cubeDir = BoxProject(rd.xyz, H, B, float2(cos(yaw), sin(yaw)), h, 0, saturate(boxStrength), 1);
     }
     const float3 cubeSeen = max(cube.SampleLevel(linearClamp, cubeDir, kr.a * 6).rgb, 0);
+    // Lagarde & de Rousiers 2014 specular occlusion for cubemap fallback only (does not dim direct sun/lamp highlights).
+    const float specOccMode = boxH[3].w;
+    const float first = rd.w >= 1.5;
+    float specOcc = 1.0;
+    const float rough = saturate(kr.a);
+    if (specOccMode > 0.5)
+    {
+        const int3 gp = (p.x == 0 && p.y == 0) ? int3(1, 0, 0) : p;
+        const float gw = giTex.Load(gp).w;
+        const float giFlags = floor(gw * 0.5);
+        const float giShare = giFlags > 0.5 ? saturate(gw - 2.0 * giFlags) : 0.0;
+        const float ao = 1.0 - giShare;
+        float3 V = -normalize(rd.xyz);
+        if (!first)
+        {
+            if (dot(H, H) > 1e-8)
+                V = normalize(-H);
+        }
+        else
+        {
+            const float2 uvp = (p.xy + 0.5) / screenSize;
+            const float3 sDir = uvp.x * boxH[0].xyz + uvp.y * boxH[1].xyz + boxH[2].xyz;
+            if (dot(sDir, sDir) > 1e-8)
+                V = normalize(-sDir);
+        }
+        const float NdotV = sqrt(saturate((dot(V, normalize(rd.xyz)) + 1.0) * 0.5));
+        specOcc = saturate(pow(max(NdotV + ao, 1e-4), exp2(-16.0 * rough - 1.0)) - 1.0 + ao);
+        if (specOccMode > 1.5)
+            specOcc *= specOcc;
+    }
     // Never more taken away than the cube's part added (k cube): the pixel cannot go below what it was without it.
     // So without B, and for the first-person view's stock materials unless its setting (firstMode) says B: their reflectance
     // (SCAR 1.1 %, the suit 1.6 % at x4; a dielectric has 4 %) shows only by the engine's light factor (6 in the sun).
     // Physical ones (a .pbr companion: imported weapons) take B with it.
-    const bool first = rd.w >= 1.5;
     const bool asB = first && !physical ? firstMode > 1.5 : lightFree > 0.5;
     if (!asB)
-        return float4(max((h.rgb - cubeSeen * h.a) * kr.rgb * strength, -kr.rgb * cubeSeen), 0);
+    {
+        const float s0 = min(strength, 1);
+        const float3 baseDiff = (h.rgb - cubeSeen * h.a) * kr.rgb * strength;
+        const float3 occDiff = specOccMode > 0.5 ? cubeSeen * (1 - h.a * s0) * kr.rgb * (1 - specOcc) : 0;
+        return float4(max(baseDiff - occDiff, -kr.rgb * cubeSeen), 0);
+    }
     // B: the engine's reflection is its LDR cube x the light on the surface x the reflectance: up to 4 x the reflectance in
     // the sun, next to nothing in the dark. In its place the scene's own brightness (the hits, the cube brought back to it)
     // x the reflectance (k / the light, which the direction's length carries; at most 1). The cube is brighter than the
@@ -457,9 +492,12 @@ float4 ps(float4 position : SV_Position) : SV_Target
         reflectance = min(reflectance * (1 + 5 * exp(-m / 0.06)), 1);
         dark *= dark;
     }
+    const float reflMax = max(reflectance.r, max(reflectance.g, reflectance.b));
+    const float mirrorKeep = saturate((0.18 - rough) / 0.18) * saturate((reflMax - 0.08) / 0.5) * 0.65;
+    const float cubeOcc = lerp(specOcc, 1.0, mirrorKeep);
     const float3 cubeScene = -2 * log(max(1 - cubeSeen, 0.004)) / max(encScale, 0.01);
     const float s = min(strength, 1);
-    const float3 all = reflectance * (h.rgb * s + cubeScene * (1 - h.a * s) * dark);
+    const float3 all = reflectance * (h.rgb * s + cubeScene * (1 - h.a * s) * dark * cubeOcc);
     return float4(max(all - kr.rgb * cubeSeen, -kr.rgb * cubeSeen), 0);
 }
 )CRYMT"

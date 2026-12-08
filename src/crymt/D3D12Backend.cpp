@@ -437,8 +437,8 @@ constexpr int kVoxLevels = 4;  // cells of voxelSize (0.25 m), 2, 4 and 8 times 
 // VisAreas, the roof, the probes' atlases (t41 light and states, t42 distances).
 constexpr UINT kGiVoxTable = 9 * kVoxLevels + 6; // ... t41, t42 the probes' atlases, t43 the foliage mask, t44 the bent vegetation's move
 constexpr UINT kProbeCascades = 5; // GI v2's probe cascades (kGiShader's kProbeCascades: 0.5 .. 8 m apart)
-constexpr UINT kVoxTable = 23; // descriptors per table: t0..t2, u0..u19 (u6/u7 the light direction, u8..u19 the six
-                               // directions: CRYMT_GI_DIRLIGHT)
+constexpr UINT kVoxUavBase = 19; // descriptors per table: t0..t18 (19 SRVs), then u0..u19 (20 UAVs)
+constexpr UINT kVoxTable = kVoxUavBase + 20; // u6/u7 the light direction, u8..u19 the six directions: CRYMT_GI_DIRLIGHT
 const char* const kVoxShader =
 #include "shaders/vox.hlsl"
     ;
@@ -629,16 +629,17 @@ public:
         sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sd.Texture2D.MipLevels = 1;
         g.dev->CreateShaderResourceView(backbuffer->res, &sd, at(2));
-        VoxUav(at(3), 0, 0);
-        g.dev->CreateUnorderedAccessView(m_voxView, nullptr, nullptr, at(4));
-        VoxUav(at(5), -1);
-        VoxUav(at(6), 0, 1);
-        VoxUav(at(7), 0, 2);
-        VoxUav(at(8), 0, 3);
-        L1Uav(at(9), -1);
-        L1Uav(at(10), -1);
+        ClearVoxExtraSrvs([&](int idx) { return at(idx); });
+        VoxUav(at(kVoxUavBase + 0), 0, 0);
+        g.dev->CreateUnorderedAccessView(m_voxView, nullptr, nullptr, at(kVoxUavBase + 1));
+        VoxUav(at(kVoxUavBase + 2), -1);
+        VoxUav(at(kVoxUavBase + 3), 0, 1);
+        VoxUav(at(kVoxUavBase + 4), 0, 2);
+        VoxUav(at(kVoxUavBase + 5), 0, 3);
+        L1Uav(at(kVoxUavBase + 6), -1);
+        L1Uav(at(kVoxUavBase + 7), -1);
         for (int f = 0; f < 12; f++)
-            SixUav(at(11 + f), f % 6, -1);
+            SixUav(at(kVoxUavBase + 8 + f), f % 6, -1);
         float toWorld[16];
         RigidInverse(m_giView, toWorld);
         float c[kVoxConstants] = {};
@@ -1426,6 +1427,9 @@ private:
     ID3D12PipelineState* m_voxPsoInject = nullptr; // the engine cube's face into the levels (kVoxShader "inject")
     ID3D12Resource* m_voxRoof = nullptr;          // its texture, R8 at half level 0's resolution
     float m_giSun[8] = {};                        // the last scene's sun (DlssSceneInfo::sun): towards it, valid, colour
+    float m_giSkyColor[3] = {};                   // g_PS_SkyColor read from scene shader constants for voxel sky lighting
+    bool m_giSkyValid = false;
+    int m_prevVoxSky = -1, m_prevVoxSun = -1, m_prevVoxBounce = -1; // live switch tracking for auto voxel relight
     float m_giLamps[kGiLamps][12] = {};                  // and its lamps (DlssSceneInfo::lamps)
     uint32_t m_giLampCount = 0;
     float m_giVisAreas[16][40] = {};              // and the VisAreas near the camera (DlssSceneInfo::visAreas)

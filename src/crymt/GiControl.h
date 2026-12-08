@@ -205,6 +205,17 @@ struct GiControl
     std::atomic<int> cpuOpt2{1}; // CPU bundle 2: Hold L1, recorder filter, ZListOwn plain res, 2K SRV cache, StreamBind, L1 PSO/PBR (crymt_gictl cpuopt2 0/1; 1 default)
     std::atomic<int> rtOpt{1}; // RT engine hot-paths: CommitConstants, SetTexturesRT, CbWrite + SliceHeap batching (crymt_gictl rtopt 0/1; 1 default)
     std::atomic<int> cbufferVeg{-1}; // e_cbuffer vs vegetation/sprites: 0 engine, 1 skip CVegetation, 2 skip CVegetation + octree AABB pad, 3 skip octree nodes too; -1 as CRYMT_CBUFFER_VEG
+    // GI quality pass switches (live A/B via crymt_gictl and panel):
+    std::atomic<int> voxSky{1};        // off-screen voxels sky color from g_PS_SkyColor 1 / sun*skyFill 0
+    std::atomic<int> voxSun{1};        // sun cascades + coarse-level march fallback in vox.hlsl::light() 1 / single level 0
+    std::atomic<int> probeLeak{1};     // DDGI Chebyshev floor 0.001 + VisArea penalty + relocation hysteresis reset 1 / old 0
+    std::atomic<int> voxBounce{0};     // 2nd bounce into vox.hlsl::light() from DDGI probes, percent 0..50 (0 off by default)
+    std::atomic<int> giBend{1};        // giBendTex wind reprojection in gi.hlsl::filter() 1 / camera reproj only 0
+    std::atomic<int> giLeafNorm{1};    // stable cone/probe orientation on foliage mask in gi.hlsl::trace() 1 / depth normal 0
+    std::atomic<int> foliageOpacity{-1}; // voxel foliage opacity percent (5..100), -1 as GiSettings::foliageOpacity
+    std::atomic<int> voxInherit{1};    // entered voxel cells inherit from level l+1 1 / zero 0
+    std::atomic<int> probeInit{1};     // new (!valid) probes inherit from cascade c+1 + 1-probe warmup margin 1 / old 0
+    std::atomic<int> matSsrSpecOcc{1}; // Lagarde cubemap specular occlusion in matssr.hlsl: 0 off, 1 on, 2 strong
 };
 extern GiControl g_giControl;
 

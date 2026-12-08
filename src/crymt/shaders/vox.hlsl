@@ -15,6 +15,12 @@ Texture2D<float4> depthTex : register(t0);  // update: scene depth (r); view: th
 Texture2D<float4> colourTex : register(t1);
 Texture2D<float4> sceneTex : register(t2);
 Texture2D<float> foliageTex : register(t2); // update: the z-prepass's foliage mask (1 on alpha-tested surfaces), null without
+Texture2D<float> sunMaps[4] : register(t3); // light: sun shadow cascades (NoteSunMap)
+Texture3D<float4> coarseVox[3] : register(t7); // update/light: levels 1..3 as SRV while finer levels update
+Texture3D<float4> coarseL1 : register(t10);    // update: level l+1 light direction
+Texture3D<float3> coarseSix[6] : register(t11); // update: level l+1 six directions
+Texture2D<float4> voxProbeTex : register(t17); // light: DDGI probe atlas for optional 2nd bounce
+Texture2D<float4> voxProbeDepthTex : register(t18);
 RWTexture3D<float4> voxels : register(u0);
 RWTexture2D<float4> viewOut : register(u1);
 RWTexture3D<uint> occupancy : register(u1); // update: the voxelized geometry's frame stamps (levels 0-2)
@@ -28,15 +34,23 @@ RWTexture3D<float4> voxelsDst : register(u2);
 RWTexture3D<float4> voxels1 : register(u3); // view: grid levels 1..3 (their first cells in worldToPrevClip rows 1..3)
 RWTexture3D<float4> voxels2 : register(u4);
 RWTexture3D<float4> voxels3 : register(u5);
-cbuffer VoxLamps : register(b1) // light: the lamps (DlssSceneInfo::lamps), world metres
+cbuffer VoxLamps : register(b1) // light: the lamps (DlssSceneInfo::lamps), world metres + sun cascades + coarse grid
 {
     float4 lampPos[24];    // xyz, radius (kGiLamps)
     float4 lampColour[24]; // rgb (HDR, times CRYMT_GI_LAMPS), the cosine of a projector's half angle (-2: a point light)
     float4 lampDir[24];    // a projector's direction
     float4 lampCount;
+    row_major float4x4 sunCascade[4];
+    float4 sunCascadeInfo; // x: cascade count, z: 2nd bounce factor from probes (0..0.5)
+    float4 sunCascadeBias; // per-cascade shadow depth bias
+    float4 sunCascadeFar;  // per-cascade 1 / lightFar
+    float4 coarseGrid[4];  // xyz: prevGridMin of level k, w: 1 if SRV ready & k > l
+    int4 voxExtraFlags;    // x: level l, y: coarseSix ready, z: voxSun on, w: voxInherit on
 };
 SamplerState pointClamp : register(s0);
 SamplerState linearClamp : register(s1);
+SamplerComparisonState shadowCmp : register(s2);
+SamplerState linearWrap : register(s3);
 RWTexture3D<unorm float4> dirSrc : register(u3); // downsample: the per-axis opacity, the mip below (grid mip 2 and up)
 RWTexture3D<unorm float4> dirDst : register(u4); // and the one written
 RWTexture3D<unorm float> roofOut : register(u5);  // roof: cover above per cell of level 0 at half its resolution
@@ -177,12 +191,50 @@ void update(uint3 id : SV_DispatchThreadID)
     bool entered = any(cell < pg) || any(cell >= pg + n);
     if (entered)
     {
-        v = 0; // entered the grid now: nothing known
+        v = 0; // entered the grid now: inherit from level l+1 when available, else zero
         if (voxFlags & 1)
             l1Grid[id] = 0;
         if (voxFlags & 2)
             [unroll] for (int f0 = 0; f0 < 6; f0++)
                 SixStore(f0, id, 0);
+        const int lvl = voxExtraFlags.x;
+        if (voxExtraFlags.w != 0 && lvl < 3 && coarseGrid[lvl + 1].w > 0.5)
+        {
+            const int kUp = lvl + 1;
+            const float3 cWorld = (cell + 0.5) * voxelSize;
+            const float vsUp = voxelSize * 2.0;
+            const float3 gUp = coarseGrid[kUp].xyz;
+            if (all(cWorld > (gUp + 2.0) * vsUp) && all(cWorld < (gUp + n - 2.0) * vsUp))
+            {
+                const float3 uvwUp = cWorld / (vsUp * n);
+                v = kUp == 1 ? coarseVox[0].SampleLevel(linearWrap, uvwUp, 0) :
+                    kUp == 2 ? coarseVox[1].SampleLevel(linearWrap, uvwUp, 0) :
+                               coarseVox[2].SampleLevel(linearWrap, uvwUp, 0);
+                if (voxFlags & 1)
+                    l1Grid[id] = coarseL1.SampleLevel(linearWrap, uvwUp, 0);
+                if (voxFlags & 2)
+                {
+                    if (voxExtraFlags.y != 0)
+                        [unroll] for (int f1 = 0; f1 < 6; f1++)
+                        {
+                            float3 c6;
+                            [forcecase] switch (f1)
+                            {
+                            case 0: c6 = coarseSix[0].SampleLevel(linearWrap, uvwUp, 0); break;
+                            case 1: c6 = coarseSix[1].SampleLevel(linearWrap, uvwUp, 0); break;
+                            case 2: c6 = coarseSix[2].SampleLevel(linearWrap, uvwUp, 0); break;
+                            case 3: c6 = coarseSix[3].SampleLevel(linearWrap, uvwUp, 0); break;
+                            case 4: c6 = coarseSix[4].SampleLevel(linearWrap, uvwUp, 0); break;
+                            default: c6 = coarseSix[5].SampleLevel(linearWrap, uvwUp, 0); break;
+                            }
+                            SixStore(f1, id, c6);
+                        }
+                    else
+                        [unroll] for (int f2 = 0; f2 < 6; f2++)
+                            SixStore(f2, id, v.rgb);
+                }
+            }
+        }
     }
     bool track = prevGridMin.w > 0; // the geometry's levels keep which cells the screen coloured
     if (track && entered)
@@ -315,8 +367,21 @@ void update(uint3 id : SV_DispatchThreadID)
                     float3 c = colourTex.SampleLevel(linearClamp, puv, 0).rgb;
                     if (pc.w > 0 && all(puv >= 0) && all(puv <= 1) && Finite3(c) && !WeaponAt(puv))
                     {
+                        c = clamp(c, 0, 8);
                         float trust = saturate(kColourTrust / dist);
-                        v.rgb = v.a > 0.01 ? lerp(v.rgb, clamp(c, 0, 8), 0.25 * trust) : clamp(c, 0, 8) * trust;
+                        const bool freshBack = v.a <= 0.01;
+                        if (voxFlags & 2)
+                        {
+                            if (dot(surfN, surfN) > 0)
+                                ScreenSix(id, surfN, c, trust, freshBack);
+                            else
+                                [unroll] for (int fb = 0; fb < 6; fb++)
+                                    SixStore(fb, id, freshBack ? c * trust : lerp(SixLoad(fb, id), c, 0.25 * trust));
+                        }
+                        if ((voxFlags & 1) && dot(surfN, surfN) > 0)
+                            ScreenL1(id, v, surfN, c, trust);
+                        else
+                            v.rgb = v.a > 0.01 ? lerp(v.rgb, c, 0.25 * trust) : c * trust;
                         v.a = lerp(v.a, 1, 0.5);
                         if (track)
                             seen[id] = 1;
@@ -377,13 +442,70 @@ float3 LampLight(int3 cell, float3 N, bool flat, int3 g, int n)
     return sum;
 }
 
+// Optional 2nd bounce from DDGI probes into off-screen voxel light (b1 sunCascadeInfo.z > 0).
+float2 VoxOctEncode(float3 n)
+{
+    n /= abs(n.x) + abs(n.y) + abs(n.z);
+    const float2 s = float2(n.x >= 0 ? 1.0 : -1.0, n.y >= 0 ? 1.0 : -1.0);
+    return n.z >= 0 ? n.xy : (1 - abs(n.yx)) * s;
+}
+float3 VoxProbeIrradiance(float3 P, float3 N)
+{
+    static const int3 kPN = int3(32, 32, 16);
+    static const float2 kPA = float2(1024 * 5, 1152);
+    static const float2 kPDA = float2(1024 * 5, 1024);
+    const float3 eye = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
+    const float2 oct = VoxOctEncode(N) * 0.5 + 0.5;
+    [unroll] for (int c = 0; c < 5; c++)
+    {
+        const float sp = 0.5 * (1 << c);
+        const int3 origin = (int3)floor(eye / sp) - kPN / 2;
+        const float3 Pb = P + N * (0.25 * sp);
+        const float3 g = Pb / sp - 0.5 - origin;
+        const float3 room = min(g, (kPN - 1) - g);
+        if (min(room.x, min(room.y, room.z)) >= 1.0)
+        {
+            const int3 base = (int3)floor(g);
+            const float3 f = g - base;
+            float3 sum = 0;
+            float weights = 0;
+            [unroll] for (int i = 0; i < 8; i++)
+            {
+                const int3 off = int3(i & 1, (i >> 1) & 1, i >> 2);
+                const int3 wc = origin + base + off;
+                const int3 s3 = wc & (kPN - 1);
+                const int slot = s3.x + s3.y * kPN.x + s3.z * kPN.x * kPN.y;
+                const float4 state = voxProbeTex.Load(int3(1024 * c + (slot & 127), 1024 + (slot >> 7), 0));
+                if (state.w < 1 || any(state.xyz != float3(wc & 1023)))
+                    continue;
+                const float3 tri = lerp(1 - f, f, (float3)off);
+                const float3 probePos = (wc + 0.5) * sp + voxProbeTex.Load(int3(1024 * c + 128 + (slot & 127), 1024 + (slot >> 7), 0)).xyz;
+                const float facing = (dot(normalize(probePos - P), N) + 1) * 0.5;
+                float w = (facing * facing + 0.2) * lerp(1, 0.02, saturate((state.w - 1.4) / 0.4));
+                const float3 fromProbe = Pb - probePos;
+                const float dist = length(fromProbe);
+                const float2 dOct = VoxOctEncode(fromProbe / max(dist, 1e-4)) * 0.5 + 0.5;
+                const int2 dTile = int2(slot & 127, slot >> 7) * 8 + int2(1024 * c, 0);
+                const float2 m = voxProbeDepthTex.SampleLevel(linearClamp, (dTile + 1 + dOct * 6) / kPDA, 0).xy;
+                const float variance = abs(m.y - m.x * m.x);
+                const float over = max(dist - m.x, 0);
+                const float chebyshev = dist <= m.x ? 1 : variance / (variance + over * over);
+                w *= max(chebyshev * chebyshev * chebyshev, 0.001) * tri.x * tri.y * tri.z;
+                const int2 lTile = int2(slot & 127, slot >> 7) * 8 + int2(1024 * c, 0);
+                sum += voxProbeTex.SampleLevel(linearClamp, (lTile + 1 + oct * 6) / kPA, 0).rgb * w;
+                weights += w;
+            }
+            return weights > 1e-6 ? sum / weights : 0;
+        }
+    }
+    return 0;
+}
+
 // Light for cells the voxelized geometry made solid but the screen never coloured (seen 0), at every update of the level
 // (the time of day moves): the sun's colour (row 1 of worldToPrevClip, which this pass does not need) times an albedo
-// (row 2 x), on the side the opacity of the six neighbours says faces the sun (row 0 xyz, towards it), where a march
-// through this level towards it finds no cover; plus a sky fill (row 2 y, a share of the sun's colour, more facing up)
-// where a march straight up finds open sky (none under a roof); plus the lamps (b1). Row 2 z: also cells the screen
-// coloured (CRYMT_GI_LAMPTEST). A quarter of the way to it per update: lamps culled, broken or moving fade instead of
-// switching the cells' light from one update to the next.
+// (row 2 x), on the side the opacity of the six neighbours says faces the sun (row 0 xyz, towards it), via sun cascades
+// or a march through this and coarser levels; plus real sky colour (row 3 rgb) where a march straight up finds open sky;
+// plus the lamps (b1) and optional 2nd bounce from DDGI probes.
 [numthreads(4, 4, 4)]
 void light(uint3 id : SV_DispatchThreadID)
 {
@@ -407,30 +529,117 @@ void light(uint3 id : SV_DispatchThreadID)
     float4 material = albedo[id];
     float3 surface = worldToPrevClip[2].x * (material.a > 0 ? material.rgb / 0.5 : 1);
     float3 albedoSun = worldToPrevClip[1].rgb * surface;
-    float3 sky = albedoSun * worldToPrevClip[2].y * (flat ? 0.75 : 0.5 + 0.5 * N.z);
+    float3 sky = worldToPrevClip[3].rgb * surface * (flat ? 0.75 : 0.5 + 0.5 * N.z);
     float cover = 0;
-    float3 p = cell + 0.5 + L * 1.5;
     const int sunSteps = worldToPrevClip[2].w > 0 ? (int)worldToPrevClip[2].w : 24; // CRYMT_GI_SUNMARCH, cells of this level
-    [loop] for (int i = 0; i < sunSteps && cover < 0.95 && facing > 0; i++)
+    if (facing > 0)
     {
-        int3 c = (int3)floor(p);
-        if (any(c < g) || any(c >= g + n))
-            break;
-        cover += (1 - cover) * voxels[Wrap(c)].a;
-        p += L;
+        if (voxExtraFlags.z != 0)
+        {
+            bool inCascade = false;
+            if (sunCascadeInfo.x > 0.5)
+            {
+                float3 pShort = cell + 0.5 + L * 1.5;
+                [loop] for (int i0 = 0; i0 < 3 && cover < 0.95; i0++)
+                {
+                    int3 c0 = (int3)floor(pShort);
+                    if (any(c0 < g) || any(c0 >= g + n))
+                        break;
+                    cover += (1 - cover) * voxels[Wrap(c0)].a;
+                    pShort += L;
+                }
+                if (cover < 0.95)
+                {
+                    const float3 eye = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
+                    const float3 biasWorld = (flat ? L * 1.15 : N * 0.75 + L * 0.85) * voxelSize;
+                    const float3 posRelEye = (cell + 0.5) * voxelSize + biasWorld - eye;
+                    [unroll] for (int sc = 0; sc < 4; sc++)
+                    {
+                        if (sc < (int)sunCascadeInfo.x)
+                        {
+                            float4 clip = mul(float4(posRelEye, 1), sunCascade[sc]);
+                            if (clip.w > 0)
+                            {
+                                float2 suv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+                                float zCmp = clip.z - (0.35 * voxelSize * sunCascadeFar[sc] + sunCascadeBias[sc]);
+                                if (all(suv > 0.02) && all(suv < 0.98) && zCmp > 0.0001 && zCmp < 0.999)
+                                {
+                                    float vis = sunMaps[sc].SampleCmpLevelZero(shadowCmp, suv, zCmp);
+                                    cover = max(cover, 1 - vis);
+                                    inCascade = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!inCascade && cover < 0.95)
+            {
+                float3 p = cell + 0.5 + L * 1.5;
+                bool exited = false;
+                [loop] for (int i = 0; i < sunSteps && cover < 0.95; i++)
+                {
+                    int3 c = (int3)floor(p);
+                    if (any(c < g) || any(c >= g + n))
+                    {
+                        exited = true;
+                        break;
+                    }
+                    cover += (1 - cover) * voxels[Wrap(c)].a;
+                    p += L;
+                }
+                if (exited && cover < 0.95)
+                {
+                    float3 pw = p * voxelSize;
+                    [unroll] for (int k = 1; k < 4; k++)
+                    {
+                        if (k > voxExtraFlags.x && cover < 0.95 && coarseGrid[k].w > 0.5)
+                        {
+                            const float vsK = voxelSize * exp2(k - voxExtraFlags.x);
+                            const float3 gK = coarseGrid[k].xyz;
+                            [loop] for (int s = 0; s < 24 && cover < 0.95; s++)
+                            {
+                                float3 ck = floor(pw / vsK);
+                                if (any(ck < gK + 2) || any(ck >= gK + n - 2))
+                                    break;
+                                float ca = k == 1 ? coarseVox[0].SampleLevel(linearWrap, pw / (vsK * n), 0).a :
+                                           k == 2 ? coarseVox[1].SampleLevel(linearWrap, pw / (vsK * n), 0).a :
+                                                    coarseVox[2].SampleLevel(linearWrap, pw / (vsK * n), 0).a;
+                                cover += (1 - cover) * ca;
+                                pw += L * vsK;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            float3 p = cell + 0.5 + L * 1.5;
+            [loop] for (int i = 0; i < sunSteps && cover < 0.95; i++)
+            {
+                int3 c = (int3)floor(p);
+                if (any(c < g) || any(c >= g + n))
+                    break;
+                cover += (1 - cover) * voxels[Wrap(c)].a;
+                p += L;
+            }
+        }
     }
     float roof = 0;
-    p = cell + 0.5 + float3(0, 0, 1.5);
+    float3 pr = cell + 0.5 + float3(0, 0, 1.5);
     [loop] for (int j = 0; j < 24 && roof < 0.95; j++)
     {
-        int3 c = (int3)floor(p);
+        int3 c = (int3)floor(pr);
         if (any(c < g) || any(c >= g + n))
             break;
         roof += (1 - roof) * voxels[Wrap(c)].a;
-        p.z += 1;
+        pr.z += 1;
     }
-    const float sunPart = albedoSun * facing * (1 - cover);
-    const float3 rest = sky * (1 - roof) + surface * LampLight(cell, N, flat, g, n);
+    const float3 sunPart = albedoSun * facing * (1 - cover);
+    const float3 secondBounce = sunCascadeInfo.z > 0.001 ? min(VoxProbeIrradiance((cell + 0.5) * voxelSize, flat ? float3(0, 0, 1) : N), 2.5) * sunCascadeInfo.z : 0;
+    const float3 rest = sky * (1 - roof) + surface * (LampLight(cell, N, flat, g, n) + secondBounce);
     const float lightBlend = (voxFlags & 4) ? 0.75 : 0.25;
     if (voxFlags & 3)
     {

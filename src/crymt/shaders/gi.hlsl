@@ -107,6 +107,28 @@ int VisAreaAt(float3 P)
 // 1 inside one of the VisAreas near the camera, else 0.
 float VisInside(float3 P) { return VisAreaAt(P) >= 0 ? 1 : 0; }
 
+bool InVisArea(int k, float3 P)
+{
+    int b = 1 + k * 10;
+    float4 box = visAreas[b], zr = visAreas[b + 1];
+    if (any(P.xy < box.xy - 0.15) || any(P.xy > box.zw + 0.15) || P.z < zr.x - 0.15 || P.z > zr.y + 0.15)
+        return false;
+    int n = (int)zr.z;
+    bool odd = false;
+    float edge = 1e9;
+    [loop] for (int i = 0; i < n; i++)
+    {
+        int j = i + 1 == n ? 0 : i + 1;
+        float4 pa = visAreas[b + 2 + i / 2], pc = visAreas[b + 2 + j / 2];
+        float2 a = (i & 1) ? pa.zw : pa.xy, c = (j & 1) ? pc.zw : pc.xy;
+        if ((a.y > P.y) != (c.y > P.y) && P.x < a.x + (P.y - a.y) * (c.x - a.x) / (c.y - a.y))
+            odd = !odd;
+        float2 e = c - a, w = P.xy - a;
+        edge = min(edge, length(w - e * saturate(dot(w, e) / max(dot(e, e), 1e-6))));
+    }
+    return odd || edge < 0.15;
+}
+
 // The room the GI's cones start in (CRYMT_GI_ROOMLIGHT, visAreas[0].y): its VisArea's box (with the 0.3 m margin);
 // samples outside it bring no light, they still block. Sunlit roofs and outer walls came in through the coarse mips of
 // thin walls (the user, village 2026-11-13: "the sun outside lights the walls inside, they are overexposed"; the GI
@@ -287,6 +309,45 @@ float3 LoadL1(int level, float3 X)
     if (level == 2)
         return l1Tex2.Load(c).xyz;
     return l1Tex3.Load(c).xyz;
+}
+
+float3 LoadSixFace(int level, int face, int4 c)
+{
+    [forcecase] switch (level * 6 + face)
+    {
+    case 0: return sixTex[0].Load(c);
+    case 1: return sixTex[1].Load(c);
+    case 2: return sixTex[2].Load(c);
+    case 3: return sixTex[3].Load(c);
+    case 4: return sixTex[4].Load(c);
+    case 5: return sixTex[5].Load(c);
+    case 6: return sixTex[6].Load(c);
+    case 7: return sixTex[7].Load(c);
+    case 8: return sixTex[8].Load(c);
+    case 9: return sixTex[9].Load(c);
+    case 10: return sixTex[10].Load(c);
+    case 11: return sixTex[11].Load(c);
+    case 12: return sixTex[12].Load(c);
+    case 13: return sixTex[13].Load(c);
+    case 14: return sixTex[14].Load(c);
+    case 15: return sixTex[15].Load(c);
+    case 16: return sixTex[16].Load(c);
+    case 17: return sixTex[17].Load(c);
+    case 18: return sixTex[18].Load(c);
+    case 19: return sixTex[19].Load(c);
+    case 20: return sixTex[20].Load(c);
+    case 21: return sixTex[21].Load(c);
+    case 22: return sixTex[22].Load(c);
+    default: return sixTex[23].Load(c);
+    }
+}
+
+float3 LoadSixToward(int level, float3 X, float3 dir)
+{
+    const int4 c = GridCell(level, X);
+    const float3 w2 = dir * dir;
+    return w2.x * LoadSixFace(level, dir.x > 0 ? 1 : 0, c) + w2.y * LoadSixFace(level, dir.y > 0 ? 3 : 2, c) +
+           w2.z * LoadSixFace(level, dir.z > 0 ? 5 : 4, c);
 }
 
 // The cone samples the finest grid level that holds it and has a mip as coarse as its diameter (mip m of level l has
@@ -733,7 +794,7 @@ float4 RayTrace(float3 O, float3 dir, float reach, float jitter, out float hit)
             if (v.a > 0.004) // the cells' light direction only where there is a cell
             {
                 if (visAreas[0].z > 1.5)
-                    v.rgb = SixToward(level, X, 0, dir);
+                    v.rgb = LoadSixToward(level, X, dir);
                 else if (visAreas[0].z > 0.5)
                     v.rgb *= max(1 - dot(LoadL1(level, X), dir), 0);
             }
@@ -793,11 +854,15 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
     const bool frozen = (probeOption & 2) != 0;
     const bool fast = (probeOption & 1) != 0;
     const bool wake = (probeOption & 16) != 0;
-    const float hot = fast ? offsetHot.w : 0;
-    const bool calm = !wake && hot < -7.5;
+    const bool leakFix = (options & (1u << 24)) != 0;
+    const bool initFix = (options & (1u << 26)) != 0;
+    const bool reloc = leakFix && valid && offsetHot.w >= 99.5;
+    const float rawHot = (valid && offsetHot.w >= 99.5) ? (offsetHot.w - 100.0) : offsetHot.w;
+    const float hot = fast ? rawHot : 0;
+    const bool calm = !wake && !reloc && hot < -7.5;
     const uint base = wake ? 3u : ((4u << c) - 1u); // every 4th, 8th, 16th, 32nd, 64th frame; calm probes half as often
     const uint period = calm ? base * 2 + 1 : base;
-    const bool due = !valid || (!frozen && (hot > 0.5 || (((uint)slot + (uint)frame) & period) == 0));
+    const bool due = !valid || (!frozen && (reloc || hot > 0.5 || (((uint)slot + (uint)frame) & period) == 0));
     float4 ray = 0;
     float3 dir = 0;
     float hit = 0;
@@ -893,14 +958,41 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
     const float var = valid ? lerp(varPrev, dev * dev, 0.1) : noise * noise;
     const float fastL = valid ? lerp(oldFast, meanL, 0.4) : meanL;
     const bool drift = fast && valid && abs(fastL - oldL) > 2.5 * sigma + 0.05 * max(fastL, oldL) + 0.002;
-    float4 light = valid ? lerp(fresh, old, (drift || wake) ? 0.6 : 0.95) : fresh;
+    float4 inherited = 0;
+    float inheritW = 0;
+    if (!valid && initFix && c < kProbeCascades - 1 && temporal > 0)
+    {
+        const float3 P0 = ProbePos(wc, c);
+        const int cUp = c + 1;
+        const float spUp = CascadeSpacing(cUp);
+        const int3 origUp = ProbeOrigin(cUp);
+        const float3 gUp = P0 / spUp - 0.5 - origUp;
+        const int3 baseUp = (int3)floor(gUp);
+        const float3 fUp = saturate(gUp - baseUp);
+        [unroll] for (int iu = 0; iu < 8; iu++)
+        {
+            const int3 offU = int3(iu & 1, (iu >> 1) & 1, iu >> 2);
+            const int3 wcU = origUp + baseUp + offU;
+            const int slotU = ProbeSlot(wcU);
+            const float4 stU = historyTex.Load(int3(ProbeStateTexel(slotU, cUp), 0));
+            if (stU.w < 1 || any(stU.xyz != ProbeKey(wcU)))
+                continue;
+            const float3 triU = lerp(1 - fUp, fUp, (float3)offU);
+            const float wu = triU.x * triU.y * triU.z;
+            inherited += historyTex.Load(int3(ProbeTile(slotU, cUp) + int2(tid.xy), 0)) * wu;
+            inheritW += wu;
+        }
+    }
+    const float hyst = reloc ? 0.35 : (drift || wake) ? 0.6 : 0.95;
+    float4 light = valid ? lerp(fresh, old, hyst) : (inheritW > 1e-3 ? lerp(fresh, inherited / inheritW, 0.80) : fresh);
     if (drift)
     {
         light.rgb *= clamp(fastL / max(dot(light.rgb, kLumP), 1e-4), 0.25, 4);
         InterlockedOr(g_probeHot, 1u);
     }
     outTex[texel] = light;
-    probeDepthOut[dt] = float4(valid ? lerp(freshM, oldM, 0.95) : freshM, fastL, var);
+    probeDepthOut[dt] = float4(valid ? lerp(freshM, oldM, reloc ? 0.35 : 0.95) : freshM,
+                               (!valid && inheritW > 1e-3) ? dot(light.rgb, kLumP) : fastL, var);
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0)
     {
@@ -943,8 +1035,19 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
         if (underground)
             moved.z += upMin + 0.25 * sp;
         else if (frontMin < 0.3 * sp)
-            moved -= frontDir * (0.3 * sp - frontMin);
-        outTex[ot] = float4(clamp(moved, -0.45 * sp, 0.45 * sp), !fast ? 0 : g_probeHot != 0 ? 12 : max(hot - 1, -8));
+            moved -= frontDir * (leakFix ? min(0.3 * sp - frontMin, 0.25 * sp) : (0.3 * sp - frontMin));
+        const float3 clampedMoved = clamp(moved, -0.45 * sp, 0.45 * sp);
+        const bool bigShift = leakFix && valid && length(clampedMoved - offset) > 0.05 * sp;
+        float nextW = !fast ? 0 : g_probeHot != 0 ? 12 : max(hot - 1, -8);
+        if (!valid && initFix && fast)
+            nextW = max(nextW, 4);
+        if (bigShift)
+            nextW = 102.0;
+        else if (reloc && offsetHot.w > 101.5)
+            nextW = 101.0;
+        else if (reloc)
+            nextW = fast ? 12.0 : 0.0;
+        outTex[ot] = float4(clampedMoved, nextW);
     }
 }
 
@@ -953,22 +1056,30 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 // out). The point is moved off the surface towards the normal and the camera (DDGI's bias: a surface's own distance
 // otherwise fails the visibility). inside: how far P lies in the probe grid (0 at its edge, 1 from two probes in), for
 // the blend with the cones.
-float4 ProbeLight(float3 P, float3 N, int c, out float inside)
+float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out float inside)
 {
     const float sp = CascadeSpacing(c);
     const int3 origin = ProbeOrigin(c);
     const float3 V = normalize(float3(toWorldX.w, toWorldY.w, toWorldZ.w) - P);
-    const float3 Pb = P + (N * 0.2 + V * 0.8) * (0.3 * sp);
+    const float3 Pb = P + ((omniLeaf ? float3(0, 0, 0.25) : N * 0.2) + V * 0.8) * (0.3 * sp);
     const float3 g = Pb / sp - 0.5 - origin;
     const float3 room = min(g, (kProbeN - 1) - g);
+    const bool leakFix = (options & (1u << 24)) != 0;
+    const bool initFix = (options & (1u << 26)) != 0;
     // The outer cascade hands over to the cones over its last 6 probes (2 before 2026-11-14: walking at mine the probes'
-    // edge was a step, a wall x0.89 -> x0.69 against no GI from 15 to 22 m); the near one to the outer over 2.
-    inside = saturate(min(room.x, min(room.y, room.z)) / (c == kProbeCascades - 1 ? 6 : 2));
+    // edge was a step, a wall x0.89 -> x0.69 against no GI from 15 to 22 m); the near one to the outer over 2 (with a
+    // 1-probe warmup margin when initFix is on).
+    if (initFix && c < kProbeCascades - 1)
+        inside = saturate((min(room.x, min(room.y, room.z)) - 1.0) / 2.0);
+    else
+        inside = saturate(min(room.x, min(room.y, room.z)) / (c == kProbeCascades - 1 ? 6 : 2));
     if (inside <= 0)
         return 0;
     const int3 base = (int3)floor(g);
     const float3 f = g - base;
     const float2 oct = OctEncode(N) * 0.5 + 0.5;
+    const float2 octUp = omniLeaf ? (OctEncode(normalize(float3(0, 0, 1) + V * 0.3)) * 0.5 + 0.5) : 0;
+    const float2 octDn = omniLeaf ? (OctEncode(float3(0, 0, -1)) * 0.5 + 0.5) : 0;
     float4 sum = 0;
     float weights = 0;
     [unroll] for (int i = 0; i < 8; i++)
@@ -981,7 +1092,7 @@ float4 ProbeLight(float3 P, float3 N, int c, out float inside)
             continue;
         const float3 tri = lerp(1 - f, f, (float3)off);
         const float3 probePos = ProbePos(wc, c) + probeTex.Load(int3(ProbeOffsetTexel(slot, c), 0)).xyz; // relocated
-        const float facing = (dot(normalize(probePos - P), N) + 1) * 0.5;
+        const float facing = omniLeaf ? 0.7 : (dot(normalize(probePos - P), N) + 1) * 0.5;
         float w = (facing * facing + 0.2) * lerp(1, 0.02, saturate((state.w - 1.4) / 0.4));
         // Visibility: the biased point's distance from the probe against the probe's distances that way.
         const float3 fromProbe = Pb - probePos;
@@ -992,15 +1103,24 @@ float4 ProbeLight(float3 P, float3 N, int c, out float inside)
         const float over = max(dist - m.x, 0);
         const float chebyshev = dist <= m.x ? 1 : variance / (variance + over * over);
         if (visAreas[0].w > 0) // negative: no visibility test (CRYMT_GI_PROBEVIS=0, to measure what it stops)
-            w *= max(chebyshev * chebyshev * chebyshev, 0.05);
+            w *= max(chebyshev * chebyshev * chebyshev, leakFix ? 0.001 : 0.05);
+        if (leakFix && probeRoom >= 0 && !InVisArea(probeRoom, probePos))
+            w *= 0.002;
         // Tiny weights crushed (DDGI): a sliver of a probe's weight no longer lifts a dark corner.
         if (w < 0.2)
             w *= w * w / 0.04;
         w *= tri.x * tri.y * tri.z;
-        sum += probeTex.SampleLevel(linearClamp, (ProbeTile(slot, c) + 1 + oct * 6) / kProbeAtlas, 0) * w;
+        if (omniLeaf)
+        {
+            const float4 pUp = probeTex.SampleLevel(linearClamp, (ProbeTile(slot, c) + 1 + octUp * 6) / kProbeAtlas, 0);
+            const float4 pDn = probeTex.SampleLevel(linearClamp, (ProbeTile(slot, c) + 1 + octDn * 6) / kProbeAtlas, 0);
+            sum += (pUp * 0.65 + pDn * 0.35) * w;
+        }
+        else
+            sum += probeTex.SampleLevel(linearClamp, (ProbeTile(slot, c) + 1 + oct * 6) / kProbeAtlas, 0) * w;
         weights += w;
     }
-    if (weights <= 0)
+    if (weights <= 1e-7)
     {
         inside = 0;
         return 0;
@@ -1063,13 +1183,22 @@ void trace(uint3 id : SV_DispatchThreadID)
             float3 Pe = float3(P.xy, -P.z), Ne = float3(N.xy, -N.z);
             float3 Pw = float3(dot(float4(Pe, 1), toWorldX), dot(float4(Pe, 1), toWorldY), dot(float4(Pe, 1), toWorldZ));
             float3 Nw = normalize(float3(dot(Ne, toWorldX.xyz), dot(Ne, toWorldY.xyz), dot(Ne, toWorldZ.xyz)));
+            const int2 fpx = clamp(int2(uv * fullSize), 0, int2(fullSize) - 1);
+            const bool leafTrace = ((options & (1u << 25)) != 0) && giFoliageTex.Load(int3(fpx, 0)) > 0.8;
+            const float3 toEye = normalize(float3(toWorldX.w, toWorldY.w, toWorldZ.w) - Pw);
+            if (leafTrace)
+            {
+                Nw = normalize(float3(0, 0, 0.8) + toEye * 0.2);
+                thin = false;
+            }
             float3 T = normalize(cross(abs(Nw.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0), Nw));
             float3 B = cross(Nw, T);
-            float3 O = Pw + Nw * (voxParams.x * 2);
+            float3 O = Pw + (leafTrace ? normalize(float3(0, 0, 0.5) + toEye * 0.5) : Nw) * (voxParams.x * 2);
             float start = voxParams.x * 2;
             const int area = VisAreaAt(Pw);
             if (area >= 0 && visAreas[0].y > 0.5)
                 SetRoom(area);
+            const int probeRoom = ((options & (1u << 24)) != 0 && visAreas[0].y > 0.5) ? VisAreaAt(Pw + Nw * 0.35) : -1;
             // GI v2: the probes inside their grid, the cones beyond it and across its last two probes. |visAreas[0].w|:
             // the probes' strength, + 100 when the cones keep the occlusion everywhere and the probes give the light only
             // (the user, 2026-11-14: walking, surfaces the GI had darkened came out lighter where the probes took over:
@@ -1087,7 +1216,7 @@ void trace(uint3 id : SV_DispatchThreadID)
                     if (rest > 0)
                     {
                         float inC = 0;
-                        const float4 pl = ProbeLight(Pw, Nw, pc, inC);
+                        const float4 pl = ProbeLight(Pw, Nw, pc, probeRoom, leafTrace, inC);
                         probe += pl * inC * rest;
                         probeIn += inC * rest;
                         rest *= 1 - inC;
@@ -1286,6 +1415,13 @@ void filter(uint3 id : SV_DispatchThreadID)
     float3 V = ViewPos(GiDepthUv(id.xy));
     float4 prevClip = mul(float4(V.xy, -V.z, 1), reproj);
     float2 prevUv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5;
+    if (occlusion > 0.5)
+    {
+        const int2 bpx = clamp(int2(GiDepthUv(id.xy) * fullSize), 0, int2(fullSize) - 1);
+        const float2 bent = giBendTex.Load(int3(bpx, 0)).xy * bounce;
+        if (all(abs(bent) < 0.1) && all(bent == bent))
+            prevUv += bent;
+    }
     float history = 0;
     // visAreas[kProbeOptions].x + 4 (CRYMT_GI_HISTRANGE=1, default off): the history's 2x2 texels taken by their distance - this
     // point's or within the 3x3 around (the DLAA / TAA jitter and the motion show a leaf's edge and the sky or the ground

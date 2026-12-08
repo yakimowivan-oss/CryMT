@@ -201,6 +201,10 @@
         static const char* const dlssCompare[] = {"ВЫКЛ|OFF", "СПРАВА K|RIGHT: K", "СПРАВА J|RIGHT: J", "СПРАВА L|RIGHT: L", "СПРАВА M|RIGHT: M",
                                                   "СПРАВА F|RIGHT: F", "СПРАВА E|RIGHT: E"};
         static const char* const cbufferVegNames[] = {"Движок|Engine", "Без растит.|Skip veg", "Без растит. + запас|Skip veg + pad", "Без узлов|Skip nodes"};
+        static const char* const voxBounceNames[] = {"ВЫКЛ|OFF", "15%", "30%", "45%"};
+        static const char* const voxFoliageNames[] = {"20%", "25%", "35%", "50%"};
+        static const int voxFoliageValues[4] = {20, 25, 35, 50};
+        static const char* const specOccNames[] = {"ВЫКЛ|OFF", "ВКЛ|ON", "СИЛЬНОЕ|STRONG"};
         static const std::vector<PanelItem> items = {
             // GI
             {0, "GI|GI", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.enabled ? 1 : 0; }, [] { return 1; },
@@ -254,6 +258,13 @@
                  g_giControl.gtaoLeafLoose = v ? 8 : 0;
              },
              true, nullptr},
+            {1, "Листва: стаб. GI на ветру|Leaves: stable GI in wind", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return (g_giControl.giBend != 0 && g_giControl.giLeafNorm != 0) ? 1 : 0; }, [] { return 1; },
+             [](int v) {
+                 g_giControl.giBend = v;
+                 g_giControl.giLeafNorm = v;
+             },
+             true, nullptr},
             // Leaves' occlusion as the engine's SSAO gives it, dark toward the trunk (CRYMT_GI_LEAFCROWN; the user, 2026-11-26:
             // GTAO shaded the crowns evenly, speckled), and its strength (CRYMT_GI_LEAFBOOST).
             {1, "Объём крон (как SSAO)|Crown depth (as the SSAO)", 0, 4, 1, false, crown, 0, nullptr,
@@ -303,6 +314,14 @@
             {0, "Метод GI|GI method", 0, 2, 1, true, giMethod, 0, nullptr,
              [] { const int v = g_giControl.probes; return v < 0 ? GiBase().probes : std::min(v, 2); },
              [] { return GiBase().probes; }, [](int v) { g_giControl.probes = v; }, true, nullptr},
+            {0, "Пробы: анти-протечки и каскады|Probes: anti-leak & cascades", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return g_giControl.probeLeak != 0 ? 1 : 0; }, [] { return 1; },
+             [](int v) {
+                 g_giControl.probeLeak = v;
+                 g_giControl.probeInit = v;
+                 g_giControl.voxInherit = v;
+             },
+             true, nullptr},
             {0, "GI на дыме и пыли|GI on smoke and dust", 0, 1, 1, true, onOff, 0, nullptr,
              [] { const int v = g_giControl.particles; return v < 0 ? (GiBase().particlesGi ? 1 : 0) : v; },
              [] { return GiBase().particlesGi ? 1 : 0; }, [](int v) { g_giControl.particles = v; }, true, nullptr},
@@ -446,6 +465,19 @@
             {2, "Свет ячейки|Cell light", 0, 2, 1, true, cellLight, 0, nullptr,
              [] { const int v = g_giControl.dirLight; return v < 0 ? GiBase().dirLight : std::min(v, 2); },
              [] { return GiBase().dirLight; }, [](int v) { g_giControl.dirLight = v; }, true, nullptr},
+            {2, "Тени солнца (каскады)|Sun shadows (cascades)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return g_giControl.voxSun != 0 ? 1 : 0; }, [] { return 1; },
+             [](int v) { g_giControl.voxSun = v; }, true, nullptr},
+            {2, "2-й отскок от проб|2nd bounce from probes", 0, 3, 1, false, voxBounceNames, 0, nullptr,
+             [] { return std::min(std::max((g_giControl.voxBounce.load() + 7) / 15, 0), 3); }, [] { return 0; },
+             [](int v) { g_giControl.voxBounce = v * 15; }, true, nullptr},
+            {2, "Плотность листвы в вокселях|Voxel foliage opacity", 0, 3, 1, false, voxFoliageNames, 0, nullptr,
+             [] {
+                 const int p = g_giControl.foliageOpacity >= 0 ? g_giControl.foliageOpacity.load() : static_cast<int>(lroundf(GiBase().foliageOpacity * 100.0f));
+                 return PanelNearest(voxFoliageValues, 4, p);
+             },
+             [] { return PanelNearest(voxFoliageValues, 4, static_cast<int>(lroundf(GiBase().foliageOpacity * 100.0f))); },
+             [](int v) { g_giControl.foliageOpacity = voxFoliageValues[v]; }, true, nullptr},
             // Reflections
             {3, "Отражения|Reflections", 0, 2, 1, true, env, 0, nullptr,
              [] { const int v = g_giControl.env; return v < 0 ? EnvModeBase() : v; }, [] { return EnvModeBase(); },
@@ -643,6 +675,9 @@
              [] { return GlossEnvBase(); }, [](int v) { g_giControl.glossEnv = v; }, true, nullptr},
             {3, "Б: отражения без множителя света|B: reflections without the light factor", 0, 1, 1, true, onOff, 0, nullptr, [] { return MatSsrLightFree(); },
              [] { return MatSsrLightFreeBase(); }, [](int v) { g_giControl.matSsrLightFree = v; }, true, nullptr},
+            {3, "Затенение кубкарты (GI AO)|Cubemap specular occlusion", 0, 2, 1, true, specOccNames, 0, nullptr,
+             [] { const int v = g_giControl.matSsrSpecOcc; return v < 0 ? 1 : std::min(v, 2); }, [] { return 1; },
+             [](int v) { g_giControl.matSsrSpecOcc = v; }, true, nullptr},
             // The nanosuit's (Cloth with anisotropic specular) environment reflection, times its base.
             {3, "Отражение нанокостюма|Nanosuit reflection", 0, 3, 1, false, suitEnv, 0, nullptr,
              [] { const int v = g_giControl.suitEnv; return v < 0 ? GiBase().suitEnv : std::min(v, 3); },

@@ -371,9 +371,8 @@
             pdd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             g.dev->CreateShaderResourceView(probeCur, &pd, at(24 + kGiVoxTable - 4));
             g.dev->CreateShaderResourceView(probeDepthCur, &pdd, at(24 + kGiVoxTable - 3));
-            // t43: the foliage mask for the GI filter's and GTAO blur's leaves (null: none)
-            const bool foliageOk = (GiLeafLoose() > 0 || GiLeafTemporal() > 0 || GtaoLeafLoose() > 0) && m_foliageSrv && m_foliageFrame == m_frame &&
-                                   m_foliageW == m_giFullW && m_foliageH == m_giFullH;
+            // t43: the foliage mask for the GI trace/filter and GTAO blur (null: none)
+            const bool foliageOk = m_foliageSrv && m_foliageFrame == m_frame && m_foliageW == m_giFullW && m_foliageH == m_giFullH;
             if (foliageOk)
             {
                 m_foliageSrv->Refresh();
@@ -509,10 +508,13 @@
                                     (static_cast<uint32_t>(s.bakedOff & 30) << 10) | (s.gtaoFull ? 32768u : 0u) |
                                     (static_cast<uint32_t>(std::min(31, std::max(0, static_cast<int>(s.terrainAoNear * 0.5f + 0.5f)))) << 16) |
                                     (s.particlesGi ? (1u << 21) : 0u) | (s.gtaoNoFoliage ? (1u << 22) : 0u) |
-                                    (s.gtaoFoliageShade ? (1u << 23) : 0u);
+                                    (s.gtaoFoliageShade ? (1u << 23) : 0u) |
+                                    (g_giControl.probeLeak != 0 ? (1u << 24) : 0u) |
+                                    (g_giControl.giLeafNorm != 0 ? (1u << 25) : 0u) |
+                                    (g_giControl.probeInit != 0 ? (1u << 26) : 0u);
         float c[kGiConstants] = {static_cast<float>(m_giFullW), static_cast<float>(m_giFullH), static_cast<float>(m_giW), static_cast<float>(m_giH),
                                  1.0f / m_giProj[0], 1.0f / m_giProj[5], m_giProj[10], m_giProj[14],
-                                 0.0f, 0.0f, 0.0f, m_giReset ? 0.0f : s.temporal,
+                                 0.0f, m_bendScale, (m_giBendOk && g_giControl.giBend != 0) ? 1.0f : 0.0f, m_giReset ? 0.0f : s.temporal,
                                  s.maxDistance, 0.0f, s.debug, 0.0f}; // + reproj, motionParams 0
         memcpy(&c[13], &frameBits, sizeof(frameBits));
         memcpy(&c[15], &optionBits, sizeof(optionBits));
@@ -823,18 +825,21 @@
         if (cones)
             for (int l = 0; l < kVoxLevels; l++)
             {
-                m_barriers.push_back(Transition(m_vox[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 m_barriers.push_back(Transition(m_voxDir[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-                m_barriers.push_back(Transition(m_voxL1[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-                for (int f = 0; f < 6 && m_voxSixReady; f++)
-                    m_barriers.push_back(Transition(m_voxSix[l][f], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                if (!s.voxels)
+                {
+                    m_barriers.push_back(Transition(m_vox[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    m_barriers.push_back(Transition(m_voxL1[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    for (int f = 0; f < 6 && m_voxSixReady; f++)
+                        m_barriers.push_back(Transition(m_voxSix[l][f], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                }
             }
         if (cones)
             m_barriers.push_back(Transition(m_voxRoof, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         if (s.voxels)
         {
             PassName("CryMT GI voxels");
-            RunVoxelUpdate(depth, sd, toWorld, reproj);
+            RunVoxelUpdate(depth, sd, toWorld, reproj, cones, probeCur, probeDepthCur);
             PassNameEnd();
         }
         else
