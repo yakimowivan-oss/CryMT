@@ -322,6 +322,12 @@
                  g_giControl.voxInherit = v;
              },
              true, nullptr},
+            {0, "Пробы: глубина 14x14 вблизи|Probes: 14x14 near depth", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return g_giControl.probeHiRes0 != 0 ? 1 : 0; }, [] { return 1; },
+             [](int v) { g_giControl.probeHiRes0 = v ? 1 : 0; }, true, nullptr},
+            {0, "Окклюзия только от неба|Sky-only occlusion", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.skyOcc; return v < 0 ? (GiBase().skyOcclusion ? 1 : 0) : (v ? 1 : 0); },
+             [] { return GiBase().skyOcclusion ? 1 : 0; }, [](int v) { g_giControl.skyOcc = v; }, true, nullptr},
             {0, "GI на дыме и пыли|GI on smoke and dust", 0, 1, 1, true, onOff, 0, nullptr,
              [] { const int v = g_giControl.particles; return v < 0 ? (GiBase().particlesGi ? 1 : 0) : v; },
              [] { return GiBase().particlesGi ? 1 : 0; }, [](int v) { g_giControl.particles = v; }, true, nullptr},
@@ -468,6 +474,9 @@
             {2, "Тени солнца (каскады)|Sun shadows (cascades)", 0, 1, 1, true, onOff, 0, nullptr,
              [] { return g_giControl.voxSun != 0 ? 1 : 0; }, [] { return 1; },
              [](int v) { g_giControl.voxSun = v; }, true, nullptr},
+            {2, "Геометрические нормали|Geometric normals", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return g_giControl.voxNormals != 0 ? 1 : 0; }, [] { return 1; },
+             [](int v) { g_giControl.voxNormals = v ? 1 : 0; }, true, nullptr},
             {2, "2-й отскок от проб|2nd bounce from probes", 0, 3, 1, false, voxBounceNames, 0, nullptr,
              [] {
                  const int v = g_giControl.voxBounce >= 0 ? g_giControl.voxBounce.load() : GiBase().voxBounce;

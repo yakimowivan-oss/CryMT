@@ -84,7 +84,7 @@
                                            // default x8 (the user, 2026-11-18)
         bool farProbes = false;            // CRYMT_GI_FARPROBES=0: the cones' occlusion everywhere (with the probes past 32 m:
                                            // their occlusion, no cones traced there)
-        int voxBounce = 0;                 // 2nd bounce percent (0..50) from DDGI probes into vox.hlsl::light()
+        int voxBounce = 30;                // 2nd bounce percent (0..50) from DDGI probes into vox.hlsl::light()
         bool skyOcclusion = false;         // CRYMT_GI_SKYOCC=1: the cones' occlusion from their part above the horizon only (the
                                            // engine's ambient is the sky; the ground below is bounce, not lost sky)
         bool probeFast = true;             // CRYMT_GI_PROBEFAST=0: GI v2's probes at their fixed pace (no faster response to a

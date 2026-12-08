@@ -372,9 +372,9 @@
         d.SampleDesc.Count = 1;
         d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         D3D12_RESOURCE_DESC dd = d;
-        dd.Width = 1024 * kProbeCascades;
-        dd.Height = 1024;
-        dd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; // xy the distances' moments, z the short-term luminance (probes)
+        dd.Width = 4864;
+        dd.Height = 2048;
+        dd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; // xy the distances' moments (14x14 c==0 hiRes + 8x8), z/w MSME (8x8)
         for (int i = 0; i < 2; i++)
         {
             if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,

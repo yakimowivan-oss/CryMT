@@ -682,7 +682,7 @@ static const float2 kProbeAtlas = float2(1024 * kProbeCascades, 1152);
 // the rays weighted by cos^8 around the texel's direction. A pixel takes a probe by Chebyshev's bound on the chance that
 // nothing stands between them (a probe behind a wall gets almost no weight). DDGI's 14 x 14 at cos^50 cost ~1.5 ms here
 // (256 texels x 64 rays x pow a probe) and was undersampled by 64 rays anyway.
-static const float2 kProbeDepthAtlas = float2(1024 * kProbeCascades, 1024);
+static const float2 kProbeDepthAtlas = float2(4864, 2048);
 static const float kProbeDepthSharpness = 8;
 float ProbeMaxDistance(float sp) { return 1.5 * 1.7320508 * sp; }
 groupshared float4 g_probeRay[64]; // a ray's light and occlusion
@@ -697,7 +697,15 @@ int ProbeSlot(int3 wc)
     return s.x + s.y * kProbeN.x + s.z * kProbeN.x * kProbeN.y;
 }
 int2 ProbeTile(int slot, int c) { return int2(slot & 127, slot >> 7) * 8 + int2(1024 * c, 0); }
-int2 ProbeDepthTile(int slot, int c) { return ProbeTile(slot, c); }
+int2 ProbeDepthTile8(int slot, int c)
+{
+    const int2 base = c == 0 ? int2(1792, 1024) : c < 4 ? int2(1792 + (c - 1) * 1024, 0) : int2(2816, 1024);
+    return int2(slot & 127, slot >> 7) * 8 + base;
+}
+int2 ProbeDepthTile(int slot, int c, bool hiRes0)
+{
+    return (c == 0 && hiRes0) ? int2(slot & 127, slot >> 7) * 14 : ProbeDepthTile8(slot, c);
+}
 
 // A border texel's interior one in a tile of (n + 2)^2: across an edge the octahedral neighbour, flipped; corners the
 // opposite corner (DDGI's border copy).
@@ -882,7 +890,8 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
         g_probeHot = 0;
     GroupMemoryBarrierWithGroupSync();
     const float4 old = historyTex.Load(int3(texel, 0));
-    const int2 dt = ProbeDepthTile(slot, c) + int2(tid.xy); // the distances' texel, laid out as the light's
+    const bool hiRes0 = (c == 0) && ((options & (1u << 27)) != 0);
+    const int2 dt = ProbeDepthTile8(slot, c) + int2(tid.xy); // 8x8 moments (for !hiRes0 or c>0) + MSME (.zw) for all cascades
     const float4 oldMF = srcTex.Load(int3(dt, 0));
     const float2 oldM = oldMF.xy;
     const float oldFast = oldMF.z; // the texel's short-term luminance (MSME below)
@@ -891,6 +900,15 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
     {
         outTex[texel] = old;
         probeDepthOut[dt] = float4(oldM, oldFast, oldVar);
+        if (hiRes0)
+        {
+            const int2 tile14 = ProbeDepthTile(slot, 0, true);
+            [loop] for (uint idx = gi; idx < 196; idx += 64)
+            {
+                const int2 p14 = tile14 + int2(idx % 14, idx / 14);
+                probeDepthOut[p14] = srcTex.Load(int3(p14, 0));
+            }
+        }
         if (gi == 0)
         {
             outTex[st] = state;
@@ -991,8 +1009,37 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
         InterlockedOr(g_probeHot, 1u);
     }
     outTex[texel] = light;
-    probeDepthOut[dt] = float4(valid ? lerp(freshM, oldM, reloc ? 0.35 : 0.95) : freshM,
-                               (!valid && inheritW > 1e-3) ? dot(light.rgb, kLumP) : fastL, var);
+    const float msmeFast = (!valid && inheritW > 1e-3) ? dot(light.rgb, kLumP) : fastL;
+    const float2 updM8 = (valid && any(oldM > 1e-4)) ? lerp(freshM, oldM, reloc ? 0.35 : 0.95) : freshM;
+    probeDepthOut[dt] = float4(updM8, msmeFast, var);
+    if (hiRes0)
+    {
+        const int2 tile14 = ProbeDepthTile(slot, 0, true);
+        [loop] for (uint idx = gi; idx < 196; idx += 64)
+        {
+            const int2 tp = int2(idx % 14, idx / 14);
+            const int2 p14 = tile14 + tp;
+            const float2 oldM14 = srcTex.Load(int3(p14, 0)).xy;
+            const float3 nD = OctDecode((OctInterior(tp, 12) + 0.5) / 12.0 * 2.0 - 1.0);
+            float2 m24 = 0, m6 = 0;
+            float mw24 = 0, mw6 = 0;
+            [loop] for (int r1 = 0; r1 < 64; r1++)
+            {
+                const float w1 = max(dot(nD, g_probeDir[r1].xyz), 0);
+                const float c2 = w1 * w1, c4 = c2 * c2, c8 = c4 * c4;
+                const float wd24 = c8 * c8 * c8; // cos^24
+                const float wd6 = c4 * c2;       // cos^6 fallback
+                const float d1 = min(g_probeDir[r1].w, maxDistance);
+                m24 += float2(d1, d1 * d1) * wd24;
+                mw24 += wd24;
+                m6 += float2(d1, d1 * d1) * wd6;
+                mw6 += wd6;
+            }
+            const float2 freshM14 = mw24 > 1e-4 ? m24 / mw24 : (mw6 > 1e-4 ? m6 / mw6 : oldM14);
+            const bool valid14 = valid && any(oldM14 > 1e-4);
+            probeDepthOut[p14] = float4(valid14 ? lerp(freshM14, oldM14, reloc ? 0.35 : 0.95) : freshM14, 0, 0);
+        }
+    }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0)
     {
@@ -1098,7 +1145,9 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
         const float3 fromProbe = Pb - probePos;
         const float dist = length(fromProbe);
         const float2 dOct = OctEncode(fromProbe / max(dist, 1e-4)) * 0.5 + 0.5;
-        const float2 m = probeDepthTex.SampleLevel(linearClamp, (ProbeDepthTile(slot, c) + 1 + dOct * 6) / kProbeDepthAtlas, 0).xy;
+        const bool hiRes0 = (options & (1u << 27)) != 0;
+        const float depthInner = (c == 0 && hiRes0) ? 12.0 : 6.0;
+        const float2 m = probeDepthTex.SampleLevel(linearClamp, (ProbeDepthTile(slot, c, hiRes0) + 1.0 + dOct * depthInner) / kProbeDepthAtlas, 0).xy;
         const float variance = abs(m.y - m.x * m.x);
         const float over = max(dist - m.x, 0);
         const float chebyshev = dist <= m.x ? 1 : variance / (variance + over * over);

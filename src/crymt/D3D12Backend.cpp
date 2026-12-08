@@ -436,8 +436,8 @@ constexpr int kVoxLevels = 4;  // cells of voxelSize (0.25 m), 2, 4 and 8 times 
 // VisAreas, the roof, the probes' atlases (t41 light and states, t42 distances).
 constexpr UINT kGiVoxTable = 9 * kVoxLevels + 6; // ... t41, t42 the probes' atlases, t43 the foliage mask, t44 the bent vegetation's move
 constexpr UINT kProbeCascades = 5; // GI v2's probe cascades (kGiShader's kProbeCascades: 0.5 .. 8 m apart)
-constexpr UINT kVoxUavBase = 19; // descriptors per table: t0..t18 (19 SRVs), then u0..u19 (20 UAVs)
-constexpr UINT kVoxTable = kVoxUavBase + 20; // u6/u7 the light direction, u8..u19 the six directions: CRYMT_GI_DIRLIGHT
+constexpr UINT kVoxUavBase = 19; // descriptors per table: t0..t18 (19 SRVs), then u0..u22 (23 UAVs)
+constexpr UINT kVoxTable = kVoxUavBase + 23; // u6/u7 L1, u8..u19 six dirs, u20..u22 geom normals + accumulators
 const char* const kVoxShader =
 #include "shaders/vox.hlsl"
     ;
@@ -465,35 +465,50 @@ const char* const kVoxMaterialHead = R"(
 cbuffer VoxGeom : register(b13)
 {
     float4 grid; // xyz the grid's first cell, w cells per axis
-    float4 job;  // x the axis projected along, y the frame stamp, z the cell's opacity, w 1: alpha test
+    float4 job;  // x axis, y frame stamp, z opacity, w >0: alpha test, w -1/-2: signed face normal
 };
 RWTexture3D<uint> occupancy : register(u0);
 RWTexture3D<unorm float4> albedo : register(u1);
+RWTexture3D<uint> normAccPos : register(u2);
+RWTexture3D<uint> normAccNeg : register(u3);
 SamplerState linearWrap : register(s15);
 )";
 const char* const kVoxMaterialBody1 = R"(
-void voxelize(In i)
+void voxelize(In i, bool isFront : SV_IsFrontFace)
 {
     float4 pos = )";
 const char* const kVoxMaterialBody2 = R"(;
+    int n = (int)grid.w;
+    int axis = (int)job.x;
+    float3 p3 = axis == 0 ? float3(pos.z * n, pos.x, pos.y) : axis == 1 ? float3(pos.x, pos.z * n, pos.y) : float3(pos.x, pos.y, pos.z * n);
+    float3 nRaw = cross(ddx(p3), ddy(p3));
     float4 c = material.Sample(linearWrap, )";
 const char* const kVoxMaterialBody3 = R"();
-    if (job.w > 0 && c.a < 0.5)
+    if (job.w > 0.5 && c.a < 0.5)
         return;
-    int n = (int)grid.w;
     int3 uvw = int3((int)pos.x, (int)pos.y, (int)(pos.z * n));
     // The first and last slice along the projection are left out: vertex shaders that pin depth to a plane (far
     // geometry and sky at the far plane, shadow pancaking at the near) put whole faces there, a wall of cells at the
     // grid's edge (the user: a cube like a sky dome around the camera in the Num2 view, walls at the voxels' reach).
     if (any(uvw < 0) || any(uvw >= n) || uvw.z == 0 || uvw.z == n - 1)
         return;
-    int axis = (int)job.x;
     int3 local = axis == 0 ? int3(uvw.z, uvw.x, uvw.y) : axis == 1 ? int3(uvw.x, uvw.z, uvw.y) : uvw;
     int3 t = ((int3)grid.xyz + local) % n;
     t = (t + n) % n;
     uint old;
     InterlockedMax(occupancy[t], (uint)job.y * 256 + (uint)(saturate(job.z) * 255), old);
     albedo[t] = float4(saturate(c.rgb), 1);
+    if (job.w < -0.5 && dot(nRaw, nRaw) > 1e-10)
+    {
+        float normalSign = job.w < -1.5 ? -1.0 : 1.0;
+        float3 N = normalize(nRaw) * (isFront ? 1.0 : -1.0) * normalSign;
+        uint3 q = (uint3)round(saturate(N * 0.5 + 0.5) * 254.0) + 1u;
+        uint packed = (((uint)job.y & 255u) << 24) | (q.x << 16) | (q.y << 8) | q.z;
+        if (dot(N, float3(0.612, 0.517, 0.598)) >= 0)
+            InterlockedMax(normAccPos[t], packed, old);
+        else
+            InterlockedMax(normAccNeg[t], packed, old);
+    }
 }
 )";
 
@@ -639,6 +654,9 @@ public:
         L1Uav(at(kVoxUavBase + 7), -1);
         for (int f = 0; f < 12; f++)
             SixUav(at(kVoxUavBase + 8 + f), f % 6, -1);
+        VoxNormUav(at(kVoxUavBase + 20), -1);
+        NormAccUav(at(kVoxUavBase + 21), 0, -1);
+        NormAccUav(at(kVoxUavBase + 22), 1, -1);
         float toWorld[16];
         RigidInverse(m_giView, toWorld);
         float c[kVoxConstants] = {};
@@ -1428,7 +1446,7 @@ private:
     float m_giSun[8] = {};                        // the last scene's sun (DlssSceneInfo::sun): towards it, valid, colour
     float m_giSkyColor[3] = {};                   // g_PS_SkyColor read from scene shader constants for voxel sky lighting
     bool m_giSkyValid = false;
-    int m_prevVoxSky = -1, m_prevVoxSun = -1, m_prevVoxBounce = -1; // live switch tracking for auto voxel relight
+    int m_prevVoxSky = -1, m_prevVoxSun = -1, m_prevVoxBounce = -1, m_prevVoxNormals = -1, m_prevProbeHiRes0 = -1; // live switch tracking for auto voxel relight
     float m_giLamps[kGiLamps][12] = {};                  // and its lamps (DlssSceneInfo::lamps)
     uint32_t m_giLampCount = 0;
     float m_giVisAreas[16][40] = {};              // and the VisAreas near the camera (DlssSceneInfo::visAreas)
@@ -1474,6 +1492,9 @@ private:
     ID3D12Resource* m_voxOcc[kVoxGeomLevels] = {};
     ID3D12Resource* m_voxSeen[kVoxGeomLevels] = {}; // R8_UINT: the screen coloured the cell (the light pass skips it)
     ID3D12Resource* m_voxAlbedo[kVoxGeomLevels] = {}; // RGBA8: the material colour the geometry pass sampled (a 1 when set)
+    ID3D12Resource* m_voxNorm[kVoxGeomLevels] = {}; // RGBA8_SNORM: persistent geometric normal (.xyz) + type (.w > 0 one-sided, < 0 thin plate)
+    ID3D12Resource* m_voxNormAccPos[kVoxGeomLevels] = {}; // R32_UINT: atomic geometric normal accumulator (+)
+    ID3D12Resource* m_voxNormAccNeg[kVoxGeomLevels] = {}; // R32_UINT: atomic geometric normal accumulator (-)
     std::unordered_map<uint64_t, ID3DBlob*> m_voxMaterialPs; // by vertex shader outputs and texture slot (null: failed)
     void* m_voxCompile = nullptr; // D3DCompile
     ID3D12RootSignature* m_voxGeomRoot = nullptr;

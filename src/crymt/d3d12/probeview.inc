@@ -225,6 +225,7 @@
         c[31] = hasHiz ? 1.0f : 0.0f;
         c[32] = static_cast<float>(cascade);
         c[33] = depthMode;
+        c[34] = g_giControl.probeHiRes0.load() != 0 ? 1.0f : 0.0f;
         c[36] = static_cast<float>(backbuffer->width);
         c[37] = static_cast<float>(backbuffer->height);
         c[38] = static_cast<float>(hasHiz ? m_hiz.width : m_giW);

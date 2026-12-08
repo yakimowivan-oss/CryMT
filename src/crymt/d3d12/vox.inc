@@ -24,7 +24,7 @@
                 return false;
             }
         D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kVoxUavBase, 0, 0, 0},
-                                            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 20, 0, 0, kVoxUavBase}};
+                                            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 23, 0, 0, kVoxUavBase}};
         D3D12_ROOT_PARAMETER params[4]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.Num32BitValues = kVoxConstants;
@@ -95,6 +95,10 @@
         for (int l = 0; l < kVoxLevels && SUCCEEDED(hr); l++)
             hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource),
                                                 reinterpret_cast<void**>(&m_voxL1[l]));
+        d.MipLevels = 1;
+        for (int l = 0; l < kVoxGeomLevels && SUCCEEDED(hr); l++)
+            hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource),
+                                                reinterpret_cast<void**>(&m_voxNorm[l]));
         d.Width = d.Height = kVoxN / 2;
         d.DepthOrArraySize = kVoxN / 2;
         d.MipLevels = kVoxMips - 1;
@@ -149,13 +153,34 @@
         g.dev->CreateUnorderedAccessView(mip < 0 || level < 0 ? nullptr : m_voxL1[level], nullptr, &ud, at);
     }
 
-    // The voxel passes' b2 (voxFlags): bit 0 the cells' light direction (L1) is kept (CRYMT_GI_DIRLIGHT 1, or 2 when
-    // giOpt is off), bit 1 the six directions too (2, once made); bit 2 relight impulse, bit 3 darker transition.
+    // The voxel passes' b2 (voxFlags): bit 0 L1, bit 1 six dirs, bit 2 relight, bit 3 darker, bit 4 geom normals, bit 5 hiRes0 depth.
     uint32_t VoxFlags() const
     {
         const bool six = Gi().dirLight == 2 && m_voxSixReady;
         const bool l1 = Gi().dirLight == 1 || (six && g_giControl.giOpt == 0);
-        return (l1 ? 1u : 0u) | (six ? 2u : 0u);
+        const bool gn = g_giControl.voxNormals.load() != 0;
+        const bool hi0 = g_giControl.probeHiRes0.load() != 0;
+        return (l1 ? 1u : 0u) | (six ? 2u : 0u) | (gn ? 16u : 0u) | (hi0 ? 32u : 0u);
+    }
+
+    void VoxNormUav(D3D12_CPU_DESCRIPTOR_HANDLE at, int level)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R8G8B8A8_SNORM;
+        ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        ud.Texture3D.WSize = static_cast<UINT>(-1);
+        ID3D12Resource* res = (level >= 0 && level < kVoxGeomLevels) ? m_voxNorm[level] : nullptr;
+        g.dev->CreateUnorderedAccessView(res, nullptr, &ud, at);
+    }
+
+    void NormAccUav(D3D12_CPU_DESCRIPTOR_HANDLE at, int neg, int level)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+        ud.Format = DXGI_FORMAT_R32_UINT;
+        ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        ud.Texture3D.WSize = static_cast<UINT>(-1);
+        ID3D12Resource* res = (level >= 0 && level < kVoxGeomLevels) ? (neg ? m_voxNormAccNeg[level] : m_voxNormAccPos[level]) : nullptr;
+        g.dev->CreateUnorderedAccessView(res, nullptr, &ud, at);
     }
     // What the GI's cones use (visAreas[0].z): 0 one colour, 1 L1, 2 six directions.
     int ConeDirMode() const { return Gi().dirLight == 2 && m_voxSixReady ? 2 : Gi().dirLight >= 1 ? 1 : 0; }
@@ -289,6 +314,7 @@
         D3D12_GPU_VIRTUAL_ADDRESS cb[kRootCbSlots[kVS]];
         bool foliage; // the z-prepass pixel shader discards (alpha test): leaves, grass
         bool dissolve; // it discards for the LOD dissolve only (no diffuse map): solid
+        int8_t normalSign; // +1/-1 winding sign for single-sided solids, 0 for foliage/CULL_NONE
         bool animated; // skinned, per-instance streams, vertices written by the CPU, an unreadable object matrix: every time
         uint64_t key;  // what it puts into the grid: shader, buffers, range, the object's matrix in the world
         const VS12* vs;                   // its outputs (the material pixel shader's input)
@@ -651,6 +677,16 @@
         d.startInstance = startInstance;
         d.foliage = foliage;
         d.dissolve = m_ps && m_ps->discards && !foliage;
+        {
+            const D3D12_CULL_MODE cull = m_raster ? m_raster->d12.CullMode : D3D12_CULL_MODE_BACK;
+            const BOOL frontCCW = m_raster ? m_raster->d12.FrontCounterClockwise : FALSE;
+            if (foliage || cull == D3D12_CULL_MODE_NONE)
+                d.normalSign = 0;
+            else if ((cull == D3D12_CULL_MODE_BACK && frontCCW) || (cull == D3D12_CULL_MODE_FRONT && !frontCCW))
+                d.normalSign = 1;
+            else
+                d.normalSign = -1;
+        }
         d.hasBounds = kind == 0 && m_voxBoundsOn;
         if (d.hasBounds)
             memcpy(d.bounds, m_voxBounds, sizeof(d.bounds));
@@ -954,7 +990,7 @@
             params[kRootSampler[s]].DescriptorTable = {1, &ranges[s][1]};
             params[kRootSampler[s]].ShaderVisibility = kVisibility[s];
         }
-        const D3D12_DESCRIPTOR_RANGE uav = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 0}; // occupancy, albedo
+        const D3D12_DESCRIPTOR_RANGE uav = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4, 0, 0, 0}; // occupancy, albedo, normAccPos, normAccNeg
         params[kVoxGeomUav].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[kVoxGeomUav].DescriptorTable = {1, &uav};
         params[kVoxGeomUav].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -996,6 +1032,12 @@
         for (int l = 0; l < kVoxGeomLevels && SUCCEEDED(hr); l++)
             hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource),
                                                 reinterpret_cast<void**>(&m_voxOcc[l]));
+        for (int l = 0; l < kVoxGeomLevels && SUCCEEDED(hr); l++)
+            hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource),
+                                                reinterpret_cast<void**>(&m_voxNormAccPos[l]));
+        for (int l = 0; l < kVoxGeomLevels && SUCCEEDED(hr); l++)
+            hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource),
+                                                reinterpret_cast<void**>(&m_voxNormAccNeg[l]));
         d.Format = DXGI_FORMAT_R8_UINT;
         for (int l = 0; l < kVoxGeomLevels && SUCCEEDED(hr); l++)
             hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource),
@@ -1188,6 +1230,9 @@
                 SixUav(at(b + kVoxUavBase + 8 + f), f, 0, l);
                 SixUav(at(b + kVoxUavBase + 14 + f), f, -1);
             }
+            VoxNormUav(at(b + kVoxUavBase + 20), -1);
+            NormAccUav(at(b + kVoxUavBase + 21), 0, -1);
+            NormAccUav(at(b + kVoxUavBase + 22), 1, -1);
         }
         // The face's depth to distance: clip.w = s z (s = +-1 the projection's handedness), d = A s + B / distance.
         const float A = m_cubeFaceProj[10], B = m_cubeFaceProj[14], s = m_cubeFaceProj[11] >= 0 ? 1.0f : -1.0f;
@@ -1392,8 +1437,10 @@
         VoxTable(cpu, gpu);
         for (int l = 0; l < kVoxGeomLevels; l++)
         {
-            OccupancyUav({cpu.ptr + 2 * l * g.srvInc}, l);
-            AlbedoUav({cpu.ptr + (2 * l + 1) * g.srvInc}, l);
+            OccupancyUav({cpu.ptr + 4 * l * g.srvInc}, l);
+            AlbedoUav({cpu.ptr + (4 * l + 1) * g.srvInc}, l);
+            NormAccUav({cpu.ptr + (4 * l + 2) * g.srvInc}, 0, l);
+            NormAccUav({cpu.ptr + (4 * l + 3) * g.srvInc}, 1, l);
         }
         FlushBarriers();
         m_list->SetGraphicsRootSignature(m_voxGeomRoot);
@@ -1414,7 +1461,7 @@
             const float constants[8] = {static_cast<float>(job.first[0]), static_cast<float>(job.first[1]), static_cast<float>(job.first[2]),
                                         static_cast<float>(kVoxN), static_cast<float>(job.axis), job.cube ? 1.0f : static_cast<float>(stamp), 0, 0};
             m_list->SetGraphicsRoot32BitConstants(kVoxGeomConstants, 8, constants, 0);
-            m_list->SetGraphicsRootDescriptorTable(kVoxGeomUav, {gpu.ptr + 2 * l * g.srvInc});
+            m_list->SetGraphicsRootDescriptorTable(kVoxGeomUav, {gpu.ptr + 4 * l * g.srvInc});
             // Solid geometry first, then foliage, each under its own name (captures tell them apart).
             for (int part = 0; part < 2; part++)
             {
@@ -1484,7 +1531,7 @@
                 }
                 // Opacity: foliage CRYMT_GI_FOLIAGE, solid 1 (254 / 255 with the LOD dissolve: a mark in captures).
                 const float job2[2] = {job.cube ? 253.5f / 255.0f : d.foliage ? Gi().foliageOpacity : d.dissolve ? 254.0f / 255.0f : 1.0f,
-                                       d.foliage ? 1.0f : 0.0f};
+                                       d.foliage ? 1.0f : (d.normalSign > 0 ? -1.0f : (d.normalSign < 0 ? -2.0f : 0.0f))};
                 m_list->SetGraphicsRoot32BitConstants(kVoxGeomConstants, 2, job2, 6);
                 for (UINT k = 0; k < d.pageCount; k++)
                     MarkPageRead(d.pages[k]);
@@ -1582,8 +1629,12 @@
         const int curVoxSky = g_giControl.voxSky.load();
         const int curVoxSun = g_giControl.voxSun.load();
         const int curVoxBounce = g_giControl.voxBounce.load() >= 0 ? g_giControl.voxBounce.load() : Gi().voxBounce;
+        const int curVoxNormals = g_giControl.voxNormals.load();
+        const int curProbeHiRes0 = g_giControl.probeHiRes0.load();
         if ((m_prevVoxSky >= 0 && curVoxSky != m_prevVoxSky) || (m_prevVoxSun >= 0 && curVoxSun != m_prevVoxSun) ||
-            (m_prevVoxBounce >= 0 && curVoxBounce != m_prevVoxBounce))
+            (m_prevVoxBounce >= 0 && curVoxBounce != m_prevVoxBounce) ||
+            (m_prevVoxNormals >= 0 && curVoxNormals != m_prevVoxNormals) ||
+            (m_prevProbeHiRes0 >= 0 && curProbeHiRes0 != m_prevProbeHiRes0))
         {
             m_voxRelightMask = 0xFu;
             m_probeWakeFrames = 16;
@@ -1591,6 +1642,8 @@
         m_prevVoxSky = curVoxSky;
         m_prevVoxSun = curVoxSun;
         m_prevVoxBounce = curVoxBounce;
+        m_prevVoxNormals = curVoxNormals;
+        m_prevProbeHiRes0 = curProbeHiRes0;
         if (g_giControl.todVox != 0)
         {
             const float curLit = m_giSun[3] > 0 ? 1.0f : 0.0f;
@@ -1867,6 +1920,10 @@
                     SixUav(at(b + kVoxUavBase + 8 + f), f, t == 0 ? 0 : static_cast<int>(t) - 1, l); // u8..u13: the six directions (the mip below)
                     SixUav(at(b + kVoxUavBase + 14 + f), f, t == 0 ? -1 : static_cast<int>(t), l);   // u14..u19: the downsample's mip
                 }
+                const int normLvl = (t == 0 && geometry && l < kVoxGeomLevels) ? l : -1;
+                VoxNormUav(at(b + kVoxUavBase + 20), normLvl);
+                NormAccUav(at(b + kVoxUavBase + 21), 0, normLvl);
+                NormAccUav(at(b + kVoxUavBase + 22), 1, normLvl);
             }
             float c[kVoxConstants] = {};
             VoxConstants(c, toWorld, m_giFullW, m_giFullH, 0.0f, l);

@@ -19,12 +19,18 @@ SamplerState linearClamp : register(s1);
 
 static const int3 kProbeN = int3(32, 32, 16);
 static const float2 kProbeAtlas = float2(1024 * 5, 1152);
-static const float2 kProbeDepthAtlas = float2(1024 * 5, 1024);
+static const float2 kProbeDepthAtlas = float2(4864, 2048);
 
 float CascadeSpacing(int c) { return 0.5 * (1 << c); }
 int3 ProbeOrigin(int c) { return (int3)floor(float3(toWorldX.w, toWorldY.w, toWorldZ.w) / CascadeSpacing(c)) - kProbeN / 2; }
 int2 ProbeTile(int slot, int c) { return int2(slot & 127, slot >> 7) * 8 + int2(1024 * c, 0); }
-int2 ProbeDepthTile(int slot, int c) { return ProbeTile(slot, c); }
+int2 ProbeDepthTile(int slot, int c, bool hiRes0)
+{
+    if (c == 0 && hiRes0)
+        return int2(slot & 127, slot >> 7) * 14;
+    const int2 base = c == 0 ? int2(1792, 1024) : c < 4 ? int2(1792 + (c - 1) * 1024, 0) : int2(2816, 1024);
+    return int2(slot & 127, slot >> 7) * 8 + base;
+}
 int2 ProbeStateTexel(int slot, int c) { return int2(1024 * c + (slot & 127), 1024 + (slot >> 7)); }
 int2 ProbeOffsetTexel(int slot, int c) { return int2(1024 * c + 128 + (slot & 127), 1024 + (slot >> 7)); }
 
@@ -121,7 +127,8 @@ float4 psSphere(VsSphereOut i) : SV_Target
     }
     else
     {
-        const float2 m = probeDepthTex.SampleLevel(linearClamp, (ProbeDepthTile(i.slot, c) + 1.0 + oct * 6.0) / kProbeDepthAtlas, 0).xy;
+        const bool hiRes0 = (c == 0) && (params.z > 0.5);
+        const float2 m = probeDepthTex.SampleLevel(linearClamp, (ProbeDepthTile(i.slot, c, hiRes0) + 1.0 + oct * (hiRes0 ? 12.0 : 6.0)) / kProbeDepthAtlas, 0).xy;
         const float maxD = 1.5 * 1.7320508 * sp;
         col = saturate(m.x / maxD).xxx;
         if (i.stateW > 1.4 && r2 > 0.65)

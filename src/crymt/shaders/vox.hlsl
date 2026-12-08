@@ -75,7 +75,17 @@ RWTexture3D<float3> sixDst2 : register(u16);
 RWTexture3D<float3> sixDst3 : register(u17);
 RWTexture3D<float3> sixDst4 : register(u18);
 RWTexture3D<float3> sixDst5 : register(u19);
+RWTexture3D<snorm float4> voxNorm : register(u20);   // persistent geometric normal (.xyz) + plate mode (.w >0 one-sided, <0 thin 1-voxel plate)
+RWTexture3D<uint> normAccPos : register(u21);        // atomic normal accumulator for + half-space
+RWTexture3D<uint> normAccNeg : register(u22);        // atomic normal accumulator for - half-space
 static const float3 kSixAxis[6] = {float3(1, 0, 0), float3(-1, 0, 0), float3(0, 1, 0), float3(0, -1, 0), float3(0, 0, 1), float3(0, 0, -1)};
+float3 UnpackGeomNormal(uint p)
+{
+    float3 q = float3((p >> 16) & 255u, (p >> 8) & 255u, p & 255u);
+    float3 n = ((q - 1.0) / 254.0) * 2.0 - 1.0;
+    float l2 = dot(n, n);
+    return l2 > 1e-6 ? n * rsqrt(l2) : float3(0, 0, 1);
+}
 float3 SixLoad(int f, uint3 p)
 {
     [forcecase] switch (f)
@@ -237,6 +247,7 @@ void update(uint3 id : SV_DispatchThreadID)
         }
     }
     bool track = prevGridMin.w > 0; // the geometry's levels keep which cells the screen coloured
+    uint accPos = 0, accNeg = 0;
     if (track && entered)
     {
         seen[id] = 0;
@@ -246,6 +257,15 @@ void update(uint3 id : SV_DispatchThreadID)
         // voxels at the edge of their reach, now and then; a cube like a sky dome in the Num2 view).
         if ((occupancy[id] >> 8) != (uint)abs(mode))
             occupancy[id] = 0;
+    }
+    if (track)
+    {
+        accPos = normAccPos[id];
+        accNeg = normAccNeg[id];
+        if (accPos != 0)
+            normAccPos[id] = 0;
+        if (accNeg != 0)
+            normAccNeg[id] = 0;
     }
     if (track && (voxFlags & 4))
         seen[id] = seen[id] & ~1u; // allow light pass to relight off-screen cells on sun / TOD shift
@@ -403,12 +423,65 @@ void update(uint3 id : SV_DispatchThreadID)
     else if (stamped)
         v.a = foliage ? lerp(v.a, stampA, 0.3) : max(v.a, stampA);
     voxels[id] = v;
+    if (track)
+    {
+        const uint curStampByte = (uint)abs(mode) & 255u;
+        const bool hasPos = (accPos & 0xFFFFFFu) != 0 && (accPos >> 24) == curStampByte;
+        const bool hasNeg = (accNeg & 0xFFFFFFu) != 0 && (accNeg >> 24) == curStampByte;
+        float4 gn = (entered || occupancy[id] == 0) ? 0 : voxNorm[id];
+        if (foliage || v.a < 0.05)
+        {
+            gn = 0;
+        }
+        else if (hasPos || hasNeg)
+        {
+            const float3 nPos = hasPos ? UnpackGeomNormal(accPos) : 0;
+            const float3 nNeg = hasNeg ? UnpackGeomNormal(accNeg) : 0;
+            if (hasPos && hasNeg)
+            {
+                if (dot(nPos, nNeg) <= -0.25)
+                    gn = float4(nPos, -1.0); // thin 1-voxel plate with two opposing faces
+                else
+                {
+                    float3 nAvg = nPos + nNeg;
+                    float len = length(nAvg);
+                    if (len > 1e-4)
+                        gn = float4(nAvg / len, 1.0);
+                }
+            }
+            else
+            {
+                const float3 nNew = hasPos ? nPos : nNeg;
+                if (gn.w > 0.2 && dot(gn.xyz, nNew) <= -0.25)
+                    gn = float4(gn.xyz, -1.0);
+                else if (gn.w < -0.2)
+                {
+                    float3 nSide = dot(gn.xyz, nNew) >= 0 ? gn.xyz : -gn.xyz;
+                    float3 blended = lerp(nSide, nNew, 0.35);
+                    float len = length(blended);
+                    if (len > 1e-4)
+                    {
+                        float3 axisN = blended / len;
+                        gn = float4(dot(gn.xyz, axisN) >= 0 ? axisN : -axisN, -1.0);
+                    }
+                }
+                else
+                {
+                    float3 blended = gn.w > 0.2 ? lerp(gn.xyz, nNew, 0.35) : nNew;
+                    float len = length(blended);
+                    if (len > 1e-4)
+                        gn = float4(blended / len, 1.0);
+                }
+            }
+        }
+        voxNorm[id] = gn;
+    }
 }
 
 // The lamps' light at a cell (light pass): falloff (1 - d^2 / r^2)^2, a projector's cone with a soft edge, on the side
 // the neighbours say faces the lamp, where a march through this level towards it (stopping a cell and a half short of
 // it: the fixture) finds no cover.
-float3 LampLight(int3 cell, float3 N, bool flat, int3 g, int n)
+float3 LampLight(int3 cell, float3 N, bool flat, int3 g, int n, float3 startBiasCells)
 {
     float3 sum = 0;
     float3 P = (cell + 0.5) * voxelSize;
@@ -428,8 +501,8 @@ float3 LampLight(int3 cell, float3 N, bool flat, int3 g, int n)
         if (lit <= 0)
             continue;
         float cells = d / voxelSize, step = max(1, (cells - 3) / 16), cover = 0;
-        float3 q = cell + 0.5 + Ld * 1.5;
-        [loop] for (float t = 1.5; t < cells - 1.5 && cover < 0.95; t += step)
+        float3 q = cell + 0.5 + startBiasCells + Ld * 1.1;
+        [loop] for (float t = 1.1; t < cells - 1.5 && cover < 0.95; t += step)
         {
             int3 c = (int3)floor(q);
             if (any(c < g) || any(c >= g + n))
@@ -453,7 +526,7 @@ float3 VoxProbeIrradiance(float3 P, float3 N)
 {
     static const int3 kPN = int3(32, 32, 16);
     static const float2 kPA = float2(1024 * 5, 1152);
-    static const float2 kPDA = float2(1024 * 5, 1024);
+    static const float2 kPDA = float2(4864, 2048);
     const float3 eye = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
     const float2 oct = VoxOctEncode(N) * 0.5 + 0.5;
     [unroll] for (int c = 0; c < 5; c++)
@@ -485,8 +558,10 @@ float3 VoxProbeIrradiance(float3 P, float3 N)
                 const float3 fromProbe = Pb - probePos;
                 const float dist = length(fromProbe);
                 const float2 dOct = VoxOctEncode(fromProbe / max(dist, 1e-4)) * 0.5 + 0.5;
-                const int2 dTile = int2(slot & 127, slot >> 7) * 8 + int2(1024 * c, 0);
-                const float2 m = voxProbeDepthTex.SampleLevel(linearClamp, (dTile + 1 + dOct * 6) / kPDA, 0).xy;
+                const bool hiRes0 = (c == 0) && ((voxFlags & 32) != 0);
+                const int2 base8 = c == 0 ? int2(1792, 1024) : c < 4 ? int2(1792 + (c - 1) * 1024, 0) : int2(2816, 1024);
+                const int2 dTile = hiRes0 ? int2(slot & 127, slot >> 7) * 14 : (int2(slot & 127, slot >> 7) * 8 + base8);
+                const float2 m = voxProbeDepthTex.SampleLevel(linearClamp, (dTile + 1.0 + dOct * (hiRes0 ? 12.0 : 6.0)) / kPDA, 0).xy;
                 const float variance = abs(m.y - m.x * m.x);
                 const float over = max(dist - m.x, 0);
                 const float chebyshev = dist <= m.x ? 1 : variance / (variance + over * over);
@@ -499,6 +574,118 @@ float3 VoxProbeIrradiance(float3 P, float3 N)
         }
     }
     return 0;
+}
+
+float VoxelSunCover(int3 cell, int3 g, int n, float3 L, float3 startBiasCells, float3 worldBias, int sunSteps)
+{
+    float cover = 0;
+    if (voxExtraFlags.z != 0)
+    {
+        bool inCascade = false;
+        if (sunCascadeInfo.x > 0.5)
+        {
+            float3 pShort = cell + 0.5 + startBiasCells + L * 1.1;
+            [loop] for (int i0 = 0; i0 < 3 && cover < 0.95; i0++)
+            {
+                int3 c0 = (int3)floor(pShort);
+                if (any(c0 < g) || any(c0 >= g + n))
+                    break;
+                cover += (1 - cover) * voxels[Wrap(c0)].a;
+                pShort += L;
+            }
+            if (cover < 0.95)
+            {
+                const float3 eye = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
+                const float3 posRelEye = (cell + 0.5) * voxelSize + worldBias - eye;
+                [unroll] for (int sc = 0; sc < 4; sc++)
+                {
+                    if (sc < (int)sunCascadeInfo.x)
+                    {
+                        float4 clip = mul(float4(posRelEye, 1), sunCascade[sc]);
+                        if (clip.w > 0)
+                        {
+                            float2 suv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+                            float zCmp = clip.z - (0.35 * voxelSize * sunCascadeFar[sc] + sunCascadeBias[sc]);
+                            if (all(suv > 0.02) && all(suv < 0.98) && zCmp > 0.0001 && zCmp < 0.999)
+                            {
+                                float vis = sunMaps[sc].SampleCmpLevelZero(shadowCmp, suv, zCmp);
+                                cover = max(cover, 1 - vis);
+                                inCascade = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!inCascade && cover < 0.95)
+        {
+            float3 p = cell + 0.5 + startBiasCells + L * 1.1;
+            bool exited = false;
+            [loop] for (int i = 0; i < sunSteps && cover < 0.95; i++)
+            {
+                int3 c = (int3)floor(p);
+                if (any(c < g) || any(c >= g + n))
+                {
+                    exited = true;
+                    break;
+                }
+                cover += (1 - cover) * voxels[Wrap(c)].a;
+                p += L;
+            }
+            if (exited && cover < 0.95)
+            {
+                float3 pw = p * voxelSize;
+                [unroll] for (int k = 1; k < 4; k++)
+                {
+                    if (k > voxExtraFlags.x && cover < 0.95 && coarseGrid[k].w > 0.5)
+                    {
+                        const float vsK = voxelSize * exp2(k - voxExtraFlags.x);
+                        const float3 gK = coarseGrid[k].xyz;
+                        [loop] for (int s = 0; s < 24 && cover < 0.95; s++)
+                        {
+                            float3 ck = floor(pw / vsK);
+                            if (any(ck < gK + 2) || any(ck >= gK + n - 2))
+                                break;
+                            float ca = k == 1 ? coarseVox[0].SampleLevel(linearWrap, pw / (vsK * n), 0).a :
+                                       k == 2 ? coarseVox[1].SampleLevel(linearWrap, pw / (vsK * n), 0).a :
+                                                coarseVox[2].SampleLevel(linearWrap, pw / (vsK * n), 0).a;
+                            cover += (1 - cover) * ca;
+                            pw += L * vsK;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    else
+    {
+        float3 p = cell + 0.5 + startBiasCells + L * 1.1;
+        [loop] for (int i = 0; i < sunSteps && cover < 0.95; i++)
+        {
+            int3 c = (int3)floor(p);
+            if (any(c < g) || any(c >= g + n))
+                break;
+            cover += (1 - cover) * voxels[Wrap(c)].a;
+            p += L;
+        }
+    }
+    return cover;
+}
+
+float VoxelRoofCover(int3 cell, int3 g, int n, float3 startBiasCells)
+{
+    float roof = 0;
+    float3 pr = cell + 0.5 + startBiasCells + float3(0, 0, 1.1);
+    [loop] for (int j = 0; j < 24 && roof < 0.95; j++)
+    {
+        int3 c = (int3)floor(pr);
+        if (any(c < g) || any(c >= g + n))
+            break;
+        roof += (1 - roof) * voxels[Wrap(c)].a;
+        pr.z += 1;
+    }
+    return roof;
 }
 
 // Light for cells the voxelized geometry made solid but the screen never coloured (seen 0), at every update of the level
@@ -518,129 +705,83 @@ void light(uint3 id : SV_DispatchThreadID)
     float3 L = worldToPrevClip[0].xyz;
     int3 g = (int3)gridMin.xyz;
     int3 cell = g + Wrap(int3(id) - g);
+    float4 material = albedo[id];
+    float3 surface = worldToPrevClip[2].x * (material.a > 0 ? material.rgb / 0.5 : 1);
+    float3 albedoSun = worldToPrevClip[1].rgb * surface;
+    const int sunSteps = worldToPrevClip[2].w > 0 ? (int)worldToPrevClip[2].w : 24;
+    const float lightBlend = (voxFlags & 4) ? 0.75 : 0.25;
+    float4 gn = (voxFlags & 16) ? voxNorm[id] : 0;
+    // Use geometric normal mode only for solid cells (foliage leaves gn == 0 and v.a < 0.98).
+    if ((voxFlags & 16) && abs(gn.w) > 0.2 && v.a >= 0.95)
+    {
+        const float3 Ng = normalize(gn.xyz);
+        if (gn.w > 0.2)
+        {
+            // One-sided wall / roof / floor: illuminate outer normal +Ng and inject only into its hemisphere.
+            const float facing = saturate(dot(Ng, L));
+            const float3 startBias = Ng * 0.65;
+            const float cover = facing > 0 ? VoxelSunCover(cell, g, n, L, startBias, (Ng * 0.95 + L * 0.65) * voxelSize, sunSteps) : 1.0;
+            const float roof = Ng.z > -0.5 ? VoxelRoofCover(cell, g, n, startBias) : 1.0;
+            const float3 sky = worldToPrevClip[3].rgb * surface * saturate(0.5 + 0.5 * Ng.z) * (1 - roof);
+            const float3 secondBounce = sunCascadeInfo.z > 0.001 ? min(VoxProbeIrradiance((cell + 0.5) * voxelSize, Ng), 2.5) * sunCascadeInfo.z : 0;
+            const float3 col = albedoSun * facing * (1 - cover) + sky + surface * (LampLight(cell, Ng, false, g, n, startBias) + secondBounce);
+            v.rgb = lerp(v.rgb, (voxFlags & 3) ? 0.5 * col : col, lightBlend);
+            if (voxFlags & 1)
+            {
+                const float l = Luma(col);
+                l1Grid[id] = float4(lerp(l1Grid[id].xyz, l > 1e-5 ? Ng : 0, lightBlend), 0);
+            }
+            if (voxFlags & 2)
+                [unroll] for (int f = 0; f < 6; f++)
+                    SixStore(f, id, lerp(SixLoad(f, id), col * saturate(dot(kSixAxis[f], Ng)), lightBlend));
+            voxels[id] = v;
+            return;
+        }
+        else
+        {
+            // Thin 1-voxel two-sided plate: illuminate +Ng and -Ng sides independently without leaking across.
+            float3 cols[2];
+            [unroll] for (int s = 0; s < 2; s++)
+            {
+                const float3 nS = s == 0 ? Ng : -Ng;
+                const float3 sb = nS * 0.7;
+                const float facS = saturate(dot(nS, L));
+                const float covS = facS > 0 ? VoxelSunCover(cell, g, n, L, sb, (nS * 0.95 + L * 0.65) * voxelSize, sunSteps) : 1.0;
+                const float roofS = nS.z > -0.5 ? VoxelRoofCover(cell, g, n, sb) : 1.0;
+                const float3 skyS = worldToPrevClip[3].rgb * surface * saturate(0.5 + 0.5 * nS.z) * (1 - roofS);
+                const float3 bncS = sunCascadeInfo.z > 0.001 ? min(VoxProbeIrradiance((cell + 0.5) * voxelSize, nS), 2.5) * sunCascadeInfo.z : 0;
+                cols[s] = albedoSun * facS * (1 - covS) + skyS + surface * (LampLight(cell, nS, false, g, n, sb) + bncS);
+            }
+            const float3 meanCol = 0.5 * (cols[0] + cols[1]);
+            v.rgb = lerp(v.rgb, (voxFlags & 3) ? meanCol : cols[0] + cols[1], lightBlend);
+            if (voxFlags & 1)
+            {
+                const float la = Luma(cols[0]), lb = Luma(cols[1]);
+                const float3 dirT = (la + lb) > 1e-5 ? Ng * ((la - lb) / (la + lb)) : 0;
+                l1Grid[id] = float4(lerp(l1Grid[id].xyz, dirT, lightBlend), 0);
+            }
+            if (voxFlags & 2)
+                [unroll] for (int f = 0; f < 6; f++)
+                {
+                    const float d = dot(kSixAxis[f], Ng);
+                    SixStore(f, id, lerp(SixLoad(f, id), cols[0] * saturate(d) + cols[1] * saturate(-d), lightBlend));
+                }
+            voxels[id] = v;
+            return;
+        }
+    }
     float3 grad = float3(voxels[Wrap(cell - int3(1, 0, 0))].a - voxels[Wrap(cell + int3(1, 0, 0))].a,
                          voxels[Wrap(cell - int3(0, 1, 0))].a - voxels[Wrap(cell + int3(0, 1, 0))].a,
                          voxels[Wrap(cell - int3(0, 0, 1))].a - voxels[Wrap(cell + int3(0, 0, 1))].a);
     bool flat = dot(grad, grad) <= 0.01;
     float3 N = flat ? 0 : normalize(grad);
     float facing = flat ? 0.5 : saturate(dot(N, L));
-    // The material's colour where the geometry pass sampled one (scaled so an average texture of 0.5 gives the albedo
-    // setting), else the setting itself (grey).
-    float4 material = albedo[id];
-    float3 surface = worldToPrevClip[2].x * (material.a > 0 ? material.rgb / 0.5 : 1);
-    float3 albedoSun = worldToPrevClip[1].rgb * surface;
     float3 sky = worldToPrevClip[3].rgb * surface * (flat ? 0.75 : 0.5 + 0.5 * N.z);
-    float cover = 0;
-    const int sunSteps = worldToPrevClip[2].w > 0 ? (int)worldToPrevClip[2].w : 24; // CRYMT_GI_SUNMARCH, cells of this level
-    if (facing > 0)
-    {
-        if (voxExtraFlags.z != 0)
-        {
-            bool inCascade = false;
-            if (sunCascadeInfo.x > 0.5)
-            {
-                float3 pShort = cell + 0.5 + L * 1.5;
-                [loop] for (int i0 = 0; i0 < 3 && cover < 0.95; i0++)
-                {
-                    int3 c0 = (int3)floor(pShort);
-                    if (any(c0 < g) || any(c0 >= g + n))
-                        break;
-                    cover += (1 - cover) * voxels[Wrap(c0)].a;
-                    pShort += L;
-                }
-                if (cover < 0.95)
-                {
-                    const float3 eye = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
-                    const float3 biasWorld = (flat ? L * 1.15 : N * 0.75 + L * 0.85) * voxelSize;
-                    const float3 posRelEye = (cell + 0.5) * voxelSize + biasWorld - eye;
-                    [unroll] for (int sc = 0; sc < 4; sc++)
-                    {
-                        if (sc < (int)sunCascadeInfo.x)
-                        {
-                            float4 clip = mul(float4(posRelEye, 1), sunCascade[sc]);
-                            if (clip.w > 0)
-                            {
-                                float2 suv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
-                                float zCmp = clip.z - (0.35 * voxelSize * sunCascadeFar[sc] + sunCascadeBias[sc]);
-                                if (all(suv > 0.02) && all(suv < 0.98) && zCmp > 0.0001 && zCmp < 0.999)
-                                {
-                                    float vis = sunMaps[sc].SampleCmpLevelZero(shadowCmp, suv, zCmp);
-                                    cover = max(cover, 1 - vis);
-                                    inCascade = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if (!inCascade && cover < 0.95)
-            {
-                float3 p = cell + 0.5 + L * 1.5;
-                bool exited = false;
-                [loop] for (int i = 0; i < sunSteps && cover < 0.95; i++)
-                {
-                    int3 c = (int3)floor(p);
-                    if (any(c < g) || any(c >= g + n))
-                    {
-                        exited = true;
-                        break;
-                    }
-                    cover += (1 - cover) * voxels[Wrap(c)].a;
-                    p += L;
-                }
-                if (exited && cover < 0.95)
-                {
-                    float3 pw = p * voxelSize;
-                    [unroll] for (int k = 1; k < 4; k++)
-                    {
-                        if (k > voxExtraFlags.x && cover < 0.95 && coarseGrid[k].w > 0.5)
-                        {
-                            const float vsK = voxelSize * exp2(k - voxExtraFlags.x);
-                            const float3 gK = coarseGrid[k].xyz;
-                            [loop] for (int s = 0; s < 24 && cover < 0.95; s++)
-                            {
-                                float3 ck = floor(pw / vsK);
-                                if (any(ck < gK + 2) || any(ck >= gK + n - 2))
-                                    break;
-                                float ca = k == 1 ? coarseVox[0].SampleLevel(linearWrap, pw / (vsK * n), 0).a :
-                                           k == 2 ? coarseVox[1].SampleLevel(linearWrap, pw / (vsK * n), 0).a :
-                                                    coarseVox[2].SampleLevel(linearWrap, pw / (vsK * n), 0).a;
-                                cover += (1 - cover) * ca;
-                                pw += L * vsK;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        else
-        {
-            float3 p = cell + 0.5 + L * 1.5;
-            [loop] for (int i = 0; i < sunSteps && cover < 0.95; i++)
-            {
-                int3 c = (int3)floor(p);
-                if (any(c < g) || any(c >= g + n))
-                    break;
-                cover += (1 - cover) * voxels[Wrap(c)].a;
-                p += L;
-            }
-        }
-    }
-    float roof = 0;
-    float3 pr = cell + 0.5 + float3(0, 0, 1.5);
-    [loop] for (int j = 0; j < 24 && roof < 0.95; j++)
-    {
-        int3 c = (int3)floor(pr);
-        if (any(c < g) || any(c >= g + n))
-            break;
-        roof += (1 - roof) * voxels[Wrap(c)].a;
-        pr.z += 1;
-    }
+    float cover = facing > 0 ? VoxelSunCover(cell, g, n, L, L * 0.4, (flat ? L * 1.15 : N * 0.75 + L * 0.85) * voxelSize, sunSteps) : 0;
+    float roof = VoxelRoofCover(cell, g, n, float3(0, 0, 0.4));
     const float3 sunPart = albedoSun * facing * (1 - cover);
     const float3 secondBounce = sunCascadeInfo.z > 0.001 ? min(VoxProbeIrradiance((cell + 0.5) * voxelSize, flat ? float3(0, 0, 1) : N), 2.5) * sunCascadeInfo.z : 0;
-    const float3 rest = sky * (1 - roof) + surface * (LampLight(cell, N, flat, g, n) + secondBounce);
-    const float lightBlend = (voxFlags & 4) ? 0.75 : 0.25;
+    const float3 rest = sky * (1 - roof) + surface * (LampLight(cell, N, flat, g, n, 0) + secondBounce);
     if (voxFlags & 3)
     {
         // CRYMT_GI_DIRLIGHT 1 / 2: the sun on the side towards it only (a thin wall: its outer face), the sky and the
