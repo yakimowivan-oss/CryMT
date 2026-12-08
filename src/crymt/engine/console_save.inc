@@ -666,6 +666,8 @@ void RunTestCommands()
                 g_giControl.probeHiRes0 = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "voxcascfix") == 0) // Adaptive cascade cone start/step/self-occ + L3 backfill/projection 1 / old 0
                 g_giControl.voxCascFix = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "ginormbilat") == 0) // Normal-aware bilateral GI filter & upsample 1 / off 0
+                g_giControl.giNormBilat = v != 0 ? 1 : 0, keepGi = true;
             else
                 known = false;
             if (activateGi)

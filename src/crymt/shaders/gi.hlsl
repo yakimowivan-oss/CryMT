@@ -350,20 +350,29 @@ float3 LoadSixToward(int level, float3 X, float3 dir)
            w2.z * LoadSixFace(level, dir.z > 0 ? 5 : 4, c);
 }
 
-// Effective voxel cell size at Pw with smooth 8-cell blend across cascade boundaries 0->1->2->3.
+// Continuous spherical cascade weight (1 inside .. 0 across ~33% outer band), with axial EdgeCells safety clamp near buffer edges.
+float VoxCascadeWeight(int level, float3 X, float radius)
+{
+    const float3 eye = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
+    const float scale = (float)(1 << level);
+    const float rOuter = max(14.5 * scale - radius, 8.5 * scale);
+    const float rInner = 9.6 * scale;
+    const float wRad = 1.0 - smoothstep(rInner, rOuter, length(X - eye));
+    const float wBox = saturate(EdgeCells(level, X, radius) / 3.0);
+    return min(wRad, wBox);
+}
+
+// Effective voxel cell size at Pw with continuous radial cascade blend 0->1->2->3.
 float LocalVoxelSize(float3 Pw)
 {
     float vs0 = voxParams.x;
     int lvl = 0;
     [unroll] for (int k = 0; k < 3; k++)
-        if (lvl == k && !InGrid(k, Pw, 0))
+        if (lvl == k && (!InGrid(k, Pw, 0) || VoxCascadeWeight(k, Pw, 0) <= 1e-4))
             lvl++;
     float lvs = vs0 * exp2((float)lvl);
     if (lvl < 3)
-    {
-        float edge = saturate(EdgeCells(lvl, Pw, 0) / 8.0);
-        lvs = lerp(lvs * 2.0, lvs, edge);
-    }
+        lvs = lerp(lvs * 2.0, lvs, VoxCascadeWeight(lvl, Pw, 0));
     return lvs;
 }
 
@@ -376,96 +385,119 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
     float vs = voxParams.x;
     const bool cascFix = ((uint)options & (1u << 28)) != 0;
     float3 light = 0;
-    float blocked = 0, occ = 0, d = start; // blocked: what the light behind passes; occ: the occlusion handed back
-    // The gap before the first sample, through level 0's cells (mip 0, half a cell a step): a wall nearer than the
-    // start stops the cone there. Else a cone from a ceiling or floor next to a wall started behind the wall and
-    // brought the light and openness of the other side (bright bands along the edges of rooms). Not for the near
-    // cones (they start within a cell of their surface).
-    const float gapEnd = cascFix ? min(start, vs * 3.0) : start;
+    float blocked = 0, occ = 0;
+    // Phase-jittered start (breaks coherent voxel-layer bands on slopes in L0..L3; smoothed by 5x5 + temporal filter).
+    float d = start + (cascFix ? (frac(seed) - 0.5) * (0.35 * start) : 0.0);
     if (start > vs * 1.5 && InGrid(0, O, start))
-        [loop] for (float t = vs * 0.5; t < gapEnd && blocked < 0.95; t += vs * 0.5)
+    {
+        const float gapWeight = cascFix ? VoxCascadeWeight(0, Ps, 0) : 1.0;
+        if (gapWeight > 1e-3)
         {
-            float a = SampleGrid(0, O + dir * t, 0).a;
-            occ += (1 - blocked) * a;
-            blocked += (1 - blocked) * a;
+            const float gapEnd = cascFix ? min(start, vs * 2.2) : start;
+            const float tStep = cascFix ? vs * 0.65 : vs * 0.5;
+            [loop] for (float t = cascFix ? vs * 0.75 : vs * 0.5; t < gapEnd && blocked < 0.95; t += tStep)
+            {
+                const float3 Xg = O + dir * t;
+                float a = SampleGrid(0, Xg, 0).a;
+                if (cascFix && surface)
+                    a = min(a, SampleGrid(0, Xg + Ns * (vs * 0.9), 0).a);
+                a *= gapWeight;
+                occ += (1 - blocked) * a;
+                blocked += (1 - blocked) * a;
+            }
         }
+    }
     [loop] for (int i = 0; i < 32 && blocked < 0.95 && d < reach; i++)
     {
         float diameter = max(2 * d * halfTan, 2 * vs);
         float3 X = O + dir * d;
         float lod = log2(diameter / vs);
         int level = 0;
-        [loop] while (level < 3 && (lod - level > 4 || !InGrid(level, X, diameter * 0.5)))
+        [loop] while (level < 3 && (lod - level > 4 || !InGrid(level, X, diameter * 0.5) ||
+                                    (cascFix && VoxCascadeWeight(level, X, diameter * 0.5) <= 1e-4)))
             level++;
         if (!InGrid(level, X, diameter * 0.5))
             break;
-        // Within 8 cells of the level's edge the next level is blended in (it takes over at the edge).
-        float edge = level < 3 && InGrid(level + 1, X, diameter * 0.5) ? saturate(EdgeCells(level, X, diameter * 0.5) / 8) : 1;
-        float mip = clamp(lod - level, 1, 4);
-        float cellSize = vs * exp2(level + mip);
-        if (cascFix && edge < 1)
-        {
-            float mip1 = clamp(lod - level - 1, 1, 4);
-            cellSize = lerp(vs * exp2(level + 1 + mip1), cellSize, edge);
-        }
-        const float footprint = (cascFix || visAreas[kProbeOptions].z > 0.5) ? max(diameter, cellSize) : diameter;
-        float3 axes = surface ? lerp(1, saturate(2 * dot(X - Ps, Ns) / footprint - 1), Ns * Ns) : 1;
-        float coarseExcess = cascFix ? saturate((cellSize - diameter) / max(diameter * 0.5, 1e-4)) : 0.0;
-        float surfClear = (surface && coarseExcess > 0.0)
-            ? lerp(1.0, saturate((dot(X - Ps, Ns) - 0.35 * cellSize) / (0.9 * cellSize)), coarseExcess)
+        float edge = (level < 3 && InGrid(level + 1, X, diameter * 0.5))
+            ? (cascFix ? VoxCascadeWeight(level, X, diameter * 0.5) : saturate(EdgeCells(level, X, diameter * 0.5) / 8.0))
             : 1.0;
-        float above = (plane ? saturate((dot(X - Ps, Ns) - diameter * 0.5) / (diameter * 0.5)) : 1) * surfClear;
-        float va = 0;
-        if (occOnly && ((uint)options & 64) != 0)
+        float mip = clamp(lod - level, 1, 4);
+        float mip1 = clamp(lod - level - 1, 1, 4);
+        float cellSize = vs * exp2(level + mip);
+        if (cascFix && edge < 1.0)
+            cellSize = lerp(vs * exp2(level + 1 + mip1), cellSize, edge);
+
+        const float h = dot(X - Ps, Ns);
+        float above = plane ? saturate((h - diameter * 0.5) / (diameter * 0.5)) : 1.0;
+        const float selfSlab = (cascFix && surface) ? (1.0 - saturate((h - 0.15 * cellSize) / cellSize)) : 0.0;
+        const float lightClear = (cascFix && surface) ? saturate(h / max(0.5 * cellSize, 1e-4)) : 1.0;
+        const float footprint = visAreas[kProbeOptions].z > 0.5 ? max(diameter, cellSize) : diameter;
+        const float3 axes = (!cascFix && surface) ? lerp(1.0, saturate(2.0 * h / footprint - 1.0), Ns * Ns) : 1.0;
+
+        float4 v = 0;
+        if (!occOnly || ((uint)options & 64) == 0)
         {
-            va = dot(dir * dir * axes, SampleDir(level, X, mip));
-            if (edge < 1)
+            v = SampleGrid(level, X, mip);
+            if (edge < 1.0)
+                v = lerp(SampleGrid(level + 1, X, mip1), v, edge);
+        }
+        float va = 0;
+        if (((uint)options & 64) != 0)
+        {
+            float3 dOp = SampleDir(level, X, mip);
+            if (edge < 1.0)
+                dOp = lerp(SampleDir(level + 1, X, mip1), dOp, edge);
+            if (cascFix)
             {
-                float mip1 = clamp(lod - level - 1, 1, 4);
-                float wa = dot(dir * dir * axes, SampleDir(level + 1, X, mip1));
-                va = lerp(wa, va, edge);
+                const float3 n2 = Ns * Ns;
+                const float nOp = dot(dOp, n2);
+                va = dot(dir * dir, lerp(max(dOp - (0.58 * nOp * selfSlab), 0.0), dOp * (1.0 - selfSlab), n2));
             }
+            else
+                va = dot(dir * dir * axes, dOp);
         }
         else
         {
-            float4 v = SampleGrid(level, X, mip);
-            if (((uint)options & 64) != 0)
-                v.a = dot(dir * dir * axes, SampleDir(level, X, mip));
-            if (edge < 1)
+            va = cascFix ? v.a * (1.0 - 0.70 * selfSlab) : v.a;
+        }
+
+        if (!occOnly)
+        {
+            if (visAreas[0].z > 1.5)
             {
-                float mip1 = clamp(lod - level - 1, 1, 4);
-                float4 w = SampleGrid(level + 1, X, mip1);
-                if (((uint)options & 64) != 0)
-                    w.a = dot(dir * dir * axes, SampleDir(level + 1, X, mip1));
-                v = lerp(w, v, edge);
+                float3 c6 = SixToward(level, X, mip, dir);
+                if (edge < 1.0)
+                    c6 = lerp(SixToward(level + 1, X, mip1, dir), c6, edge);
+                v.rgb = c6;
             }
-            va = v.a;
-            if (!occOnly)
+            else if (visAreas[0].z > 0.5)
             {
-                // CRYMT_GI_DIRLIGHT 2: the six directions' faces turned to the cone; 1: colour x (1 - g.dir) (out towards -dir).
-                if (visAreas[0].z > 1.5)
-                {
-                    float3 c6 = SixToward(level, X, mip, dir);
-                    if (edge < 1)
-                        c6 = lerp(SixToward(level + 1, X, clamp(lod - level - 1, 1, 4), dir), c6, edge);
-                    v.rgb = c6;
-                }
-                else if (visAreas[0].z > 0.5)
-                {
-                    float3 gl = SampleL1(level, X, mip);
-                    if (edge < 1)
-                        gl = lerp(SampleL1(level + 1, X, clamp(lod - level - 1, 1, 4)), gl, edge);
-                    v.rgb *= max(1 - dot(gl, dir), 0);
-                }
-                light += (1 - blocked) * v.rgb * above * RoomWeight(X, diameter * 0.5);
+                float3 gl = SampleL1(level, X, mip);
+                if (edge < 1.0)
+                    gl = lerp(SampleL1(level + 1, X, mip1), gl, edge);
+                v.rgb *= max(1 - dot(gl, dir), 0);
             }
         }
-        // Distant cover (hills, forest tens of metres away) took the ambient of open ground: occlusion counts fully up
-        // to occRange.x, fading out by occRange.y (Crytek's cone max length is 12 m); indoors the cover is near.
-        float near = occRange.x > 0 ? saturate((occRange.x - d) / (occRange.x * 0.5)) : 1;
+
+        const float baseStep = diameter * 0.6;
+        const float step = cascFix ? max(diameter, cellSize) * 0.6 : baseStep;
+        if (cascFix && step > baseStep * 1.01 && va > 1e-4)
+        {
+            const float stepRatio = min(step / max(baseStep, 1e-4), 4.0);
+            const float vaCorr = 1.0 - pow(max(1.0 - saturate(va), 1e-4), stepRatio);
+            if (!occOnly)
+                v.rgb *= vaCorr / max(va, 1e-4);
+            va = vaCorr;
+        }
+
+        if (!occOnly)
+            light += (1 - blocked) * v.rgb * (above * lightClear) * RoomWeight(X, diameter * 0.5);
+
+        const float occDist = cascFix ? max(d - start, 0.0) : d;
+        const float near = occRange.x > 0 ? saturate((occRange.x - occDist) / (occRange.x * 0.5)) : 1.0;
         occ += (1 - blocked) * va * above * near;
         blocked += (1 - blocked) * va * above;
-        d += (cascFix ? max(diameter, cellSize) : diameter) * 0.6;
+        d += step;
     }
     return float4(light, occ);
 }
@@ -480,10 +512,10 @@ float RoofAt(float3 X)
 // The same along one ray from the texel (up to 8 m: occRange.x / 2, through the finest level that holds it, a cell a
 // step from a jittered start, mip 0): finds the ceiling over a doorway, where the cells half a metre off a wall did
 // not (village 2250: 59 -> 48% darkening with RoofAt alone).
-float RoofCover(float3 O, float3 dir, float seed)
+float RoofCover(float3 O, float3 dir, float seed, float startStep, float maxReach)
 {
-    float covered = 0, d = voxParams.x * (1 + seed), reach = occRange.x > 0 ? occRange.x * 0.5 : 8;
-    [loop] for (int i = 0; i < 40 && covered < 0.95 && d < reach; i++)
+    float covered = 0, d = startStep;
+    [loop] for (int i = 0; i < 40 && covered < 0.95 && d < maxReach; i++)
     {
         float3 X = O + dir * d;
         int level = 0;
@@ -495,6 +527,11 @@ float RoofCover(float3 O, float3 dir, float seed)
         d += voxParams.x * (1 << level);
     }
     return covered;
+}
+
+float RoofCover(float3 O, float3 dir, float seed)
+{
+    return RoofCover(O, dir, seed, voxParams.x * (1 + seed), occRange.x > 0 ? occRange.x * 0.5 : 8);
 }
 
 // The occlusion strength: indoors (a VisArea, else cover above: RoofAt) Num4 / Num7 (CRYMT_GI_OCCSTRENGTH,
@@ -804,10 +841,13 @@ float4 RayTrace(float3 O, float3 dir, float reach, float jitter, out float hit)
     // that leaves a level's grid goes on in the next. (Precise rays, CRYMT_GI_PROBEPRECISE - levels to 6 / 12 / 24 m, half
     // cells to 6 m, no skip over mip 2: 2.2x the cost, no visible gain - removed 2026-11-15, tag experiments-2026-11-15.)
     const float halfTo = 1.5;
+    const bool cascFix = ((uint)options & (1u << 28)) != 0;
     [unroll] for (int level = 0; level < 4; level++)
     {
         const float tEnd = min(level == 0 ? 3 : level == 1 ? 8 : level == 2 ? 20 : reach, reach);
         const float cell = vs * (1 << level);
+        if (cascFix && level > 0)
+            t = max(t, cell * (0.70 + 0.35 * jitter));
         [loop] for (int i = 0; i < 64 && blocked < 0.95 && t < tEnd; i++)
         {
             const float3 X = O + dir * t;
@@ -1142,10 +1182,21 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
     const float3 room = min(g, (kProbeN - 1) - g);
     const bool leakFix = (options & (1u << 24)) != 0;
     const bool initFix = (options & (1u << 26)) != 0;
-    // The outer cascade hands over to the cones over its last 6 probes (2 before 2026-11-14: walking at mine the probes'
-    // edge was a step, a wall x0.89 -> x0.69 against no GI from 15 to 22 m); the near one to the outer over 2 (with a
-    // 1-probe warmup margin when initFix is on).
-    if (initFix && c < kProbeCascades - 1)
+    const bool cascFix = (options & (1u << 28)) != 0;
+    if (cascFix)
+    {
+        const float3 eye = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
+        // Radii staggered away from voxel cascade transitions (voxel transitions sit at ~9.6..14.5 * 2^l m):
+        // C0: 4.2..6.6 m, C1: 7.4..11.6 m, C2: 14.8..23.2 m, C3: 29.7..46.4 m, C4: 72..112 m.
+        const float rXY = (c == 0) ? 6.6 : (c < kProbeCascades - 1 ? 11.6 * sp : 112.0);
+        const float rZ = (c == 0) ? 3.1 : (c < kProbeCascades - 1 ? 5.8 * sp : 56.0);
+        const float eDist = length(float3((Pb.xy - eye.xy) / rXY, (Pb.z - eye.z) / rZ));
+        const float wRad = 1.0 - smoothstep(0.64, 1.0, eDist);
+        const float margin = (initFix && c < kProbeCascades - 1) ? 1.0 : 0.0;
+        const float wBox = saturate((min(room.x, min(room.y, room.z)) - margin) / (c == kProbeCascades - 1 ? 4.0 : 1.5));
+        inside = min(wRad, wBox);
+    }
+    else if (initFix && c < kProbeCascades - 1)
         inside = saturate((min(room.x, min(room.y, room.z)) - 1.0) / 2.0);
     else
         inside = saturate(min(room.x, min(room.y, room.z)) / (c == kProbeCascades - 1 ? 6 : 2));
@@ -1158,7 +1209,7 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
     const float2 octDn = omniLeaf ? (OctEncode(float3(0, 0, -1)) * 0.5 + 0.5) : 0;
     float4 sum = 0;
     float weights = 0;
-    [unroll] for (int i = 0; i < 8; i++)
+    [loop] for (int i = 0; i < 8; i++)
     {
         const int3 off = int3(i & 1, (i >> 1) & 1, i >> 2);
         const int3 wc = origin + base + off;
@@ -1273,8 +1324,25 @@ void trace(uint3 id : SV_DispatchThreadID)
             float3 B = cross(Nw, T);
             const bool cascFix = ((uint)options & (1u << 28)) != 0;
             const float lvs = cascFix ? LocalVoxelSize(Pw) : voxParams.x;
-            float3 O = Pw + (leafTrace ? normalize(float3(0, 0, 0.5) + toEye * 0.5) : Nw) * (lvs * 2.0);
-            float start = lvs * 2.0;
+            const float3 liftDir = leafTrace ? normalize(float3(0, 0, 0.5) + toEye * 0.5) : Nw;
+            float liftDist = cascFix ? clamp(lvs * 0.75, voxParams.x * 2.0, 0.65) : (voxParams.x * 2.0);
+            if (cascFix && !leafTrace)
+            {
+                const float3 Pmid = Pw + liftDir * (liftDist * 0.65);
+                const float3 Pnear = Pw + liftDir * (voxParams.x * 0.65);
+                if (InGrid(0, Pmid, 0))
+                {
+                    if (LoadGrid(0, Pmid).a > 0.5 && LoadGrid(0, Pnear).a < 0.5)
+                        liftDist *= 0.45;
+                }
+                else if (InGrid(1, Pmid, 0))
+                {
+                    if (LoadGrid(1, Pmid).a > 0.5 && LoadGrid(1, Pnear).a < 0.5)
+                        liftDist *= 0.45;
+                }
+            }
+            float3 O = Pw + liftDir * liftDist;
+            float start = cascFix ? max(voxParams.x * 2.0, lvs * 1.15) : (voxParams.x * 2.0);
             const int area = VisAreaAt(Pw);
             if (area >= 0 && visAreas[0].y > 0.5)
                 SetRoom(area);
@@ -1292,15 +1360,14 @@ void trace(uint3 id : SV_DispatchThreadID)
             if (visAreas[0].w != 0)
             {
                 float rest = 1; // the share the finer cascades left
-                [unroll] for (int pc = 0; pc < kProbeCascades; pc++)
-                    if (rest > 0)
-                    {
-                        float inC = 0;
-                        const float4 pl = ProbeLight(Pw, Nw, pc, probeRoom, leafTrace, inC);
-                        probe += pl * inC * rest;
-                        probeIn += inC * rest;
-                        rest *= 1 - inC;
-                    }
+                [loop] for (int pc = 0; pc < kProbeCascades && rest > 0; pc++)
+                {
+                    float inC = 0;
+                    const float4 pl = ProbeLight(Pw, Nw, pc, probeRoom, leafTrace, inC);
+                    probe += pl * inC * rest;
+                    probeIn += inC * rest;
+                    rest *= 1 - inC;
+                }
                 probe = probeIn > 0 ? probe / probeIn : 0;
             }
             float3 farLight = 0;
@@ -1319,19 +1386,19 @@ void trace(uint3 id : SV_DispatchThreadID)
                 const bool skyOcc = visAreas[kProbeOptions].y > 0.5;
                 const bool occOnly = giOpt && probeIn >= 1 && probeLightOnly;
                 const float coneReach = (occOnly && occRange.x > 0) ? min(voxParams.z, occRange.x) : voxParams.z;
-                float4 cone = ConeTrace(O, Nw, 0.577, start, coneReach, false, true, Pw, Nw, noise, occOnly);
-                float occWeight = skyOcc ? saturate(0.5 + Nw.z) : 1;
-                farLight = cone.rgb;
-                farOcc = cone.a * occWeight;
-                [unroll] for (int c = 0; c < 4; c++)
+                float occWeight = 0;
+                [loop] for (int c = 0; c < 5; c++)
                 {
-                    float a = (c + noise) * 1.5707963;
-                    float3 dir = normalize(Nw * 0.5 + (T * cos(a) + B * sin(a)) * 0.866);
-                    cone = ConeTrace(O, dir, 0.577, start, coneReach, false, true, Pw, Nw, noise + c * 0.25, occOnly);
-                    const float sky = skyOcc ? saturate(0.5 + dir.z) : 1;
-                    farLight += cone.rgb * 0.5;
-                    farOcc += cone.a * 0.5 * sky;
-                    occWeight += 0.5 * sky;
+                    const float a = (c - 1 + noise) * 1.5707963;
+                    const float3 dir = (c == 0) ? Nw : normalize(Nw * 0.5 + (T * cos(a) + B * sin(a)) * 0.866);
+                    const float wCone = (c == 0) ? 1.0 : 0.5;
+                    const float cSeed = (c == 0) ? noise : (noise + (c - 1) * 0.25);
+                    const float4 cone = ConeTrace(O, dir, 0.577, start, coneReach, false, true, Pw, Nw, cSeed, occOnly);
+                    const float sky = skyOcc ? (area >= 0 ? max(saturate(0.5 + dir.z), 0.35) : saturate(0.5 + dir.z))
+                                             : ((cascFix && area < 0) ? lerp(1.0, 0.40, saturate(-dir.z)) : 1.0);
+                    farLight += cone.rgb * wCone;
+                    farOcc += cone.a * wCone * sky;
+                    occWeight += wCone * sky;
                 }
                 farLight *= voxParams.w / 3;
                 farOcc = occWeight > 0.05 ? farOcc / occWeight : 0; // facing straight down: no sky to lose
@@ -1341,7 +1408,7 @@ void trace(uint3 id : SV_DispatchThreadID)
                 // The cones' light matched to the probes': at the grid's edge (both traced) every 8th pixel each way adds
                 // the two lights' luminance to this frame's sums; the probes pass turns last frame's into the ratio.
                 const float3 kLum = float3(0.2126, 0.7152, 0.0722);
-                if (probeIn > 0 && ((id.x | id.y) & 7) == 0)
+                if (probeIn > 0.05 && (!cascFix || probeIn < 0.95) && ((id.x | id.y) & 7) == 0)
                 {
                     const uint now = ((uint)frame & 1) * 3;
                     uint ignored;
@@ -1368,20 +1435,21 @@ void trace(uint3 id : SV_DispatchThreadID)
             {
                 float ra = noise * 6.2831853;
                 float3 up = normalize(float3(0, 0, 1) + Nw * 0.5 + (T * cos(ra) + B * sin(ra)) * 0.25);
-                const float cover = RoofCover(O, up, frac(noise + 0.5));
-                if (occRange.y != motionParams.w)
-                {
-                // A roof alone is no room: an eave over an open yard, a canopy (the user, mine 2026-11-14: a wall under
-                // an eave took the indoor strength and the GI darkened it six times). Four level rays (turned per texel)
-                // tell how closed in the point is; a quarter (the point's own wall) counts as open.
+                const float rcStart = cascFix ? max(voxParams.x, lvs * 0.75) * (1.0 + 0.5 * frac(noise + 0.5)) : voxParams.x * (1 + frac(noise + 0.5));
+                const float upReach = cascFix ? max(occRange.x > 0 ? occRange.x * 0.7 : 11.0, 11.0) : (occRange.x > 0 ? occRange.x * 0.5 : 8.0);
+                const float sideReach = occRange.x > 0 ? occRange.x * 0.5 : 8.0;
+                const float cover = RoofCover(O, up, frac(noise + 0.5), rcStart, upReach);
                 float closed = 0;
-                [unroll] for (int k = 0; k < 4; k++)
+                [loop] for (int k = 0; k < 4; k++)
                 {
                     const float a = ra + k * 1.5707963;
-                    closed += RoofCover(O, float3(cos(a), sin(a), 0), frac(noise + 0.25 * k));
+                    const float fk = frac(noise + 0.25 * k);
+                    const float skStart = cascFix ? max(voxParams.x, lvs * 0.75) * (1.0 + 0.5 * fk) : voxParams.x * (1 + fk);
+                    closed += RoofCover(O, float3(cos(a), sin(a), 0), fk, skStart, sideReach);
                 }
-                roof = max(roof, cover * saturate((closed / 4 - 0.25) / 0.5));
-                }
+                const float enclosed = saturate((closed / 4.0 - 0.25) / 0.5);
+                const float overheadShare = cascFix ? max(enclosed, cover * 0.55) : enclosed;
+                roof = max(roof, cover * overheadShare);
             }
             if (debug == 4) // the indoor share (VisArea, roof) as occlusion
             {
@@ -1396,19 +1464,24 @@ void trace(uint3 id : SV_DispatchThreadID)
             {
                 float3 On = Pw + Nw * (voxParams.x * voxParams2.y);
                 float nearStart = voxParams.x * voxParams2.z;
-                float near = ConeTrace(On, Nw, 0.577, nearStart, 2.0, true, true, Pw, Nw, noise, giOpt).a;
-                [unroll] for (int k = 0; k < 4; k++)
+                float near = 0;
+                [loop] for (int k = 0; k < 5; k++)
                 {
-                    float a = (k + noise + 0.5) * 1.5707963;
-                    float3 dir = normalize(Nw * 0.5 + (T * cos(a) + B * sin(a)) * 0.866);
-                    near += ConeTrace(On, dir, 0.577, nearStart, 2.0, true, true, Pw, Nw, noise + k * 0.25, giOpt).a * 0.5;
+                    const float a = (k - 1 + noise + 0.5) * 1.5707963;
+                    const float3 dir = (k == 0) ? Nw : normalize(Nw * 0.5 + (T * cos(a) + B * sin(a)) * 0.866);
+                    const float wCone = (k == 0) ? 1.0 : 0.5;
+                    const float kSeed = (k == 0) ? noise : (noise + (k - 1) * 0.25);
+                    near += ConeTrace(On, dir, 0.577, nearStart, 2.0, true, true, Pw, Nw, kSeed, giOpt).a * wCone;
                 }
                 farOcc = 1 - (1 - farOcc) * (1 - saturate(near / 3 * voxParams2.w));
             }
             // The grid's outer edge: the voxel part fades over the outer level's last 16 cells (32 m), else it ended in a
             // sharp line where the pixels left the grid (the user, village beach 2026-11-13: a hard edge that did not move
             // with the GI's distance).
-            const float outer = saturate(EdgeCells(3, Pw, 0) / 16);
+            const float3 eyePos = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
+            const float outer = cascFix
+                ? min(1.0 - smoothstep(78.0, 116.0, length(Pw - eyePos)), saturate(EdgeCells(3, Pw, 0) / 8.0))
+                : saturate(EdgeCells(3, Pw, 0) / 16.0);
             farLight *= outer;
             farOcc *= outer;
             result = float4(farLight, Strengthen(saturate(farOcc * voxParams2.x), roof)) * fade;
@@ -1424,11 +1497,56 @@ void trace(uint3 id : SV_DispatchThreadID)
     outTex[id.xy] = thin ? float4(result.rgb, -1 - result.a) : result;
 }
 
-// 5x5 depth-aware blur of the raw result, then the blend with the previous GI where this point was seen last frame
-// (reprojected with the camera motion; no history where the previous distance there differs: disocclusion).
+// 5x5 depth+normal-aware blur of the raw result, then temporal blend with reprojected history.
+groupshared float3 g_filtPos[14][14];
+groupshared float4 g_filtNormZ[12][12];
+
 [numthreads(8, 8, 1)]
-void filter(uint3 id : SV_DispatchThreadID)
+void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
+    const int2 gBase = int2(gid.xy) * 8 - 3;
+    [loop] for (uint pIdx = gi; pIdx < 196; pIdx += 64)
+    {
+        const int ly = (int)(pIdx / 14);
+        const int lx = (int)(pIdx % 14);
+        const int2 gp = clamp(gBase + int2(lx, ly), 0, int2(giSize) - 1);
+        const float2 duv = GiDepthUv(gp);
+        const float dd = depthTex.SampleLevel(pointClamp, duv, 0);
+        float3 vp = ViewPosAt(duv, dd);
+        if (dd < kWeaponDepth || dd >= 0.99999)
+            vp.xy = float2(1e9, 0.0); // invalid surface normal marker while preserving real Z distance in vp.z
+        g_filtPos[ly][lx] = vp;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    [loop] for (uint nIdx = gi; nIdx < 144; nIdx += 64)
+    {
+        const int ny = (int)(nIdx / 12);
+        const int nx = (int)(nIdx % 12);
+        const int2 p = int2(nx + 1, ny + 1);
+        const float3 pc = g_filtPos[p.y][p.x];
+        float3 N = 0;
+        if (pc.x < 1e8)
+        {
+            const float3 pr = g_filtPos[p.y][p.x + 1], pl = g_filtPos[p.y][p.x - 1];
+            const float3 pd = g_filtPos[p.y + 1][p.x], pu = g_filtPos[p.y - 1][p.x];
+            const bool okR = pr.x < 1e8, okL = pl.x < 1e8, okD = pd.x < 1e8, okU = pu.x < 1e8;
+            if ((okR || okL) && (okD || okU))
+            {
+                const float3 dx = (okR && okL) ? (abs(pr.z - pc.z) < abs(pc.z - pl.z) ? pr - pc : pc - pl) : (okR ? pr - pc : pc - pl);
+                const float3 dy = (okD && okU) ? (abs(pd.z - pc.z) < abs(pc.z - pu.z) ? pd - pc : pc - pu) : (okD ? pd - pc : pc - pu);
+                const float3 cr = cross(dx, dy);
+                const float len2 = dot(cr, cr);
+                if (len2 > 1e-12)
+                {
+                    N = cr * rsqrt(len2);
+                    if (dot(N, pc) > 0)
+                        N = -N;
+                }
+            }
+        }
+        g_filtNormZ[ny][nx] = float4(N, pc.z);
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (id.x >= (uint)giSize.x || id.y >= (uint)giSize.y)
         return;
     float2 uv = (id.xy + 0.5) / giSize;
@@ -1438,33 +1556,43 @@ void filter(uint3 id : SV_DispatchThreadID)
         distOut[id.xy] = 0;
         return;
     }
-    float zc = Distance(GiDepthUv(id.xy));
+    const int2 gtid = int2(id.xy) - int2(gid.xy) * 8;
+    const float4 nzC = g_filtNormZ[gtid.y + 2][gtid.x + 2];
+    const bool hasNc = dot(nzC.xyz, nzC.xyz) > 0.5;
+    float zc = nzC.w;
     float4 sum = 0, sum2 = 0, around = 0;
     float weights = 0, aroundWeights = 0;
-    float zmin = zc, zmax = zc; // the 3x3 around's distances (the history's test at a leaf's edge, below)
+    float zmin = zc, zmax = zc;
     float4 own = srcTex.SampleLevel(pointClamp, uv, 0);
-    // Tree crowns (the foliage mask, t43; visAreas[kProbeOptions].x >> 15: leafLoose, CRYMT_GI_LEAFLOOSE): among leaves the
-    // distances' tolerance x leafLoose for the blur and the history. A GI texel stands for one depth sample, and under the DLAA /
-    // TAA jitter that is a leaf in front in one frame and the crown's inside behind it in the next: by distance each took only
-    // its own kind around and the history went with the jump (the user's village tree at 15:00: 90 <-> 217 / 255 a frame).
     const uint leafLoose = ((uint)visAreas[kProbeOptions].x >> 15) & 15;
-    const bool leafC = leafLoose != 0 && giFoliageTex.Load(int3(GiDepthUv(id.xy) * fullSize, 0)) > 0.8;
+    const float maskValC = giFoliageTex.Load(int3(clamp(int2(GiDepthUv(id.xy) * fullSize), 0, int2(fullSize) - 1), 0));
+    const bool leafC = leafLoose != 0 && maskValC > 0.8;
+    const bool anyLeafC = maskValC > 0.5;
+    const bool normBilat = ((uint)options & (1u << 29)) != 0;
     bool thinHere = own.a < -0.5;
     [unroll] for (int y = -2; y <= 2; y++)
         [unroll] for (int x = -2; x <= 2; x++)
         {
             float2 suv = uv + float2(x, y) / giSize;
             float spatial = 3 - 0.5 * (abs(x) + abs(y));
-            const float zs = Distance(GiDepthUv(int2(id.xy) + int2(x, y)));
+            const float4 nzS = g_filtNormZ[gtid.y + y + 2][gtid.x + x + 2];
+            const float zs = nzS.w;
             if (abs(x) <= 1 && abs(y) <= 1)
             {
                 zmin = min(zmin, zs);
                 zmax = max(zmax, zs);
             }
             float tz = 0.03 * zc + 0.05;
-            if (leafC && giFoliageTex.Load(int3(GiDepthUv(int2(id.xy) + int2(x, y)) * fullSize, 0)) > 0.8)
+            const float maskValS = giFoliageTex.Load(int3(clamp(int2(GiDepthUv(int2(id.xy) + int2(x, y)) * fullSize), 0, int2(fullSize) - 1), 0));
+            if (leafC && maskValS > 0.8)
                 tz *= leafLoose;
             float w = exp(-abs(zs - zc) / tz) * spatial;
+            if (normBilat && !thinHere && hasNc && !anyLeafC && maskValS <= 0.5 && dot(nzS.xyz, nzS.xyz) > 0.5)
+            {
+                const float nd = saturate(dot(nzC.xyz, nzS.xyz));
+                const float nd2 = nd * nd;
+                w *= lerp(0.02, 1.0, nd2 * nd2 * nd);
+            }
             float4 s = srcTex.SampleLevel(pointClamp, suv, 0);
             if (s.a < -0.5)
             {
@@ -1558,40 +1686,83 @@ void filter(uint3 id : SV_DispatchThreadID)
     distOut[id.xy] = V.z;
 }
 
-// Full-size GI for the engine's pixel shaders: each pixel blends the GI texels around it (3x3, a tent over their depth
-// samples, which sit on every second pixel) weighted by how close their distance is to its own, so fine geometry (a
-// character's straps, leaves, gravel) no longer takes the GI of the surface behind it; with no texel at its distance it
-// takes the closest one. Weapon and sky pixels get none. t0 depth, t1 filtered GI, u0 out, u1 the GI texels' distances.
-[numthreads(8, 8, 1)]
-void upsample(uint3 id : SV_DispatchThreadID)
+// Full-size GI for the engine's pixel shaders: depth + normal-aware 3x3 bilateral upsample (normal term disabled on foliage).
+groupshared float3 g_upPos[16][16];
+groupshared float4 g_upGiNorm[36];
+
+float3 UpNormalAt(int2 lp)
 {
+    if (any(lp < 1) || any(lp > 14))
+        return 0;
+    const float3 pc = g_upPos[lp.y][lp.x];
+    if (pc.z <= 0)
+        return 0;
+    const float3 pr = g_upPos[lp.y][lp.x + 1], pl = g_upPos[lp.y][lp.x - 1];
+    const float3 pd = g_upPos[lp.y + 1][lp.x], pu = g_upPos[lp.y - 1][lp.x];
+    const bool okR = pr.z > 0, okL = pl.z > 0, okD = pd.z > 0, okU = pu.z > 0;
+    if ((!okR && !okL) || (!okD && !okU))
+        return 0;
+    const float3 dx = (okR && okL) ? (abs(pr.z - pc.z) < abs(pc.z - pl.z) ? pr - pc : pc - pl) : (okR ? pr - pc : pc - pl);
+    const float3 dy = (okD && okU) ? (abs(pd.z - pc.z) < abs(pc.z - pu.z) ? pd - pc : pc - pu) : (okD ? pd - pc : pc - pu);
+    const float3 cr = cross(dx, dy);
+    const float len2 = dot(cr, cr);
+    if (len2 <= 1e-12)
+        return 0;
+    float3 N = cr * rsqrt(len2);
+    return dot(N, pc) > 0 ? -N : N;
+}
+
+[numthreads(8, 8, 1)]
+void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    const int2 uBase = int2(gid.xy) * 8 - 4;
+    [loop] for (uint uIdx = gi; uIdx < 256; uIdx += 64)
+    {
+        const int ly = (int)(uIdx >> 4);
+        const int lx = (int)(uIdx & 15);
+        const int2 fp = clamp(uBase + int2(lx, ly), 0, int2(fullSize) - 1);
+        const float dd = depthTex.Load(int3(fp, 0));
+        g_upPos[ly][lx] = (dd < kWeaponDepth || dd >= 0.99999) ? float3(0, 0, -1) : ViewPosAt((fp + 0.5) / fullSize, dd);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const int f = GiScale();
+    const int2 gTile0 = (int2(gid.xy) * 8) / max(f, 1) - 1;
+    const bool normBilat = ((uint)options & (1u << 29)) != 0;
+    if (normBilat && f > 1)
+    {
+        if (gi < 36u)
+        {
+            const int2 gt = int2((int)(gi % 6u), (int)(gi / 6u));
+            const int2 gCoord = clamp(gTile0 + gt, 0, int2(giSize) - 1);
+            const int2 gPx = min(gCoord * f, int2(fullSize) - 1);
+            const int2 gLp = gPx - uBase;
+            float4 gn = 0;
+            if (all(gLp >= 1) && all(gLp <= 14) && g_upPos[gLp.y][gLp.x].z > 0 && giFoliageTex.Load(int3(gPx, 0)) <= 0.5)
+            {
+                const float3 Ns = UpNormalAt(gLp);
+                if (dot(Ns, Ns) > 0.5)
+                    gn = float4(Ns, 1.0);
+            }
+            g_upGiNorm[gi] = gn;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (id.x >= (uint)fullSize.x || id.y >= (uint)fullSize.y)
         return;
     float d = depthTex.Load(int3(id.xy, 0));
-    // The shader patch's flags: a + 2 everywhere the GI is in effect, sky included (its pixels use no ambient), so
-    // filtering between texels never mixes them; which of the engine's terms it replaces in the top-left texel, a / 2
-    // (bits: 1 SSAO, 2 the objects' RAM, 4 their sky amount, 8 TerrainAO near the camera, 16 the terrain's vertex AO,
-    // 32 blended particles) plus 64 x half the metres up to which the GI replaces TerrainAO, rgb 0.
     uint mask = (((uint)options & 512) ? 1u : 0u) | (((uint)options >> 10) & 30u);
     float flags = mask ? 2.0 : 0.0;
     if (id.x == 0 && id.y == 0)
     {
-        // 32: the particles' GI (options 2^21); 64 x half TerrainAO's distance (options >> 16, 5 bits): a / 2 < 2048.
         uint control = mask | ((((uint)options >> 21) & 1u) << 5) | ((((uint)options >> 16) & 31u) << 6);
         outTex[id.xy] = float4((float)(((uint)frame >> 16) & 7) * 0.25 + 2 * (float)(((uint)frame >> 19) & 3),
-                               (((uint)options & 32) ? 1 : 0) + 2 * (float)(((uint)frame >> 10) & 1), // + 2: leaves keep the engine's SSAO
+                               (((uint)options & 32) ? 1 : 0) + 2 * (float)(((uint)frame >> 10) & 1),
                                (float)((((uint)frame >> 11) & 31) | ((((uint)frame >> 21) & 7) << 5)),
-                               2.0 * control); // red: PBR-lite's environment BRDF taken back (frame + 65536 x (4 - its level 0..4))
-                                               // + 2 x the nanosuit's reflection level (frame + 524288 x level);
-                                               // green: CryMT's POM; blue: the materials' flags (frame + 2048 x flags:
-                                               // 1 PBR-lite on, 2 env shape off, 4 8 fixes on, 16 2D maps take the cube;
-                                               // frame + 2^21 x: 32 Illum's energy conservation off, 64 Smith G and N.L
-                                               // off, 128 the Fresnel per light off)
+                               2.0 * control);
         return;
     }
     if (d < kWeaponDepth)
     {
-        // The first-person view: the camera's GI with the flags, or nothing (the engine's own terms) without it.
         outTex[id.xy] = ((uint)options & 16) ? historyTex.Load(int3(0, 0, 0)) + float4(0, 0, 0, flags) : 0;
         return;
     }
@@ -1602,9 +1773,11 @@ void upsample(uint3 id : SV_DispatchThreadID)
     }
     float z = depthParams.y / (d + depthParams.x);
     float tolerance = 0.03 * z + 0.05;
-    int f = GiScale();
     int2 g0 = int2(id.xy) / f;
     int2 r = int2(id.xy) - g0 * f;
+    const bool anyLeafC = normBilat && giFoliageTex.Load(int3(id.xy, 0)) > 0.5;
+    const float3 Nc = (normBilat && !anyLeafC) ? UpNormalAt(int2(id.xy) - uBase) : 0;
+    const bool hasNc = normBilat && !anyLeafC && dot(Nc, Nc) > 0.5;
     float4 sum = 0;
     float weights = 0, nearest = 1e30;
     float4 nearestValue = 0;
@@ -1620,6 +1793,32 @@ void upsample(uint3 id : SV_DispatchThreadID)
             float4 v = srcTex.Load(int3(g, 0));
             float dz = abs(gz - z);
             float w = spatial * exp(-dz / tolerance);
+            if (hasNc)
+            {
+                float4 gn = 0;
+                if (f > 1)
+                {
+                    const int2 gt = g - gTile0;
+                    if ((uint)gt.x < 6u && (uint)gt.y < 6u)
+                        gn = g_upGiNorm[gt.y * 6 + gt.x];
+                }
+                else
+                {
+                    const int2 gLp = g - uBase;
+                    if (all(gLp >= 1) && all(gLp <= 14) && g_upPos[gLp.y][gLp.x].z > 0 && giFoliageTex.Load(int3(g, 0)) <= 0.5)
+                    {
+                        const float3 Ns = UpNormalAt(gLp);
+                        if (dot(Ns, Ns) > 0.5)
+                            gn = float4(Ns, 1.0);
+                    }
+                }
+                if (gn.w > 0.5)
+                {
+                    const float nd = saturate(dot(Nc, gn.xyz));
+                    const float nd2 = nd * nd;
+                    w *= lerp(0.02, 1.0, nd2 * nd2 * nd);
+                }
+            }
             sum += v * w;
             weights += w;
             if (dz < nearest)

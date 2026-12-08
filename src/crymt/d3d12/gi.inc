@@ -516,7 +516,8 @@
                                     (g_giControl.giLeafNorm != 0 ? (1u << 25) : 0u) |
                                     (g_giControl.probeInit != 0 ? (1u << 26) : 0u) |
                                     (g_giControl.probeHiRes0.load() != 0 ? (1u << 27) : 0u) |
-                                    (g_giControl.voxCascFix.load() != 0 ? (1u << 28) : 0u);
+                                    (g_giControl.voxCascFix.load() != 0 ? (1u << 28) : 0u) |
+                                    (g_giControl.giNormBilat.load() != 0 ? (1u << 29) : 0u);
         float c[kGiConstants] = {static_cast<float>(m_giFullW), static_cast<float>(m_giFullH), static_cast<float>(m_giW), static_cast<float>(m_giH),
                                  1.0f / m_giProj[0], 1.0f / m_giProj[5], m_giProj[10], m_giProj[14],
                                  0.0f, m_bendScale, (m_giBendOk && g_giControl.giBend != 0) ? 1.0f : 0.0f, m_giReset ? 0.0f : s.temporal,
