@@ -667,6 +667,23 @@
             memcpy(m_giView, info->view, sizeof(m_giView));
             memcpy(m_giProj, info->proj, sizeof(m_giProj));
             memcpy(m_giCamPos, info->camPos, sizeof(m_giCamPos));
+            m_giOceanLevel = info->oceanLevel;
+            m_giFrameTime = info->frameTime;
+            m_giTime = info->time;
+            m_giOceanParamsValid = info->oceanParamsValid;
+            if (info->oceanParamsValid)
+            {
+                memcpy(m_giOceanParams0, info->oceanParams0, sizeof(m_giOceanParams0));
+                memcpy(m_giOceanParams1, info->oceanParams1, sizeof(m_giOceanParams1));
+            }
+            const uint32_t sc = info->waterSplashCount > 8u ? 8u : info->waterSplashCount;
+            if (sc)
+                memcpy(m_giSplashes, info->waterSplashes, sc * 4 * sizeof(float));
+            m_giSplashCount = sc;
+            if (info->farZ > 1.0f)
+                m_giFarZ = info->farZ;
+            m_giShift[0] = info->shiftU;
+            m_giShift[1] = info->shiftV;
             m_giHaveCamera = true;
         }
     }

@@ -730,6 +730,38 @@ bool Device::ApplyOnce(bool indexed)
         RunVfog();
         PassNameEnd();
     }
+    if (m_ps && m_ps->fogVolSlot >= 0)
+    {
+        m_stats.vfogVolDraws++;
+        if (m_vfogLocalFrame != m_frame && !m_engineCubePass)
+        {
+            PassName("CryMT FogVolLight");
+            RunVfog(true);
+            PassNameEnd();
+        }
+    }
+    if (m_ps && m_ps->waterShadowSlot >= 0)
+    {
+        m_stats.waterShadowDraws++;
+        if (m_waterShadowTriedFrame != m_frame && !m_engineCubePass)
+        {
+            PassName("CryMT WaterShadow");
+            RunWaterShadow();
+            PassNameEnd();
+        }
+    }
+    if (m_ps && m_ps->rainPass)
+        m_rainSeenFrame = m_frame;
+    if ((m_ps && m_ps->waterFluidSlot >= 0) || (m_vs && m_vs->waterFluidSlot >= 0))
+    {
+        m_stats.waterFluidDraws++;
+        if (m_waterFluidTriedFrame != m_frame && !m_engineCubePass)
+        {
+            PassName("CryMT WaterFluid");
+            RunWaterFluid();
+            PassNameEnd();
+        }
+    }
     if (!m_vs || m_topology == D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED)
     {
         m_stats.skippedDraws++;
@@ -772,7 +804,7 @@ bool Device::ApplyOnce(bool indexed)
         {
             m_matSsrLateFrame = m_frame;
             PassName("CryMT materials SSR (late)");
-            RunMatSsr(false); // the targets hold only what was drawn after the main pass (cleared there)
+            RunMatSsr(false, true); // the targets hold only what was drawn after the main pass (cleared there)
             PassNameEnd();
         }
         UnbindReflTargets();
@@ -953,7 +985,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     };
     EnvView envSub[2] = {};
     EnvView envAll;
-    if (s == kPS && (!g_giControl.active || g_giControl.envAll) && m_ps && !m_ps->refractive && !m_ps->noEnv)
+    if (s == kPS && m_ps && (m_ps->wetLayer || ((!g_giControl.active || g_giControl.envAll) && !m_ps->refractive && !m_ps->noEnv)))
     {
         if (EnvEngineOn() && m_ldrCubeReady)
         {
@@ -1052,6 +1084,18 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     }
     if (s == kPS && m_giSrv && !isBoundOutput(m_giSrv->info))
         Require(m_giSrv->info, kSrvState);
+    if (s == kPS && m_ps && m_ps->waterShadowSlot >= 0 && m_waterShadowFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+        m_rtv[0]->info == m_waterShadowTarget && m_waterShadow.res && !isBoundOutput(&m_waterShadow))
+        Require(&m_waterShadow, kSrvState);
+    const int wfSlot = s == kPS && m_ps ? m_ps->waterFluidSlot : (s == kVS && m_vs ? m_vs->waterFluidSlot : -1);
+    if (wfSlot >= 0)
+    {
+        if (s == kVS)
+            st.srvDirty = true;
+        if (m_waterFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+            m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOut.res && !isBoundOutput(&m_waterFluidOut))
+            Require(&m_waterFluidOut, kSrvState);
+    }
     // A material's .pbr _ra.dds in place of Textures/CryMT/pbr.dds (Illum's CryMT_PbrSampler), found by the diffuse texture
     // it draws with (Dx12PbrRegister); the placeholder stays where there is none (its alpha 0: the shader keeps the .mtl's).
     Srv12* pbrView = nullptr;
@@ -1190,6 +1234,32 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     if (static_cast<UINT>(m_ps->vfogParamSlot) < kTableSrvs)
                         src[m_ps->vfogParamSlot] = valid ? m_vfogParamSrv : g_nullSrv;
                 }
+                if (m_ps->fogVolSlot >= 0)
+                {
+                    const bool valid = m_vfogLocalFrame == m_frame && m_rtv[0] && m_rtv[0]->info == m_vfogLocalTarget && m_vfogParamSrv.ptr;
+                    if (static_cast<UINT>(m_ps->fogVolSlot) < kTableSrvs)
+                        src[m_ps->fogVolSlot] = valid ? m_vfogLocalSrv : VfogNull3d();
+                    if (static_cast<UINT>(m_ps->vfogParamSlot) < kTableSrvs)
+                        src[m_ps->vfogParamSlot] = valid ? m_vfogParamSrv : g_nullSrv;
+                }
+                if (m_ps->waterShadowSlot >= 0 && static_cast<UINT>(m_ps->waterShadowSlot) < kTableSrvs)
+                {
+                    const bool valid = m_waterShadowFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                       m_rtv[0]->info == m_waterShadowTarget && m_waterShadowSrv.ptr;
+                    src[m_ps->waterShadowSlot] = valid ? m_waterShadowSrv : g_nullSrv;
+                }
+                if (m_ps->waterFluidSlot >= 0 && static_cast<UINT>(m_ps->waterFluidSlot) < kTableSrvs)
+                {
+                    const bool valid = m_waterFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                       m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
+                    src[m_ps->waterFluidSlot] = valid ? m_waterFluidOutSrv : g_nullSrv;
+                }
+            }
+            if (s == kVS && m_vs && m_vs->waterFluidSlot >= 0 && static_cast<UINT>(m_vs->waterFluidSlot) < kTableSrvs)
+            {
+                const bool valid = m_waterFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                   m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
+                src[m_vs->waterFluidSlot] = valid ? m_waterFluidOutSrv : g_nullSrv;
             }
             const uint64_t cpuEpoch64 = g_srvCpuEpoch.load(std::memory_order_relaxed);
             if (st.srvTableValid && st.srvTableEpoch == cpuEpoch64 && memcmp(src, st.srvTableSrc, sizeof(src)) == 0)
@@ -1295,6 +1365,26 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     else
                         src[i] = valid ? m_vfogParamSrv : g_nullSrv;
                 }
+                if (s == kPS && m_ps && m_ps->fogVolSlot >= 0 && (static_cast<int>(i) == m_ps->fogVolSlot || static_cast<int>(i) == m_ps->vfogParamSlot))
+                {
+                    const bool valid = m_vfogLocalFrame == m_frame && m_rtv[0] && m_rtv[0]->info == m_vfogLocalTarget && m_vfogParamSrv.ptr;
+                    if (static_cast<int>(i) == m_ps->fogVolSlot)
+                        src[i] = valid ? m_vfogLocalSrv : VfogNull3d();
+                    else
+                        src[i] = valid ? m_vfogParamSrv : g_nullSrv;
+                }
+                if (s == kPS && m_ps && m_ps->waterShadowSlot >= 0 && static_cast<int>(i) == m_ps->waterShadowSlot)
+                {
+                    const bool valid = m_waterShadowFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                       m_rtv[0]->info == m_waterShadowTarget && m_waterShadowSrv.ptr;
+                    src[i] = valid ? m_waterShadowSrv : g_nullSrv;
+                }
+                if (wfSlot >= 0 && static_cast<int>(i) == wfSlot)
+                {
+                    const bool valid = m_waterFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                       m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
+                    src[i] = valid ? m_waterFluidOutSrv : g_nullSrv;
+                }
             }
             const uint64_t epoch = g_srvCpuEpoch.load(std::memory_order_relaxed);
             if (g_giControl.cpuOpt.load(std::memory_order_relaxed) && st.srvTableValid && st.srvTableEpoch == epoch &&
@@ -1333,7 +1423,12 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     // point: the reflection came out in steps on calm water, and the mips need a linear blend).
     const int waterSampler = waterEnv.info && m_ps && m_ps->waterEnvSamplerSlot >= 0 && m_ps->waterEnvSamplerSlot < static_cast<int>(samplerEnd)
                                  ? m_ps->waterEnvSamplerSlot : -1;
-    if (waterSampler >= 0)
+    const bool wfActive = m_waterFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                          m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
+    const int wfSamplerRaw = s == kPS && m_ps ? m_ps->waterFluidSamplerSlot
+                                              : (s == kVS && m_vs ? m_vs->waterFluidSamplerSlot : -1);
+    const int wfSampler = wfActive && wfSamplerRaw >= 0 && wfSamplerRaw < static_cast<int>(samplerEnd) ? wfSamplerRaw : -1;
+    if (waterSampler >= 0 || wfSampler >= 0)
     {
         st.samplerDirty = true;
         if (!m_trilinearClamp.ptr)
@@ -1347,6 +1442,28 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             sd.MaxLOD = D3D12_FLOAT32_MAX;
             g.dev->CreateSampler(&sd, m_trilinearClamp);
         }
+        if (wfSampler >= 0 && s == kVS)
+        {
+            static bool loggedWfVsSamp = false;
+            if (!loggedWfVsSamp)
+            {
+                loggedWfVsSamp = true;
+                const int origF = st.sampler[wfSampler] ? static_cast<int>(st.sampler[wfSampler]->desc.Filter) : -1;
+                Log("water fluid VS sampler slot %d: engine filter=%d -> forced D3D12_FILTER_MIN_MAG_MIP_LINEAR (%d)",
+                    wfSampler, origF, static_cast<int>(D3D12_FILTER_MIN_MAG_MIP_LINEAR));
+            }
+        }
+        if (wfSampler >= 0 && s == kPS)
+        {
+            static bool loggedWfPsSamp = false;
+            if (!loggedWfPsSamp)
+            {
+                loggedWfPsSamp = true;
+                const int origF = st.sampler[wfSampler] ? static_cast<int>(st.sampler[wfSampler]->desc.Filter) : -1;
+                Log("water fluid PS sampler slot %d: engine filter=%d -> forced D3D12_FILTER_MIN_MAG_MIP_LINEAR (%d)",
+                    wfSampler, origF, static_cast<int>(D3D12_FILTER_MIN_MAG_MIP_LINEAR));
+            }
+        }
     }
     if (samplerEnd && (st.samplerDirty || samplerEnd > st.samplerApplied))
     {
@@ -1357,6 +1474,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             key.ids[i] = st.sampler[i] ? st.sampler[i]->Id() : 0;
         if (waterSampler >= 0)
             key.ids[waterSampler] = 0xFFFFFFF0u; // m_trilinearClamp
+        if (wfSampler >= 0)
+            key.ids[wfSampler] = 0xFFFFFFF0u; // m_trilinearClamp
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         const auto found = m_samplerTables.find(key);
         if (found != m_samplerTables.end())
@@ -1379,6 +1498,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 src[i] = st.sampler[i] ? st.sampler[i]->cpu : g_defaultSampler;
             if (waterSampler >= 0)
                 src[waterSampler] = m_trilinearClamp;
+            if (wfSampler >= 0)
+                src[wfSampler] = m_trilinearClamp;
             const UINT count = samplerEnd;
             g.dev->CopyDescriptors(1, &cpu, &count, samplerEnd, src, nullptr, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
             m_samplerTables.emplace(key, gpu);
@@ -1386,7 +1507,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         }
         m_list->SetGraphicsRootDescriptorTable(kRootSampler[s], gpu);
         st.samplerApplied = samplerEnd;
-        st.samplerDirty = false;
+        st.samplerDirty = (waterSampler >= 0 || wfSampler >= 0);
     }
 }
 

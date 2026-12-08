@@ -317,15 +317,75 @@
     {
         NoteWaterDraw();
         KeepObjectMotion();
+        const bool wantDenseOcean = Gi().on && Gi().waterFluid > 0 && Gi().waterFluidMesh && !m_engineCubePass &&
+                                    m_vs && m_vs->waterFluidSlot >= 0 && m_ps && m_ps->waterFluidSlot >= 0 &&
+                                    m_layout && m_layout->elements.size() == 1 && m_layout->slotEnd == 1 &&
+                                    !VoxRecording() && !ShadowRecording() && !CubeRecording();
+        const D3D10_PRIMITIVE_TOPOLOGY savedTopo = m_topology;
+        const bool swappedTopo = wantDenseOcean && m_topology != D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        if (swappedTopo)
+        {
+            m_topology = D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+            m_psoDirty = true;
+            m_topologyDirty = true;
+        }
         if (Apply(true))
         {
-            m_list->DrawIndexedInstanced(count, 1, start, base, 0); m_stats.vertices += count;
+            const bool denseOcean = wantDenseOcean && m_waterFluidFrame == m_frame && EnsureWaterMesh();
+            if (denseOcean)
+            {
+                static bool logged = false;
+                if (!logged)
+                {
+                    logged = true;
+                    Log("water fluid dense mesh: 256x512 active (orig count=%u stride=%u origTopo=%d)", count,
+                        m_vb[0].stride, static_cast<int>(savedTopo));
+                }
+                if (m_topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+                {
+                    m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    m_topologyDirty = true;
+                }
+                m_list->IASetVertexBuffers(0, 1, &m_waterMeshVbView);
+                m_list->IASetIndexBuffer(&m_waterMeshIbView);
+                m_vbApplied[0] = {};
+                m_ibApplied = {};
+                const UINT denseIndices = m_waterMeshIndexCount;
+                if (denseIndices > 0)
+                {
+                    m_list->DrawIndexedInstanced(denseIndices, 1, 0, 0, 0);
+                    m_stats.vertices += denseIndices;
+                    m_waterMeshDraws++;
+                }
+            }
+            else if (swappedTopo)
+            {
+                m_topology = savedTopo;
+                m_psoDirty = true;
+                m_topologyDirty = true;
+                if (Apply(true))
+                {
+                    m_list->DrawIndexedInstanced(count, 1, start, base, 0);
+                    m_stats.vertices += count;
+                }
+            }
+            else
+            {
+                m_list->DrawIndexedInstanced(count, 1, start, base, 0);
+                m_stats.vertices += count;
+            }
             if (VoxRecording())
                 RecordVoxDraw(false, true, count, 1, start, base, 0);
             else if (ShadowRecording())
                 RecordVoxDraw(true, true, count, 1, start, base, 0);
             else if (CubeRecording())
                 RecordVoxDraw(2, true, count, 1, start, base, 0);
+        }
+        if (swappedTopo && m_topology != savedTopo)
+        {
+            m_topology = savedTopo;
+            m_psoDirty = true;
+            m_topologyDirty = true;
         }
         AfterDraw();
     }

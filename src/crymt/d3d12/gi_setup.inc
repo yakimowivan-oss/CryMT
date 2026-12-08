@@ -20,6 +20,8 @@
         m_aoHist[0] = m_aoHist[1] = nullptr;
         m_aoHistState[0] = m_aoHistState[1] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         m_giCpu = {};
+        m_giColorHasUav = false;
+        const bool colorUav = format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R16G16B16A16_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM;
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC d{};
@@ -30,6 +32,7 @@
         d.MipLevels = 1;
         d.Format = format;
         d.SampleDesc.Count = 1;
+        d.Flags = colorUav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
         HRESULT hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSrvState, nullptr, __uuidof(ID3D12Resource),
                                                     reinterpret_cast<void**>(&m_giColor));
         d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; // full-size GI (upsample)
@@ -97,6 +100,13 @@
         if (!m_giFullSrv.ptr)
             m_giFullSrv = g_srvCpu.Alloc();
         g.dev->CreateShaderResourceView(m_giFull, nullptr, m_giFullSrv);
+        if (colorUav)
+        {
+            if (!m_giColorUav.ptr)
+                m_giColorUav = g_srvCpu.Alloc();
+            g.dev->CreateUnorderedAccessView(m_giColor, nullptr, nullptr, m_giColorUav);
+            m_giColorHasUav = true;
+        }
         m_giFullW = width;
         m_giFullH = height;
         m_giW = static_cast<UINT>(d.Width);

@@ -3,6 +3,8 @@
 R"CRYMT(
 Texture2D<float4> pvolTex : register(t0);
 RWTexture3D<float4> outVol : register(u0);
+RWTexture2D<float4> paramOut : register(u1);
+RWTexture3D<float4> outLocal : register(u2);
 SamplerState linearClamp : register(s0);
 cbuffer C : register(b0)
 {
@@ -12,11 +14,10 @@ cbuffer C : register(b0)
   float4 misc; // xy 1 / proj._11, 1 / proj._22; z the GI's strength in the fog; w the mode
   float4 misc2; // x the fog's own darkening outdoors against indoors (the particles' is apart), y the share's cap, z the
                 // sun shadows' strength (stage 2)
-  float4 misc3; // the near air: x its density (log2 units a metre), y its reach (m)
+  float4 misc3; // the near air: x its density (log2 units a metre), y its reach (m), z shadow samples, w FogVolume strength
+  float4 sunDir; // xyz toward the sun, w 1 when valid
+  float4 sunCol; // rgb sun colour, w local FogVolume sun scatter scale
 };
-// The fog pass's parameters (its CryMT_VFogParamSampler slot): x, y the near air, w 4242 (the mark: CryMT's volume this
-// frame; without it the patched fog pass keeps the engine's fog).
-RWTexture2D<float4> paramOut : register(u1);
 
 // The near air's depth along a ray to t (as the patched fog pass's CryMT_HazeDepth): full to reach / 2, then fading.
 float HazeDepth(float t, float reach)
@@ -137,12 +138,19 @@ void vfog(uint3 id : SV_DispatchThreadID)
   if (id.x >= (uint)grid.x || id.y >= (uint)grid.y)
     return;
   if (id.x == 0 && id.y == 0)
-    paramOut[int2(0, 0)] = float4(misc3.x, misc3.y, 0, 4242);
+  {
+    paramOut[int2(0, 0)] = float4(misc3.x, misc3.y, misc3.w, misc.w > 2.5 ? 4241.0 : 4242.0);
+    paramOut[int2(1, 0)] = sunDir;
+    paramOut[int2(2, 0)] = sunCol;
+  }
   int n = (int)grid.z;
-  if (misc.w > 1.5)
+  if (misc.w > 1.5 && misc.w < 2.5)
   {
     [loop] for (int z = 0; z < n; z++)
+    {
       outVol[int3(id.xy, z)] = 0;
+      outLocal[int3(id.xy, z)] = float4(1, 1, 1, 1);
+    }
     return;
   }
   float2 uv = (id.xy + 0.5) / grid.xy;
@@ -164,13 +172,7 @@ void vfog(uint3 id : SV_DispatchThreadID)
   float wsum = 0;
   [loop] for (int k = 0; k < n; k++)
   {
-    float e = (k + 1.0) / n, m = (k + 0.5) / n;
-    float t1 = grid.w * e * e;
-    xEngine = max(FogExponent(dir * t1), xEngine);
-    float x1 = max(xEngine + misc3.x * HazeDepth(t1, misc3.y), xPrev);
-    float d = x1 - xPrev;
-    // What the slice adds to the fog seen through it, T(start) - T(end), written so tiny steps keep their precision.
-    float w = exp2(-xPrev) * (d < 0.001 ? d * 0.6931472 * (1 - d * 0.3465736) : 1 - exp2(-d));
+    float m = (k + 0.5) / n;
     float4 v = Visibility(dir * (grid.w * m * m));
     // Stage 2: the sun's part from the shadow maps, its sub-samples averaged (one outside the cascades takes the
     // stage 1 rule's value).
@@ -189,6 +191,16 @@ void vfog(uint3 id : SV_DispatchThreadID)
       }
       v.a = sum / ns;
     }
+    outLocal[int3(id.xy, k)] = v;
+    if (misc.w > 2.5)
+      continue;
+    float e = (k + 1.0) / n;
+    float t1 = grid.w * e * e;
+    xEngine = max(FogExponent(dir * t1), xEngine);
+    float x1 = max(xEngine + misc3.x * HazeDepth(t1, misc3.y), xPrev);
+    float d = x1 - xPrev;
+    // What the slice adds to the fog seen through it, T(start) - T(end), written so tiny steps keep their precision.
+    float w = exp2(-xPrev) * (d < 0.001 ? d * 0.6931472 * (1 - d * 0.3465736) : 1 - exp2(-d));
     acc += w * v;
     wsum += w;
     xPrev = x1;

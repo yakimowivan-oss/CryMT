@@ -23,7 +23,7 @@
         bool mark;                         // highlighted off its default (not the time of day)
         std::string (*text)(bool ru);      // its own text, or null
     };
-    static constexpr int kPanelTabs = 6;
+    static constexpr int kPanelTabs = 7;
     static std::string PanelLang(const char* s, bool ru)
     {
         const char* bar = strchr(s, '|');
@@ -45,7 +45,7 @@
     }
     static const char* PanelTabName(int t)
     {
-        static const char* const names[kPanelTabs] = {"GI|GI", "AO|AO", "Воксели|Voxels", "Отражения|Reflections", "Движок|Engine", "Время|Time"};
+        static const char* const names[kPanelTabs] = {"GI|GI", "AO|AO", "Воксели|Voxels", "Отражения|Reflections", "Движок|Engine", "Время|Time", "Вода|Water"};
         return names[t];
     }
     static bool EnvDefaultOn() { return EnvModeBase() == 1; }
@@ -142,6 +142,16 @@
         static const char* const suitEnv[] = {"x4", "x8", "x16", "x32"};
         static const char* const waterFarSky[] = {"С ЭКРАНА|SCREEN", "КУБКАРТА|CUBE MAP"};
         static const char* const waterBlur[] = {"ВЫКЛ|OFF", "СЛАБОЕ|LOW", "СРЕДНЕЕ|MEDIUM", "СИЛЬНОЕ|HIGH"};
+        static const char* const waterFluidModes[] = {"ВЫКЛ|OFF", "ВКЛ|ON", "СИЛЬНЕЕ|STRONG", "ОТЛ: ПРЕПЯТСТВИЯ|DBG: OBSTACLES",
+                                                       "ОТЛ: ВОЛНЫ/ВИХРИ|DBG: WAVES/FLOW", "ОТЛ: ПЕНА|DBG: FOAM"};
+        static const char* const waterFluidSeaNames[] = {"АВТО (УРОВЕНЬ)|AUTO (LEVEL)", "ШТИЛЬ|CALM", "ВЕТЕР|WINDY", "ШТОРМ|STORM"};
+        static const char* const waterFluidSurfNames[] = {"ВЫКЛ|OFF", "ЛЁГКИЙ|LIGHT", "НОРМА|NORMAL", "СИЛЬНЫЙ|STRONG"};
+        static const char* const waterFluidRangeNames[] = {"32 м|32 m", "48 м|48 m", "64 м|64 m", "96 м|96 m", "128 м|128 m"};
+        static const char* const waterFluidStrNames[] = {"50%", "100%", "150%", "200%"};
+        static const int waterFluidStrValues[4] = {50, 100, 150, 200};
+        static const char* const waterFluidFoamNames[] = {"0%", "50%", "100%", "150%", "200%"};
+        static const int waterFluidFoamValues[5] = {0, 50, 100, 150, 200};
+        static const char* const waterFluidDampNames[] = {"ДОЛГИЕ|LONG", "НОРМА|NORMAL", "БЫСТРЫЕ|FAST"};
         static const char* const matSsr[] = {"ВЫКЛ|OFF", "ВКЛ|ON", "ОТЛАДКА (ПОПАДАНИЯ)|DEBUG (HITS)", "ОТЛАДКА ОРУЖИЯ|DEBUG (WEAPON)"};
         static const char* const matSsrRough[] = {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8"};
         static const char* const matSsrEdge[] = {"5%", "10%", "15%", "20%", "25%"};
@@ -171,6 +181,11 @@
         static const char* const fogHaze[] = {"ВЫКЛ|OFF", "10%", "20%", "35%", "50%"};
         static const int fogHazeValues[5] = {0, 10, 20, 35, 50};
         static const char* const fogSamples[] = {"1", "4", "8"};
+        static const char* const fogVolumes[] = {"ВЫКЛ|OFF", "ВКЛ|ON", "СИЛЬНЕЕ|STRONG"};
+        static const char* const ssmsStrNames[] = {"25%", "50%", "75%", "100%", "140%"};
+        static const int ssmsStrValues[5] = {25, 50, 75, 100, 140};
+        static const char* const ssmsRadNames[] = {"УЗКИЙ|NARROW", "СРЕДНИЙ|MEDIUM", "ШИРОКИЙ|WIDE"};
+        static const int ssmsRadValues[3] = {55, 75, 88};
         static const char* const tonemap[] = {"ДВИЖОК|ENGINE", "PBR NEUTRAL", "AGX", "AGX PUNCHY"};
         static const char* const tonemapCurve[] = {"КАК В ИГРЕ (ТОЛЬКО ЦВЕТ)|THE GAME'S (COLOUR ONLY)", "СВОЯ|ITS OWN"};
         static const char* const tonemapExposure[] = {"x0.6", "x0.8", "x1", "x1.25", "x1.6"};
@@ -382,6 +397,27 @@
                  return best;
              },
              [](int v) { g_giControl.vfogOut = outdoorValues[v]; }, true, nullptr},
+            // Stage 2 (2026-12-08): volumetric GI & sun shadows in local FogVolumes + Screen Space Multiple Scattering (SSMS).
+            {0, "Объёмный свет в FogVolume|Volumetric light in FogVolume", 0, 2, 1, true, fogVolumes, 0, nullptr,
+             [] { const int v = g_giControl.vfogVolumes; return v < 0 ? std::min(std::max(GiBase().vfogVolumes, 0), 2) : std::min(std::max(v, 0), 2); },
+             [] { return std::min(std::max(GiBase().vfogVolumes, 0), 2); }, [](int v) { g_giControl.vfogVolumes = v; }, true, nullptr},
+            {0, "Рассеяние в тумане (SSMS)|Fog scattering (SSMS)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.ssms; return v < 0 ? (GiBase().ssms ? 1 : 0) : (v ? 1 : 0); },
+             [] { return GiBase().ssms ? 1 : 0; }, [](int v) { g_giControl.ssms = v; }, true, nullptr},
+            {0, "Сила SSMS|SSMS strength", 0, 4, 1, false, ssmsStrNames, 0, nullptr,
+             [] {
+                 const int v = g_giControl.ssmsStrength >= 0 ? g_giControl.ssmsStrength.load() : static_cast<int>(GiBase().ssmsStrength * 100.0f + 0.5f);
+                 return PanelNearest(ssmsStrValues, 5, v);
+             },
+             [] { return PanelNearest(ssmsStrValues, 5, static_cast<int>(GiBase().ssmsStrength * 100.0f + 0.5f)); },
+             [](int v) { g_giControl.ssmsStrength = ssmsStrValues[v]; }, true, nullptr},
+            {0, "Радиус SSMS|SSMS radius", 0, 2, 1, false, ssmsRadNames, 0, nullptr,
+             [] {
+                 const int v = g_giControl.ssmsRadius >= 0 ? g_giControl.ssmsRadius.load() : static_cast<int>(GiBase().ssmsRadius * 100.0f + 0.5f);
+                 return PanelNearest(ssmsRadValues, 3, v);
+             },
+             [] { return PanelNearest(ssmsRadValues, 3, static_cast<int>(GiBase().ssmsRadius * 100.0f + 0.5f)); },
+             [](int v) { g_giControl.ssmsRadius = ssmsRadValues[v]; }, true, nullptr},
             {1, "Запечённый AO: объекты|Baked AO: objects (RAM)", 0, 1, 1, true, baked, 0, nullptr, BakedGet<2>, BakedDef<2>,
              BakedSet<2>, true, nullptr},
             {1, "Запечённый AO: небо|Baked AO: objects' sky", 0, 1, 1, true, baked, 0, nullptr, BakedGet<4>, BakedDef<4>,
@@ -471,6 +507,60 @@
              [] { return WaterBlurBase(); }, [](int v) { g_giControl.waterBlur = v; }, true, nullptr},
             {3, "Небо на дальней воде|Sky on far water", 0, 1, 1, true, waterFarSky, 0, nullptr, [] { return WaterFarSky(); },
              [] { return WaterFarSkyBase(); }, [](int v) { g_giControl.waterFarSky = v; }, true, nullptr},
+            {6, "Тени солнца на воде|Sun shadows on water", 0, 2, 1, false, fogVolumes, 0, nullptr,
+             [] { const int v = g_giControl.waterShadow; return v < 0 ? std::min(std::max(GiBase().waterShadow, 0), 2) : std::min(std::max(v, 0), 2); },
+             [] { return std::min(std::max(GiBase().waterShadow, 0), 2); }, [](int v) { g_giControl.waterShadow = v; }, true, nullptr},
+            {6, "Интерактивные волны (океан)|Interactive ocean waves", 0, 5, 1, false, waterFluidModes, 0, nullptr,
+             [] { const int v = g_giControl.waterFluid; return v < 0 ? std::min(std::max(GiBase().waterFluid, 0), 5) : std::min(std::max(v, 0), 5); },
+             [] { return std::min(std::max(GiBase().waterFluid, 0), 5); }, [](int v) { g_giControl.waterFluid = v; }, true, nullptr},
+            {6, "Режим моря|Sea state", 0, 3, 1, false, waterFluidSeaNames, 0, nullptr,
+             [] { const int v = g_giControl.waterFluidSea; return v < 0 ? std::min(std::max(GiBase().waterFluidSea, 0), 3) : std::min(std::max(v, 0), 3); },
+             [] { return std::min(std::max(GiBase().waterFluidSea, 0), 3); }, [](int v) { g_giControl.waterFluidSea = v; }, true, nullptr},
+            {6, "Прибой / накат волн|Shore surf waves", 0, 3, 1, false, waterFluidSurfNames, 0, nullptr,
+             [] { const int v = g_giControl.waterFluidSurf; return v < 0 ? std::min(std::max(GiBase().waterFluidSurf, 0), 3) : std::min(std::max(v, 0), 3); },
+             [] { return std::min(std::max(GiBase().waterFluidSurf, 0), 3); }, [](int v) { g_giControl.waterFluidSurf = v; }, true, nullptr},
+            {6, "Размер зоны воды|Water sim range", 0, 4, 1, false, waterFluidRangeNames, 0, nullptr,
+             [] { const int v = g_giControl.waterFluidRange; return v < 0 ? std::min(std::max(GiBase().waterFluidRange, 0), 4) : std::min(std::max(v, 0), 4); },
+             [] { return std::min(std::max(GiBase().waterFluidRange, 0), 4); }, [](int v) { g_giControl.waterFluidRange = v; }, true, nullptr},
+            {6, "Плотная сетка (256x256)|Dense ocean mesh (256x256)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.waterFluidMesh; return v < 0 ? (GiBase().waterFluidMesh ? 1 : 0) : (v ? 1 : 0); },
+             [] { return GiBase().waterFluidMesh ? 1 : 0; }, [](int v) { g_giControl.waterFluidMesh = v; }, true, nullptr},
+            {6, "Сила ряби и волн|Water ripples & wave strength", 0, 3, 1, false, waterFluidStrNames, 0, nullptr,
+             [] {
+                 const int p = g_giControl.waterFluidStrength >= 0 ? g_giControl.waterFluidStrength.load()
+                                                                   : static_cast<int>(lroundf(GiBase().waterFluidStrength * 100.0f));
+                 return p >= 175 ? 3 : p >= 125 ? 2 : p >= 75 ? 1 : 0;
+             },
+             [] {
+                 const int p = static_cast<int>(lroundf(GiBase().waterFluidStrength * 100.0f));
+                 return p >= 175 ? 3 : p >= 125 ? 2 : p >= 75 ? 1 : 0;
+             },
+             [](int v) { g_giControl.waterFluidStrength = waterFluidStrValues[v]; }, true, nullptr},
+            {6, "Вихри и течение|Vorticity & swirls", 0, 4, 1, false, waterFluidFoamNames, 0, nullptr,
+             [] {
+                 const int p = g_giControl.waterFluidVort >= 0 ? g_giControl.waterFluidVort.load()
+                                                               : static_cast<int>(lroundf(GiBase().waterFluidVort * 100.0f));
+                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
+             },
+             [] {
+                 const int p = static_cast<int>(lroundf(GiBase().waterFluidVort * 100.0f));
+                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
+             },
+             [](int v) { g_giControl.waterFluidVort = waterFluidFoamValues[v]; }, true, nullptr},
+            {6, "Пена (плотность и след)|Foam density & trail", 0, 4, 1, false, waterFluidFoamNames, 0, nullptr,
+             [] {
+                 const int p = g_giControl.waterFluidFoam >= 0 ? g_giControl.waterFluidFoam.load()
+                                                               : static_cast<int>(lroundf(GiBase().waterFluidFoam * 100.0f));
+                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
+             },
+             [] {
+                 const int p = static_cast<int>(lroundf(GiBase().waterFluidFoam * 100.0f));
+                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
+             },
+             [](int v) { g_giControl.waterFluidFoam = waterFluidFoamValues[v]; }, true, nullptr},
+            {6, "Затухание волн|Wave damping", 0, 2, 1, false, waterFluidDampNames, 0, nullptr,
+             [] { const int v = g_giControl.waterFluidDamp; return v < 0 ? std::min(std::max(GiBase().waterFluidDamp, 0), 2) : std::min(std::max(v, 0), 2); },
+             [] { return std::min(std::max(GiBase().waterFluidDamp, 0), 2); }, [](int v) { g_giControl.waterFluidDamp = v; }, true, nullptr},
             {3, "Небо в отражении воды|Sky in the water's reflection", 2, 20, 1, false, nullptr, 0.1f, "x%.1f",
              [] { return static_cast<int>(lroundf(WaterSky() * 10.0f)); }, [] { return static_cast<int>(lroundf(WaterSkyBase() * 10.0f)); },
              [](int v) { g_giControl.waterSky = v / 10.0f; }, true, nullptr},
@@ -791,6 +881,8 @@
             snprintf(buf, sizeof(buf), ru ? "Num5 на времени: %02d:%02d" : "Num5 on the time: %02d:%02d", start / 60, start % 60);
             notes.push_back(buf);
         }
+        if (tab == 6)
+            notes.push_back(ru ? "тени и интерактивный океан (heightmap + 2D fluid)" : "sun shadows and heightmap + 2D fluid ocean");
         for (const std::string& n : notes)
             lines.push_back({Wide("  " + n), L"", dim, dim, false});
         lines.push_back({Wide(ru ? "Num7/9 вкладка  Num8/2 строка  Num4/6 значение" : "Num7/9 tab  Num8/2 row  Num4/6 value"), L"", dim,

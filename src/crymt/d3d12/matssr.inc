@@ -400,6 +400,13 @@
         return true;
     }
 
+    // CRYMT_SSR_NOWEAPON: 1 (default) masks first-person weapon/hands out of prevScene.a and blur pyramid so SSR falls back to cube.
+    static bool SsrNoWeapon()
+    {
+        static const bool env = MatSsrSetting(L"CRYMT_SSR_NOWEAPON", 1, 0, 1) != 0;
+        return env;
+    }
+
     bool EnsureSsrBlurPipeline()
     {
         if (m_ssrBlurPso[0] || m_ssrBlurFailed)
@@ -410,9 +417,9 @@
         auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
         if (!compile || !g_serializeRoot)
             return false;
-        ID3DBlob* code[2] = {};
-        const char* entries[2] = {"downFirst", "downNext"};
-        for (int i = 0; i < 2; i++)
+        ID3DBlob* code[3] = {};
+        const char* entries[3] = {"downFirst", "downNext", "copyScene"};
+        for (int i = 0; i < 3; i++)
         {
             ID3DBlob* errors = nullptr;
             if (FAILED(compile(kSsrBlurShader, strlen(kSsrBlurShader), "CryMT_SsrBlur", nullptr, nullptr, entries[i], "cs_5_0", 1 << 15, 0, &code[i], &errors)))
@@ -420,17 +427,17 @@
                 Log("SSR blur shader %s: %s", entries[i], errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
                 if (errors)
                     errors->Release();
-                if (code[0])
-                    code[0]->Release();
+                for (int j = 0; j < i; j++)
+                    code[j]->Release();
                 return false;
             }
             if (errors)
                 errors->Release();
         }
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 1}};
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 2}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.Num32BitValues = 4;
+        params[0].Constants.Num32BitValues = 6;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {2, ranges};
         D3D12_ROOT_SIGNATURE_DESC rd{};
@@ -446,7 +453,7 @@
             blob->Release();
         if (rootErrors)
             rootErrors->Release();
-        for (int i = 0; i < 2; i++)
+        for (int i = 0; i < 3; i++)
         {
             if (SUCCEEDED(hr))
             {
@@ -458,10 +465,57 @@
             code[i]->Release();
         }
         if (FAILED(hr))
-            m_ssrBlurPso[0] = m_ssrBlurPso[1] = nullptr;
+            m_ssrBlurPso[0] = m_ssrBlurPso[1] = m_ssrBlurPso[2] = nullptr;
         m_ssrBlurFailed = FAILED(hr);
         Log("SSR blur pipeline: %s", SUCCEEDED(hr) ? "ready" : "failed");
         return SUCCEEDED(hr);
+    }
+
+    // Copies the finished HDR scene into prevScene, marking first-person pixels (hwDepth < 0.1) as alpha = 0 so SSR
+    // does not smear or reflect the previous frame's weapon/hands.
+    bool CopySceneMasked(TextureCore* color, TextureCore* depth, ID3D12Resource* dstRes, D3D12_CPU_DESCRIPTOR_HANDLE dstUav, UINT w, UINT h)
+    {
+        if (!color || !color->res || color->samples != 1 || !dstRes || !dstUav.ptr || !EnsureSsrBlurPipeline())
+            return false;
+        const bool useDepth = SsrNoWeapon() && depth && depth->res && depth->samples == 1 && depth->width >= w && depth->height >= h;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+        while (!m_srvRing.TryAlloc(4, cpu, gpu))
+        {
+            Submit();
+            WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+            PollFence();
+            m_srvRing.Reclaim();
+        }
+        g.dev->CreateShaderResourceView(color->res, nullptr, cpu);
+        if (useDepth)
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.Format = DepthSrvFormat(depth->format);
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd.Texture2D.MipLevels = 1;
+            g.dev->CreateShaderResourceView(depth->res, &sd, {cpu.ptr + g.srvInc});
+        }
+        else
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, dstUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, dstUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        Require(color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (useDepth)
+            Require(depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        m_barriers.push_back(Transition(dstRes, kSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        FlushBarriers();
+        const uint32_t k[6] = {w, h, useDepth ? depth->width : w, useDepth ? depth->height : h, useDepth ? 1u : 0u, 0u};
+        m_list->SetComputeRootSignature(m_ssrBlurRoot);
+        m_list->SetPipelineState(m_ssrBlurPso[2]);
+        m_list->SetComputeRoot32BitConstants(0, 6, k, 0);
+        m_list->SetComputeRootDescriptorTable(1, gpu);
+        m_list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        m_barriers.push_back(Transition(dstRes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState));
+        FlushBarriers();
+        RestoreListState();
+        return true;
     }
 
     // The previous frame's scene (the GI's copy, m_ssrPrevRes) halved level by level: level 0 half its size, 6 levels.
@@ -517,7 +571,7 @@
         }
         D3D12_CPU_DESCRIPTOR_HANDLE cpu0;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu0;
-        while (!m_srvRing.TryAlloc(3 * kSsrBlurLevels, cpu0, gpu0))
+        while (!m_srvRing.TryAlloc(4 * kSsrBlurLevels, cpu0, gpu0))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -531,11 +585,12 @@
         for (UINT m = 0; m < kSsrBlurLevels; m++)
         {
             const UINT dw = std::max(1u, w >> m), dh = std::max(1u, h >> m);
-            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 3 * m * g.srvInc};
-            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 3 * m * g.srvInc};
+            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 4 * m * g.srvInc};
+            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 4 * m * g.srvInc};
             g.dev->CopyDescriptorsSimple(1, cpu, m ? g_nullSrv : m_ssrPrevSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, m_ssrBlurUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, m_ssrBlurUav[m ? m - 1 : 0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, m_ssrBlurUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, m_ssrBlurUav[m ? m - 1 : 0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             if (m > 0)
             {
                 D3D12_RESOURCE_BARRIER uav{};
@@ -543,9 +598,9 @@
                 uav.UAV.pResource = m_ssrBlur.res;
                 m_list->ResourceBarrier(1, &uav);
             }
-            const uint32_t k[4] = {dw, dh, pw, ph};
+            const uint32_t k[6] = {dw, dh, pw, ph, 0, 0};
             m_list->SetPipelineState(m_ssrBlurPso[m ? 1 : 0]);
-            m_list->SetComputeRoot32BitConstants(0, 4, k, 0);
+            m_list->SetComputeRoot32BitConstants(0, 6, k, 0);
             m_list->SetComputeRootDescriptorTable(1, gpu);
             m_list->Dispatch((dw + 7) / 8, (dh + 7) / 8, 1);
             pw = dw;
@@ -560,7 +615,7 @@
     // Before the scene's fog pass (m_rtv[0]: the scene's colour): the depth pyramid if the water has not made it yet, the
     // blurred previous scene, then the full-screen pass added onto the scene. nearestOnly: the late pass for the
     // materials drawn after it (the first-person weapon and hands), their pixels only.
-    void RunMatSsr(bool nearestOnly = false)
+    void RunMatSsr(bool nearestOnly = false, bool late = false)
     {
         UnbindReflTargets(); // read now
         Rtv12* scene = m_rtv[0];
@@ -665,7 +720,7 @@
         m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_list->DrawInstanced(3, 1, 0, 0);
         RestoreListState();
-        if (nearestOnly)
+        if (nearestOnly || late)
             m_stats.matSsrLateRuns++;
         else
             m_stats.matSsrRuns++;

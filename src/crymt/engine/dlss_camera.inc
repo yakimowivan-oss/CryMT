@@ -51,6 +51,141 @@ void NoteCamera(uintptr_t caller, int level, bool real, const uint8_t* camera)
 // value given to DLSS, "seq:..." runs comparison segments.
 DlssSceneInfo g_dlssScene; // render thread: the main camera of the scene being rendered
 
+SRWLOCK g_waterSplashLock = SRWLOCK_INIT;
+float g_waterSplashes[32][4]{};
+uint32_t g_waterSplashWrite = 0;
+uint32_t g_waterSplashRead = 0;
+std::atomic<uint64_t> g_waterSplashHits{0};
+
+using AddWaterSplashFn = void(__fastcall*)(void* self, const float* vPos, int eST, float fForce, int Id);
+static AddWaterSplashFn g_origAddWaterSplash = nullptr;
+
+static void __fastcall HookAddWaterSplash(void* self, const float* vPos, int eST, float fForce, int Id)
+{
+    if (vPos && std::isfinite(vPos[0]) && std::isfinite(vPos[1]))
+    {
+        const float f = std::min(std::max(std::fabs(fForce), 0.1f), 25.0f);
+        // Scale impulse & radius from force (bullets ~0.3m, steps/debris ~0.5m, vehicles/explosions ~1.2-2.3m)
+        const float strength = std::min(std::max(0.22f + sqrtf(f) * 0.28f, 0.25f), 1.35f);
+        const float radius = std::min(std::max(0.28f + sqrtf(f) * 0.42f, 0.30f), 3.6f);
+        AcquireSRWLockExclusive(&g_waterSplashLock);
+        const uint32_t idx = g_waterSplashWrite++ & 31u;
+        g_waterSplashes[idx][0] = vPos[0];
+        g_waterSplashes[idx][1] = vPos[1];
+        g_waterSplashes[idx][2] = strength;
+        g_waterSplashes[idx][3] = radius;
+        ReleaseSRWLockExclusive(&g_waterSplashLock);
+        g_waterSplashHits.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (g_origAddWaterSplash)
+        g_origAddWaterSplash(self, vPos, eST, fForce, Id);
+}
+
+static void EnsureWaterSplashHook(void* eng)
+{
+    if (!eng)
+        return;
+    void** vt = *reinterpret_cast<void***>(eng);
+    if (!vt || vt[78] == reinterpret_cast<void*>(&HookAddWaterSplash))
+        return;
+    DWORD oldProt = 0;
+    if (VirtualProtect(&vt[78], sizeof(void*), PAGE_READWRITE, &oldProt))
+    {
+        if (!g_origAddWaterSplash && vt[78] != reinterpret_cast<void*>(&HookAddWaterSplash))
+            g_origAddWaterSplash = reinterpret_cast<AddWaterSplashFn>(vt[78]);
+        vt[78] = reinterpret_cast<void*>(&HookAddWaterSplash);
+        DWORD dummy = 0;
+        VirtualProtect(&vt[78], sizeof(void*), oldProt, &dummy);
+    }
+}
+
+// Terrain heightmap window (128x128 m at 1.0 m step, oceanLevel - terrainZ) via clean-room I3DEngine slots:
+// slot 60 (+0x1E0): GetTerrainElevation(x, y, false); slot 64 (+0x200): GetTerrainSize() (identical in Crysis 6156 & Wars 6729).
+SRWLOCK g_waterTerrainLock = SRWLOCK_INIT;
+constexpr int kWaterTerrainN = 128;
+float g_waterTerrainDepth[kWaterTerrainN * kWaterTerrainN]{};
+int g_waterTerrainOrigin[2] = {0, 0};
+uint32_t g_waterTerrainSerial = 0;
+bool g_waterTerrainValid = false;
+const void* g_waterTerrainPtr = nullptr;
+float g_waterTerrainPrevLevel = -1e9f;
+
+void UpdateWaterTerrain(void* eng, const void* terrain, float oceanLevel, float camX, float camY)
+{
+    if (!eng || !terrain || oceanLevel <= -1e5f)
+    {
+        if (g_waterTerrainValid)
+        {
+            AcquireSRWLockExclusive(&g_waterTerrainLock);
+            g_waterTerrainValid = false;
+            g_waterTerrainPtr = nullptr;
+            ReleaseSRWLockExclusive(&g_waterTerrainLock);
+        }
+        return;
+    }
+    if (!g_giControl.waterTerrainWanted.load(std::memory_order_relaxed) &&
+        g_giControl.waterFluid.load(std::memory_order_relaxed) <= 0)
+        return;
+    if (!std::isfinite(camX) || !std::isfinite(camY))
+        return;
+
+    void* const* vt = *reinterpret_cast<void* const* const*>(eng);
+    if (!vt)
+        return;
+    auto getElev = reinterpret_cast<float(__fastcall*)(const void*, float, float, bool)>(vt[60]);
+    auto getSize = reinterpret_cast<int(__fastcall*)(const void*)>(vt[64]);
+    if (!getElev || !getSize)
+        return;
+    const int tSize = getSize(eng);
+    if (tSize <= 0 || tSize > 65536)
+        return;
+
+    const int ox = static_cast<int>(std::floor(camX)) - (kWaterTerrainN / 2);
+    const int oy = static_cast<int>(std::floor(camY)) - (kWaterTerrainN / 2);
+    const int dx = ox - g_waterTerrainOrigin[0];
+    const int dy = oy - g_waterTerrainOrigin[1];
+    const bool full = !g_waterTerrainValid || terrain != g_waterTerrainPtr ||
+                      std::fabs(oceanLevel - g_waterTerrainPrevLevel) > 0.05f ||
+                      std::abs(dx) >= 16 || std::abs(dy) >= 16;
+    if (!full && dx == 0 && dy == 0)
+        return;
+
+    auto sampleDepth = [&](int wx, int wy) -> float {
+        const float fx = static_cast<float>(wx) + 0.5f;
+        const float fy = static_cast<float>(wy) + 0.5f;
+        if (fx < 0.0f || fy < 0.0f || fx >= static_cast<float>(tSize) || fy >= static_cast<float>(tSize))
+            return 16.0f;
+        const float z = getElev(eng, fx, fy, false);
+        if (!std::isfinite(z))
+            return 16.0f;
+        return std::min(std::max(oceanLevel - z, -32.0f), 32.0f);
+    };
+
+    static float localBuf[kWaterTerrainN * kWaterTerrainN];
+    for (int y = 0; y < kWaterTerrainN; y++)
+    {
+        for (int x = 0; x < kWaterTerrainN; x++)
+        {
+            const int sx = x + dx;
+            const int sy = y + dy;
+            if (!full && sx >= 0 && sx < kWaterTerrainN && sy >= 0 && sy < kWaterTerrainN)
+                localBuf[y * kWaterTerrainN + x] = g_waterTerrainDepth[sy * kWaterTerrainN + sx];
+            else
+                localBuf[y * kWaterTerrainN + x] = sampleDepth(ox + x, oy + y);
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_waterTerrainLock);
+    memcpy(g_waterTerrainDepth, localBuf, sizeof(localBuf));
+    g_waterTerrainOrigin[0] = ox;
+    g_waterTerrainOrigin[1] = oy;
+    g_waterTerrainPtr = terrain;
+    g_waterTerrainPrevLevel = oceanLevel;
+    g_waterTerrainValid = true;
+    g_waterTerrainSerial++;
+    ReleaseSRWLockExclusive(&g_waterTerrainLock);
+}
+
 // A lamp for the GI's voxel light from a CDLight (DlssSceneInfo::lamps layout): false for the sun, fake lights, others.
 bool LampData(const uint8_t* l, float* data)
 {
@@ -357,6 +492,47 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
         g_dlssScene.shiftV = dlss ? g_jitterY / static_cast<float>(height) : 0.0f;
         if (level <= 1) // not a reflection's camera
         {
+            const auto* terrain = *reinterpret_cast<const uint8_t* const*>(kTerrainGlobal);
+            g_dlssScene.oceanLevel = terrain ? *reinterpret_cast<const float*>(terrain + kTerrainOceanLevel) : -1e9f;
+            g_dlssScene.frameTime = g_timerSnap ? g_tFrame[0] : 0.0f;
+            g_dlssScene.time = g_timerSnap ? g_tCurr[0] : 0.0f;
+            void* eng = *reinterpret_cast<void**>(k3DEngineGlobal);
+            if (eng)
+            {
+                EnsureWaterSplashHook(eng);
+                auto getOceanAnim = reinterpret_cast<void(__fastcall*)(const void*, float*, float*)>(
+                    (*reinterpret_cast<void* const* const*>(eng))[30]);
+                float p0[4] = {}, p1[4] = {};
+                getOceanAnim(eng, p0, p1);
+                if (std::isfinite(p0[1]) && std::isfinite(p1[0]) && std::isfinite(p1[1]) && std::isfinite(p1[2]))
+                {
+                    memcpy(g_dlssScene.oceanParams0, p0, sizeof(p0));
+                    memcpy(g_dlssScene.oceanParams1, p1, sizeof(p1));
+                    g_dlssScene.oceanParamsValid = 1;
+                }
+                else
+                {
+                    g_dlssScene.oceanParamsValid = 0;
+                }
+            }
+            else
+            {
+                g_dlssScene.oceanParamsValid = 0;
+            }
+            UpdateWaterTerrain(eng, terrain, g_dlssScene.oceanLevel, g_dlssScene.camPos[0], g_dlssScene.camPos[1]);
+            AcquireSRWLockExclusive(&g_waterSplashLock);
+            uint32_t avail = g_waterSplashWrite - g_waterSplashRead;
+            if (avail > 32u)
+            {
+                g_waterSplashRead = g_waterSplashWrite - 32u;
+                avail = 32u;
+            }
+            const uint32_t take = avail > 8u ? 8u : avail;
+            for (uint32_t i = 0; i < take; i++)
+                memcpy(g_dlssScene.waterSplashes[i], g_waterSplashes[(g_waterSplashRead + i) & 31u], 4 * sizeof(float));
+            g_waterSplashRead += take;
+            ReleaseSRWLockExclusive(&g_waterSplashLock);
+            g_dlssScene.waterSplashCount = take;
             FillFPlusLamps(renderer, width, height);
             D3DLayerCamera(&g_dlssScene);
         }
@@ -793,6 +969,31 @@ void DlssWriteStats(FILE* f)
 // The renderer's matrices on top of its stacks (modelview, projection) when they changed since the last call; render
 // thread only. Shadow maps (vf207, 0x380BC560) put the light's view-projection on the modelview stack and the identity
 // as the projection: the D3D12 back end voxelizes their draws for GI (geometry around the player, not only in view).
+bool CryMTGetWaterTerrain(uint32_t& inOutSerial, int outOrigin[2], float* out128x128, bool& outChanged)
+{
+    AcquireSRWLockShared(&g_waterTerrainLock);
+    if (!g_waterTerrainValid)
+    {
+        ReleaseSRWLockShared(&g_waterTerrainLock);
+        outChanged = false;
+        return false;
+    }
+    outOrigin[0] = g_waterTerrainOrigin[0];
+    outOrigin[1] = g_waterTerrainOrigin[1];
+    if (inOutSerial != g_waterTerrainSerial)
+    {
+        memcpy(out128x128, g_waterTerrainDepth, sizeof(g_waterTerrainDepth));
+        inOutSerial = g_waterTerrainSerial;
+        outChanged = true;
+    }
+    else
+    {
+        outChanged = false;
+    }
+    ReleaseSRWLockShared(&g_waterTerrainLock);
+    return true;
+}
+
 bool CryMtPassMatrices(float* out)
 {
     static float last[32];

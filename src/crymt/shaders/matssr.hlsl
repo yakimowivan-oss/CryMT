@@ -223,7 +223,7 @@ float4 Trace(int3 p)
         if (confidence <= 0.02)
             return 0;
         const float zR = hiz.SampleLevel(pointClamp, uvS, 0);
-        if (zR > 0 && nearZ / zR < 2)
+        if (zR < 0 || (zR > 0 && nearZ / zR < 2))
             return 0;
         if (!PrevUv(float4(uvS * Rh.z, Rh.z, 0), uvPrev))
             return 0;
@@ -269,7 +269,8 @@ float4 Trace(int3 p)
             // another colour, off the real reflections by the parallax - the user, 2026-11-29). The objects themselves
             // come from the march's hits, with their right parallax.
             float2 uvSky = uvR;
-            if (hiz.SampleLevel(pointClamp, uvR, 0) > skyZ)
+            const float zSky0 = hiz.SampleLevel(pointClamp, uvR, 0);
+            if (!(zSky0 >= 0 && zSky0 <= skyZ))
             {
                 bool found = false;
                 float up = 0.006;
@@ -278,7 +279,8 @@ float4 Trace(int3 p)
                     uvSky.y = uvR.y - up;
                     if (uvSky.y < 0)
                         break;
-                    found = hiz.SampleLevel(pointClamp, uvSky, 0) <= skyZ;
+                    const float zSkyS = hiz.SampleLevel(pointClamp, uvSky, 0);
+                    found = zSkyS >= 0 && zSkyS <= skyZ;
                     up *= 1.6;
                 }
                 if (!found)
@@ -292,13 +294,18 @@ float4 Trace(int3 p)
             distPx = length((uvR - uvP) * screenSize);
         }
     }
-    const float weight = confidence * fade * above;
     // Rough surfaces: the scene blurred as wide as the lobe's footprint at the hit (alpha = roughness^2 times the
     // distance; the halved levels from 1 on), sharp ones the scene itself.
+    // Alpha of prevScene/blurScene carries the non-weapon mask (0 under previous frame's first-person view).
     const float footprint = max(kr.a * kr.a * distPx, 1);
     const float lod = log2(footprint) + extraLod;
-    float3 seen = lod < 1 ? prevScene.SampleLevel(linearClamp, uvPrev, 0).rgb
-                          : blurScene.SampleLevel(linearClamp, uvPrev, min(lod - 1, 5)).rgb;
+    const float4 seen4 = lod < 1 ? prevScene.SampleLevel(linearClamp, uvPrev, 0)
+                                 : blurScene.SampleLevel(linearClamp, uvPrev, min(lod - 1, 5));
+    const float fpKeep = lod < 1 ? smoothstep(0.5, 0.98, seen4.a) : smoothstep(0.05, 0.5, seen4.a);
+    if (fpKeep <= 0.01)
+        return 0;
+    const float weight = confidence * fade * above * fpKeep;
+    float3 seen = seen4.rgb;
     // No NaN, infinite or negative values (the copy is not cleaned; the engine's tone mapping makes them black, and they
     // would spread through the next frames' reflections); bright ones capped.
     if (any(!(seen >= 0 && seen < 65504)))

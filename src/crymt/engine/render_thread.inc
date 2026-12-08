@@ -2467,6 +2467,8 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
     if (g_frame < kMaxFrameLog)
         g_frameLog[g_frame] = start;
     g_frame++;
+    void ApplyRainMaxViewDist();
+    ApplyRainMaxViewDist();
     g_windowStart = end;
     g_inWindow = true;
     if (g_frame % 500 == 0 || g_frame == 1 || g_frame == 30 || g_frame == 100)

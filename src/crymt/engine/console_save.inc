@@ -450,6 +450,14 @@ void RunTestCommands()
                 g_giControl.vfogHaze = static_cast<int>(value * 100.0f + 0.5f);
             else if (_stricmp(name, "vfogsamples") == 0) // ... the sun's shadow samples per cell (1, 4, 8)
                 g_giControl.vfogSamples = v;
+            else if (_stricmp(name, "vfogvolumes") == 0) // local FogVolumes volumetric GI & sun shadows (0..2)
+                g_giControl.vfogVolumes = v;
+            else if (_stricmp(name, "ssms") == 0) // Screen Space Multiple Scattering (1 / 0)
+                g_giControl.ssms = v;
+            else if (_stricmp(name, "ssmsstrength") == 0) // ... intensity factor
+                g_giControl.ssmsStrength = static_cast<int>(value * 100.0f + 0.5f);
+            else if (_stricmp(name, "ssmsradius") == 0) // ... blur radius blend factor (0.3..0.95)
+                g_giControl.ssmsRadius = static_cast<int>(value * 100.0f + 0.5f);
             else if (_stricmp(name, "probefast") == 0) // GI v2's probes: the faster response (MSME) 1 / 0
                 g_giControl.probeFast = v;
             else if (_stricmp(name, "farprobes") == 0) // ... the probes' occlusion past 32 m, no cones there 1 / 0
@@ -570,6 +578,26 @@ void RunTestCommands()
                 g_giControl.waterFarSky = v, keepGi = true;
             else if (_stricmp(name, "waterblur") == 0) // the water's SSR blur 0..3
                 g_giControl.waterBlur = std::min(std::max(v, 0), 3), keepGi = true;
+            else if (_stricmp(name, "watershadow") == 0) // sun shadows on water 0..2
+                g_giControl.waterShadow = std::min(std::max(v, 0), 2), keepGi = true;
+            else if (_stricmp(name, "waterfluid") == 0) // interactive ocean fluid 0..5
+                g_giControl.waterFluid = std::min(std::max(v, 0), 5), keepGi = true;
+            else if (_stricmp(name, "waterfluidstr") == 0) // water ripples strength percent 50..200
+                g_giControl.waterFluidStrength = std::min(std::max(v, 50), 200), keepGi = true;
+            else if (_stricmp(name, "waterfluidfoam") == 0) // dynamic wake/ripple foam percent 0..200
+                g_giControl.waterFluidFoam = std::min(std::max(v, 0), 200), keepGi = true;
+            else if (_stricmp(name, "waterfluidsurf") == 0) // shore surf / shoaling waves 0..3
+                g_giControl.waterFluidSurf = std::min(std::max(v, 0), 3), keepGi = true;
+            else if (_stricmp(name, "waterfluidsea") == 0) // sea state 0..3 (auto/calm/windy/storm)
+                g_giControl.waterFluidSea = std::min(std::max(v, 0), 3), keepGi = true;
+            else if (_stricmp(name, "waterfluidrange") == 0) // sim window range 0..4 (32/48/64/96/128 m)
+                g_giControl.waterFluidRange = std::min(std::max(v, 0), 4), keepGi = true;
+            else if (_stricmp(name, "waterfluidvort") == 0) // vorticity swirl percent 0..200
+                g_giControl.waterFluidVort = std::min(std::max(v, 0), 200), keepGi = true;
+            else if (_stricmp(name, "waterfluiddamp") == 0) // wave damping 0..2 (long/normal/fast)
+                g_giControl.waterFluidDamp = std::min(std::max(v, 0), 2), keepGi = true;
+            else if (_stricmp(name, "waterfluidmesh") == 0) // dense 256x256 radial ocean mesh 1/0
+                g_giControl.waterFluidMesh = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "matssrweapon") == 0) // ... the weapon: 0 none, 1 exact, 2 the screen as a probe
                 g_giControl.matSsrWeapon = v, keepGi = true;
             else if (_stricmp(name, "matssrrough") == 0) // ... the roughness it reaches to (0.1 .. 1)
@@ -979,6 +1007,7 @@ void Capture10Install()
     state = 2;
 }
 
+// Installed at Cry3DEngine load (OnDll) and kept here as an idempotent fallback for late-mode hooks.
 void InstallParticleRays()
 {
     static bool tried;

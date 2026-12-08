@@ -2091,6 +2091,8 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
                              RedirectCall(kParticleSoundCall2, kParticleSoundFn, reinterpret_cast<const void*>(&ParticleSoundHook))
                          ? "particle sounds left to main (not on the render thread)"
                          : "particle sound call sites mismatch, not patched");
+        // Install at Cry3DEngine load so Sandbox X edit mode is protected and trampolines are allocated before level VA pressure.
+        InstallParticleRays();
         SetupLog(RedirectCall(kCloudRecursiveCall, kCloudRecursiveFn, reinterpret_cast<const void*>(&CloudRecursiveHook))
                      ? "recursive cloud draw checked (no clouds in the engine cube)"
                      : "recursive cloud draw site mismatch, clouds may show in the engine cube");
@@ -2105,6 +2107,9 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         if (EnvCubeSetting("CRYMT_CBUFSHADOWS", 1) != 0) // 0: engine zeroes e_shadows during software cbuffer pass (A/B)
             SetupLog(InstallCBufferShadowsPatch() ? "cbuffer occlusion: e_shadows kept during software pass (CRYMT_CBUFSHADOWS)"
                                                   : "cbuffer occlusion: e_shadows site mismatch, not patched");
+        if (EnvCubeSetting("CRYMT_RAIN_SMOOTH", 1) != 0) // 0: per-mesh rain layer fade stays (A/B)
+            SetupLog(InstallRainSmoothPatch() ? "rain layer: per-mesh fade removed for smooth pixel falloff (CRYMT_RAIN_SMOOTH)"
+                                              : "rain layer: per-mesh fade site mismatch, not patched");
         // LightHold is on by default in Full (independently of LIGHTPICK, which stays parked: CRYMT_LIGHTPICK=1).
         {
             wchar_t v[8] = {};

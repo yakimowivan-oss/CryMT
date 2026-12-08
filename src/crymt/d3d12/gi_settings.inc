@@ -194,6 +194,20 @@
                                            // 8 by default, the user)
         float vfogOutdoor = 1.0f;          // CRYMT_VFOG_OUT: its darkening outdoors against indoors (the fog's own; the
                                            // particles' 200% made the path under palms too dark, the user 2026-11-14)
+        int vfogVolumes = 1;               // CRYMT_VFOG_VOLUMES: volumetric GI & sun shadows in local FogVolumes (0 off, 1 on, 2 strong)
+        int waterShadow = 1;               // CRYMT_WATER_SHADOW: sun shadows on water (0 off, 1 on, 2 strong)
+        int waterFluid = 0;                // CRYMT_WATER_FLUID: interactive GPU ocean waves & foam (0 off, 1 on, 2 strong, 3..5 debug)
+        float waterFluidStrength = 1.0f;   // CRYMT_WATER_FLUID_STRENGTH: normal ripple strength (percent 50..200 -> 0.5..2.0)
+        float waterFluidFoam = 1.0f;       // CRYMT_WATER_FLUID_FOAM: dynamic wake/ripple foam (percent 0..200 -> 0.0..2.0)
+        int waterFluidSurf = 2;            // CRYMT_WATERFLUID_SURF: shore surf / shoaling waves (0 off, 1 light, 2 normal, 3 strong)
+        int waterFluidSea = 0;             // CRYMT_WATERFLUID_SEA: 0 auto (level OceanAnimation), 1 calm, 2 windy, 3 storm
+        int waterFluidRange = 2;           // CRYMT_WATERFLUID_RANGE: sim window metres (0=32, 1=48, 2=64, 3=96, 4=128)
+        float waterFluidVort = 1.0f;       // CRYMT_WATERFLUID_VORT: vorticity swirl scale (percent 0..200 -> 0.0..2.0)
+        int waterFluidDamp = 1;            // CRYMT_WATERFLUID_DAMP: wave damping (0 long, 1 normal, 2 fast)
+        bool waterFluidMesh = true;        // CRYMT_WATERFLUID_MESH: dense 256x256 radial ocean mesh (1 on, 0 off)
+        bool ssms = true;                  // CRYMT_SSMS: Screen Space Multiple Scattering (1 on, 0 off)
+        float ssmsStrength = 0.75f;        // CRYMT_SSMS_STRENGTH: SSMS intensity (percent 10..200 -> 0.1..2.0)
+        float ssmsRadius = 0.75f;          // CRYMT_SSMS_RADIUS: SSMS pyramid diffusion radius blend (percent 30..95 -> 0.3..0.95)
         float particleCell = 1.5f;         // CRYMT_GI_PARTICLECELL: their coarse occlusion volume's cell (m; 64 x 64 x 32 cells)
         float particleFineCell = 0.5f;     // CRYMT_GI_PARTICLEFINE: the fine one's (rooms' walls and ceilings)
         float particleOutdoor = 2.0f;      // CRYMT_GI_PARTICLEOUT: the darkening outdoors against indoors (key "=" 50 / 70 / 100 /
@@ -377,6 +391,33 @@
             v.vfogHazeReach = std::min(std::max(v.vfogHazeReach, 5.0f), 128.0f);
             read(L"CRYMT_VFOG_OUT", v.vfogOutdoor);
             v.vfogOutdoor = std::min(std::max(v.vfogOutdoor, 0.0f), 3.0f);
+            if (GetEnvironmentVariableW(L"CRYMT_VFOG_VOLUMES", text, 32))
+                v.vfogVolumes = std::min(std::max(_wtoi(text), 0), 2);
+            if (GetEnvironmentVariableW(L"CRYMT_WATER_SHADOW", text, 32))
+                v.waterShadow = std::min(std::max(_wtoi(text), 0), 2);
+            if (GetEnvironmentVariableW(L"CRYMT_WATER_FLUID", text, 32))
+                v.waterFluid = std::min(std::max(_wtoi(text), 0), 5);
+            if (GetEnvironmentVariableW(L"CRYMT_WATER_FLUID_STRENGTH", text, 32))
+                v.waterFluidStrength = std::min(std::max(_wtof(text), 50.0), 200.0) / 100.0;
+            if (GetEnvironmentVariableW(L"CRYMT_WATER_FLUID_FOAM", text, 32))
+                v.waterFluidFoam = std::min(std::max(_wtof(text), 0.0), 200.0) / 100.0;
+            if (GetEnvironmentVariableW(L"CRYMT_WATERFLUID_SURF", text, 32))
+                v.waterFluidSurf = std::min(std::max(_wtoi(text), 0), 3);
+            if (GetEnvironmentVariableW(L"CRYMT_WATERFLUID_SEA", text, 32))
+                v.waterFluidSea = std::min(std::max(_wtoi(text), 0), 3);
+            if (GetEnvironmentVariableW(L"CRYMT_WATERFLUID_RANGE", text, 32))
+                v.waterFluidRange = std::min(std::max(_wtoi(text), 0), 4);
+            if (GetEnvironmentVariableW(L"CRYMT_WATERFLUID_VORT", text, 32))
+                v.waterFluidVort = std::min(std::max(_wtof(text), 0.0), 200.0) / 100.0;
+            if (GetEnvironmentVariableW(L"CRYMT_WATERFLUID_DAMP", text, 32))
+                v.waterFluidDamp = std::min(std::max(_wtoi(text), 0), 2);
+            if (GetEnvironmentVariableW(L"CRYMT_WATERFLUID_MESH", text, 32))
+                v.waterFluidMesh = _wtoi(text) != 0;
+            v.ssms = !(GetEnvironmentVariableW(L"CRYMT_SSMS", text, 32) && _wtoi(text) == 0);
+            if (GetEnvironmentVariableW(L"CRYMT_SSMS_STRENGTH", text, 32))
+                v.ssmsStrength = std::min(std::max(_wtof(text), 10.0), 200.0) / 100.0;
+            if (GetEnvironmentVariableW(L"CRYMT_SSMS_RADIUS", text, 32))
+                v.ssmsRadius = std::min(std::max(_wtof(text), 30.0), 95.0) / 100.0;
             read(L"CRYMT_GI_PARTICLECELL", v.particleCell);
             v.particleCell = v.particleCell > 0.25f ? v.particleCell : 1.5f;
             read(L"CRYMT_GI_PARTICLEFINE", v.particleFineCell);
@@ -497,6 +538,20 @@
         g.vfogSun = g_giControl.vfogSun >= 0 ? std::min(g_giControl.vfogSun / 100.0f, 1.0f) : b.vfogSun;
         g.vfogHaze = g_giControl.vfogHaze >= 0 ? std::min(g_giControl.vfogHaze / 100.0f, 0.9f) : b.vfogHaze;
         g.vfogSamples = g_giControl.vfogSamples >= 0 ? (g_giControl.vfogSamples >= 8 ? 8 : g_giControl.vfogSamples >= 4 ? 4 : 1) : b.vfogSamples;
+        g.vfogVolumes = g_giControl.vfogVolumes >= 0 ? std::min(std::max(g_giControl.vfogVolumes.load(), 0), 2) : b.vfogVolumes;
+        g.waterShadow = g_giControl.waterShadow >= 0 ? std::min(std::max(g_giControl.waterShadow.load(), 0), 2) : b.waterShadow;
+        g.waterFluid = g_giControl.waterFluid >= 0 ? std::min(std::max(g_giControl.waterFluid.load(), 0), 5) : b.waterFluid;
+        g.waterFluidStrength = g_giControl.waterFluidStrength >= 0 ? std::min(std::max(g_giControl.waterFluidStrength / 100.0f, 0.5f), 2.0f) : b.waterFluidStrength;
+        g.waterFluidFoam = g_giControl.waterFluidFoam >= 0 ? std::min(std::max(g_giControl.waterFluidFoam / 100.0f, 0.0f), 2.0f) : b.waterFluidFoam;
+        g.waterFluidSurf = g_giControl.waterFluidSurf >= 0 ? std::min(std::max(g_giControl.waterFluidSurf.load(), 0), 3) : b.waterFluidSurf;
+        g.waterFluidSea = g_giControl.waterFluidSea >= 0 ? std::min(std::max(g_giControl.waterFluidSea.load(), 0), 3) : b.waterFluidSea;
+        g.waterFluidRange = g_giControl.waterFluidRange >= 0 ? std::min(std::max(g_giControl.waterFluidRange.load(), 0), 4) : b.waterFluidRange;
+        g.waterFluidVort = g_giControl.waterFluidVort >= 0 ? std::min(std::max(g_giControl.waterFluidVort / 100.0f, 0.0f), 2.0f) : b.waterFluidVort;
+        g.waterFluidDamp = g_giControl.waterFluidDamp >= 0 ? std::min(std::max(g_giControl.waterFluidDamp.load(), 0), 2) : b.waterFluidDamp;
+        g.waterFluidMesh = g_giControl.waterFluidMesh >= 0 ? (g_giControl.waterFluidMesh != 0) : b.waterFluidMesh;
+        g.ssms = g_giControl.ssms >= 0 ? g_giControl.ssms != 0 : b.ssms;
+        g.ssmsStrength = g_giControl.ssmsStrength >= 0 ? std::min(std::max(g_giControl.ssmsStrength / 100.0f, 0.1f), 2.0f) : b.ssmsStrength;
+        g.ssmsRadius = g_giControl.ssmsRadius >= 0 ? std::min(std::max(g_giControl.ssmsRadius / 100.0f, 0.3f), 0.95f) : b.ssmsRadius;
         if (g_giControl.particleOut < 0)
             g_giControl.particleOut = static_cast<int>(b.particleOutdoor * 100.0f + 0.5f);
         g.particleOutdoor = g_giControl.particleOut / 100.0f;
@@ -518,7 +573,7 @@
         auto* color = static_cast<TextureCore*>(m_rtv[0]->info);
         if (!color->res || color->samples != 1 || color->format != DXGI_FORMAT_R16G16B16A16_FLOAT)
             return;
-        if (!m_sceneCopy || m_sceneCopyW != color->width || m_sceneCopyH != color->height)
+        if (!m_sceneCopy || m_sceneCopyW != color->width || m_sceneCopyH != color->height || m_sceneCopyFormat != color->format)
         {
             DeferRelease(m_sceneCopy);
             m_sceneCopy = nullptr;
@@ -532,21 +587,30 @@
             d.MipLevels = 1;
             d.Format = color->format;
             d.SampleDesc.Count = 1;
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSrvState, nullptr, __uuidof(ID3D12Resource),
                                                       reinterpret_cast<void**>(&m_sceneCopy))))
             {
                 m_sceneCopy = nullptr;
                 return;
             }
+            if (!m_sceneCopyUav.ptr)
+                m_sceneCopyUav = g_srvCpu.Alloc();
+            g.dev->CreateUnorderedAccessView(m_sceneCopy, nullptr, nullptr, m_sceneCopyUav);
             m_sceneCopyW = color->width;
             m_sceneCopyH = color->height;
+            m_sceneCopyFormat = color->format;
             Log("SSR without the GI: the previous frame's scene %ux%u", m_sceneCopyW, m_sceneCopyH);
         }
-        Require(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        m_barriers.push_back(Transition(m_sceneCopy, kSrvState, D3D12_RESOURCE_STATE_COPY_DEST));
-        FlushBarriers();
-        m_list->CopyResource(m_sceneCopy, color->res);
-        m_barriers.push_back(Transition(m_sceneCopy, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
+        TextureCore* depth = m_dsv ? static_cast<TextureCore*>(m_dsv->info) : nullptr;
+        if (!CopySceneMasked(color, depth, m_sceneCopy, m_sceneCopyUav, color->width, color->height))
+        {
+            Require(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            m_barriers.push_back(Transition(m_sceneCopy, kSrvState, D3D12_RESOURCE_STATE_COPY_DEST));
+            FlushBarriers();
+            m_list->CopyResource(m_sceneCopy, color->res);
+            m_barriers.push_back(Transition(m_sceneCopy, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
+        }
         m_sceneCopyFrame = m_frame;
     }
 
@@ -572,11 +636,14 @@
             m_giSceneColorPrev = m_giSceneColor;
             m_giSceneColor = m_rtv[0]->info;
         }
-        Require(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        m_barriers.push_back(Transition(m_giColor, kSrvState, D3D12_RESOURCE_STATE_COPY_DEST));
-        FlushBarriers();
-        m_list->CopyResource(m_giColor, color->res);
-        m_barriers.push_back(Transition(m_giColor, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
+        if (!m_giColorHasUav || !CopySceneMasked(color, depth, m_giColor, m_giColorUav, color->width, color->height))
+        {
+            Require(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            m_barriers.push_back(Transition(m_giColor, kSrvState, D3D12_RESOURCE_STATE_COPY_DEST));
+            FlushBarriers();
+            m_list->CopyResource(m_giColor, color->res);
+            m_barriers.push_back(Transition(m_giColor, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
+        }
         m_giColorFrame = m_frame;
         m_giFrame++;
     }

@@ -21,7 +21,7 @@ void hizInit(uint3 id : SV_DispatchThreadID)
   float L = zTex.Load(int3(id.xy, 0));
   float d = L > 0 && L < 0.999 ? nearOverFar / L : 0;
   if (hasHw > 0.5 && hwDepth.Load(int3(id.xy, 0)) < 0.1)
-    d = 0;
+    d = -1; // first-person weapon/hands: distinct from sky (0) so SSR sky-fill does not sample them as sky
   dst[id.xy] = d;
 }
 

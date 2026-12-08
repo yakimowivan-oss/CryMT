@@ -61,6 +61,7 @@ int CryMTCBufferVegMode();                      // CryMT.cpp: e_cbuffer vegetati
 int CryMTCBufferVegBase();
 bool CryMTIsEditor();                           // CryMT.cpp: an editor hosts the engine (Editor.exe, CRYMT_EDITOR=1)
 bool CryMTEnvBox(uint32_t seq, float* out);     // CryMT.cpp EnvBoxUpdate: the box projection's data of a face (24 floats)
+bool CryMTGetWaterTerrain(uint32_t& inOutSerial, int outOrigin[2], float* out128x128, bool& outChanged);
 GiControl g_giControl;
 
 namespace dx12
@@ -335,6 +336,14 @@ const char* const kVfogShader =
 #include "shaders/vfog.hlsl"
     ;
 
+const char* const kWaterShadowShader =
+#include "shaders/watershadow.hlsl"
+    ;
+
+const char* const kWaterFluidShader =
+#include "shaders/waterfluid.hlsl"
+    ;
+
 // The depth pyramid for screen-space reflections (RunHiz): level 0 = near / view depth from the z-prepass's linear depth
 // (w / far), 0 for the sky and the first-person view (the hardware depth under 0.1: rays pass it); each further level the
 // largest of 2x2 (inverted depth: the nearest). Constants: x, y the level's size, z, w the source level's size, near / far,
@@ -370,6 +379,11 @@ const char* const kTaaShader =
 // The glow's halos resolved over time (Device::RunGlow, d3d12/glow.inc).
 const char* const kGlowShader =
 #include "shaders/glow.hlsl"
+    ;
+
+// Screen Space Multiple Scattering (after OCASM/SSMS: Device::RunSsms, d3d12/ssms.inc).
+const char* const kSsmsShader =
+#include "shaders/ssms.hlsl"
     ;
 
 // FSR's depth input copied into R32F (Device::RunFsr, d3d12/fsr.inc).
@@ -555,6 +569,8 @@ public:
 #include "d3d12/fsr.inc"
 #include "d3d12/taa.inc"
 #include "d3d12/fog.inc"
+#include "d3d12/watershadow.inc"
+#include "d3d12/waterfluid.inc"
 #include "d3d12/cube.inc"
 #include "d3d12/gi.inc"
 #include "d3d12/vox.inc"
@@ -653,9 +669,18 @@ public:
     }
 
 #include "d3d12/glow.inc"
+#include "d3d12/ssms.inc"
 
     void SceneDone(const DlssSceneInfo* info)
     {
+        if (m_reflLateFrame == m_frame && m_matSsrLateFrame != m_frame && m_rtv[0] && m_rtv[0]->info == m_reflScene &&
+            !m_engineCubePass && MatSsrMode() > 0)
+        {
+            m_matSsrLateFrame = m_frame;
+            PassName("CryMT materials SSR (late)");
+            RunMatSsr(false, true);
+            PassNameEnd();
+        }
         m_stats.scenes++;
         if (m_postLog)
             PostLogText("--- scene done", m_rtv[0] ? m_rtv[0]->info : nullptr, m_dsv ? m_dsv->info : nullptr);
@@ -711,7 +736,11 @@ public:
         }
         const int aaDebug = g_giControl.aaDebug; // the panel's temporal AA debug (GiControl.h)
         if (!(dlaa || useFsr || smaaT2x || taa) || !info || !info->valid || noEval || aaDebug == 4)
+        {
+            if (SsmsOn() && m_rtv[0] && m_dsv && !m_rtv[0]->info->buffer && !m_dsv->info->buffer)
+                RunSsms(static_cast<TextureCore*>(m_rtv[0]->info), static_cast<TextureCore*>(m_dsv->info));
             return;
+        }
         if (!m_rtv[0] || !m_dsv)
         {
             LogLimited("dlssbind", "scene: no render target or depth bound, DLSS skipped");
@@ -737,6 +766,7 @@ public:
         {
             m_smaaMotionFrame = motion ? m_frame : ~0ull;
             m_smaaJitterX = info->jitterX;
+            RunSsms(color, depth);
             return;
         }
         const bool exposure = RunExposure(color, info->reset);
@@ -955,6 +985,7 @@ public:
         }
         m_barriers.push_back(Transition(m_dlssOut, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         m_stats.dlssFrames++;
+        RunSsms(color, depth, true);
         RunGlow(*info, color->width, color->height, motion);
     }
 #include "d3d12/dumps.inc"
@@ -1171,7 +1202,7 @@ private:
     TextureCore m_ssrBlur{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_ssrBlurSrv{}, m_ssrBlurUav[kSsrBlurLevels]{};
     ID3D12RootSignature* m_ssrBlurRoot = nullptr;
-    ID3D12PipelineState* m_ssrBlurPso[2] = {};
+    ID3D12PipelineState* m_ssrBlurPso[3] = {};
     bool m_ssrBlurFailed = false;
     uint64_t m_ssrBlurFrame = ~0ull;
     uint64_t m_partDraws = 0;
@@ -1198,6 +1229,7 @@ private:
     uint64_t m_ssrPrevBinds = 0;
     ID3D12Resource* m_ssrPrevRes = nullptr;
     ID3D12Resource* m_sceneCopy = nullptr; // the previous frame's scene without the GI (SceneCopyDone)
+    D3D12_CPU_DESCRIPTOR_HANDLE m_sceneCopyUav{};
     UINT m_sceneCopyW = 0, m_sceneCopyH = 0;
     DXGI_FORMAT m_sceneCopyFormat{};
     uint64_t m_sceneCopyFrame = ~0ull;
@@ -1206,6 +1238,8 @@ private:
     float m_ssrCurView[16] = {}, m_ssrCurProj[16] = {}, m_ssrCurCamPos[4] = {}, m_ssrCurShift[2] = {};
     uint64_t m_ssrCurFrame = ~0ull;
     ID3D12Resource* m_giColor = nullptr;   // previous frame's HDR scene colour
+    D3D12_CPU_DESCRIPTOR_HANDLE m_giColorUav{};
+    bool m_giColorHasUav = false;
     ID3D12Resource* m_giHist[2] = {};      // half-resolution GI, ping-pong
     D3D12_CPU_DESCRIPTOR_HANDLE m_giHistSrv[2] = {};
     D3D12_RESOURCE_STATES m_giHistState[2] = {};
@@ -1255,7 +1289,9 @@ private:
                                                 // ~40% of island's fog (2026-11-14), the sun's cascades reach ~160 m
     TextureCore m_vfog{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_vfogSrv{}, m_vfogUav{};
-    TextureCore m_vfogParam{}; // the fog pass's parameters (1x1 RGBA32F: the near air, the mark 4242), written by the pass
+    TextureCore m_vfogLocal{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_vfogLocalSrv{}, m_vfogLocalUav{};
+    TextureCore m_vfogParam{}; // the fog pass's parameters (4x1 RGBA32F: the near air, fogVol strength, mark, sun), written by the pass
     D3D12_CPU_DESCRIPTOR_HANDLE m_vfogParamSrv{}, m_vfogParamUav{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_vfogNull3d{}; // a null 3D view: the volume's slot when there is none (reads zero)
     // The final HDR pass's parameters (UpdatePostParams; the patched HDRFinalScenePS, Settings.cpp kTonemapDecl): 1x1
@@ -1270,8 +1306,9 @@ private:
     ID3D12RootSignature* m_vfogRoot = nullptr;
     ID3D12PipelineState* m_vfogPso = nullptr;
     bool m_vfogFailed = false;
-    uint64_t m_vfogTriedFrame = ~0ull, m_vfogFrame = ~0ull;
+    uint64_t m_vfogTriedFrame = ~0ull, m_vfogFrame = ~0ull, m_vfogLocalFrame = ~0ull;
     const ResourceInfo* m_vfogTarget = nullptr;
+    const ResourceInfo* m_vfogLocalTarget = nullptr;
     float m_vfogConstants[4][4] = {};
     // Stage 2, the sun's shadows in the fog: the sun's shadow maps seen drawn (NoteSunMap), kept by map so the cached
     // cascades (e_gsm_cache: not redrawn every frame) stay known; cleared with a reset (level load, camera cut). Per map
@@ -1295,6 +1332,55 @@ private:
     bool m_vfogShadowPending = false, m_vfogPendingSun = false; // PassMatrices: a shadow map's matrix, the sun's
     float m_vfogPendingMv[16] = {};
     uint32_t m_vfogCascadesUsed = 0; // the last fog pass's cascades (for the log)
+    TextureCore m_waterShadow{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_waterShadowSrv{}, m_waterShadowUav{};
+    ID3D12RootSignature* m_waterShadowRoot = nullptr;
+    ID3D12PipelineState* m_waterShadowPso = nullptr;
+    bool m_waterShadowFailed = false;
+    uint64_t m_waterShadowTriedFrame = ~0ull, m_waterShadowFrame = ~0ull;
+    const ResourceInfo* m_waterShadowTarget = nullptr;
+    uint32_t m_waterShadowCascadesUsed = 0;
+    float m_giOceanLevel = -1e9f, m_giFrameTime = 0.0f, m_giTime = 0.0f, m_giFarZ = 2000.0f;
+    float m_giShift[2] = {};
+    float m_giOceanParams0[4] = {}, m_giOceanParams1[4] = {};
+    uint32_t m_giOceanParamsValid = 0, m_giSplashCount = 0;
+    float m_giSplashes[8][4] = {};
+    TextureCore m_waterFluid[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_waterFluidSrv[2]{}, m_waterFluidUav[2]{};
+    TextureCore m_waterVel[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_waterVelSrv[2]{}, m_waterVelUav[2]{};
+    TextureCore m_waterExtra[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_waterExtraSrv[2]{}, m_waterExtraUav[2]{};
+    TextureCore m_waterTerrain{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_waterTerrainSrv{};
+    TextureCore m_waterFluidOut{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_waterFluidOutSrv{}, m_waterFluidOutUav{}, m_waterFluidNullUav{};
+    ID3D12RootSignature* m_waterFluidRoot = nullptr;
+    ID3D12PipelineState* m_waterFluidInitPso = nullptr;
+    ID3D12PipelineState* m_waterFluidFluxPso = nullptr;
+    ID3D12PipelineState* m_waterFluidHeightPso = nullptr;
+    ID3D12PipelineState* m_waterFluidFoamPso = nullptr;
+    ID3D12PipelineState* m_waterFluidBuildPso = nullptr;
+    bool m_waterFluidFailed = false, m_waterFluidValid = false, m_waterTerrainReady = false;
+    int m_waterFluidCur = 0, m_waterFluidVelCur = 0, m_waterFluidExtraCur = 0, m_waterFluidWarmup = 0;
+    int m_waterFluidGrid[2] = {};
+    int m_waterTerrainOrigin[2] = {};
+    uint32_t m_waterTerrainSerial = ~0u;
+    uint64_t m_waterTerrainUploads = 0;
+    float m_waterTerrainMinD = 0.0f, m_waterTerrainMaxD = 0.0f;
+    double m_waterFluidPrevEye[2] = {};
+    float m_waterFluidPrevLevel = -1e9f, m_waterFluidPrevRange = 0.0f;
+    float m_waterFluidAccum = 0.0f, m_waterFluidSimTime = 0.0f;
+    UINT m_waterFluidRtW = 0, m_waterFluidRtH = 0;
+    uint64_t m_waterFluidTriedFrame = ~0ull, m_waterFluidFrame = ~0ull, m_rainSeenFrame = ~0ull;
+    const ResourceInfo* m_waterFluidTarget = nullptr;
+    ID3D12Resource* m_waterMeshVb = nullptr;
+    ID3D12Resource* m_waterMeshIb = nullptr;
+    D3D12_VERTEX_BUFFER_VIEW m_waterMeshVbView{};
+    D3D12_INDEX_BUFFER_VIEW m_waterMeshIbView{};
+    UINT m_waterMeshIndexCount = 0;
+    bool m_waterMeshFailed = false;
+    uint64_t m_waterMeshDraws = 0;
     ID3D12PipelineState* m_giPso = nullptr;       // trace
     ID3D12PipelineState* m_giPsoFilter = nullptr; // blur + temporal blend
     ID3D12Resource* m_giRaw = nullptr;            // traced result before the filter (unordered access between passes)
@@ -1543,6 +1629,18 @@ private:
     uint64_t m_stampedSerial = 0; // main lists up to this one are counted in gpuTicks
 
 public:
+    uint32_t WaterShadowCascadesUsed() const { return m_waterShadowCascadesUsed; }
+    void WriteWaterFluidStats(FILE* f, const Stats& s) const
+    {
+        fprintf(f, "  water fluid: runs %llu, draws %llu, meshDraws %llu (oceanAnim=%u wind=%.1f ws=%.2f wa=%.2f sz=%.2f dir=%.2f,%.2f rainFrame=%lld terr=(ready=%d uploads=%llu depth=%.1f..%.1f))\n",
+                static_cast<unsigned long long>(s.waterFluidRuns), static_cast<unsigned long long>(s.waterFluidDraws),
+                static_cast<unsigned long long>(m_waterMeshDraws),
+                m_giOceanParamsValid, m_giOceanParams0[1], m_giOceanParams0[2], m_giOceanParams0[3], m_giOceanParams1[0],
+                m_giOceanParams1[1], m_giOceanParams1[2],
+                m_rainSeenFrame == ~0ull ? -1LL : static_cast<long long>(m_rainSeenFrame),
+                m_waterTerrainReady ? 1 : 0, static_cast<unsigned long long>(m_waterTerrainUploads),
+                m_waterTerrainMinD, m_waterTerrainMaxD);
+    }
     // GPU time per pass (CRYMT_GPUPASSES=1 with CRYMT_MARKERS): a timestamp at the start and end of every main list and at
     // every pass name boundary; each span counts for the innermost open name, or "after <last closed name>" between
     // names, so the spans add up to the GPU busy time.
@@ -2288,6 +2386,22 @@ void Dx12WriteStats(FILE* f, double frames)
             static_cast<unsigned long long>(s.vfogOtherTarget));
     fprintf(f, "  volumetric fog sun shadows: frames with the sun's cascades %llu, %.2f cascades a frame\n", static_cast<unsigned long long>(s.vfogCascadeFrames),
             s.vfogCascadeFrames ? static_cast<double>(s.vfogCascadeSum) / static_cast<double>(s.vfogCascadeFrames) : 0.0);
+    if (s.vfogVolDraws || s.vfogLocalRuns || s.ssmsRuns)
+        fprintf(f, "  fog volumes & SSMS: FogVolume draws %llu, local-only runs %llu, SSMS frames %llu\n",
+                static_cast<unsigned long long>(s.vfogVolDraws), static_cast<unsigned long long>(s.vfogLocalRuns),
+                static_cast<unsigned long long>(s.ssmsRuns));
+    if (s.waterShadowDraws || s.waterShadowRuns)
+        fprintf(f, "  water shadow: runs %llu, draws %llu, cascades %u\n",
+                static_cast<unsigned long long>(s.waterShadowRuns), static_cast<unsigned long long>(s.waterShadowDraws),
+                g_device ? g_device->WaterShadowCascadesUsed() : 0u);
+    if (s.waterFluidDraws || s.waterFluidRuns)
+    {
+        if (g_device)
+            g_device->WriteWaterFluidStats(f, s);
+        else
+            fprintf(f, "  water fluid: runs %llu, draws %llu\n",
+                    static_cast<unsigned long long>(s.waterFluidRuns), static_cast<unsigned long long>(s.waterFluidDraws));
+    }
     fprintf(f, "  engine cube: the slice each face number of the start mark ends in (0-5): %d %d %d %d %d %d (changed %llu times)\n", g_cubeSliceOfMark[0],
             g_cubeSliceOfMark[1], g_cubeSliceOfMark[2], g_cubeSliceOfMark[3], g_cubeSliceOfMark[4], g_cubeSliceOfMark[5],
             static_cast<unsigned long long>(g_cubeSliceLearned));

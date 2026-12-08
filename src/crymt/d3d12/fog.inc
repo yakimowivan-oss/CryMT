@@ -22,13 +22,13 @@
         }
         if (errors)
             errors->Release();
-        // t0 the particles' volumes, t1..t4 the sun's cascades; u0 the volume, u1 the fog pass's parameters; b1 the
-        // cascades' matrices.
+        // t0 the particles' volumes, t1..t4 the sun's cascades; u0 the volume, u1 the fog pass's parameters, u2 local FogVolume light;
+        // b1 the cascades' matrices.
         D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1 + kVfogCascades, 0, 0, 0},
-                                            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 1 + kVfogCascades}};
+                                            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 1 + kVfogCascades}};
         D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.Num32BitValues = 32;
+        params[0].Constants.Num32BitValues = 40;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {2, ranges};
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -122,27 +122,36 @@
     }
 
     // Volumetric fog, stage 1 (kVfogShader): before the first draw of the scene's fog pass (the patched FogPass reads the
-    // vfog placeholder), with the engine's fog constants from that pass's buffers and this frame's GI volumes (pvolume).
+    // vfog placeholder), or local-only before the first FogVolume draw when FogPass hasn't run yet in this frame.
     // Other targets' fog passes (the water's reflection, the engine cube's faces) keep the engine's fog.
-    void RunVfog()
+    void RunVfog(bool localOnly = false)
     {
         const GiSettings& s = Gi();
         const auto* rt = m_rtv[0] ? static_cast<const TextureCore*>(m_rtv[0]->info) : nullptr;
         if (!rt || rt->width != m_giFullW || rt->height != m_giFullH || !SceneColourLike(m_rtv[0]->info))
         {
-            m_stats.vfogOtherTarget++;
+            if (!localOnly)
+                m_stats.vfogOtherTarget++;
             return;
         }
-        m_vfogTriedFrame = m_frame;
-        if (!s.on || !s.vfog)
-            return;
-        if (m_pvolFrame != m_frame || !m_pvolCpu.ptr)
+        if (localOnly)
         {
-            m_stats.vfogNoVolume++;
-            return;
+            if (m_vfogLocalFrame == m_frame || !s.on || s.vfogVolumes <= 0 || m_pvolFrame != m_frame || !m_pvolCpu.ptr)
+                return;
         }
-        const float* params = PsFogConstant(0, 16);
-        if (!params)
+        else
+        {
+            m_vfogTriedFrame = m_frame;
+            if (!s.on || !s.vfog)
+                return;
+            if (m_pvolFrame != m_frame || !m_pvolCpu.ptr)
+            {
+                m_stats.vfogNoVolume++;
+                return;
+            }
+        }
+        const float* params = localOnly ? nullptr : PsFogConstant(0, 16);
+        if (!localOnly && !params)
         {
             m_stats.vfogNoConstants++;
             static bool logged = false;
@@ -193,14 +202,51 @@
             g.dev->CreateShaderResourceView(m_vfog.res, nullptr, m_vfogSrv);
             g.dev->CreateUnorderedAccessView(m_vfog.res, nullptr, nullptr, m_vfogUav);
         }
+        if (!m_vfogLocal.res || m_vfogLocal.width != gx || m_vfogLocal.height != gy)
+        {
+            DeferRelease(m_vfogLocal.res);
+            m_vfogLocal.res = nullptr;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            d.Width = gx;
+            d.Height = gy;
+            d.DepthOrArraySize = static_cast<UINT16>(kVfogSlices);
+            d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            d.SampleDesc.Count = 1;
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_vfogLocal.res))))
+            {
+                m_vfogLocal.res = nullptr;
+                m_vfogLocal.width = m_vfogLocal.height = 0;
+                return;
+            }
+            m_vfogLocal.dim = D3D10_RESOURCE_DIMENSION_TEXTURE3D;
+            m_vfogLocal.width = gx;
+            m_vfogLocal.height = gy;
+            m_vfogLocal.depthOrArray = kVfogSlices;
+            m_vfogLocal.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            m_vfogLocal.samples = 1;
+            m_vfogLocal.mips = 1;
+            m_vfogLocal.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            if (!m_vfogLocalSrv.ptr)
+                m_vfogLocalSrv = g_srvCpu.Alloc();
+            if (!m_vfogLocalUav.ptr)
+                m_vfogLocalUav = g_srvCpu.Alloc();
+            g.dev->CreateShaderResourceView(m_vfogLocal.res, nullptr, m_vfogLocalSrv);
+            g.dev->CreateUnorderedAccessView(m_vfogLocal.res, nullptr, nullptr, m_vfogLocalUav);
+        }
         if (!m_vfogParam.res)
         {
-            // The fog pass's parameters (the pass writes them): 1x1 RGBA32F.
+            // The fog pass's parameters (the pass writes them): 4x1 RGBA32F (0: near air + fogVol strength + mark, 1: sunDir, 2: sunCol).
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC d{};
             d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            d.Width = 1;
+            d.Width = 4;
             d.Height = 1;
             d.DepthOrArraySize = 1;
             d.MipLevels = 1;
@@ -286,7 +332,7 @@
         m_vfogCascadesUsed = static_cast<uint32_t>(picked);
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        while (!m_srvRing.TryAlloc(3 + kVfogCascades, cpu, gpu))
+        while (!m_srvRing.TryAlloc(4 + kVfogCascades, cpu, gpu))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -314,11 +360,13 @@
         }
         g.dev->CopyDescriptorsSimple(1, {cpu.ptr + (1 + kVfogCascades) * g.srvInc}, m_vfogUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         g.dev->CopyDescriptorsSimple(1, {cpu.ptr + (2 + kVfogCascades) * g.srvInc}, m_vfogParamUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        float k[32] = {};
+        g.dev->CopyDescriptorsSimple(1, {cpu.ptr + (3 + kVfogCascades) * g.srvInc}, m_vfogLocalUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        float k[40] = {};
         for (int j = 0; j < 3; j++)
             for (int i = 0; i < 4; i++)
                 k[j * 4 + i] = toWorld[i * 4 + j];
-        memcpy(k + 12, params, 4 * sizeof(float));
+        if (params)
+            memcpy(k + 12, params, 4 * sizeof(float));
         k[16] = static_cast<float>(gx);
         k[17] = static_cast<float>(gy);
         k[18] = static_cast<float>(kVfogSlices);
@@ -326,29 +374,47 @@
         k[20] = 1.0f / m_giProj[0];
         k[21] = 1.0f / m_giProj[5];
         k[22] = s.vfogGi;
-        k[23] = static_cast<float>(s.vfog);
+        k[23] = localOnly ? 3.0f : static_cast<float>(s.vfog);
         k[24] = s.vfogOutdoor; // the fog's own darkening outdoors (not the particles' particleOutdoor)
         k[25] = s.particleMax;
         k[26] = picked > 0 ? s.vfogSun : 0.0f;
         // The near air: s.vfogHaze of the light taken over its reach (its depth there is 0.75 x reach at full density).
-        const float haze = s.vfog == 1 ? std::min(std::max(s.vfogHaze, 0.0f), 0.9f) : 0.0f;
+        const float haze = (!localOnly && s.vfog == 1) ? std::min(std::max(s.vfogHaze, 0.0f), 0.9f) : 0.0f;
         k[28] = haze > 0 ? -std::log2(1.0f - haze) / (0.75f * s.vfogHazeReach) : 0.0f;
         k[29] = s.vfogHazeReach;
         k[30] = static_cast<float>(s.vfogSamples); // the sun's shadow sub-samples per cell
+        k[31] = s.vfogVolumes >= 2 ? 1.5f : (s.vfogVolumes == 1 ? 1.0f : 0.0f);
+        k[32] = m_giSun[0];
+        k[33] = m_giSun[1];
+        k[34] = m_giSun[2];
+        k[35] = m_giSun[3] > 0 ? 1.0f : 0.0f;
+        k[36] = m_giSun[4];
+        k[37] = m_giSun[5];
+        k[38] = m_giSun[6];
+        k[39] = 0.65f;
         Require(&m_vfog, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Require(&m_vfogParam, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        Require(&m_vfogLocal, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         FlushBarriers();
         m_list->SetComputeRootSignature(m_vfogRoot);
         m_list->SetPipelineState(m_vfogPso);
-        m_list->SetComputeRoot32BitConstants(0, 32, k, 0);
+        m_list->SetComputeRoot32BitConstants(0, 40, k, 0);
         m_list->SetComputeRootDescriptorTable(1, gpu);
         if (cascadeCb)
             m_list->SetComputeRootConstantBufferView(2, cascadeCb);
         m_list->Dispatch((gx + 7) / 8, (gy + 7) / 8, 1);
         Require(&m_vfogParam, kSrvState);
         Require(&m_vfog, kSrvState); // read by the frame's fog pass draws from here on
+        Require(&m_vfogLocal, kSrvState);
         FlushBarriers();
         RestoreListState();
+        m_vfogLocalFrame = m_frame;
+        m_vfogLocalTarget = m_rtv[0]->info;
+        if (localOnly)
+        {
+            m_stats.vfogLocalRuns++;
+            return;
+        }
         m_vfogFrame = m_frame;
         m_vfogTarget = m_rtv[0]->info;
         m_stats.vfogRuns++;

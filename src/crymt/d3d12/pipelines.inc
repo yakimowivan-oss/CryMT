@@ -264,6 +264,9 @@ struct Stats
     // constants not found in its buffers, another target than the scene's (reflections, cube faces)
     uint64_t vfogRuns, vfogNoVolume, vfogNoConstants, vfogOtherTarget;
     uint64_t vfogCascadeFrames, vfogCascadeSum; // stage 2: frames with the sun's cascades in the fog, their count summed
+    uint64_t vfogVolDraws, vfogLocalRuns, ssmsRuns; // local FogVolume draws, local-only vfog runs, SSMS runs
+    uint64_t waterShadowDraws, waterShadowRuns;     // water shadow draws, atlas dispatch runs
+    uint64_t waterFluidDraws, waterFluidRuns;       // water fluid draws, simulation runs
 };
 
 // GPU busy time: a timestamp at the start and the end of every main list, resolved with the list.

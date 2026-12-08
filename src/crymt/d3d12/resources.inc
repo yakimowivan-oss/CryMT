@@ -962,7 +962,11 @@ public:
     bool shadowMask = false;    // the patched ShadowMaskGen's (CryMT_JitterSampler): draws into the screen's shadow mask ...
     bool sunMask = false;       // ... with shadowMask: its sun's passes (CryMT_SSSSampler; the terrain's: varianceMapSampler0), not a lamp's
     int vfogSlot = -1;      // the patched fog pass's CryMT_VFogSampler texture slot (RunVfog's volume goes there)
+    int fogVolSlot = -1;    // the patched FogVolume shader's CryMT_FogVolSampler texture slot (RunVfog's local volume)
     int vfogParamSlot = -1; // ... its CryMT_VFogParamSampler slot (the parameters, with the mark)
+    int waterShadowSlot = -1; // CryMT_WaterShadowSampler (sun shadow atlas on water)
+    int waterFluidSlot = -1;  // CryMT_WaterFluidSampler (interactive ocean ripples & foam)
+    int waterFluidSamplerSlot = -1; // CryMT_WaterFluidSampler sampler slot (forced linear clamp in VS & PS)
     int postParamSlot = -1; // the patched final HDR pass's CryMT_PostParamSampler slot (tone mapping: UpdatePostParams)
     int pbrSlot = -1;       // CryMT_PbrSampler (_ra.dds)
     int pbrEmisSlot = -1;   // CryMT_PbrEmisTex (_emis.dds)
@@ -970,6 +974,7 @@ public:
     int pbrParamSlot = -1;  // CryMT_PbrParam (1x1 float4: live nits->HDR scale)
     bool reflOut = false;   // SV_Target3: the patched Illum / Metal / Cloth / wet layer with their reflection's data (BindReflTargets)
     bool wetLayer = false;  // SV_Target5 besides: the wet layer (a blended pass that writes them all the same)
+    bool rainPass = false;  // binds rainEnvMap (used for automatic rain ripple detection on ocean water)
 
     // SM4 token stream (the SHDR chunk): opcode in bits 0-10, length in 24-30 (custom data: the next token).
     static bool HasDiscard(const std::vector<uint8_t>& dxbc)
@@ -1072,8 +1077,18 @@ public:
                 sunMask = true;
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_VFogSampler") == 0)
                 vfogSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_FogVolSampler") == 0)
+                fogVolSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_VFogParamSampler") == 0)
                 vfogParamSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_WaterShadowSampler") == 0)
+                waterShadowSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_WaterFluidSampler") == 0)
+                waterFluidSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "CryMT_WaterFluidSampler") == 0)
+                waterFluidSamplerSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "rainEnvMap") == 0)
+                rainPass = true;
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PostParamSampler") == 0)
                 postParamSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PbrSampler") == 0)

@@ -2,7 +2,85 @@
 
 namespace
 {
-// Points a rel32 call (or tail jump) at a 12-byte absolute jump placed within 2 GB of the site.
+struct TrampPage
+{
+    uint8_t* base;
+    size_t used;
+};
+constexpr size_t kTrampSlot = 16; // 12-byte abs jump + 0xCC padding
+constexpr size_t kMaxTrampPages = 16;
+SRWLOCK g_trampLock = SRWLOCK_INIT;
+TrampPage g_trampPages[kMaxTrampPages];
+int g_trampPageCount;
+
+bool InRel32Range(uintptr_t site, uintptr_t cave)
+{
+    const intptr_t diff = static_cast<intptr_t>(cave) - static_cast<intptr_t>(site + 5);
+    return diff >= -0x7FFE0000LL && diff <= 0x7FFE0000LL;
+}
+
+uint8_t* AllocNearTrampolinePage(uintptr_t site)
+{
+    const uintptr_t ref = site + 5;
+    constexpr uintptr_t kMaxDist = 0x7FFE0000;
+    const uintptr_t minAddr = ref > kMaxDist + 0x10000 ? ((ref - kMaxDist + 0xFFFF) & ~uintptr_t{0xFFFF}) : 0x10000;
+    const uintptr_t maxAddr = (ref + kMaxDist) & ~uintptr_t{0xFFFF};
+
+    uintptr_t addr = (site + 0x10000 + 0xFFFF) & ~uintptr_t{0xFFFF};
+    while (addr < maxAddr)
+    {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)))
+            break;
+        const uintptr_t regBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t regEnd = regBase + mbi.RegionSize;
+        if (mbi.State == MEM_FREE)
+        {
+            const uintptr_t cand = (addr + 0xFFFF) & ~uintptr_t{0xFFFF};
+            if (cand >= regBase && cand + 4096 <= regEnd && cand < maxAddr)
+            {
+                if (auto* page = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)))
+                {
+                    memset(page, 0xCC, 4096);
+                    return page;
+                }
+            }
+        }
+        if (regEnd <= addr)
+            break;
+        addr = (regEnd + 0xFFFF) & ~uintptr_t{0xFFFF};
+        if (addr < regEnd)
+            break;
+    }
+
+    addr = site & ~uintptr_t{0xFFFF};
+    while (addr >= minAddr)
+    {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)))
+            break;
+        const uintptr_t regBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t regEnd = regBase + mbi.RegionSize;
+        if (mbi.State == MEM_FREE)
+        {
+            const uintptr_t cand = addr;
+            if (cand >= regBase && cand >= minAddr && cand + 4096 <= regEnd)
+            {
+                if (auto* page = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)))
+                {
+                    memset(page, 0xCC, 4096);
+                    return page;
+                }
+            }
+        }
+        if (regBase <= minAddr + 0x10000)
+            break;
+        addr = (regBase - 0x10000) & ~uintptr_t{0xFFFF};
+    }
+    return nullptr;
+}
+
+// Points a rel32 call (or tail jump) at a 12-byte absolute jump placed within +/-2 GB of the site.
 bool RedirectCall(uintptr_t site, uintptr_t expectedTarget, const void* hook)
 {
     auto* p = reinterpret_cast<uint8_t*>(site);
@@ -10,17 +88,44 @@ bool RedirectCall(uintptr_t site, uintptr_t expectedTarget, const void* hook)
     memcpy(&rel, p + 1, 4);
     if ((p[0] != 0xE8 && p[0] != 0xE9) || site + 5 + rel != expectedTarget)
         return false;
-    uint8_t* cave = nullptr;
-    for (uintptr_t hint = (site & ~uintptr_t{0xFFFF}) + 0x4000000; hint < site + 0x40000000 && !cave; hint += 0x10000)
-        cave = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(hint), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
-    if (!cave)
-        return false;
+
     const auto target = reinterpret_cast<uint64_t>(hook);
+    uint8_t* cave = nullptr;
+    AcquireSRWLockExclusive(&g_trampLock);
+    uint8_t* pageBase = nullptr;
+    for (int i = 0; i < g_trampPageCount; i++)
+    {
+        if (g_trampPages[i].used + kTrampSlot <= 4096 &&
+            InRel32Range(site, reinterpret_cast<uintptr_t>(g_trampPages[i].base + g_trampPages[i].used)))
+        {
+            pageBase = g_trampPages[i].base;
+            cave = pageBase + g_trampPages[i].used;
+            g_trampPages[i].used += kTrampSlot;
+            break;
+        }
+    }
+    if (!cave)
+    {
+        pageBase = AllocNearTrampolinePage(site);
+        if (!pageBase)
+        {
+            ReleaseSRWLockExclusive(&g_trampLock);
+            return false;
+        }
+        cave = pageBase;
+        if (g_trampPageCount < kMaxTrampPages)
+            g_trampPages[g_trampPageCount++] = {pageBase, kTrampSlot};
+    }
+    DWORD oldPage = 0;
+    VirtualProtect(pageBase, 4096, PAGE_EXECUTE_READWRITE, &oldPage);
     cave[0] = 0x48; cave[1] = 0xB8;
     memcpy(cave + 2, &target, 8);
     cave[10] = 0xFF; cave[11] = 0xE0;
-    DWORD old;
-    VirtualProtect(cave, 4096, PAGE_EXECUTE_READ, &old);
+    VirtualProtect(pageBase, 4096, PAGE_EXECUTE_READ, &oldPage);
+    FlushInstructionCache(GetCurrentProcess(), cave, 12);
+    ReleaseSRWLockExclusive(&g_trampLock);
+
+    DWORD old = 0;
     const int32_t newRel = static_cast<int32_t>(reinterpret_cast<intptr_t>(cave) - static_cast<intptr_t>(site + 5));
     VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old);
     memcpy(p + 1, &newRel, 4);
@@ -1447,6 +1552,62 @@ bool InstallCBufferShadowsPatch()
     memcpy(p, kPatch, sizeof(kPatch));
     VirtualProtect(p, sizeof(kPatch), old, &old);
     FlushInstructionCache(GetCurrentProcess(), p, sizeof(kPatch));
+    return true;
+}
+
+bool g_rainSmoothOn = false;
+float g_rainMaxDist = 320.0f;
+
+void ApplyRainMaxViewDist()
+{
+    if (!g_rainSmoothOn || !GetModuleHandleW(L"CryRenderD3D10.dll"))
+        return;
+    static bool applied = false;
+    if (applied)
+        return;
+    auto* dist = reinterpret_cast<float*>(kCV_r_rain_maxviewdist);
+    if (!dist)
+        return;
+    const float cur = *dist;
+    if (cur > 31.5f && cur < 32.5f)
+    {
+        wchar_t buf[32] = {};
+        float target = g_rainMaxDist;
+        if (GetEnvironmentVariableW(L"CRYMT_RAIN_DIST", buf, 32))
+        {
+            const float v = static_cast<float>(_wtof(buf));
+            if (v >= 32.0f)
+                target = v;
+        }
+        *dist = target;
+        applied = true;
+        char msg[128];
+        sprintf_s(msg, "rain layer: r_RainMaxViewDist raised 32 -> %.0f (game + editor)", target);
+        SetupLog(msg);
+    }
+    else if (cur >= 32.5f)
+    {
+        applied = true;
+    }
+}
+
+bool InstallRainSmoothPatch()
+{
+    if (!GetModuleHandleW(L"CryRenderD3D10.dll"))
+        return false;
+    auto* p = reinterpret_cast<uint8_t*>(kRainObjFadeMul);
+    static constexpr uint8_t kExpect[4] = {0xF3, 0x0F, 0x59, 0xC8}; // mulss xmm1, xmm0
+    if (memcmp(p, kExpect, sizeof(kExpect)) != 0)
+        return false;
+    static constexpr uint8_t kNop[4] = {0x90, 0x90, 0x90, 0x90};
+    DWORD old;
+    if (!VirtualProtect(p, sizeof(kNop), PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    memcpy(p, kNop, sizeof(kNop));
+    VirtualProtect(p, sizeof(kNop), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, sizeof(kNop));
+    g_rainSmoothOn = true;
+    ApplyRainMaxViewDist();
     return true;
 }
 

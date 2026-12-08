@@ -2,3 +2,5 @@ CryRenderD3D10.dll	382D84E0	382DB4E0	manual: kCbBound, its neighbour arrays kCbO
 CryRenderD3D10.dll	381BE740	381BFB40	manual: the call at the mapped site 380E698C (6156 380E68BC)
 CryRenderD3D10.dll	381BE590	381BF990	manual: the calls at the mapped sites 380E69CC, 380E6AD3 (6156 380E68FC, 380E6A03)
 Cry3DEngine.dll	3010D807	3010D8B7	manual: kCbufShadowsSite (RenderPotentialOccludersIntoCoverageBuffer e_shadows=0)
+CryRenderD3D10.dll	3804225A	380424B1	manual: kRainObjFadeMul (per-object rain distance fade mulss)
+CryRenderD3D10.dll	382E9900	382EC900	manual: kCV_r_rain_maxviewdist (CV_r_rain_maxviewdist float)

@@ -22,6 +22,6 @@ void env2d(uint3 id : SV_DispatchThreadID)
     float2 xy = f - float2(k & 1, k >> 1);
     c += cube.SampleLevel(linearClamp, float3(xy, sqrt(saturate(1 - dot(xy, xy)))), lod).rgb * 0.25;
   }
-  dst[id.xy] = float4(c, 1);
+  dst[id.xy] = float4(c, saturate(dot(c, float3(0.2126, 0.7152, 0.0722))));
 }
 )CRYMT"

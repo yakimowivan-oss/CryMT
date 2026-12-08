@@ -19,6 +19,8 @@ ALL = {
     'kProbeViewShader ': (['psSphere', 'psLine'], 'ps_5_0'),
     'kVoxGeomShader': (['voxelize'], 'ps_5_0'),
     'kVfogShader': (['vfog'], 'cs_5_0'),
+    'kWaterShadowShader': (['waterShadow'], 'cs_5_0'),
+    'kWaterFluidShader': (['initStep', 'fluxStep', 'heightStep', 'foamStep', 'build'], 'cs_5_0'),
     'kHizShader': (['hizInit', 'hizDown'], 'cs_5_0'),
     'kCubeShader': (['cubeDecode', 'cubeDown', 'cubePrefilter', 'cubeGiMean', 'cubeGi'], 'cs_5_0'),
     'kEnv2DShader': (['env2d'], 'cs_5_0'),
@@ -26,7 +28,8 @@ ALL = {
     'kBendSssShader': (['main'], 'cs_5_0'),
     'kMatSsrShader': (['ps'], 'ps_5_0'),  # its vs: -t vs_5_0
     'kMatSsrShader ': (['trace', 'resolve'], 'cs_5_0'),
-    'kSsrBlurShader': (['downFirst', 'downNext'], 'cs_5_0'),
+    'kSsrBlurShader': (['downFirst', 'downNext', 'copyScene'], 'cs_5_0'),
+    'kSsmsShader': (['prefilter', 'down', 'up', 'composite'], 'cs_5_0'),
 }
 
 def extract(name):
