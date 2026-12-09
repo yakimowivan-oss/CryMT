@@ -66,7 +66,7 @@ static void __fastcall HookAddWaterSplash(void* self, const float* vPos, int eST
     {
         const float f = std::min(std::max(std::fabs(fForce), 0.1f), 25.0f);
         // Scale impulse & radius from force (bullets ~0.3m, steps/debris ~0.5m, vehicles/explosions ~1.2-2.3m)
-        const float strength = std::min(std::max(0.22f + sqrtf(f) * 0.28f, 0.25f), 1.35f);
+        const float strength = std::min(std::max(0.35f + sqrtf(f) * 0.42f, 0.35f), 2.4f);
         const float radius = std::min(std::max(0.28f + sqrtf(f) * 0.42f, 0.30f), 3.6f);
         AcquireSRWLockExclusive(&g_waterSplashLock);
         const uint32_t idx = g_waterSplashWrite++ & 31u;

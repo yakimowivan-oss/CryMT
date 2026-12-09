@@ -234,15 +234,16 @@ void initStep(uint3 id : SV_DispatchThreadID)
         float wakeAmt = max(dynMax * 0.85, selfDyn);
         if (wakeAmt > 0.05)
         {
-          float hHull = min(H, 0.80);
+          float hHull = min(H, 1.35);
           float pLen = length(pushSum);
           if (pLen > 0.01)
           {
             float2 pushDir = pushSum / pLen;
-            float pushImp = min(wakeAmt * 1.35, 1.85) * hHull;
+            float pushImp = min(wakeAmt * 2.6, 3.6) * hHull;
             qX += pushDir.x * pushImp;
             qY += pushDir.y * pushImp;
           }
+          H = clamp(H + clamp(dObs * 0.12 * dynMask, -0.08, 0.14), 0.0, 5.5);
           foamCore = saturate(foamCore + min(wakeAmt * 0.52, 0.65));
           foamTrail = saturate(foamTrail + min(wakeAmt * 0.34, 0.45));
         }
@@ -307,10 +308,10 @@ void initStep(uint3 id : SV_DispatchThreadID)
           float normR = dist / sr;
           float ringWave = -cos(min(normR, 1.55) * 3.8);
           float2 spDir = sd / dist;
-          float spImp = splashes[k].z * sg * lerp(1.15, 2.55, bigSplash) * min(H, 0.90);
+          float spImp = splashes[k].z * sg * lerp(2.4, 5.2, bigSplash) * min(H, 1.4);
           qX += spDir.x * spImp;
           qY += spDir.y * spImp;
-          float hKick = sg * lerp(0.12 + 0.08 * (0.5 + 0.5 * ringWave), 0.10 * ringWave, bigSplash) * splashes[k].z;
+          float hKick = sg * lerp(0.24 + 0.16 * (0.5 + 0.5 * ringWave), 0.32 * ringWave, bigSplash) * splashes[k].z;
           H = clamp(H + hKick, 0.0, 5.5);
           float ringFoam = lerp(sg, smoothstep(0.15, 0.55, normR) * smoothstep(1.45, 0.70, normR), bigSplash * 0.75);
           foamCore = saturate(foamCore + ringFoam * splashes[k].z * 0.68);
@@ -396,8 +397,8 @@ void fluxStep(uint3 id : SV_DispatchThreadID)
     float steepX = (HC > 0.03 && HR > 0.03) ? saturate((abs(dEtaX) / dx - 0.28) * 1.8) : 0.0;
     qX -= dtSub * (gEff + steepX * 2.4) * hEdge * dEtaX / dx;
     float qXAvg = 0.25 * (vL.r + vR.r + vU.r + vD.r);
-    qX = lerp(qX, qXAvg, 0.025);
-    float fric = lerp(0.70, 0.12, smoothstep(0.01, 0.20, hEdge));
+    qX = lerp(qX, qXAvg, lerp(0.015, 0.005, smoothstep(0.05, 0.20, hEdge)));
+    float fric = lerp(0.65, 0.055, smoothstep(0.01, 0.20, hEdge));
     qX *= exp(-dtSub * fric) * lerp(0.88, 1.0, sponge);
     float maxQ = maxSpeed * hEdge;
     qX = clamp(qX, -maxQ, maxQ);
@@ -430,8 +431,8 @@ void fluxStep(uint3 id : SV_DispatchThreadID)
     float steepY = (HC > 0.03 && HU > 0.03) ? saturate((abs(dEtaY) / dx - 0.28) * 1.8) : 0.0;
     qY -= dtSub * (gEff + steepY * 2.4) * hEdge * dEtaY / dx;
     float qYAvg = 0.25 * (vL.g + vR.g + vU.g + vD.g);
-    qY = lerp(qY, qYAvg, 0.025);
-    float fric = lerp(0.70, 0.12, smoothstep(0.01, 0.20, hEdge));
+    qY = lerp(qY, qYAvg, lerp(0.015, 0.005, smoothstep(0.05, 0.20, hEdge)));
+    float fric = lerp(0.65, 0.055, smoothstep(0.01, 0.20, hEdge));
     qY *= exp(-dtSub * fric) * lerp(0.88, 1.0, sponge);
     float maxQ = maxSpeed * hEdge;
     qY = clamp(qY, -maxQ, maxQ);
@@ -668,29 +669,17 @@ void build(uint3 id : SV_DispatchThreadID)
   float2 ebRD  = EvalBuildEta(c + int2( 1, -1));
   float2 ebLU  = EvalBuildEta(c + int2(-1,  1));
   float2 ebRU  = EvalBuildEta(c + int2( 1,  1));
-  float2 ebL2  = EvalBuildEta(c + int2(-2,  0));
-  float2 ebR2  = EvalBuildEta(c + int2( 2,  0));
-  float2 ebD2  = EvalBuildEta(c + int2( 0, -2));
-  float2 ebU2  = EvalBuildEta(c + int2( 0,  2));
-  float2 ebLD2 = EvalBuildEta(c + int2(-2, -2));
-  float2 ebRD2 = EvalBuildEta(c + int2( 2, -2));
-  float2 ebLU2 = EvalBuildEta(c + int2(-2,  2));
-  float2 ebRU2 = EvalBuildEta(c + int2( 2,  2));
 
-  // Masked 5x5 Gaussian smoothed free surface for vertex displacement (smooths 1-texel spikes without dry-rock bleed)
+  // Masked compact 3x3 smoothed free surface (preserves crisp bullet/explosion rings and V-wakes at 96m)
   float etaSmooth = 0.0;
-  float wSum = 16.0 * ebC.y
-             + 10.0 * (ebL.y + ebR.y + ebD.y + ebU.y)
-             +  6.0 * (ebLD.y + ebRD.y + ebLU.y + ebRU.y)
-             +  3.0 * (ebL2.y + ebR2.y + ebD2.y + ebU2.y)
-             +  1.0 * (ebLD2.y + ebRD2.y + ebLU2.y + ebRU2.y);
+  float wSum = 8.0 * ebC.y
+             + 2.0 * (ebL.y + ebR.y + ebD.y + ebU.y)
+             + 1.0 * (ebLD.y + ebRD.y + ebLU.y + ebRU.y);
   if (wSum > 0.5)
   {
-    float eSum = 16.0 * ebC.x * ebC.y
-               + 10.0 * (ebL.x * ebL.y + ebR.x * ebR.y + ebD.x * ebD.y + ebU.x * ebU.y)
-               +  6.0 * (ebLD.x * ebLD.y + ebRD.x * ebRD.y + ebLU.x * ebLU.y + ebRU.x * ebRU.y)
-               +  3.0 * (ebL2.x * ebL2.y + ebR2.x * ebR2.y + ebD2.x * ebD2.y + ebU2.x * ebU2.y)
-               +  1.0 * (ebLD2.x * ebLD2.y + ebRD2.x * ebRD2.y + ebLU2.x * ebLU2.y + ebRU2.x * ebRU2.y);
+    float eSum = 8.0 * ebC.x * ebC.y
+               + 2.0 * (ebL.x * ebL.y + ebR.x * ebR.y + ebD.x * ebD.y + ebU.x * ebU.y)
+               + 1.0 * (ebLD.x * ebLD.y + ebRD.x * ebRD.y + ebLU.x * ebLU.y + ebRU.x * ebRU.y);
     etaSmooth = eSum / wSum;
   }
 
@@ -741,12 +730,9 @@ void build(uint3 id : SV_DispatchThreadID)
     float2 gD1 = float2(dR1 - dL1, dU1 - dD1) / (4.0 * grid.z);
     float2 gD2 = float2(dR2 - dL2, dU2 - dD2) / (8.0 * grid.z);
     float rawSlope = length(0.55 * gD1 + 0.45 * gD2);
-    shoreDist = clamp(dSmooth / clamp(rawSlope, 0.08, 0.24), -16.0, 48.0);
-    if (dC < 0.0)
-      shoreDist = min(shoreDist, dC / 0.12);
-    else if (dC > 0.0)
-      shoreDist = max(shoreDist, dC / 0.22);
-    shoreDist = clamp(shoreDist, -16.0, 48.0);
+    float effSlope = clamp(rawSlope, 0.08, 0.24);
+    float dSigned = (dC * dSmooth < 0.0) ? dC : lerp(dSmooth, dC, 0.35);
+    shoreDist = clamp(dSigned / effSlope, -16.0, 48.0);
   }
 
   float hSmooth = (

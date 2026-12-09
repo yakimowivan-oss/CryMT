@@ -448,7 +448,7 @@
         const float hMax = 2.8f + vehBoost * 1.4f; // up to 4.2m for fast boats/hovercraft/APC in 1st person
         const float hAbove = static_cast<float>(eye[2] - m_giOceanLevel);
         const float inWater = (hAbove > -1.0f && hAbove < hMax) ? std::min(1.0f, std::max(0.0f, (hMax - hAbove) / 1.4f)) : 0.0f;
-        const float normalGain = s.waterFluidStrength * (s.waterFluid == 2 ? 0.34f : 0.22f);
+        const float normalGain = s.waterFluidStrength * (s.waterFluid == 2 ? 0.72f : 0.48f);
         const float foamGain = s.waterFluidFoam * foamSeaMul * (s.waterFluid == 2 ? 1.05f : 0.75f);
         static constexpr float kSurfGains[4] = {0.0f, 0.55f, 1.0f, 1.45f};
         const float surfGain = kSurfGains[std::min(std::max(s.waterFluidSurf, 0), 3)] * surfMul * (s.waterFluid == 2 ? 1.25f : 1.0f);
