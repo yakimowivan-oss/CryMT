@@ -380,7 +380,7 @@ float LocalVoxelSize(float3 Pw)
 // cells of voxParams.x * 2^(l + m)); past the outer level's edge it stops. A sample whose footprint still reaches the
 // plane of the surface the cone starts from (Ps, Ns) counts only for the part above it: near starts would otherwise take
 // the surface's own cells as light and occlusion (open sand got brighter).
-float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, bool plane, bool surface, float3 Ps, float3 Ns, float seed, bool occOnly)
+float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, bool plane, bool surface, float3 Ps, float3 Ns, float seed, bool occOnly, float occFar)
 {
     float vs = voxParams.x;
     const bool cascFix = ((uint)options & (1u << 28)) != 0;
@@ -452,7 +452,11 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
             {
                 const float3 n2 = Ns * Ns;
                 const float nOp = dot(dOp, n2);
-                va = dot(dir * dir, lerp(max(dOp - (0.58 * nOp * selfTan), 0.0), dOp * (1.0 - selfNorm), n2));
+                const float effMip = (edge < 1.0) ? lerp(mip1, mip, edge) : mip;
+                const float tanLeak = 0.55 * exp2(1.0 - max(effMip, 1.0));
+                const float slabFloor = tanLeak * nOp * selfTan;
+                const float3 dTan = saturate((dOp - slabFloor) / max(1.0 - slabFloor, 0.25));
+                va = dot(dir * dir, lerp(dTan, dOp * (1.0 - selfNorm), n2));
             }
             else
                 va = dot(dir * dir * axes, dOp);
@@ -494,13 +498,21 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
         if (!occOnly)
             light += (1 - blocked) * v.rgb * (above * lightClear) * RoomWeight(X, diameter * 0.5);
 
+        float vaOcc = va;
+        if (cascFix && va > 1e-4)
+        {
+            const float effLevel = (float)level + (1.0 - edge);
+            const float farBoost = 1.0 + 0.25 * max(effLevel - 1.0, 0.0) * (1.0 - selfTan);
+            if (farBoost > 1.001)
+                vaOcc = 1.0 - pow(max(1.0 - saturate(va), 1e-4), farBoost);
+        }
         const float occDist = cascFix ? max(d - start, 0.0) : d;
-        const float near = occRange.x > 0 ? saturate((occRange.x - occDist) / (occRange.x * 0.5)) : 1.0;
-        occ += (1 - blocked) * va * above * near;
+        const float near = occFar > 0 ? saturate((occFar - occDist) / (occFar * 0.5)) : 1.0;
+        occ += (1 - blocked) * vaOcc * above * near;
         blocked += (1 - blocked) * va * above;
         d += step;
     }
-    return float4(light, occ);
+    return float4(light, saturate(occ));
 }
 
 // Cover above a point (0 open sky .. 1 a roof) from the roof texture (kVoxShader "roof": level 0 at half its
@@ -1386,7 +1398,12 @@ void trace(uint3 id : SV_DispatchThreadID)
                 // bounce. Without it open walls came out x0.6 of no GI past the probes (mine walk test, 2026-11-15).
                 const bool skyOcc = visAreas[kProbeOptions].y > 0.5;
                 const bool occOnly = giOpt && probeIn >= 1 && probeLightOnly;
-                const float coneReach = (occOnly && occRange.x > 0) ? min(voxParams.z, occRange.x) : voxParams.z;
+                const float effOccFar = (cascFix && occRange.x > 0)
+                    ? occRange.x * (1.0 + 0.5 * saturate((lvs - 0.5) / 1.5))
+                    : occRange.x;
+                const float coneReach = (occOnly && effOccFar > 0)
+                    ? min(voxParams.z, cascFix ? (start + effOccFar) : effOccFar)
+                    : voxParams.z;
                 float occWeight = 0;
                 [loop] for (int c = 0; c < 5; c++)
                 {
@@ -1394,7 +1411,7 @@ void trace(uint3 id : SV_DispatchThreadID)
                     const float3 dir = (c == 0) ? Nw : normalize(Nw * 0.5 + (T * cos(a) + B * sin(a)) * 0.866);
                     const float wCone = (c == 0) ? 1.0 : 0.5;
                     const float cSeed = (c == 0) ? noise : (noise + (c - 1) * 0.25);
-                    const float4 cone = ConeTrace(O, dir, 0.577, start, coneReach, false, true, Pw, Nw, cSeed, occOnly);
+                    const float4 cone = ConeTrace(O, dir, 0.577, start, coneReach, false, true, Pw, Nw, cSeed, occOnly, effOccFar);
                     const float sky = skyOcc ? (area >= 0 ? max(saturate(0.5 + dir.z), 0.35) : saturate(0.5 + dir.z))
                                              : ((cascFix && area < 0) ? lerp(1.0, 0.65, saturate(-dir.z)) : 1.0);
                     farLight += cone.rgb * wCone;
@@ -1472,7 +1489,7 @@ void trace(uint3 id : SV_DispatchThreadID)
                     const float3 dir = (k == 0) ? Nw : normalize(Nw * 0.5 + (T * cos(a) + B * sin(a)) * 0.866);
                     const float wCone = (k == 0) ? 1.0 : 0.5;
                     const float kSeed = (k == 0) ? noise : (noise + (k - 1) * 0.25);
-                    near += ConeTrace(On, dir, 0.577, nearStart, 2.0, true, true, Pw, Nw, kSeed, giOpt).a * wCone;
+                    near += ConeTrace(On, dir, 0.577, nearStart, 2.0, true, true, Pw, Nw, kSeed, giOpt, occRange.x).a * wCone;
                 }
                 farOcc = 1 - (1 - farOcc) * (1 - saturate(near / 3 * voxParams2.w));
             }
@@ -1481,7 +1498,7 @@ void trace(uint3 id : SV_DispatchThreadID)
             // with the GI's distance).
             const float3 eyePos = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
             const float outer = cascFix
-                ? min(1.0 - smoothstep(78.0, 116.0, length(Pw - eyePos)), saturate(EdgeCells(3, Pw, 0) / 8.0))
+                ? min(1.0 - smoothstep(88.0, 118.0, length(Pw - eyePos)), saturate(EdgeCells(3, Pw, 0) / 8.0))
                 : saturate(EdgeCells(3, Pw, 0) / 16.0);
             farLight *= outer;
             farOcc *= outer;
@@ -1845,7 +1862,7 @@ void camera(uint3 id : SV_DispatchThreadID)
     float r = sqrt(saturate(1 - z * z));
     float phi = k * 2.39996323 + frac(FramePhase() * 0.618034) * 6.2831853;
     float3 dir = float3(r * cos(phi), r * sin(phi), z);
-    cameraCones[id.x] = ConeTrace(eye, dir, 0.577, voxParams.x * 2, voxParams.z, false, false, eye, dir, frac(FramePhase() * 0.618034 + k * 0.1), false);
+    cameraCones[id.x] = ConeTrace(eye, dir, 0.577, voxParams.x * 2, voxParams.z, false, false, eye, dir, frac(FramePhase() * 0.618034 + k * 0.1), false, occRange.x);
     GroupMemoryBarrierWithGroupSync();
     if (id.x != 0)
         return;
@@ -2344,14 +2361,14 @@ void pvolume(uint3 id : SV_DispatchThreadID)
     float3 P = (first + float3(lid - tile * dims.xy, z) + 0.5) * cell;
     float3 up = float3(0, 0, 1), T = float3(1, 0, 0), B = float3(0, 1, 0);
     float start = voxParams.x * 2;
-    float4 cone = ConeTrace(P, up, 0.577, start, voxParams.z, false, false, P, up, 0.5, false);
+    float4 cone = ConeTrace(P, up, 0.577, start, voxParams.z, false, false, P, up, 0.5, false, occRange.x);
     float occ = cone.a;
     float3 light = cone.rgb;
     [unroll] for (int c = 0; c < 4; c++)
     {
         float a = (c + 0.5) * 1.5707963;
         float3 dir = normalize(up * 0.5 + (T * cos(a) + B * sin(a)) * 0.866);
-        cone = ConeTrace(P, dir, 0.577, start, voxParams.z, false, false, P, up, 0.5 + c * 0.25, false);
+        cone = ConeTrace(P, dir, 0.577, start, voxParams.z, false, false, P, up, 0.5 + c * 0.25, false, occRange.x);
         occ += cone.a * 0.5;
         light += cone.rgb * 0.5;
     }
