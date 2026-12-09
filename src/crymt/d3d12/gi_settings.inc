@@ -202,7 +202,7 @@
         float waterFluidFoam = 1.0f;       // CRYMT_WATER_FLUID_FOAM: dynamic wake/ripple foam (percent 0..200 -> 0.0..2.0)
         int waterFluidSurf = 2;            // CRYMT_WATERFLUID_SURF: shore surf / shoaling waves (0 off, 1 light, 2 normal, 3 strong)
         int waterFluidSea = 0;             // CRYMT_WATERFLUID_SEA: 0 auto (level OceanAnimation), 1 calm, 2 windy, 3 storm
-        int waterFluidRange = 2;           // CRYMT_WATERFLUID_RANGE: sim window metres (0=32, 1=48, 2=64, 3=96, 4=128)
+        int waterFluidRange = 3;           // CRYMT_WATERFLUID_RANGE: sim window metres (0=32, 1=48, 2=64, 3=96, 4=128)
         float waterFluidVort = 1.0f;       // CRYMT_WATERFLUID_VORT: vorticity swirl scale (percent 0..200 -> 0.0..2.0)
         int waterFluidDamp = 1;            // CRYMT_WATERFLUID_DAMP: wave damping (0 long, 1 normal, 2 fast)
         bool waterFluidMesh = true;        // CRYMT_WATERFLUID_MESH: dense 256x256 radial ocean mesh (1 on, 0 off)

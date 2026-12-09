@@ -469,6 +469,15 @@ float CryMT_WaterOceanRelZ(out half outActive)
   return meta2.w;
 }
 
+half CryMT_WaterTime()
+{
+  float4 meta0 = tex2Dlod(CryMT_WaterFluidSampler, float4(2.0 / 512.0, 1539.5 / 1540.0, 0, 0));
+  if (meta0.w < 4243.5 || meta0.w > 4244.5)
+    return 0;
+  float4 meta1 = tex2Dlod(CryMT_WaterFluidSampler, float4(6.0 / 512.0, 1539.5 / 1540.0, 0, 0));
+  return meta1.w;
+}
+
 struct CryMT_WaveEval
 {
   float3 disp;
@@ -624,6 +633,56 @@ float CryMT_WaterOceanRelZ(out half outActive)
 {
   outActive = 0;
   return -1e5;
+}
+
+half CryMT_WaterTime()
+{
+  return 0;
+}
+#endif
+#endif
+
+)";
+
+const char* const kWetEnvDecl = R"(#ifndef CRYMT_WET_ENV_DECL
+#define CRYMT_WET_ENV_DECL
+#if D3D10
+samplerCUBE CryMT_WaterEnvSampler = sampler_state
+{
+  Texture = Textures/CryMT/waterenv.dds;
+  MinFilter = LINEAR;
+  MagFilter = LINEAR;
+  MipFilter = LINEAR;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
+half3 CryMT_WetEnv(float3 reflDir, half mipLevel, half3 fallbackSky)
+{
+  float4 meta0 = tex2Dlod(CryMT_WaterFluidSampler, float4(2.0 / 512.0, 1539.5 / 1540.0, 0, 0));
+  if (meta0.w < 4243.5 || meta0.w > 4244.5)
+    return fallbackSky;
+  float4 meta4 = tex2Dlod(CryMT_WaterFluidSampler, float4(18.0 / 512.0, 1539.5 / 1540.0, 0, 0));
+  float cubeScale = meta4.z;
+  float cubeKind = meta4.w;
+  if (cubeKind < -0.5)
+    return fallbackSky;
+  if (cubeKind > 1.5)
+    return texCUBElod(CryMT_WaterEnvSampler, float4(reflDir, mipLevel)).rgb * cubeScale;
+  if (cubeKind > 0.5)
+  {
+    float3 ra = abs(reflDir);
+    float3 rc = (ra.y >= ra.x && ra.y >= ra.z) ? float3(reflDir.x, reflDir.y, -reflDir.z) : float3(reflDir.x, -reflDir.y, reflDir.z);
+    half4 c = texCUBE(CryMT_WaterEnvSampler, rc);
+    return c.rgb * c.a * 16.0 * cubeScale;
+  }
+  half4 c = texCUBElod(CryMT_WaterEnvSampler, float4(reflDir, mipLevel));
+  return (c.a > 0.5) ? (-2.0 * log(max(1.0 - c.rgb, 0.001)) * cubeScale) : fallbackSky;
+}
+#else
+half3 CryMT_WetEnv(float3 reflDir, half mipLevel, half3 fallbackSky)
+{
+  return fallbackSky;
 }
 #endif
 #endif
@@ -3321,14 +3380,29 @@ std::wstring InstallGi()
                             "    half crymtCore = saturate(crymtFlow.z + crymtAux.x * 0.14);\n"
                             "    half crymtWeb = saturate(fFoam * 0.22 + fMicro * 0.58);\n"
                             "    half crymtThr = lerp(0.88, 0.54, saturate(crymtTrail));\n"
-                            "    half crymtTrailMask = smoothstep(crymtThr - 0.04, crymtThr + 0.04, crymtWeb) * smoothstep(0.06, 0.28, crymtTrail) * 0.72;\n"
+                            "    half crymtTrailMask = smoothstep(crymtThr - 0.04, crymtThr + 0.04, crymtWeb) * smoothstep(0.11, 0.34, crymtTrail) * 0.72;\n"
                             "    half crymtCoreThr = lerp(0.76, 0.34, crymtCore);\n"
                             "    half crymtCoreMask = smoothstep(crymtCoreThr - 0.045, crymtCoreThr + 0.045, crymtWeb) * smoothstep(0.06, 0.30, crymtCore) * 0.94;\n"
                             "    half crymtSwashEdge = smoothstep(0.16, 0.015, depth) * smoothstep(0.0, 0.008, depth) * saturate(crymtCore * 1.8 + crymtTrail * 1.4 + smoothstep(0.008, 0.08, crymtFlow.w) * smoothstep(0.16, 0.04, crymtFlow.w) * 0.75);\n"
                             "    half crymtEdgeLace = crymtSwashEdge * smoothstep(0.34, 0.66, crymtWeb) * 0.90;\n"
                             "    half crymtCrestLace = crymtWaveFront * smoothstep(0.46, 0.74, crymtWeb) * smoothstep(0.12, 0.45, crymtWaveCrest) * 0.78;\n"
-                            "    crymtFoamCover = saturate(max(max(crymtTrailMask, crymtCoreMask), max(crymtEdgeLace, crymtCrestLace)));\n"
-                            "    half crymtFoamBump = saturate(0.84 + (fMicro - fMicroSun) * (1.45 * max(crymtCoreMask, max(crymtEdgeLace, crymtCrestLace) * 0.7)));\n"
+                            "    half crymtFarShoreFoam = 0;\n"
+                            "#if D3D10 && !%WAVE_DECAL\n"
+                            "    if (crymtFluidDbg > 0.5 && crymtFluidDbg < 2.5)\n"
+                            "    {\n"
+                            "      half crymtFarOut = (1.0 - IN.crymtShore.z) * smoothstep(220.0, 120.0, IN.screenProj.w);\n"
+                            "      if (crymtFarOut > 0.005 && depth > 0.002 && depth < 0.38)\n"
+                            "      {\n"
+                            "        float crymtFarNoise = sin(IN.crymtWavePos.x * 0.17 + cos(IN.crymtWavePos.y * 0.19) * 1.6) * 0.5 + 0.5;\n"
+                            "        float crymtFarPh = sin(depth * -5.0 - crymtFlowTime * 1.8 + crymtFarNoise * 2.4);\n"
+                            "        half crymtFarLine = smoothstep(0.16, 0.015, depth) * smoothstep(0.0, 0.008, depth) * (0.55 + 0.45 * saturate(crymtFarPh));\n"
+                            "        half crymtFarWash = smoothstep(0.36, 0.08, depth) * smoothstep(0.01, 0.07, depth) * smoothstep(0.15, 0.85, crymtFarPh) * 0.65;\n"
+                            "        crymtFarShoreFoam = crymtFarOut * max(crymtFarLine, crymtFarWash) * smoothstep(0.36, 0.68, crymtWeb) * 0.82;\n"
+                            "      }\n"
+                            "    }\n"
+                            "#endif\n"
+                            "    crymtFoamCover = saturate(max(max(crymtTrailMask, crymtCoreMask), max(max(crymtEdgeLace, crymtCrestLace), crymtFarShoreFoam)));\n"
+                            "    half crymtFoamBump = saturate(0.84 + (fMicro - fMicroSun) * (1.45 * max(crymtCoreMask, max(max(crymtEdgeLace, crymtCrestLace), crymtFarShoreFoam) * 0.7)));\n"
                             "    half3 crymtFoamSun = min(g_PS_SunColor.xyz, half3(3.4, 3.4, 3.4)) * saturate(g_PS_SunLightDir.z * 2.5);\n"
                             "    half3 crymtFoamLit = g_PS_SkyColor.xyz * 0.78 + crymtFoamSun * lerp(1.0, crymtWsVis, crymtWsStr) * crymtFoamBump * 0.82;\n"
                             "    final += (g_PS_SkyColor.xyz + g_PS_SunColor.xyz * lerp(1.0, crymtWsVis, crymtWsStr)) * cFoamFinal; // CryMT\n"
@@ -3403,7 +3477,7 @@ std::wstring InstallGi()
                             "  }\n") &&
                     // Wet glossy receding sand band along shoreline in Terrain.cfx (TerrainPS & TerrainLayerPS).
                     Replace(terrain, "sampler2D baseMapSampler = sampler_state\n",
-                            std::string(kWaterFluidDecl) + "sampler2D baseMapSampler = sampler_state\n") &&
+                            std::string(kWaterFluidDecl) + kWetEnvDecl + "sampler2D baseMapSampler = sampler_state\n") &&
                     Replace(terrain, "  float4 vNormal    : TEXCOORDN; // w contain baked shadows fading\n",
                             "  float4 vNormal    : TEXCOORDN; // w contain baked shadows fading\n"
                             "  float3 crymtRelPos : TEXCOORDN; // CryMT world pos minus eye\n") &&
@@ -3420,16 +3494,20 @@ std::wstring InstallGi()
                             "  float crymtOceanRelZB = CryMT_WaterOceanRelZ(crymtWetActB);\n"
                             "  float crymtHAboveB = pPass.IN.vView.z - crymtOceanRelZB;\n"
                             "  float crymtDepthB = -crymtHAboveB;\n"
-                            "  half crymtBaseWetB = crymtWetActB * smoothstep(0.18, -0.04, crymtHAboveB + (crymtWNoiseB - 0.5) * 0.07) * smoothstep(240.0, 120.0, length(pPass.IN.vView.xyz));\n"
+                            "  float crymtDistB = length(pPass.IN.vView.xyz);\n"
+                            "  half crymtFarTB = CryMT_WaterTime();\n"
+                            "  half crymtBaseDarkB = crymtWetActB * smoothstep(0.20, -0.04, crymtHAboveB + (crymtWNoiseB - 0.5) * 0.07) * smoothstep(240.0, 120.0, crymtDistB) * 0.52;\n"
+                            "  float crymtFarPhB = sin(crymtHAboveB * 5.0 - crymtFarTB * 1.8 + crymtWNoiseB * 2.4);\n"
+                            "  half crymtFarSheenB = crymtWetActB * smoothstep(0.14, 0.0, crymtHAboveB) * smoothstep(-0.04, 0.01, crymtHAboveB) * smoothstep(220.0, 100.0, crymtDistB) * smoothstep(0.15, 0.85, crymtFarPhB) * 0.42;\n"
                             "  half crymtWetFadeB = CryMT_WaterWetFade(pPass.IN.vView.xyz);\n"
                             "  half crymtSlopeB = smoothstep(0.62, 0.88, pPass.IN.vNormal.z);\n"
-                            "  half crymtWetRawB = lerp(crymtBaseWetB, saturate(crymtWetAuxB.y), crymtWetFadeB) * crymtWetActB;\n"
-                            "  half crymtWetBandB = smoothstep(0.06, 0.70, crymtWetRawB + (crymtWNoiseB - 0.5) * 0.22 * smoothstep(0.02, 0.18, crymtWetRawB));\n"
+                            "  half crymtWetRawB = lerp(saturate(crymtBaseDarkB + crymtFarSheenB), saturate(crymtWetAuxB.y), crymtWetFadeB) * crymtWetActB;\n"
+                            "  half crymtWetBandB = smoothstep(0.05, 0.52, crymtWetRawB + (crymtWNoiseB - 0.5) * 0.14 * smoothstep(0.02, 0.16, crymtWetRawB));\n"
                             "  half crymtUnderFadeB = smoothstep(2.60, 0.25, crymtDepthB) * lerp(1.0, 0.68, smoothstep(0.0, 0.35, crymtDepthB));\n"
                             "  half crymtWetDarkB = crymtWetBandB * crymtUnderFadeB * crymtSlopeB;\n"
                             "  half3 crymtWetColB = pow(max(pPass.cDiffuseMap.xyz, half3(1e-4, 1e-4, 1e-4)), 1.42) * half3(0.80, 0.74, 0.66);\n"
                             "  pPass.cDiffuseMap.xyz = lerp(pPass.cDiffuseMap.xyz, crymtWetColB, crymtWetDarkB);\n"
-                            "  pPass.vNormal = normalize(lerp(pPass.vNormal, pPass.IN.vNormal.xyz, crymtWetDarkB * 0.88));\n") &&
+                            "  pPass.vNormal = normalize(lerp(pPass.vNormal, pPass.IN.vNormal.xyz, crymtWetDarkB * 0.92));\n") &&
                     Replace(terrain, "void frag_custom_end(inout fragPass pPass, inout half3 cFinal)\n{\n#if !%_RT_AMBIENT  \n  cFinal *= pPass.fAlpha;\n#endif\n}\n",
                             "void frag_custom_end(inout fragPass pPass, inout half3 cFinal)\n"
                             "{\n"
@@ -3440,21 +3518,30 @@ std::wstring InstallGi()
                             "  float crymtOceanRelZE = CryMT_WaterOceanRelZ(crymtWetActE);\n"
                             "  float crymtHAboveE = pPass.IN.vView.z - crymtOceanRelZE;\n"
                             "  float crymtDepthE = -crymtHAboveE;\n"
-                            "  half crymtBaseWetE = crymtWetActE * smoothstep(0.18, -0.04, crymtHAboveE + (crymtWNoiseE - 0.5) * 0.07) * smoothstep(240.0, 120.0, length(pPass.IN.vView.xyz));\n"
+                            "  float crymtDistE = length(pPass.IN.vView.xyz);\n"
+                            "  half crymtFarTE = CryMT_WaterTime();\n"
+                            "  half crymtBaseDarkE = crymtWetActE * smoothstep(0.20, -0.04, crymtHAboveE + (crymtWNoiseE - 0.5) * 0.07) * smoothstep(240.0, 120.0, crymtDistE) * 0.52;\n"
+                            "  float crymtFarPhE = sin(crymtHAboveE * 5.0 - crymtFarTE * 1.8 + crymtWNoiseE * 2.4);\n"
+                            "  half crymtFarSheenE = crymtWetActE * smoothstep(0.14, 0.0, crymtHAboveE) * smoothstep(-0.04, 0.01, crymtHAboveE) * smoothstep(220.0, 100.0, crymtDistE) * smoothstep(0.15, 0.85, crymtFarPhE) * 0.42;\n"
                             "  half crymtWetFadeE = CryMT_WaterWetFade(pPass.IN.vView.xyz);\n"
-                            "  half crymtWetRawE = lerp(crymtBaseWetE, saturate(crymtWetAuxE.y), crymtWetFadeE) * crymtWetActE;\n"
-                            "  half crymtWetBandE = smoothstep(0.06, 0.70, crymtWetRawE + (crymtWNoiseE - 0.5) * 0.22 * smoothstep(0.02, 0.18, crymtWetRawE));\n"
-                            "  half crymtWetSpecE = crymtWetBandE * smoothstep(0.62, 0.88, pPass.IN.vNormal.z) * smoothstep(0.025, -0.025, crymtDepthE);\n"
-                            "  if (crymtWetSpecE > 0.01)\n"
+                            "  half crymtSlopeE = smoothstep(0.62, 0.88, pPass.IN.vNormal.z);\n"
+                            "  half crymtWetRawE = lerp(saturate(crymtBaseDarkE + crymtFarSheenE), saturate(crymtWetAuxE.y), crymtWetFadeE) * crymtWetActE;\n"
+                            "  half crymtWetSheenE = smoothstep(0.54, 0.95, crymtWetRawE) * crymtSlopeE * smoothstep(0.03, -0.02, crymtDepthE);\n"
+                            "  if (crymtWetSheenE > 0.005)\n"
                             "  {\n"
-                            "    half crymtWNdotV = saturate(dot(pPass.vView, pPass.vNormal));\n"
-                            "    half crymtWFres = 0.025 + 0.975 * pow(1.0 - crymtWNdotV, 3.5);\n"
+                            "    half3 crymtWetNE = normalize(lerp(pPass.vNormal, pPass.IN.vNormal.xyz, crymtWetSheenE * 0.95));\n"
+                            "    half crymtWNdotV = saturate(dot(pPass.vView, crymtWetNE));\n"
+                            "    half crymtWFres = 0.04 + 0.96 * pow(1.0 - crymtWNdotV, 4.0);\n"
+                            "    half3 crymtWR = reflect(-pPass.vView, crymtWetNE);\n"
+                            "    crymtWR = normalize(half3(crymtWR.xy, max(crymtWR.z, 0.02)));\n"
+                            "    half3 crymtWEnv = CryMT_WetEnv(crymtWR, lerp(2.0, 0.35, crymtWetSheenE), min(g_PS_SkyColor.xyz, half3(1.15, 1.15, 1.15)));\n"
+                            "    half crymtWVis = saturate(pPass.IN.Color.a * lerp(0.42, 1.0, 1.0 - pPass.cShadowOcclMap.x));\n"
                             "    half3 crymtWH = normalize(pPass.vView + g_PS_SunLightDir.xyz);\n"
-                            "    half crymtWNdotH = saturate(dot(pPass.vNormal, crymtWH));\n"
-                            "    half3 crymtWSky = min(g_PS_SkyColor.xyz, half3(1.15, 1.15, 1.15)) * saturate(pPass.IN.Color.a * lerp(0.25, 1.0, 1.0 - pPass.cShadowOcclMap.x));\n"
+                            "    half crymtWNdotH = saturate(dot(crymtWetNE, crymtWH));\n"
                             "    half3 crymtWSun = min(g_PS_SunColor.xyz, half3(3.0, 3.0, 3.0)) * (1.0 - pPass.cShadowOcclMap.x) * saturate(g_PS_SunLightDir.z * 4.0);\n"
-                            "    half crymtWSpec = pow(crymtWNdotH, 48.0) * 0.22 + pow(crymtWNdotH, 160.0) * 0.62;\n"
-                            "    cFinal += (crymtWSky * crymtWFres * 0.34 + crymtWSun * crymtWSpec) * crymtWetSpecE;\n"
+                            "    half crymtWSpec = pow(crymtWNdotH, 48.0) * 0.14 + pow(crymtWNdotH, 180.0) * 0.95;\n"
+                            "    half crymtReflW = saturate(crymtWFres * 1.45) * crymtWetSheenE * 0.90;\n"
+                            "    cFinal = lerp(cFinal, crymtWEnv * crymtWVis, crymtReflW) + crymtWSun * crymtWSpec * crymtWetSheenE;\n"
                             "  }\n"
                             "#else\n"
                             "  cFinal *= pPass.fAlpha;\n"
@@ -3467,28 +3554,37 @@ std::wstring InstallGi()
                             "  float crymtOceanRelZT = CryMT_WaterOceanRelZ(crymtWetActT);\n"
                             "  float crymtHAboveT = IN.crymtRelPos.z - crymtOceanRelZT;\n"
                             "  float crymtDepthT = -crymtHAboveT;\n"
-                            "  half crymtBaseWetT = crymtWetActT * smoothstep(0.18, -0.04, crymtHAboveT + (crymtWNoiseT - 0.5) * 0.07) * smoothstep(240.0, 120.0, length(IN.crymtRelPos));\n"
+                            "  float crymtDistT = length(IN.crymtRelPos);\n"
+                            "  half crymtFarTT = CryMT_WaterTime();\n"
+                            "  half crymtBaseDarkT = crymtWetActT * smoothstep(0.20, -0.04, crymtHAboveT + (crymtWNoiseT - 0.5) * 0.07) * smoothstep(240.0, 120.0, crymtDistT) * 0.52;\n"
+                            "  float crymtFarPhT = sin(crymtHAboveT * 5.0 - crymtFarTT * 1.8 + crymtWNoiseT * 2.4);\n"
+                            "  half crymtFarSheenT = crymtWetActT * smoothstep(0.14, 0.0, crymtHAboveT) * smoothstep(-0.04, 0.01, crymtHAboveT) * smoothstep(220.0, 100.0, crymtDistT) * smoothstep(0.15, 0.85, crymtFarPhT) * 0.42;\n"
                             "  half crymtWetFadeT = CryMT_WaterWetFade(IN.crymtRelPos);\n"
                             "  half crymtSlopeT = smoothstep(0.62, 0.88, terrainNormal.z);\n"
-                            "  half crymtWetRawT = lerp(crymtBaseWetT, saturate(crymtWetAuxT.y), crymtWetFadeT) * crymtWetActT;\n"
-                            "  half crymtWetBandT = smoothstep(0.06, 0.70, crymtWetRawT + (crymtWNoiseT - 0.5) * 0.22 * smoothstep(0.02, 0.18, crymtWetRawT));\n"
+                            "  half crymtWetRawT = lerp(saturate(crymtBaseDarkT + crymtFarSheenT), saturate(crymtWetAuxT.y), crymtWetFadeT) * crymtWetActT;\n"
+                            "  half crymtWetBandT = smoothstep(0.05, 0.52, crymtWetRawT + (crymtWNoiseT - 0.5) * 0.14 * smoothstep(0.02, 0.16, crymtWetRawT));\n"
                             "  half crymtUnderFadeT = smoothstep(2.60, 0.25, crymtDepthT) * lerp(1.0, 0.68, smoothstep(0.0, 0.35, crymtDepthT));\n"
                             "  half crymtWetDarkT = crymtWetBandT * crymtUnderFadeT * crymtSlopeT;\n"
                             "  half3 crymtWetColT = pow(max(baseColor.xyz, half3(1e-4, 1e-4, 1e-4)), 1.42) * half3(0.80, 0.74, 0.66);\n"
                             "  baseColor.xyz = lerp(baseColor.xyz, crymtWetColT, crymtWetDarkT);\n"
-                            "  half crymtWetSpecT = crymtWetBandT * smoothstep(0.025, -0.025, crymtDepthT) * crymtSlopeT;\n"
+                            "  half crymtWetSheenT = smoothstep(0.54, 0.95, crymtWetRawT) * crymtSlopeT * smoothstep(0.03, -0.02, crymtDepthT);\n"
                             "  half3 vColor = \n\t\tbaseColor.xyz * (\n") &&
                     Replace(terrain, "  ComputeGlobalFogPS(vColor.xyz, IN.vNormal.w);\n",
-                            "  if (crymtWetSpecT > 0.01)\n"
+                            "  if (crymtWetSheenT > 0.005)\n"
                             "  {\n"
                             "    half3 crymtWTView = normalize(-IN.crymtRelPos);\n"
-                            "    half crymtWTFres = 0.025 + 0.975 * pow(1.0 - saturate(dot(crymtWTView, terrainNormal)), 3.5);\n"
+                            "    half3 crymtWetNT = normalize(lerp(terrainNormal, IN.vNormal.xyz, crymtWetSheenT * 0.95));\n"
+                            "    half crymtWTFres = 0.04 + 0.96 * pow(1.0 - saturate(dot(crymtWTView, crymtWetNT)), 4.0);\n"
+                            "    half3 crymtWTR = reflect(-crymtWTView, crymtWetNT);\n"
+                            "    crymtWTR = normalize(half3(crymtWTR.xy, max(crymtWTR.z, 0.02)));\n"
+                            "    half3 crymtWTEnv = CryMT_WetEnv(crymtWTR, lerp(2.0, 0.35, crymtWetSheenT), min(g_PS_SkyColor.xyz, half3(1.15, 1.15, 1.15)));\n"
+                            "    half crymtWTVis = saturate(IN.Color.a * vAO.x * vAO.y * vAO.w * lerp(0.42, 1.0, 1.0 - shadowOccl.x));\n"
                             "    half3 crymtWTH = normalize(crymtWTView + g_PS_SunLightDir.xyz);\n"
-                            "    half crymtWTNdotH = saturate(dot(terrainNormal, crymtWTH));\n"
-                            "    half3 crymtWTSky = min(g_PS_SkyColor.xyz, half3(1.15, 1.15, 1.15)) * saturate(IN.Color.a * vAO.x * vAO.y * vAO.w * lerp(0.25, 1.0, 1.0 - shadowOccl.x));\n"
+                            "    half crymtWTNdotH = saturate(dot(crymtWetNT, crymtWTH));\n"
                             "    half3 crymtWTSun = min(g_PS_SunColor.xyz, half3(3.0, 3.0, 3.0)) * (1.0 - shadowOccl.x) * saturate(g_PS_SunLightDir.z * 4.0);\n"
-                            "    half crymtWTSpec = pow(crymtWTNdotH, 48.0) * 0.22 + pow(crymtWTNdotH, 160.0) * 0.62;\n"
-                            "    vColor += (crymtWTSky * crymtWTFres * 0.34 + crymtWTSun * crymtWTSpec) * crymtWetSpecT;\n"
+                            "    half crymtWTSpec = pow(crymtWTNdotH, 48.0) * 0.14 + pow(crymtWTNdotH, 180.0) * 0.95;\n"
+                            "    half crymtReflWT = saturate(crymtWTFres * 1.45) * crymtWetSheenT * 0.90;\n"
+                            "    vColor = lerp(vColor, crymtWTEnv * crymtWTVis, crymtReflWT) + crymtWTSun * crymtWTSpec * crymtWetSheenT;\n"
                             "  }\n"
                             "  ComputeGlobalFogPS(vColor.xyz, IN.vNormal.w);\n") &&
                     // Rivers and lakes: the same reflection after theirs (planar, static cube or none).

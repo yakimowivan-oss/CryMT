@@ -484,6 +484,10 @@
         if (hwDepth && (hwDepth->width != m_zTarget->width || hwDepth->height != m_zTarget->height || hwDepth->samples != 1 || !hwDepth->res))
             hwDepth = nullptr;
 
+        const EnvView waterCube = WaterEnvCube();
+        const float waterCubeScale = waterCube.info ? (waterCube.kind != 0 ? EngineCubeScale() : WaterSky()) : 0.0f;
+        const float waterCubeKind = waterCube.info ? static_cast<float>(waterCube.kind) : -1.0f;
+
         auto fillCb = [&](int gridX, int gridY, int sx, int sy, bool rst, float simTime, float warmupFlag, uint32_t splashN) -> D3D12_GPU_VIRTUAL_ADDRESS {
             const UploadAlloc up = FrameUpload(512, 256);
             if (!up.cpu)
@@ -538,6 +542,8 @@
             f[85] = static_cast<float>(m_waterTerrainOrigin[1] - eye[1]);
             f[86] = 1.0f / 128.0f;
             f[87] = terrValidFlag;
+            f[88] = waterCubeScale;
+            f[89] = waterCubeKind;
             return up.res->GetGPUVirtualAddress() + up.offset;
         };
 

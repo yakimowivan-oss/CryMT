@@ -30,6 +30,7 @@ cbuffer C : register(b0)
   float4 oceanAnim;      // x: wavesSpeed, y: wavesAmount, z: waveSize, w: splashCount (0..8)
   float4 splashes[8];    // xy: splashRelEye.xy, z: strength, w: radius
   float4 terrMap;        // xy: terrOrigin - eye.xy, z: 1.0/128.0, w: valid (1/0)
+  float4 envMeta;        // x: waterCubeScale, y: waterCubeKind (-1 none, 0 vox, 1 rgbk, 2 hdr), zw: 0
 };
 
 float4 LoadClampedState(int2 p)
@@ -152,7 +153,7 @@ void initStep(uint3 id : SV_DispatchThreadID)
 
   if (outOfBounds)
   {
-    float wetInit = (terrDepthRaw > -0.02) ? 1.0 : 0.0;
+    float wetInit = (terrDepthRaw > -0.02) ? 0.52 : 0.0;
     nextOut[id.xy]    = float4(hEq, 0.0, 0.0, 0.0);
     nextVelOut[id.xy] = float4(0.0, 0.0, 0.0, bEff);
     nextExtOut[id.xy] = float4(0.0, wetInit, 0.0, terrDepthRaw);
@@ -611,7 +612,7 @@ void foamStep(uint3 id : SV_DispatchThreadID)
 
   float edgeDist = min(min((float)id.x, 511.0 - (float)id.x), min((float)id.y, 511.0 - (float)id.y));
   float sponge = saturate(edgeDist / 26.0);
-  float foamAvg = 0.978 * foamTrail + 0.0055 * (fL.g + fR.g + fD.g + fU.g);
+  float foamAvg = 0.990 * foamTrail + 0.0025 * (fL.g + fR.g + fD.g + fU.g);
 
   if (extra.y < 0.5 && objObs < 0.55)
   {
@@ -622,8 +623,8 @@ void foamStep(uint3 id : SV_DispatchThreadID)
     float etaU = vU.a + fU.r;
     float slopeEta = length(float2(etaR - etaL, etaU - etaD)) / (2.0 * dx);
     float shoalBand = smoothstep(0.10, 0.35, H) * smoothstep(2.40, 1.10, H);
-    float crestLift = smoothstep(0.06, 0.17, etaC);
-    float crestBreak = saturate((slopeEta - 0.13) * 3.0) * (0.35 + 0.95 * crestLift * (0.40 + 0.75 * shoalBand)) * smoothstep(0.03, 0.18, H);
+    float crestLift = smoothstep(0.08, 0.20, etaC);
+    float crestBreak = saturate((slopeEta - 0.19) * 3.2) * (0.18 + 1.05 * crestLift * (0.40 + 0.75 * shoalBand)) * smoothstep(0.03, 0.18, H);
     float hydJump = saturate(comp * 1.15) * smoothstep(0.02, 0.18, H);
 
     float minNbrH = min(min(fL.r, fR.r), min(fD.r, fU.r));
@@ -632,27 +633,31 @@ void foamStep(uint3 id : SV_DispatchThreadID)
 
     float spawnGain = (0.55 + 0.32 * min(extra.z, 1.35)) * dt;
     float totalCoreSpawn = (crestBreak * 1.15 + hydJump * 0.65 + frontEdge * 1.05) * spawnGain;
-    float totalTrailSpawn = (crestBreak * 0.65 + hydJump * 0.40 + frontEdge * 0.65) * spawnGain;
+    float totalTrailSpawn = (crestBreak * 0.48 + hydJump * 0.34 + frontEdge * 0.62) * spawnGain;
     foamCore = saturate(foamCore + totalCoreSpawn);
     foamAvg += (totalTrailSpawn + foamCore * dt * 0.24) * (1.0 - foamTrail * 0.65);
   }
 
   float foamCoreNext = saturate(foamCore * exp(-dt * 1.45)) * lerp(0.84, 1.0, sponge);
-  float foamTrailNext = saturate(foamAvg * exp(-dt * 0.42)) * lerp(0.84, 1.0, sponge);
+  float foamTrailNext = saturate(foamAvg * exp(-dt * 0.52)) * lerp(0.84, 1.0, sponge);
 
-  // Receding wet-sand mask driven directly by SWE water presence H > 0.015m; dries ~7-9s upslope, ~18s at waterline
+  // Two-phase wet-sand cycle: swash surges to 1.0, fast soak (1.0->0.55 in ~2.5-4s), slow dry (0.55->0 in ~12-20s)
   if (terrMap.w > 0.5 && extra.y < 0.5)
   {
     float2 pRel = float2(grid.x + ((float)id.x + 0.5) * dx, grid.y + ((float)id.y + 0.5) * dx);
     float2 wPos = pRel + jitter.zw;
     float wetNoise = (Noise2D(wPos * 0.85) - 0.5) * 0.035 + (Noise2D(wPos * 2.4) - 0.5) * 0.018;
-    float wetTarget = (H > 0.015) ? 1.0 : smoothstep(-0.040, 0.015, terrDepthRaw + wetNoise);
-    float dryNoise = 0.65 + 0.70 * Noise2D(wPos * 0.42 + float2(17.3, 9.1));
-    float dryRate = lerp(0.052, 0.155, smoothstep(-0.01, -0.22, terrDepthRaw)) * dryNoise;
+    float wetTarget = (H > 0.010) ? 1.0 : smoothstep(-0.030, 0.012, terrDepthRaw + wetNoise) * 0.52;
+    float dryNoise = Noise2D(wPos * 0.42 + float2(17.3, 9.1));
+    float soakRate = lerp(0.115, 0.185, smoothstep(-0.01, -0.22, terrDepthRaw)) * (0.75 + 0.50 * dryNoise);
+    float dryRate  = lerp(0.028, 0.048, smoothstep(-0.01, -0.22, terrDepthRaw)) * (0.65 + 0.70 * dryNoise);
     if (wetTarget > wetMask)
-      wetMask = lerp(wetMask, wetTarget, min(dt * 8.0, 0.65));
+      wetMask = lerp(wetMask, wetTarget, min(dt * 12.0, 0.75));
     else
-      wetMask = max(wetMask - dt * dryRate, wetTarget);
+    {
+      float rate = (wetMask > 0.55) ? soakRate : dryRate;
+      wetMask = max(wetMask - dt * rate, wetTarget);
+    }
   }
 
   nextOut[id.xy]    = float4(H, foamTrailNext, foamCoreNext, objObs);
@@ -817,6 +822,6 @@ void build(uint3 id : SV_DispatchThreadID)
   else if (id.y == 0 && id.x >= 12 && id.x < 16)
     nextOut[int2(id.x, 1539)] = float4(weather.x, weather.y, oceanAnim.z, oceanAnim.x);
   else if (id.y == 0 && id.x >= 16 && id.x < 20)
-    nextOut[int2(id.x, 1539)] = float4(oceanAnim.y, extra.z, 0.0, 0.0);
+    nextOut[int2(id.x, 1539)] = float4(oceanAnim.y, extra.z, envMeta.x, envMeta.y);
 }
 )CRYMT"
