@@ -596,7 +596,7 @@
         };
 
         const bool runJfa = (terrValidFlag > 0.5f) && (reset || !m_waterSdfValid || (haveTerr && terrChanged) || m_waterSdfAge >= 5);
-        const UINT neededDescs = static_cast<UINT>((runJfa ? 11 : 0) + ticks * 17 + 1) * 12u;
+        const UINT neededDescs = static_cast<UINT>((runJfa ? 11 : 0) + ticks * 20 + 1) * 12u;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         while (!m_srvRing.TryAlloc(neededDescs, cpu, gpu))
@@ -786,8 +786,8 @@
             tableOff += 12;
             pressCur = pressNxtDiv;
 
-            // 3c. 3x nsJacobi
-            for (int ji = 0; ji < 3; ji++)
+            // 3c. 6x nsJacobi
+            for (int ji = 0; ji < 6; ji++)
             {
                 const int pressNxt = pressCur ^ 1;
                 fillTable(tableOff, m_waterFluidSrv[cur], false, m_waterPressSrv[pressCur], g_nullSrv, g_nullSrv,

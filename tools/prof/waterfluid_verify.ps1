@@ -80,7 +80,7 @@ for ($k = 0; $k -lt [math]::Min($idOrder.Count, $stampsID.Count); $k++) {
 # 3. Village run (default waterFluid=1, D3D12 debug + GPU markers + stats window)
 Write-Host "=== Village verification run (CRYMT_D3D12DEBUG=1) ==="
 $beforeVil = @(Get-ChildItem $play -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-$vOrder = @('v1053_p6_wf1', 'v1053_p6_wf0', 'v1053_p6_dbg3', 'v1053_p55_wf1', 'splash_t0', 'splash_t1', 'v1059_yaw58_wf1', 'v1059_yaw58_wf0', 'v1057_t0', 'v1057_t2', 'v1057_t4', 'v1061_wf1')
+$vOrder = @('v1053_p6_wf1', 'v1053_p6_wf0', 'v1053_p6_dbg3', 'v1053_p55_wf1', 'splash_t0', 'splash_t1', 'v1059_yaw58_wf1', 'v1059_yaw58_wf0', 'v1050_edge', 'v1057_t0', 'v1057_t2', 'v1057_t4', 'v1061_wf1')
 $vCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;crymt_wait 2;#g_localActor:EnablePhysics(false);crymt_wait 1;" +
         (MoveCmd 1053 800 101 -6 45) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
         "crymt_gictl waterfluid 0;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
@@ -89,7 +89,8 @@ $vCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;crymt_wait 2;#g_localActor
         "+attack;crymt_wait 0.35;-attack;crymt_wait 0.35;crymt_capture 1;crymt_wait 1.5;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 1059 823 101 -8 58) + ";crymt_wait 4;crymt_statsreset;crymt_wait 6;crymt_capture 1;crymt_wait 1.5;" +
         "crymt_gictl waterfluid 0;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
-        "crymt_gictl waterfluid 1;" + (MoveCmd 1057 799 101 -12 17) + ";crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
+        "crymt_gictl waterfluid 1;" + (MoveCmd 1050 821 101 -15 -26) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
+        (MoveCmd 1057 799 101 -12 17) + ";crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 1061 860 101 -12 43) + ";crymt_wait 4;crymt_capture 1;crymt_wait 5;quit"
 
 $rv = Invoke-GameRun -Mode 'dlaa' -Gi '1' -Map 'village' -Commands $vCmd -Out "$outRoot\village" `
