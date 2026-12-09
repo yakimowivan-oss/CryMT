@@ -52,9 +52,9 @@ for ($k = 0; $k -lt [math]::Min($inOrder.Count, $stampsIN.Count); $k++) {
 # 2. Island day run (9:30 AM, top-down 64m check + sunlit shore & SSS)
 Write-Host "=== Island day verification run (CRYMT_D3D12DEBUG=1, 9:30) ==="
 $beforeID = @(Get-ChildItem $play -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-$idOrder = @('top_wf1', 'top_wf2', 'i1479_wf1', 'i1479_wf0', 'i827_wf1', 'swash_t0', 'swash_t2', 'swash_t4', 'beach820_t0', 'beach820_t2', 'beach820_t4', 'shallow1197_wf1', 'cove1678_wf1', 'spit1573_wf1')
+$idOrder = @('top_wf1', 'top_t2', 'top_t4', 'top_wf2', 'i1479_wf1', 'i1479_wf0', 'i827_wf1', 'swash_t0', 'swash_t2', 'swash_t4', 'beach820_t0', 'beach820_t2', 'beach820_t4', 'shallow1197_wf1', 'cove1678_wf1', 'spit1573_wf1')
 $idCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;ai_IgnorePlayer 1;crymt_wait 2;#g_localActor:EnablePhysics(false);crymt_wait 1;" +
-         (MoveCmd 1729 3130 125 -47 45) + ";crymt_wait 5;crymt_capture 1;crymt_wait 1.5;" +
+         (MoveCmd 1729 3130 125 -47 45) + ";crymt_wait 5;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
          "crymt_gictl waterfluid 2;crymt_wait 2.5;crymt_capture 1;crymt_wait 1.5;" +
          "crymt_gictl waterfluid 1;" + (MoveCmd 1479 2718 101 -10 40) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
          "crymt_gictl waterfluid 0;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
@@ -80,12 +80,13 @@ for ($k = 0; $k -lt [math]::Min($idOrder.Count, $stampsID.Count); $k++) {
 # 3. Village run (default waterFluid=1, D3D12 debug + GPU markers + stats window)
 Write-Host "=== Village verification run (CRYMT_D3D12DEBUG=1) ==="
 $beforeVil = @(Get-ChildItem $play -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-$vOrder = @('v1053_p6_wf1', 'v1053_p6_wf0', 'v1053_p6_dbg3', 'v1053_p55_wf1', 'v1059_yaw58_wf1', 'v1059_yaw58_wf0', 'v1057_t0', 'v1057_t2', 'v1057_t4', 'v1061_wf1')
+$vOrder = @('v1053_p6_wf1', 'v1053_p6_wf0', 'v1053_p6_dbg3', 'v1053_p55_wf1', 'splash_t0', 'splash_t1', 'v1059_yaw58_wf1', 'v1059_yaw58_wf0', 'v1057_t0', 'v1057_t2', 'v1057_t4', 'v1061_wf1')
 $vCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;crymt_wait 2;#g_localActor:EnablePhysics(false);crymt_wait 1;" +
         (MoveCmd 1053 800 101 -6 45) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
         "crymt_gictl waterfluid 0;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
         "crymt_gictl waterfluid 3;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
-        "crymt_gictl waterfluid 1;" + (MoveCmd 1053 800 101 -55 45) + ";crymt_wait 3;crymt_capture 1;crymt_wait 1.5;" +
+        "crymt_gictl waterfluid 1;" + (MoveCmd 1053 800 101 -55 45) + ";crymt_wait 3;crymt_capture 1;crymt_wait 0.5;" +
+        "+attack;crymt_wait 0.35;-attack;crymt_wait 0.35;crymt_capture 1;crymt_wait 1.5;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 1059 823 101 -8 58) + ";crymt_wait 4;crymt_statsreset;crymt_wait 6;crymt_capture 1;crymt_wait 1.5;" +
         "crymt_gictl waterfluid 0;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
         "crymt_gictl waterfluid 1;" + (MoveCmd 1057 799 101 -12 17) + ";crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +

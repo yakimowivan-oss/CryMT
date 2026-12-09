@@ -338,7 +338,7 @@
                 if (!logged)
                 {
                     logged = true;
-                    Log("water fluid dense mesh: 256x512 active (orig count=%u stride=%u origTopo=%d)", count,
+                    Log("water fluid dense mesh: 448x640 active (orig count=%u stride=%u origTopo=%d)", count,
                         m_vb[0].stride, static_cast<int>(savedTopo));
                 }
                 if (m_topology != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
