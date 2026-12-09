@@ -572,7 +572,7 @@
             {6, "Тени солнца на воде|Sun shadows on water", 0, 2, 1, false, fogVolumes, 0, nullptr,
              [] { const int v = g_giControl.waterShadow; return v < 0 ? std::min(std::max(GiBase().waterShadow, 0), 2) : std::min(std::max(v, 0), 2); },
              [] { return std::min(std::max(GiBase().waterShadow, 0), 2); }, [](int v) { g_giControl.waterShadow = v; }, true, nullptr},
-            {6, "Интерактивные волны (океан)|Interactive ocean waves", 0, 5, 1, false, waterFluidModes, 0, nullptr,
+            {6, "Интерактивная вода (океан и реки)|Interactive water (ocean & rivers)", 0, 5, 1, false, waterFluidModes, 0, nullptr,
              [] { const int v = g_giControl.waterFluid; return v < 0 ? std::min(std::max(GiBase().waterFluid, 0), 5) : std::min(std::max(v, 0), 5); },
              [] { return std::min(std::max(GiBase().waterFluid, 0), 5); }, [](int v) { g_giControl.waterFluid = v; }, true, nullptr},
             {6, "Режим моря|Sea state", 0, 3, 1, false, waterFluidSeaNames, 0, nullptr,
@@ -584,7 +584,7 @@
             {6, "Размер зоны воды|Water sim range", 0, 4, 1, false, waterFluidRangeNames, 0, nullptr,
              [] { const int v = g_giControl.waterFluidRange; return v < 0 ? std::min(std::max(GiBase().waterFluidRange, 0), 4) : std::min(std::max(v, 0), 4); },
              [] { return std::min(std::max(GiBase().waterFluidRange, 0), 4); }, [](int v) { g_giControl.waterFluidRange = v; }, true, nullptr},
-            {6, "Плотная сетка (256x256)|Dense ocean mesh (256x256)", 0, 1, 1, true, onOff, 0, nullptr,
+            {6, "Плотная сетка (448x640)|Dense ocean mesh (448x640)", 0, 1, 1, true, onOff, 0, nullptr,
              [] { const int v = g_giControl.waterFluidMesh; return v < 0 ? (GiBase().waterFluidMesh ? 1 : 0) : (v ? 1 : 0); },
              [] { return GiBase().waterFluidMesh ? 1 : 0; }, [](int v) { g_giControl.waterFluidMesh = v; }, true, nullptr},
             {6, "Сила ряби и волн|Water ripples & wave strength", 0, 3, 1, false, waterFluidStrNames, 0, nullptr,
@@ -947,7 +947,7 @@
             notes.push_back(buf);
         }
         if (tab == 6)
-            notes.push_back(ru ? "тени и интерактивный океан (heightmap + 2D fluid)" : "sun shadows and heightmap + 2D fluid ocean");
+            notes.push_back(ru ? "тени, JFA прибой, 2D fluid (океан, реки и озёра)" : "shadows, JFA surf, 2D fluid (ocean, rivers & lakes)");
         for (const std::string& n : notes)
             lines.push_back({Wide("  " + n), L"", dim, dim, false});
         lines.push_back({Wide(ru ? "Num7/9 вкладка  Num8/2 строка  Num4/6 значение" : "Num7/9 tab  Num8/2 row  Num4/6 value"), L"", dim,

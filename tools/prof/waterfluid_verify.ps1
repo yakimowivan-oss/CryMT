@@ -118,18 +118,19 @@ for ($k = 0; $k -lt [math]::Min($vOrder.Count, $stampsV.Count); $k++) {
     if ($src) { Copy-Item $src.FullName "$outRoot\shots\$($vOrder[$k]).ppm" -Force }
 }
 
-# 4. Rescue run (river with bridge, boat, pier + wading wake test on elevated 256x256 RiverFluid layer)
+# 4. Rescue run (river across-seam point + bridge/boat/pier + wading wake test on elevated 256x256 RiverFluid layer)
 Write-Host "=== Rescue river verification run (CRYMT_D3D12DEBUG=1) ==="
 $beforeRes = @(Get-ChildItem $play -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-$rOrder = @('r_bridge_t0', 'r_bridge_t2', 'r_bridge_wf0', 'r_wade_t0', 'r_wade_t1')
+$rOrder = @('r_line_t0', 'r_line_t2', 'r_bridge_t0', 'r_bridge_t2', 'r_bridge_wf0', 'r_wade_t0', 'r_wade_t1')
 $rCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;ai_IgnorePlayer 1;crymt_wait 2;#g_localActor:EnablePhysics(false);crymt_wait 1;" +
+        (MoveCmd 2231 1594 187 -31 156) + ";crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 1696 1918 196 -15 -169) + ";crymt_wait 4;crymt_statsreset;crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
         "crymt_gictl waterfluid 0;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
         "crymt_gictl waterfluid 1;" + (MoveCmd 1695 1906 191.6 -35 -169) + ";crymt_wait 2;crymt_capture 1;crymt_wait 1;" +
         (MoveCmd 1693 1904 191.6 -35 -169) + ";crymt_wait 1.5;crymt_capture 1;crymt_wait 3;quit"
 
 $rr = Invoke-GameRun -Mode 'dlaa' -Gi '1' -Map 'rescue' -Commands $rCmd -Out "$outRoot\rescue" `
-    -Dll $dll -Pak $pak -Width 2560 -Height 1440 -Limit 240 -GameArgs '+sys_spec 4' `
+    -Dll $dll -Pak $pak -Width 2560 -Height 1440 -Limit 260 -GameArgs '+sys_spec 4' `
     -Env @{CRYMT_D3D12DEBUG = '1'; CRYMT_MARKERS = '1'; CRYMT_GPUPASSES = '1'}
 Write-Host "Rescue: $($rr | ConvertTo-Json -Compress)"
 
