@@ -164,7 +164,8 @@ struct GiControl
     std::atomic<bool> waterTerrainWanted{false}; // true when D3D12 water fluid sim needs terrain heightmap
     std::atomic<int> waterFluidVort{-1};  // vorticity/swirl strength percent (0..200); -1 as CRYMT_WATERFLUID_VORT
     std::atomic<int> waterFluidDamp{-1};  // wave damping speed: 0 long, 1 normal, 2 fast; -1 as CRYMT_WATERFLUID_DAMP
-    std::atomic<int> waterFluidMesh{-1};  // dense 256x256 radial ocean mesh: 1 on, 0 stock grid; -1 as CRYMT_WATERFLUID_MESH
+    std::atomic<int> waterFluidMesh{-1};  // dense 448x640 radial ocean mesh: 1 on, 0 stock grid; -1 as CRYMT_WATERFLUID_MESH
+    std::atomic<int> riverStyle{-1};      // rivers & lakes visual style: 0 vanilla (author), 1 balanced (default), 2 ocean (turquoise); -1 as CRYMT_RIVER_STYLE
     std::atomic<int> matSsrWeapon{-1};    // ... the weapon: 0 none, 1 exact, 2 the screen as a probe; -1 as CRYMT_MATSSR_WEAPON
     // GI v2's probes and the cones, live for tests in one run (crymt_gictl); -1 as their CRYMT_GI_* variables say
     std::atomic<int> probeFast{-1}, farProbes{-1}, skyOcc{-1}, cellAxes{-1};

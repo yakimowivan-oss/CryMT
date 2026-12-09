@@ -147,6 +147,7 @@
                                                        "ОТЛ: ВОЛНЫ/ВИХРИ|DBG: WAVES/FLOW", "ОТЛ: ПЕНА|DBG: FOAM"};
         static const char* const waterFluidSeaNames[] = {"АВТО (УРОВЕНЬ)|AUTO (LEVEL)", "ШТИЛЬ|CALM", "ВЕТЕР|WINDY", "ШТОРМ|STORM"};
         static const char* const waterFluidSurfNames[] = {"ВЫКЛ|OFF", "ЛЁГКИЙ|LIGHT", "НОРМА|NORMAL", "СИЛЬНЫЙ|STRONG"};
+        static const char* const riverStyleNames[] = {"ВАНИЛЬ (АВТОРСКИЙ)|VANILLA (AUTHOR)", "БАЛАНС|BALANCED", "ОКЕАН (БИРЮЗА)|OCEAN (TURQUOISE)"};
         static const char* const waterFluidRangeNames[] = {"32 м|32 m", "48 м|48 m", "64 м|64 m", "96 м|96 m", "128 м|128 m"};
         static const char* const waterFluidStrNames[] = {"50%", "100%", "150%", "200%"};
         static const int waterFluidStrValues[4] = {50, 100, 150, 200};
@@ -581,6 +582,9 @@
             {6, "Прибой / накат волн|Shore surf waves", 0, 3, 1, false, waterFluidSurfNames, 0, nullptr,
              [] { const int v = g_giControl.waterFluidSurf; return v < 0 ? std::min(std::max(GiBase().waterFluidSurf, 0), 3) : std::min(std::max(v, 0), 3); },
              [] { return std::min(std::max(GiBase().waterFluidSurf, 0), 3); }, [](int v) { g_giControl.waterFluidSurf = v; }, true, nullptr},
+            {6, "Стиль рек и озёр|Rivers & lakes style", 0, 2, 1, false, riverStyleNames, 0, nullptr,
+             [] { const int v = g_giControl.riverStyle; return v < 0 ? std::min(std::max(GiBase().riverStyle, 0), 2) : std::min(std::max(v, 0), 2); },
+             [] { return std::min(std::max(GiBase().riverStyle, 0), 2); }, [](int v) { g_giControl.riverStyle = v; }, true, nullptr},
             {6, "Размер зоны воды|Water sim range", 0, 4, 1, false, waterFluidRangeNames, 0, nullptr,
              [] { const int v = g_giControl.waterFluidRange; return v < 0 ? std::min(std::max(GiBase().waterFluidRange, 0), 4) : std::min(std::max(v, 0), 4); },
              [] { return std::min(std::max(GiBase().waterFluidRange, 0), 4); }, [](int v) { g_giControl.waterFluidRange = v; }, true, nullptr},

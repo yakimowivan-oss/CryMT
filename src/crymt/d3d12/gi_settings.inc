@@ -205,7 +205,8 @@
         int waterFluidRange = 3;           // CRYMT_WATERFLUID_RANGE: sim window metres (0=32, 1=48, 2=64, 3=96, 4=128)
         float waterFluidVort = 1.0f;       // CRYMT_WATERFLUID_VORT: vorticity swirl scale (percent 0..200 -> 0.0..2.0)
         int waterFluidDamp = 1;            // CRYMT_WATERFLUID_DAMP: wave damping (0 long, 1 normal, 2 fast)
-        bool waterFluidMesh = true;        // CRYMT_WATERFLUID_MESH: dense 256x256 radial ocean mesh (1 on, 0 off)
+        bool waterFluidMesh = true;        // CRYMT_WATERFLUID_MESH: dense 448x640 radial ocean mesh (1 on, 0 off)
+        int riverStyle = 1;                // CRYMT_RIVER_STYLE: 0 vanilla (author), 1 balanced (default), 2 ocean (turquoise)
         bool ssms = true;                  // CRYMT_SSMS: Screen Space Multiple Scattering (1 on, 0 off)
         float ssmsStrength = 0.75f;        // CRYMT_SSMS_STRENGTH: SSMS intensity (percent 10..200 -> 0.1..2.0)
         float ssmsRadius = 0.75f;          // CRYMT_SSMS_RADIUS: SSMS pyramid diffusion radius blend (percent 30..95 -> 0.3..0.95)
@@ -414,6 +415,8 @@
                 v.waterFluidDamp = std::min(std::max(_wtoi(text), 0), 2);
             if (GetEnvironmentVariableW(L"CRYMT_WATERFLUID_MESH", text, 32))
                 v.waterFluidMesh = _wtoi(text) != 0;
+            if (GetEnvironmentVariableW(L"CRYMT_RIVER_STYLE", text, 32))
+                v.riverStyle = std::min(std::max(_wtoi(text), 0), 2);
             v.ssms = !(GetEnvironmentVariableW(L"CRYMT_SSMS", text, 32) && _wtoi(text) == 0);
             if (GetEnvironmentVariableW(L"CRYMT_SSMS_STRENGTH", text, 32))
                 v.ssmsStrength = std::min(std::max(_wtof(text), 10.0), 200.0) / 100.0;
@@ -554,6 +557,7 @@
         g.waterFluidVort = g_giControl.waterFluidVort >= 0 ? std::min(std::max(g_giControl.waterFluidVort / 100.0f, 0.0f), 2.0f) : b.waterFluidVort;
         g.waterFluidDamp = g_giControl.waterFluidDamp >= 0 ? std::min(std::max(g_giControl.waterFluidDamp.load(), 0), 2) : b.waterFluidDamp;
         g.waterFluidMesh = g_giControl.waterFluidMesh >= 0 ? (g_giControl.waterFluidMesh != 0) : b.waterFluidMesh;
+        g.riverStyle = g_giControl.riverStyle >= 0 ? std::min(std::max(g_giControl.riverStyle.load(), 0), 2) : b.riverStyle;
         g.ssms = g_giControl.ssms >= 0 ? g_giControl.ssms != 0 : b.ssms;
         g.ssmsStrength = g_giControl.ssmsStrength >= 0 ? std::min(std::max(g_giControl.ssmsStrength / 100.0f, 0.1f), 2.0f) : b.ssmsStrength;
         g.ssmsRadius = g_giControl.ssmsRadius >= 0 ? std::min(std::max(g_giControl.ssmsRadius / 100.0f, 0.3f), 0.95f) : b.ssmsRadius;

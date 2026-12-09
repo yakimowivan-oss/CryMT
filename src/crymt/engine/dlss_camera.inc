@@ -161,7 +161,7 @@ void UpdateWaterTerrain(void* eng, const void* terrain, float oceanLevel, float 
         const float z = getElev(eng, fx, fy, false);
         if (!std::isfinite(z))
             return 16.0f;
-        return std::min(std::max(oceanLevel - z, -32.0f), 32.0f);
+        return std::min(std::max(oceanLevel - z, -512.0f), 64.0f);
     };
 
     static float localBuf[kWaterTerrainN * kWaterTerrainN];
@@ -561,9 +561,10 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
                     auto getWaterLevel = reinterpret_cast<GetWaterLevelFn>((*reinterpret_cast<void* const* const*>(eng))[27]);
                     if (getWaterLevel)
                     {
-                        static constexpr float kProbeOff[13][2] = {
-                            {0.0f, 0.0f},   {6.0f, 0.0f},  {-6.0f, 0.0f},  {0.0f, 6.0f},   {0.0f, -6.0f},
-                            {14.0f, 0.0f}, {-14.0f, 0.0f}, {0.0f, 14.0f},  {0.0f, -14.0f}, {10.0f, 10.0f},
+                        static constexpr float kProbeOff[17][2] = {
+                            {0.0f, 0.0f},    {2.5f, 0.0f},  {-2.5f, 0.0f},  {0.0f, 2.5f},   {0.0f, -2.5f},
+                            {6.0f, 0.0f},    {-6.0f, 0.0f},  {0.0f, 6.0f},   {0.0f, -6.0f},
+                            {14.0f, 0.0f},   {-14.0f, 0.0f}, {0.0f, 14.0f},  {0.0f, -14.0f}, {10.0f, 10.0f},
                             {-10.0f, 10.0f}, {10.0f, -10.0f}, {-10.0f, -10.0f}};
                         float bestDist2 = 1e9f;
                         float bestDz = 1e9f;

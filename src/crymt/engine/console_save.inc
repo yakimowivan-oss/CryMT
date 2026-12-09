@@ -596,8 +596,10 @@ void RunTestCommands()
                 g_giControl.waterFluidVort = std::min(std::max(v, 0), 200), keepGi = true;
             else if (_stricmp(name, "waterfluiddamp") == 0) // wave damping 0..2 (long/normal/fast)
                 g_giControl.waterFluidDamp = std::min(std::max(v, 0), 2), keepGi = true;
-            else if (_stricmp(name, "waterfluidmesh") == 0) // dense 256x256 radial ocean mesh 1/0
+            else if (_stricmp(name, "waterfluidmesh") == 0) // dense 448x640 radial ocean mesh 1/0
                 g_giControl.waterFluidMesh = v ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "riverstyle") == 0) // rivers & lakes style 0 vanilla, 1 balanced, 2 ocean
+                g_giControl.riverStyle = std::min(std::max(v, 0), 2), keepGi = true;
             else if (_stricmp(name, "matssrweapon") == 0) // ... the weapon: 0 none, 1 exact, 2 the screen as a probe
                 g_giControl.matSsrWeapon = v, keepGi = true;
             else if (_stricmp(name, "matssrrough") == 0) // ... the roughness it reaches to (0.1 .. 1)

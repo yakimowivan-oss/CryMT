@@ -629,6 +629,10 @@
                 f[92 + l * 4 + 2] = static_cast<float>(m_voxPrevGrid[l][2]);
                 f[92 + l * 4 + 3] = haveVoxL[l] ? (Gi().voxelSize * static_cast<float>(1 << l)) : 0.0f;
             }
+            f[104] = (m_giNearWaterValid && std::fabs(m_giNearWaterZ - m_giOceanLevel) > 1.0f)
+                         ? static_cast<float>(m_giNearWaterZ - eye[2])
+                         : -1e5f;
+            f[105] = static_cast<float>(s.riverStyle);
             return up.res->GetGPUVirtualAddress() + up.offset;
         };
 
@@ -732,6 +736,8 @@
         if (ticks > 0)
         {
             Require(m_zTarget, kSrvState);
+            if (m_waterTerrainReady)
+                Require(&m_waterTerrain, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if (hwDepth)
                 Require(hwDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
@@ -1222,7 +1228,7 @@
         const int gy = static_cast<int>(std::floor(eye[1] / cellMeters)) - 128;
         int shiftX = 0, shiftY = 0;
 
-        const bool hardReset = !m_riverFluidValid || std::fabs(m_giNearWaterZ - m_riverFluidPrevLevel) > 1.5f;
+        const bool hardReset = !m_riverFluidValid || std::fabs(m_giNearWaterZ - m_riverFluidPrevLevel) > 3.0f;
         const bool softPause = (m_riverFluidFrame == ~0ull) || (m_frame > m_riverFluidFrame + 2) ||
                                (m_giFrameTime > 0.10f) || (rt->width != m_riverFluidRtW) || (rt->height != m_riverFluidRtH);
         bool reset = hardReset;
@@ -1269,7 +1275,7 @@
 
         const float camSpeed = std::sqrt(velX * velX + velY * velY);
         const float vehBoost = std::min(std::max((camSpeed - 5.5f) / 3.5f, 0.0f), 1.0f);
-        const float hMax = 2.6f + vehBoost * 1.4f;
+        const float hMax = 3.4f + vehBoost * 1.4f;
         const float hAbove = static_cast<float>(eye[2] - m_giNearWaterZ);
         const float inWater = (hAbove > -1.0f && hAbove < hMax) ? std::min(1.0f, std::max(0.0f, (hMax - hAbove) / 1.4f)) : 0.0f;
         const float normalGain = s.waterFluidStrength * (s.waterFluid == 2 ? 0.85f : 0.58f);
@@ -1362,6 +1368,8 @@
             f[39] = static_cast<float>(eye[1]);
             f[40] = kFixedDt;
             f[41] = warmupFlag;
+            f[42] = static_cast<float>(s.riverStyle);
+            f[43] = s.waterFluidVort;
             f[44] = rFlowX;
             f[45] = rFlowY;
             f[46] = rFlowLen;
@@ -1374,6 +1382,11 @@
                 f[52 + k * 4 + 2] = rfSplashes[k][2];
                 f[52 + k * 4 + 3] = rfSplashes[k][3];
             }
+            f[84] = static_cast<float>(m_waterTerrainOrigin[0] - eye[0]);
+            f[85] = static_cast<float>(m_waterTerrainOrigin[1] - eye[1]);
+            f[86] = 1.0f / 128.0f;
+            f[87] = m_waterTerrainReady ? 1.0f : 0.0f;
+            f[88] = m_giOceanLevel;
             f[91] = m_giNearWaterZ;
             for (int l = 0; l < 3; l++)
             {
@@ -1419,7 +1432,9 @@
             g.dev->CopyDescriptorsSimple(1, at(base + 2), t2, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             for (int k = 3; k <= 8; k++)
             {
-                if (k == 6 && t1IsZ && hwDepth)
+                if (k == 4 && m_waterTerrainReady && m_waterTerrainSrv.ptr)
+                    g.dev->CopyDescriptorsSimple(1, at(base + 4), m_waterTerrainSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                else if (k == 6 && t1IsZ && hwDepth)
                 {
                     D3D12_SHADER_RESOURCE_VIEW_DESC hd = zSd;
                     hd.Format = DepthSrvFormat(hwDepth->format);
@@ -1473,6 +1488,8 @@
         if (ticks > 0)
         {
             Require(m_zTarget, kSrvState);
+            if (m_waterTerrainReady)
+                Require(&m_waterTerrain, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if (hwDepth)
                 Require(hwDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }

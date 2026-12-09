@@ -37,6 +37,7 @@ cbuffer C : register(b0)
   float4 voxGrid0;       // xyz: prevGridMin[0], w: cellSize[0] (0 if invalid)
   float4 voxGrid1;       // xyz: prevGridMin[1], w: cellSize[1] (0 if invalid)
   float4 voxGrid2;       // xyz: prevGridMin[2], w: cellSize[2] (0 if invalid)
+  float4 riverMeta;      // x: nearWaterZ - eye.z (-1e5 if invalid), y: riverStyle (0/1/2), zw: 0
 };
 
 float UnpackObsStatic(float packed) { return saturate(packed - floor(max(packed, 0.0) * 0.25) * 4.0); }
@@ -1671,7 +1672,7 @@ void build(uint3 id : SV_DispatchThreadID)
   {
     float2 gridInt = floor(grid.xy);
     float2 gridFrac = grid.xy - gridInt;
-    nextOut[int2(id.x, 2052)] = float4(gridFrac.x, gridFrac.y, 0.0, 0.0);
+    nextOut[int2(id.x, 2052)] = float4(gridFrac.x, gridFrac.y, riverMeta.x, riverMeta.y);
   }
 }
 )CRYMT"
