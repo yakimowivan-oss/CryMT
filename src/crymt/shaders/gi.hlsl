@@ -355,8 +355,8 @@ float VoxCascadeWeight(int level, float3 X, float radius)
 {
     const float3 eye = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
     const float scale = (float)(1 << level);
-    const float rOuter = max(14.5 * scale - radius, 8.5 * scale);
-    const float rInner = 9.6 * scale;
+    const float rOuter = max(15.2 * scale - radius, 10.0 * scale);
+    const float rInner = 11.2 * scale;
     const float wRad = 1.0 - smoothstep(rInner, rOuter, length(X - eye));
     const float wBox = saturate(EdgeCells(level, X, radius) / 3.0);
     return min(wRad, wBox);
@@ -429,7 +429,8 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
 
         const float h = dot(X - Ps, Ns);
         float above = plane ? saturate((h - diameter * 0.5) / (diameter * 0.5)) : 1.0;
-        const float selfSlab = (cascFix && surface) ? (1.0 - saturate((h - 0.15 * cellSize) / cellSize)) : 0.0;
+        const float selfNorm = (cascFix && surface) ? (1.0 - saturate((h - 0.10 * cellSize) / (0.55 * cellSize))) : 0.0;
+        const float selfTan = (cascFix && surface) ? (1.0 - saturate((h - 0.10 * cellSize) / (0.75 * cellSize))) : 0.0;
         const float lightClear = (cascFix && surface) ? saturate(h / max(0.5 * cellSize, 1e-4)) : 1.0;
         const float footprint = visAreas[kProbeOptions].z > 0.5 ? max(diameter, cellSize) : diameter;
         const float3 axes = (!cascFix && surface) ? lerp(1.0, saturate(2.0 * h / footprint - 1.0), Ns * Ns) : 1.0;
@@ -451,14 +452,14 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
             {
                 const float3 n2 = Ns * Ns;
                 const float nOp = dot(dOp, n2);
-                va = dot(dir * dir, lerp(max(dOp - (0.58 * nOp * selfSlab), 0.0), dOp * (1.0 - selfSlab), n2));
+                va = dot(dir * dir, lerp(max(dOp - (0.58 * nOp * selfTan), 0.0), dOp * (1.0 - selfNorm), n2));
             }
             else
                 va = dot(dir * dir * axes, dOp);
         }
         else
         {
-            va = cascFix ? v.a * (1.0 - 0.70 * selfSlab) : v.a;
+            va = cascFix ? v.a * (1.0 - 0.70 * selfNorm) : v.a;
         }
 
         if (!occOnly)
@@ -1395,7 +1396,7 @@ void trace(uint3 id : SV_DispatchThreadID)
                     const float cSeed = (c == 0) ? noise : (noise + (c - 1) * 0.25);
                     const float4 cone = ConeTrace(O, dir, 0.577, start, coneReach, false, true, Pw, Nw, cSeed, occOnly);
                     const float sky = skyOcc ? (area >= 0 ? max(saturate(0.5 + dir.z), 0.35) : saturate(0.5 + dir.z))
-                                             : ((cascFix && area < 0) ? lerp(1.0, 0.40, saturate(-dir.z)) : 1.0);
+                                             : ((cascFix && area < 0) ? lerp(1.0, 0.65, saturate(-dir.z)) : 1.0);
                     farLight += cone.rgb * wCone;
                     farOcc += cone.a * wCone * sky;
                     occWeight += wCone * sky;
