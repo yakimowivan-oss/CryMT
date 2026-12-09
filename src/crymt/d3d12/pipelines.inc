@@ -69,7 +69,7 @@ struct PsoKey
     uint32_t vs, gs, ps, layout, blend, depth, raster, sampleMask;
     DXGI_FORMAT rtv[8];
     DXGI_FORMAT dsv;
-    uint8_t numRtv, topologyType, stripCut, samples, quality, pad[3];
+    uint8_t numRtv, topologyType, stripCut, samples, quality, riverStencil, pad[2];
 
     bool operator==(const PsoKey& o) const
     {

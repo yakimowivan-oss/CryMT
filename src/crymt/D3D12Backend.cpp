@@ -1498,6 +1498,12 @@ private:
     uint64_t m_riverFluidTriedFrame = ~0ull, m_riverFluidFrame = ~0ull;
     const ResourceInfo* m_riverFluidTarget = nullptr;
     uint64_t m_riverFluidRuns = 0, m_riverFluidDraws = 0;
+    ID3D12RootSignature* m_riverStencilRoot = nullptr;
+    ID3D12PipelineState* m_riverStencilPso = nullptr;
+    DXGI_FORMAT m_riverStencilDsvFmt = DXGI_FORMAT_UNKNOWN;
+    bool m_riverStencilFailed = false;
+    uint64_t m_riverStencilClearFrame = ~0ull;
+    const ResourceInfo* m_riverStencilClearDsv = nullptr;
     ID3D12PipelineState* m_giPso = nullptr;       // trace
     ID3D12PipelineState* m_giPsoFilter = nullptr; // blur + temporal blend
     ID3D12Resource* m_giRaw = nullptr;            // traced result before the filter (unordered access between passes)

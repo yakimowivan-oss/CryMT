@@ -1284,10 +1284,10 @@
 
         float rFlowX = m_giNearWaterFlow[0], rFlowY = m_giNearWaterFlow[1];
         const float rFlowLen = std::sqrt(rFlowX * rFlowX + rFlowY * rFlowY);
-        if (rFlowLen > 3.5f)
+        if (rFlowLen > 18.0f)
         {
-            rFlowX *= 3.5f / rFlowLen;
-            rFlowY *= 3.5f / rFlowLen;
+            rFlowX *= 18.0f / rFlowLen;
+            rFlowY *= 18.0f / rFlowLen;
         }
 
         float vp[16] = {};
@@ -1600,4 +1600,130 @@
         m_riverFluidFrame = m_frame;
         m_riverFluidTarget = m_rtv[0]->info;
         m_riverFluidRuns++;
+    }
+
+    uint8_t RiverStencilMask() const
+    {
+        if (!Gi().on || Gi().waterFluid <= 0 || m_engineCubePass || !m_dsv || m_dsv->samples != 1)
+            return 0;
+        if (m_dsv->format != DXGI_FORMAT_D24_UNORM_S8_UINT && m_dsv->format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+            return 0;
+        if (!m_depth || !m_depth->d12.DepthEnable || m_depth->d12.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO || m_depth->d12.StencilEnable)
+            return 0;
+        if (m_ps && m_ps->waterVolInto)
+            return 0x80;
+        if (m_ps && m_ps->riverFluidSlot >= 0)
+            return 0x40;
+        return 0;
+    }
+
+    bool EnsureRiverStencilClearPso(DXGI_FORMAT fmt)
+    {
+        if (fmt == DXGI_FORMAT_UNKNOWN)
+            return false;
+        if (m_riverStencilPso && m_riverStencilDsvFmt == fmt)
+            return true;
+        if (m_riverStencilFailed && m_riverStencilDsvFmt == fmt)
+            return false;
+        if (m_riverStencilDsvFmt != fmt && m_riverStencilPso)
+        {
+            DeferRelease(m_riverStencilPso);
+            m_riverStencilPso = nullptr;
+            m_riverStencilFailed = false;
+        }
+        m_riverStencilDsvFmt = fmt;
+        using CompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+        auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
+        if (!compile || !g_serializeRoot)
+        {
+            m_riverStencilFailed = true;
+            return false;
+        }
+        static const char kClearVs[] =
+            "float4 main(uint id : SV_VertexID) : SV_Position { return float4((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0, 0.0, 1.0); }\n";
+        ID3DBlob* vsBlob = nullptr;
+        ID3DBlob* err = nullptr;
+        if (FAILED(compile(kClearVs, sizeof(kClearVs) - 1, "CryMT_RiverStencilClear", nullptr, nullptr, "main", "vs_5_0", 1 << 15, 0, &vsBlob, &err)))
+        {
+            Log("river stencil VS: %s", err ? static_cast<const char*>(err->GetBufferPointer()) : "compile failed");
+            if (err)
+                err->Release();
+            m_riverStencilFailed = true;
+            return false;
+        }
+        if (err)
+            err->Release();
+
+        HRESULT hr = S_OK;
+        if (!m_riverStencilRoot)
+        {
+            D3D12_ROOT_SIGNATURE_DESC rd{};
+            ID3DBlob* blob = nullptr;
+            ID3DBlob* rootErr = nullptr;
+            hr = g_serializeRoot(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &rootErr);
+            if (SUCCEEDED(hr))
+                hr = g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                                reinterpret_cast<void**>(&m_riverStencilRoot));
+            if (blob)
+                blob->Release();
+            if (rootErr)
+                rootErr->Release();
+        }
+        if (SUCCEEDED(hr))
+        {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = m_riverStencilRoot;
+            pd.VS = {vsBlob->GetBufferPointer(), vsBlob->GetBufferSize()};
+            pd.SampleMask = UINT_MAX;
+            pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            pd.RasterizerState.DepthClipEnable = TRUE;
+            pd.DepthStencilState.DepthEnable = FALSE;
+            pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+            pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            pd.DepthStencilState.StencilEnable = TRUE;
+            pd.DepthStencilState.StencilReadMask = 0xC0;
+            pd.DepthStencilState.StencilWriteMask = 0xC0;
+            pd.DepthStencilState.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_ZERO, D3D12_COMPARISON_FUNC_ALWAYS};
+            pd.DepthStencilState.BackFace = pd.DepthStencilState.FrontFace;
+            pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            pd.NumRenderTargets = 0;
+            pd.DSVFormat = fmt;
+            pd.SampleDesc = {1, 0};
+            hr = g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_riverStencilPso));
+        }
+        vsBlob->Release();
+        if (FAILED(hr))
+        {
+            m_riverStencilPso = nullptr;
+            m_riverStencilFailed = true;
+            return false;
+        }
+        m_riverStencilFailed = false;
+        return true;
+    }
+
+    void ClearRiverStencilBits()
+    {
+        if (!m_dsv || !m_dsv->info || m_dsv->info->buffer || !EnsureRiverStencilClearPso(m_dsv->format))
+            return;
+        const auto* dt = static_cast<const TextureCore*>(m_dsv->info);
+        if (!dt->width || !dt->height)
+            return;
+        m_riverStencilClearFrame = m_frame;
+        m_riverStencilClearDsv = m_dsv->info;
+        Require(m_dsv->info, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        FlushBarriers();
+        const D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(dt->width), static_cast<float>(dt->height), 0.0f, 1.0f};
+        const D3D12_RECT sc{0, 0, static_cast<LONG>(dt->width), static_cast<LONG>(dt->height)};
+        m_list->RSSetViewports(1, &vp);
+        m_list->RSSetScissorRects(1, &sc);
+        m_list->OMSetRenderTargets(0, nullptr, FALSE, &m_dsv->cpu);
+        m_list->SetGraphicsRootSignature(m_riverStencilRoot);
+        m_list->SetPipelineState(m_riverStencilPso);
+        m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_list->OMSetStencilRef(0);
+        m_list->DrawInstanced(3, 1, 0, 0);
+        RestoreListState();
     }

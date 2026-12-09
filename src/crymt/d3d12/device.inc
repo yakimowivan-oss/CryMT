@@ -483,6 +483,7 @@ ID3D12PipelineState* Device::Pso(bool indexed)
     k.quality = static_cast<uint8_t>(quality);
     k.topologyType = static_cast<uint8_t>(TopologyType(m_topology));
     k.stripCut = StripTopology(m_topology) ? (m_ibFormat == DXGI_FORMAT_R32_UINT ? 2 : 1) : 0;
+    k.riverStencil = RiverStencilMask();
 
     // A level load (PipelinesForLevel) bumps the epoch: the map starts over, so every pipeline drawn on the new level is
     // looked up in the store once and noted for it (a pipeline the previous level made would not be).
@@ -576,6 +577,14 @@ ID3D12PipelineState* Device::Pso(bool indexed)
     SetDepth(r.depth, m_depth ? m_depth->d12 : Depth12From(kDefaultDepth));
     if (!m_dsv)
         r.depth.DepthEnable = r.depth.StencilEnable = FALSE;
+    else if (k.riverStencil)
+    {
+        r.depth.StencilEnable = TRUE;
+        r.depth.StencilReadMask = k.riverStencil;
+        r.depth.StencilWriteMask = k.riverStencil;
+        r.depth.FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_NOT_EQUAL};
+        r.depth.BackFace = r.depth.FrontFace;
+    }
     r.stripCut = k.stripCut == 2   ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF
                  : k.stripCut == 1 ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF
                                    : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
@@ -916,6 +925,9 @@ bool Device::ApplyOnce(bool indexed)
         if (m_dsv)
             m_note.late3D++;
     }
+    const uint8_t riverStencil = RiverStencilMask();
+    if (riverStencil && m_dsv && (m_riverStencilClearFrame != m_frame || m_riverStencilClearDsv != m_dsv->info))
+        ClearRiverStencilBits();
     if (m_psoDirty)
     {
         m_psoPending = false;
@@ -1027,7 +1039,12 @@ bool Device::ApplyOnce(bool indexed)
         m_list->OMSetBlendFactor(m_blendFactor);
         m_blendFactorDirty = false;
     }
-    if (m_stencilRefDirty)
+    if (riverStencil)
+    {
+        m_list->OMSetStencilRef(static_cast<UINT>(riverStencil));
+        m_stencilRefDirty = true;
+    }
+    else if (m_stencilRefDirty)
     {
         m_list->OMSetStencilRef(m_stencilRef);
         m_stencilRefDirty = false;

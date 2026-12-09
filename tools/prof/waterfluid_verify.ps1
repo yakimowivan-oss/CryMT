@@ -4,7 +4,7 @@ Set-Location D:\Games\Crysis-RE
 
 $dll = 'D:\Games\Crysis-RE\build\CryMT.dll'
 $pak = 'D:\Games\Crysis-RE\logs\pak\Game\zzCryMT.pak'
-$outRoot = 'D:\Games\Crysis-RE\logs\verify_waterfluid_v83_20261209'
+$outRoot = 'D:\Games\Crysis-RE\logs\verify_waterfluid_v84_20261209'
 $play = 'D:\Games\Crysis\CryMT\logs\play'
 New-Item -ItemType Directory -Force $outRoot, "$outRoot\shots" | Out-Null
 
@@ -91,7 +91,7 @@ for ($k = 0; $k -lt [math]::Min($idOrder.Count, $stampsID.Count); $k++) {
 # 3. Village run (default waterFluid=1, D3D12 debug + GPU markers + stats window + lake & mountain river)
 Write-Host "=== Village verification run (CRYMT_D3D12DEBUG=1) ==="
 $beforeVil = @(Get-ChildItem $play -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-$vOrder = @('v1053_p6_wf1', 'v1053_p6_wf0', 'v1053_p6_dbg3', 'v1053_p55_wf1', 'splash_t0', 'splash_t1', 'v1059_yaw58_wf1', 'v1059_yaw58_wf0', 'v1050_edge', 'v1057_t0', 'v1057_t2', 'v1057_t4', 'v1061_wf1', 'v_lake_wf', 'v_river_t0', 'v_river_t2', 'v_pond_walk_t0', 'v_pond_walk_t1', 'v_pond_vanilla', 'v_creek_t0', 'v_creek_t1')
+$vOrder = @('v1053_p6_wf1', 'v1053_p6_wf0', 'v1053_p6_dbg3', 'v1053_p55_wf1', 'splash_t0', 'splash_t1', 'v1059_yaw58_wf1', 'v1059_yaw58_wf0', 'v1050_edge', 'v1057_t0', 'v1057_t2', 'v1057_t4', 'v_sand_t0', 'v_sand_t2', 'v_sand_t4', 'v1061_wf1', 'v_lake_wf', 'v_river_t0', 'v_river_t2', 'v_pond_walk_t0', 'v_pond_walk_t1', 'v_pond_vanilla', 'v_creek_t0', 'v_creek_t1')
 $vCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;ai_IgnorePlayer 1;crymt_wait 2;#g_localActor:EnablePhysics(false);crymt_wait 1;" +
         (MoveCmd 1053 800 101 -6 45) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
         "crymt_gictl waterfluid 0;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
@@ -102,6 +102,7 @@ $vCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;ai_IgnorePlayer 1;crymt_wa
         "crymt_gictl waterfluid 0;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
         "crymt_gictl waterfluid 1;" + (MoveCmd 1050 821 101 -15 -26) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 1057 799 101 -12 17) + ";crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
+        (MoveCmd 1055 805 104 -46 -28) + ";crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 1061 860 101 -12 43) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 1392 1735 124 -8 -73) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 1500 1660 135 -10 -137) + ";crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
@@ -128,11 +129,15 @@ for ($k = 0; $k -lt [math]::Min($vOrder.Count, $stampsV.Count); $k++) {
 # 4. Rescue run (river across-seam point + bridge/boat/pier + wading wake test on elevated 256x256 RiverFluid layer)
 Write-Host "=== Rescue river verification run (CRYMT_D3D12DEBUG=1) ==="
 $beforeRes = @(Get-ChildItem $play -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-$rOrder = @('r_seg1_t0', 'r_seg1_t2', 'r_seg2', 'r_foam_rock', 'r_line_t0', 'r_line_t2', 'r_bridge_t0', 'r_bridge_t2', 'r_bridge_wf0', 'r_wade_t0', 'r_wade_t1')
+$rOrder = @('r_seg1_t0', 'r_seg1_t2', 'r_seg2', 'r_foam_rock', 'r_turn_t0', 'r_turn_t1', 'r_turn_t2', 'r_overlap', 'r_line_t0', 'r_line_t2', 'r_bridge_t0', 'r_bridge_t2', 'r_bridge_wf0', 'r_wade_t0', 'r_wade_t1')
 $rCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;ai_IgnorePlayer 1;crymt_wait 2;#g_localActor:EnablePhysics(false);crymt_wait 1;" +
         (MoveCmd 1787 1674 201 -26 -162) + ";crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 1779 1640 195 -21 -94) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 1887 1599 188 -13 57) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
+        (MoveCmd 2083 1625 185 -24 -43) + ";crymt_wait 4;crymt_capture 1;crymt_wait 0.4;" +
+        (MoveCmd 2083 1625 185 -24 137) + ";crymt_wait 2.5;" +
+        (MoveCmd 2083 1625 185 -24 -43) + ";crymt_wait 0.5;crymt_capture 1;crymt_wait 1.5;crymt_capture 1;crymt_wait 1.5;" +
+        (MoveCmd 1505 2282 325 -58 1) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 2231 1594 187 -31 156) + ";crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
         (MoveCmd 1696 1918 196 -15 -169) + ";crymt_wait 4;crymt_statsreset;crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
         "crymt_gictl waterfluid 0;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
@@ -140,7 +145,7 @@ $rCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;ai_IgnorePlayer 1;crymt_wa
         (MoveCmd 1693 1904 191.6 -35 -169) + ";crymt_wait 1.5;crymt_capture 1;crymt_wait 3;quit"
 
 $rr = Invoke-GameRun -Mode 'dlaa' -Gi '1' -Map 'rescue' -Commands $rCmd -Out "$outRoot\rescue" `
-    -Dll $dll -Pak $pak -Width 2560 -Height 1440 -Limit 340 -GameArgs '+sys_spec 4' `
+    -Dll $dll -Pak $pak -Width 2560 -Height 1440 -Limit 420 -GameArgs '+sys_spec 4' `
     -Env @{CRYMT_D3D12DEBUG = '1'; CRYMT_MARKERS = '1'; CRYMT_GPUPASSES = '1'}
 Write-Host "Rescue: $($rr | ConvertTo-Json -Compress)"
 

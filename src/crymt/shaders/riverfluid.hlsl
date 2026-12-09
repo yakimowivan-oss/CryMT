@@ -40,9 +40,13 @@ cbuffer C : register(b0)
 
 static const float kEqH = 1.20;
 
-float UnpackObsStatic(float packed) { return saturate(packed - floor(max(packed, 0.0) * 0.25) * 4.0); }
-float UnpackViewAge(float packed)   { return floor(max(packed, 0.0) * 0.25); }
-float PackObsAndAge(float obsS, float age) { return floor(clamp(age, 0.0, 6.0)) * 4.0 + saturate(obsS); }
+float UnpackObsStatic(float packed) { float a = abs(packed); return saturate(a - floor(a * 0.25) * 4.0); }
+float UnpackViewAge(float packed)   { return floor(abs(packed) * 0.25); }
+float PackObsAndAge(float obsS, float age, bool isMoving)
+{
+  float v = floor(clamp(age, 0.0, 6.0)) * 4.0 + saturate(obsS);
+  return isMoving ? -max(v, 0.01) : v;
+}
 
 float SampleRiverTerrZ(float2 pRelXY)
 {
@@ -108,7 +112,7 @@ float4 LoadClampedVel(int2 p)
   return prevVel.Load(int3(clamp(p, int2(0, 0), int2(255, 255)), 0));
 }
 
-float ComputeRiverWaterlineObs(uint2 id, float prevObjObs, float curEta, out bool inView)
+float ComputeRiverWaterlineObs(uint2 id, float prevObjObs, float curEta, float terrZ, out bool inView)
 {
   float obsNew = prevObjObs;
   inView = false;
@@ -127,9 +131,11 @@ float ComputeRiverWaterlineObs(uint2 id, float prevObjObs, float curEta, out boo
       if (sceneW < 1.05 || (player.w > 0.5 && hwDepthTex.SampleLevel(pointClamp, uv, 0) < 0.1))
         return prevObjObs;
       float opaqueZ = pRel.z * (sceneW / clip.w) - grid.w;
-      bool hitWaterline = opaqueZ > hSurf - 0.18 && opaqueZ < hSurf + 0.45 &&
+      float opaqueWorldZ = envMeta.w + opaqueZ;
+      bool isBankOrBed = (terrZ > -1e4) && (opaqueWorldZ <= terrZ + 0.35);
+      bool hitWaterline = !isBankOrBed && opaqueZ > hSurf - 0.18 && opaqueZ < hSurf + 0.45 &&
                           sceneW >= clip.w - 1.80 && sceneW <= clip.w + 0.45;
-      if (sceneW > clip.w + 0.18 || opaqueZ < hSurf - 0.25)
+      if (sceneW > clip.w + 0.18 || opaqueZ < hSurf - 0.25 || isBankOrBed)
       {
         inView = true;
         obsNew = lerp(prevObjObs, 0.0, 0.42);
@@ -164,7 +170,7 @@ void riverInit(uint3 id : SV_DispatchThreadID)
   if (outOfBounds)
   {
     float vInit = hasVox ? voxRaw : 0.0;
-    nextOut[id.xy]    = float4(kEqH, 0.0, vInit, PackObsAndAge(vInit, 0.0));
+    nextOut[id.xy]    = float4(kEqH, 0.0, vInit, PackObsAndAge(vInit, 0.0, false));
     nextVelOut[id.xy] = float4(0.0, 0.0, weather.x * 0.5, weather.y * 0.5);
     return;
   }
@@ -199,13 +205,16 @@ void riverInit(uint3 id : SV_DispatchThreadID)
 
   float etaCur = H - kEqH;
   bool obsInView = false;
-  float zObs = ComputeRiverWaterlineObs(id.xy, objObsPrev, etaCur, obsInView);
+  float zObs = ComputeRiverWaterlineObs(id.xy, objObsPrev, etaCur, terrZ, obsInView);
   float obsStaticNew = obsStaticPrev;
   float objObs = objObsPrev;
+  float zDiff = abs(zObs - objObsPrev);
   if (hasVox)
   {
     if (extra.y > 0.5 || shift.w > 0.5)
-      obsStaticNew = voxRaw;
+      obsStaticNew = max(voxRaw, obsInView ? zObs : 0.0);
+    else if (obsInView && zObs > 0.35 && zDiff < 0.08)
+      obsStaticNew = lerp(obsStaticPrev, max(voxRaw, zObs), min(dt * 2.8, 0.18));
     else
       obsStaticNew = (voxRaw > obsStaticPrev) ? lerp(obsStaticPrev, voxRaw, min(dt * 0.45, 0.05))
                                               : lerp(obsStaticPrev, voxRaw, min(dt * 2.2, 0.16));
@@ -213,7 +222,9 @@ void riverInit(uint3 id : SV_DispatchThreadID)
   }
   else
   {
-    if (obsInView)
+    if (obsInView && zObs > 0.35 && zDiff < 0.08)
+      obsStaticNew = lerp(obsStaticPrev, zObs, min(dt * 2.8, 0.18));
+    else if (obsInView)
       obsStaticNew = (zObs > obsStaticPrev) ? lerp(obsStaticPrev, zObs, min(dt * 1.4, 0.25))
                                             : lerp(obsStaticPrev, zObs, min(dt * 0.65, 0.12));
     objObs = obsInView ? zObs : max(objObsPrev * exp(-dt * 0.25), obsStaticPrev);
@@ -222,10 +233,11 @@ void riverInit(uint3 id : SV_DispatchThreadID)
   float dynMask = saturate(1.0 - obsStaticPrev * 1.6);
   bool allowDyn = (extra.y < 0.5) && (shift.w < 0.5) && obsInView && (viewAgePrev >= 2.5) && (obsStaticPrev < 0.45);
   float dObs = allowDyn ? (zObs - objObsPrev) : 0.0;
+  bool cellMoving = allowDyn && (abs(dObs) > 0.045) && (dynMask > 0.25);
 
   if (extra.y < 0.5)
   {
-    // Moving objects / boats / 3rd-person wading in river
+    // Moving objects / boats / 3rd-person wading in river (only neighbors with real frame-to-frame motion)
     if (objObs <= 0.55)
     {
       int2 haloOff[8] = {
@@ -239,7 +251,7 @@ void riverInit(uint3 id : SV_DispatchThreadID)
         float4 sN = LoadClampedState(c + haloOff[hk]);
         float statN = UnpackObsStatic(sN.a);
         float ageN = UnpackViewAge(sN.a);
-        float dynN = (ageN >= 2.5 && statN < 0.45) ? saturate(sN.b - statN * 1.4) : 0.0;
+        float dynN = (sN.a < -0.5 && ageN >= 2.5 && statN < 0.45) ? saturate(sN.b - statN * 1.4) : 0.0;
         if (dynN > 0.12)
         {
           float wDist = (hk < 4) ? 1.0 : 0.85;
@@ -338,11 +350,13 @@ void riverInit(uint3 id : SV_DispatchThreadID)
   }
   else
   {
-    uVX = lerp(uVX, weather.x * 0.65, dt * 0.85);
-    uVY = lerp(uVY, weather.y * 0.65, dt * 0.85);
+    float rSpd = length(weather.xy);
+    float2 rFlowClamp = (rSpd > 6.5) ? (weather.xy * (6.5 / rSpd)) : weather.xy;
+    uVX = lerp(uVX, rFlowClamp.x * 0.65, dt * 0.85);
+    uVY = lerp(uVY, rFlowClamp.y * 0.65, dt * 0.85);
   }
 
-  nextOut[id.xy]    = float4(H, foam, objObs, PackObsAndAge(obsStaticNew, viewAgeNew));
+  nextOut[id.xy]    = float4(H, foam, objObs, PackObsAndAge(obsStaticNew, viewAgeNew, cellMoving));
   nextVelOut[id.xy] = float4(qX, qY, clamp(uVX, -3.2, 3.2), clamp(uVY, -3.2, 3.2));
 }
 
@@ -461,8 +475,10 @@ void riverHeight(uint3 id : SV_DispatchThreadID)
   float H = clamp(fC.r - dtSub * divQ, 0.15, 2.8);
 
   float foam = fC.g;
+  float rSpdH = length(weather.xy);
+  float2 rFlowH = (rSpdH > 6.5) ? (weather.xy * (6.5 / rSpdH)) : weather.xy;
   float2 uSwe = float2(0.5 * (vC.r + vL.r), 0.5 * (vC.g + vD.g)) / max(H, 0.25);
-  float2 advFlow = uSwe + vC.ba * 0.85 + weather.xy;
+  float2 advFlow = uSwe + vC.ba * 0.85 + rFlowH;
   float2 backUv = (float2(p) - advFlow * (dtSub / dx) + 0.5) / 256.0;
   if (all(backUv > 0.002) && all(backUv < 0.998) && fC.b <= 0.55)
   {
@@ -535,6 +551,10 @@ void riverBuild(uint3 id : SV_DispatchThreadID)
     float2 gridInt = floor(grid.xy);
     float2 gridFrac = grid.xy - gridInt;
     nextOut[int2(id.x, 514)] = float4(gridFrac.x, gridFrac.y, grid.w, extra.z);
+  }
+  else if (id.y == 0 && id.x >= 20 && id.x < 24)
+  {
+    nextOut[int2(id.x, 514)] = float4(weather.x, weather.y, weather.z, 0.0);
   }
 }
 )CRYMT"

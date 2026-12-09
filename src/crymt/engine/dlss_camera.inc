@@ -9,6 +9,7 @@ extern bool g_timerSnap;
 // ---------------------------------------------------------------------------------------------------------------------
 namespace
 {
+const uint8_t* EngineEnv(); // defined in console_save.inc
 bool g_dlssOn;
 bool g_batchListHooked;
 uint32_t g_dlssFrame = 1;     // render thread: scenes handed over, the jitter phase
@@ -555,7 +556,19 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
                 {
                     g_dlssScene.oceanParamsValid = 0;
                 }
-                if (g_giControl.waterFluid.load(std::memory_order_relaxed) > 0)
+                const int wfCtl = g_giControl.waterFluid.load(std::memory_order_relaxed);
+                bool wfOn = wfCtl > 0;
+                if (wfCtl < 0)
+                {
+                    static const bool kEnvWfOn = [] {
+                        wchar_t buf[16] = {};
+                        if (GetEnvironmentVariableW(L"CRYMT_WATER_FLUID", buf, 16) > 0)
+                            return _wtoi(buf) > 0;
+                        return true;
+                    }();
+                    wfOn = kEnvWfOn || g_giControl.waterTerrainWanted.load(std::memory_order_relaxed);
+                }
+                if (wfOn)
                 {
                     using GetWaterLevelFn = float(__fastcall*)(void*, const float*, float*);
                     auto getWaterLevel = reinterpret_cast<GetWaterLevelFn>((*reinterpret_cast<void* const* const*>(eng))[27]);
@@ -569,6 +582,9 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
                         float bestDist2 = 1e9f;
                         float bestDz = 1e9f;
                         float bestZ = -1e9f, bestFx = 0.0f, bestFy = 0.0f;
+                        float bestPtX = g_dlssScene.camPos[0], bestPtY = g_dlssScene.camPos[1];
+                        float flowCandD2 = 1e9f;
+                        float flowCandX = 0.0f, flowCandY = 0.0f, flowCandZ = -1e9f;
                         bool found = false;
                         for (const auto& off : kProbeOff)
                         {
@@ -586,13 +602,83 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
                                     bestDist2 = d2;
                                     bestDz = dz;
                                     bestZ = wl;
+                                    bestPtX = pt[0];
+                                    bestPtY = pt[1];
                                     bestFx = std::isfinite(flow[0]) ? flow[0] : 0.0f;
                                     bestFy = std::isfinite(flow[1]) ? flow[1] : 0.0f;
+                                }
+                                if (d2 < flowCandD2)
+                                {
+                                    flowCandD2 = d2;
+                                    flowCandX = pt[0];
+                                    flowCandY = pt[1];
+                                    flowCandZ = wl;
                                 }
                             }
                         }
                         if (found)
                         {
+                            // Query physical buoyancy area velocity (River Params -> Speed / pe_params_buoyancy::waterFlow)
+                            // via ISystemGlobalEnvironment::pPhysicalWorld (+0x58) -> IPhysicalWorld::CheckAreas (vtable[64], Mod SDK 1.2).
+                            const float curSpd = std::hypot(bestFx, bestFy);
+                            if (curSpd <= 0.05f)
+                            {
+                                const uint8_t* sEnv = EngineEnv();
+                                void* phys = sEnv ? *reinterpret_cast<void* const*>(sEnv + 0x58) : nullptr;
+                                if (phys)
+                                {
+                                    struct CryMTBuoyancy
+                                    {
+                                        int type;
+                                        float waterDensity, kwaterDensity;
+                                        float waterDamping;
+                                        float waterResistance, kwaterResistance;
+                                        float waterFlow[3];
+                                        float flowVariance;
+                                        float waterPlane[6];
+                                        float waterEmin;
+                                        int iMedium;
+                                        uint32_t pad[8];
+                                    };
+                                    auto isUnusedF = [](float x) {
+                                        uint32_t b = 0;
+                                        memcpy(&b, &x, 4);
+                                        return (b & 0xFFA00000u) == 0xFFA00000u;
+                                    };
+                                    using CheckAreasFn = int(__fastcall*)(void*, const float*, float*, void*, int, const float*, void*, int);
+                                    auto checkAreas = reinterpret_cast<CheckAreasFn>((*reinterpret_cast<void* const* const*>(phys))[64]);
+                                    auto queryFlowAt = [&](float px, float py, float waterZ, float& outX, float& outY) -> bool {
+                                        static constexpr float kZOff[2] = {-0.15f, -0.55f};
+                                        for (float zo : kZOff)
+                                        {
+                                            CryMTBuoyancy pb{};
+                                            uint32_t* pf = reinterpret_cast<uint32_t*>(&pb.waterDensity);
+                                            for (int k = 0; k < 16; k++)
+                                                pf[k] = 0xFFBFFFFFu;
+                                            pb.type = 12;
+                                            pb.iMedium = 0;
+                                            const float qPt[3] = {px, py, waterZ + zo};
+                                            float grav[3] = {0.0f, 0.0f, -9.81f};
+                                            const float zeroV[3] = {0.0f, 0.0f, 0.0f};
+                                            const int ret = checkAreas(phys, qPt, grav, &pb, 1, zeroV, nullptr, 1);
+                                            if (ret > 0 && pb.iMedium == 0 && !isUnusedF(pb.waterFlow[0]) && !isUnusedF(pb.waterFlow[1]) &&
+                                                std::isfinite(pb.waterFlow[0]) && std::isfinite(pb.waterFlow[1]))
+                                            {
+                                                const float spd = std::hypot(pb.waterFlow[0], pb.waterFlow[1]);
+                                                if (spd > 0.05f && spd < 50.0f)
+                                                {
+                                                    outX = pb.waterFlow[0];
+                                                    outY = pb.waterFlow[1];
+                                                    return true;
+                                                }
+                                            }
+                                        }
+                                        return false;
+                                    };
+                                    if (!queryFlowAt(bestPtX, bestPtY, bestZ, bestFx, bestFy) && flowCandZ > -1e4f)
+                                        queryFlowAt(flowCandX, flowCandY, flowCandZ, bestFx, bestFy);
+                                }
+                            }
                             g_dlssScene.nearWaterZ = bestZ;
                             g_dlssScene.nearWaterFlow[0] = bestFx;
                             g_dlssScene.nearWaterFlow[1] = bestFy;

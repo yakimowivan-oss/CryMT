@@ -966,6 +966,7 @@ public:
     int fogVolSlot = -1;    // the patched FogVolume shader's CryMT_FogVolSampler texture slot (RunVfog's local volume)
     int vfogParamSlot = -1; // ... its CryMT_VFogParamSampler slot (the parameters, with the mark)
     int waterShadowSlot = -1; // CryMT_WaterShadowSampler (sun shadow atlas on water)
+    bool waterVolInto = false; // CryMT: WaterVolumeIntoPS (underwater fog pass with cFogColorDensity)
     int waterFluidSlot = -1;  // CryMT_WaterFluidSampler (interactive ocean ripples & foam)
     int waterFluidSamplerSlot = -1; // CryMT_WaterFluidSampler sampler slot (forced linear clamp in VS & PS)
     int riverFluidSlot = -1;  // CryMT_RiverFluidSampler (local 256x256 river/lake layer or ocean fallback)
@@ -1188,6 +1189,7 @@ public:
         }
         // The fog's constants (fogSlot): the buffer's slot from its binding by name.
         static const char* const kFogVars[6] = {"vfParams", "vfFogColor", "slHazeColPartialMieInScatter", "slHazeColPartialRayleighInScatter", "SSAO_params", "g_PS_SkyColor"};
+        bool hasFogDensity = false, hasFogPlane = false, hasShallowWaterLevel = false;
         for (UINT i = 0; i < d.ConstantBuffers; i++)
             if (ID3D10ShaderReflectionConstantBuffer* cb = r->GetConstantBufferByIndex(i))
             {
@@ -1201,19 +1203,29 @@ public:
                     if (SUCCEEDED(r->GetResourceBindingDesc(b, &bind)) && bind.Type == D3D10_SIT_CBUFFER && bind.Name && strcmp(bind.Name, bd.Name) == 0)
                         slot = static_cast<int>(bind.BindPoint);
                 }
-                for (UINT j = 0; j < bd.Variables && slot >= 0; j++)
+                for (UINT j = 0; j < bd.Variables; j++)
                 {
                     D3D10_SHADER_VARIABLE_DESC vd{};
                     ID3D10ShaderReflectionVariable* var = cb->GetVariableByIndex(j);
                     if (var && SUCCEEDED(var->GetDesc(&vd)) && vd.Name)
-                        for (int k = 0; k < 6; k++)
-                            if (strcmp(vd.Name, kFogVars[k]) == 0)
-                            {
-                                fogSlot[k] = slot;
-                                fogOffset[k] = vd.StartOffset;
-                            }
+                    {
+                        if (strcmp(vd.Name, "cFogColorDensity") == 0)
+                            hasFogDensity = true;
+                        else if (strcmp(vd.Name, "cFogPlane") == 0)
+                            hasFogPlane = true;
+                        else if (strcmp(vd.Name, "cFogColorShallowWaterLevel") == 0)
+                            hasShallowWaterLevel = true;
+                        if (slot >= 0)
+                            for (int k = 0; k < 6; k++)
+                                if (strcmp(vd.Name, kFogVars[k]) == 0)
+                                {
+                                    fogSlot[k] = slot;
+                                    fogOffset[k] = vd.StartOffset;
+                                }
+                    }
                 }
             }
+        waterVolInto = (waterShadowSlot >= 0) && hasFogDensity && !hasFogPlane && !hasShallowWaterLevel;
         r->Release();
     }
 };

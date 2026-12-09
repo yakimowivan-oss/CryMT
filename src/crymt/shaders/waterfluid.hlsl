@@ -40,9 +40,13 @@ cbuffer C : register(b0)
   float4 riverMeta;      // x: nearWaterZ - eye.z (-1e5 if invalid), y: riverStyle (0/1/2), zw: 0
 };
 
-float UnpackObsStatic(float packed) { return saturate(packed - floor(max(packed, 0.0) * 0.25) * 4.0); }
-float UnpackViewAge(float packed)   { return floor(max(packed, 0.0) * 0.25); }
-float PackObsAndAge(float obsS, float age) { return floor(clamp(age, 0.0, 6.0)) * 4.0 + saturate(obsS); }
+float UnpackObsStatic(float packed) { float a = abs(packed); return saturate(a - floor(a * 0.25) * 4.0); }
+float UnpackViewAge(float packed)   { return floor(abs(packed) * 0.25); }
+float PackObsAndAge(float obsS, float age, bool isMoving)
+{
+  float v = floor(clamp(age, 0.0, 6.0)) * 4.0 + saturate(obsS);
+  return isMoving ? -max(v, 0.01) : v;
+}
 
 bool TestVoxOcc(Texture3D<uint> tex, float4 vg, float3 wp)
 {
@@ -230,7 +234,7 @@ void initStep(uint3 id : SV_DispatchThreadID)
     float vInit = hasVox ? voxRaw : 0.0;
     nextOut[id.xy]    = float4(hEq, 0.0, 0.0, vInit);
     nextVelOut[id.xy] = float4(0.0, 0.0, 0.0, bEff);
-    nextExtOut[id.xy] = float4(PackObsAndAge(vInit, 0.0), wetInit, 0.0, terrDepthRaw);
+    nextExtOut[id.xy] = float4(PackObsAndAge(vInit, 0.0, false), wetInit, 0.0, terrDepthRaw);
     return;
   }
 
@@ -275,10 +279,13 @@ void initStep(uint3 id : SV_DispatchThreadID)
   float zObs = ComputeWaterlineObs(id.xy, objObsPrev, etaCur, terrDepthRaw, obsInView);
   float obsStaticNew = obsStaticPrev;
   float objObs = objObsPrev;
+  float zDiff = abs(zObs - objObsPrev);
   if (hasVox)
   {
     if (extra.y > 0.5 || shift.w > 0.5)
-      obsStaticNew = voxRaw;
+      obsStaticNew = max(voxRaw, obsInView ? zObs : 0.0);
+    else if (obsInView && zObs > 0.35 && zDiff < 0.08)
+      obsStaticNew = lerp(obsStaticPrev, max(voxRaw, zObs), min(dt * 2.8, 0.18));
     else
       obsStaticNew = (voxRaw > obsStaticPrev) ? lerp(obsStaticPrev, voxRaw, min(dt * 0.45, 0.05))
                                               : lerp(obsStaticPrev, voxRaw, min(dt * 2.2, 0.16));
@@ -286,7 +293,9 @@ void initStep(uint3 id : SV_DispatchThreadID)
   }
   else
   {
-    if (obsInView)
+    if (obsInView && zObs > 0.35 && zDiff < 0.08)
+      obsStaticNew = lerp(obsStaticPrev, zObs, min(dt * 2.8, 0.18));
+    else if (obsInView)
       obsStaticNew = (zObs > obsStaticPrev) ? lerp(obsStaticPrev, zObs, min(dt * 1.4, 0.25))
                                             : lerp(obsStaticPrev, zObs, min(dt * 0.65, 0.12));
     objObs = obsInView ? zObs : max(objObsPrev * exp(-dt * 0.25), obsStaticPrev);
@@ -296,12 +305,13 @@ void initStep(uint3 id : SV_DispatchThreadID)
   float dynMask = saturate(1.0 - obsStaticPrev * 1.6);
   bool allowDyn = (extra.y < 0.5) && (shift.w < 0.5) && obsInView && (viewAgePrev >= 2.5) && (obsStaticPrev < 0.45);
   float dObs = allowDyn ? (zObs - objObsPrev) : 0.0;
+  bool cellMoving = allowDyn && (abs(dObs) > 0.045) && (dynMask > 0.25);
 
   if (extra.y < 0.5)
   {
     // Dynamic obstacle push (boats, hovercraft, tanks, LTV, APC, debris):
     // dObs is ALREADY per-tick (no * dt); inject momentum & foam into wet halo cells (objObs <= 0.55) around moving hulls
-    // only after viewAge >= 2.5 ticks and when not marked static in m_voxOcc.
+    // only after viewAge >= 2.5 ticks, actual frame-to-frame motion (eN.r < -0.5), and not marked static in m_voxOcc.
     if (H > 0.02)
     {
       if (objObs <= 0.55)
@@ -320,7 +330,7 @@ void initStep(uint3 id : SV_DispatchThreadID)
           float4 eN = LoadClampedExtra(nc);
           float statN = UnpackObsStatic(eN.r);
           float ageN = UnpackViewAge(eN.r);
-          float dynN = (ageN >= 2.5 && statN < 0.45) ? saturate(obsN - statN * 1.4) : 0.0;
+          float dynN = (eN.r < -0.5 && ageN >= 2.5 && statN < 0.45) ? saturate(obsN - statN * 1.4) : 0.0;
           if (dynN > 0.12)
           {
             float wDist = (hk < 4) ? 1.0 : ((hk < 8) ? 0.85 : 0.55);
@@ -489,7 +499,7 @@ void initStep(uint3 id : SV_DispatchThreadID)
 
   nextOut[id.xy]    = float4(H, foamTrail, foamCore, objObs);
   nextVelOut[id.xy] = float4(qX, qY, curl, bEff);
-  nextExtOut[id.xy] = float4(PackObsAndAge(obsStaticNew, viewAgeNew), wetMask, comp, terrDepthRaw);
+  nextExtOut[id.xy] = float4(PackObsAndAge(obsStaticNew, viewAgeNew, cellMoving), wetMask, comp, terrDepthRaw);
 }
 
 // Step 2 (4 substeps per 60 Hz tick, dtSub = 1/240s): Staggered MAC flux update with Pipe-Model wetting & drying
