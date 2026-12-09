@@ -38,6 +38,7 @@ cbuffer C : register(b0)
   float4 voxGrid1;       // xyz: prevGridMin[1], w: cellSize[1] (0 if invalid)
   float4 voxGrid2;       // xyz: prevGridMin[2], w: cellSize[2] (0 if invalid)
   float4 riverMeta;      // x: nearWaterZ - eye.z (-1e5 if invalid), y: riverStyle (0/1/2), zw: 0
+  float4 actorPosRel;    // xy: actorPos - eye.xy, z: hasActorPos (1/0), w: 0
 };
 
 float UnpackObsStatic(float packed) { float a = abs(packed); return saturate(a - floor(a * 0.25) * 4.0); }
@@ -283,12 +284,15 @@ void initStep(uint3 id : SV_DispatchThreadID)
   if (hasVox)
   {
     if (extra.y > 0.5 || shift.w > 0.5)
-      obsStaticNew = max(voxRaw, obsInView ? zObs : 0.0);
+      obsStaticNew = (voxRaw > 0.5) ? 1.0 : (obsInView ? min(zObs, 0.30) : 0.0);
+    else if (voxRaw > 0.5)
+      obsStaticNew = lerp(obsStaticPrev, 1.0, min(dt * 0.45, 0.05));
+    else if (obsInView && zDiff > 0.06)
+      obsStaticNew = lerp(obsStaticPrev, 0.0, min(dt * 12.0, 0.45));
     else if (obsInView && zObs > 0.35 && zDiff < 0.08)
-      obsStaticNew = lerp(obsStaticPrev, max(voxRaw, zObs), min(dt * 2.8, 0.18));
+      obsStaticNew = min(lerp(obsStaticPrev, zObs, min(dt * 2.8, 0.18)), 0.30);
     else
-      obsStaticNew = (voxRaw > obsStaticPrev) ? lerp(obsStaticPrev, voxRaw, min(dt * 0.45, 0.05))
-                                              : lerp(obsStaticPrev, voxRaw, min(dt * 2.2, 0.16));
+      obsStaticNew = lerp(obsStaticPrev, 0.0, min(dt * 2.2, 0.16));
     objObs = max(voxRaw, obsInView ? zObs : (objObsPrev * exp(-dt * 0.45)));
   }
   else
@@ -390,46 +394,52 @@ void initStep(uint3 id : SV_DispatchThreadID)
 
     // v5.4: coastal breaker & swash run-up moved to analytic shoreDist layer (CryMT_EvalSwash); SWE is pure interactive wakes/splashes/obstacles
 
-    // Player & 1st-person vehicle wakes where actual water exists (H > 0.02m); suppressed in 3rd person when dynamic objObs is near camera
+    // Player & vehicle wakes where actual water exists (H > 0.02m); centered on real actorPos in 3rd-person
     if (player.z > 0.01 && objObs < 0.55 && H > 0.02)
     {
       float speed = length(player.xy);
       float vehFactor = smoothstep(5.5, 11.0, speed);
       float wakeRad = lerp(1.30, 3.20, vehFactor);
-      float distP = length(pRelXY);
+      bool hasActorPos = (actorPosRel.z > 0.5);
+      float2 pFromPlayer = hasActorPos ? (pRelXY - actorPosRel.xy) : pRelXY;
+      float distP = length(pFromPlayer);
       if (distP < wakeRad)
       {
-        bool found3p = false;
-        int r1 = max((int)round(2.2 / grid.z), 1);
-        int r2 = max((int)round(3.4 / grid.z), 2);
-        int d1 = max((int)round(2.2 * 0.7071 / grid.z), 1);
-        int d2 = max((int)round(3.4 * 0.7071 / grid.z), 1);
-        int2 tpOff[8] = {
-          int2(r1, 0), int2(-r1, 0), int2(0, r1), int2(0, -r1),
-          int2(d2, d2), int2(-d2, d2), int2(d2, -d2), int2(-d2, -d2)
-        };
-        int2 tpOff2[4] = { int2(r2, 0), int2(-r2, 0), int2(0, r2), int2(0, -r2) };
-        int2 tpOff1[4] = { int2(d1, d1), int2(-d1, d1), int2(d1, -d1), int2(-d1, -d1) };
-        [unroll] for (int ti = 0; ti < 8; ti++)
+        float tpSuppress = 1.0;
+        if (!hasActorPos)
         {
-          int2 qtp = int2(256, 256) + tpOff[ti];
-          if (LoadClampedState(qtp).a - UnpackObsStatic(LoadClampedExtra(qtp).r) > 0.15)
-            found3p = true;
+          bool found3p = false;
+          int r1 = max((int)round(2.2 / grid.z), 1);
+          int r2 = max((int)round(3.4 / grid.z), 2);
+          int d1 = max((int)round(2.2 * 0.7071 / grid.z), 1);
+          int d2 = max((int)round(3.4 * 0.7071 / grid.z), 1);
+          int2 tpOff[8] = {
+            int2(r1, 0), int2(-r1, 0), int2(0, r1), int2(0, -r1),
+            int2(d2, d2), int2(-d2, d2), int2(d2, -d2), int2(-d2, -d2)
+          };
+          int2 tpOff2[4] = { int2(r2, 0), int2(-r2, 0), int2(0, r2), int2(0, -r2) };
+          int2 tpOff1[4] = { int2(d1, d1), int2(-d1, d1), int2(d1, -d1), int2(-d1, -d1) };
+          [unroll] for (int ti = 0; ti < 8; ti++)
+          {
+            int2 qtp = int2(256, 256) + tpOff[ti];
+            if (LoadClampedState(qtp).a - UnpackObsStatic(LoadClampedExtra(qtp).r) > 0.15)
+              found3p = true;
+          }
+          [unroll] for (int tj = 0; tj < 4; tj++)
+          {
+            int2 q2 = int2(256, 256) + tpOff2[tj];
+            int2 q1 = int2(256, 256) + tpOff1[tj];
+            if (LoadClampedState(q2).a - UnpackObsStatic(LoadClampedExtra(q2).r) > 0.15 ||
+                LoadClampedState(q1).a - UnpackObsStatic(LoadClampedExtra(q1).r) > 0.15)
+              found3p = true;
+          }
+          tpSuppress = found3p ? 0.15 : 1.0;
         }
-        [unroll] for (int tj = 0; tj < 4; tj++)
-        {
-          int2 q2 = int2(256, 256) + tpOff2[tj];
-          int2 q1 = int2(256, 256) + tpOff1[tj];
-          if (LoadClampedState(q2).a - UnpackObsStatic(LoadClampedExtra(q2).r) > 0.15 ||
-              LoadClampedState(q1).a - UnpackObsStatic(LoadClampedExtra(q1).r) > 0.15)
-            found3p = true;
-        }
-        float tpSuppress = found3p ? 0.15 : 1.0;
 
         float pw = player.z * smoothstep(0.015, 0.08, H);
         float sig2 = lerp(0.22, 1.45, vehFactor);
         float g = exp(-(distP * distP) / sig2);
-        float2 away = distP > 1e-3 ? (pRelXY / distP) : float2(0, 0);
+        float2 away = distP > 1e-3 ? (pFromPlayer / distP) : float2(0, 0);
         float hFoot = min(H, lerp(0.20, 0.75, vehFactor));
         float spdCap = min(speed, lerp(6.0, 16.0, vehFactor));
         float2 pImpulse = (player.xy * lerp(0.22, 0.16, vehFactor) + away * spdCap * lerp(0.16, 0.30, vehFactor)) * (g * pw * dt * lerp(3.5, 6.0, vehFactor) * tpSuppress);
@@ -1252,9 +1262,14 @@ void foamStep(uint3 id : SV_DispatchThreadID)
       float dryNoise = Noise2D(worldXY * 1.6);
       float dryPatch = lerp(0.70, 1.45, dryNoise);
       float elevDry = 1.0 + saturate(-terrDepthRaw * 2.2) * 0.65;
-      if (wetMask > 0.52)
+      if (wetMask > 0.82)
       {
-        float drainRate = lerp(0.088, 0.135, dryNoise) * elevDry;
+        float drainFast = lerp(0.24, 0.36, dryNoise) * elevDry;
+        wetMask = max(wetMask - dt * drainFast, 0.82);
+      }
+      else if (wetMask > 0.52)
+      {
+        float drainRate = lerp(0.085, 0.13, dryNoise) * elevDry;
         wetMask = max(wetMask - dt * drainRate, 0.52);
       }
       else

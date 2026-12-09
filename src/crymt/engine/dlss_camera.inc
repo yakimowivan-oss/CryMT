@@ -190,6 +190,258 @@ void UpdateWaterTerrain(void* eng, const void* terrain, float oceanLevel, float 
     ReleaseSRWLockExclusive(&g_waterTerrainLock);
 }
 
+// Local 32x32 (64x64 m, 2.0 m/cell) river elevation + physical flow cache populated amortized from GetWaterLevel + CheckAreas.
+constexpr int kRiverFieldN = 32;
+SRWLOCK g_riverFieldLock = SRWLOCK_INIT;
+float g_riverField[kRiverFieldN * kRiverFieldN * 4]{};
+uint8_t g_riverFieldAge[kRiverFieldN * kRiverFieldN]{};
+int g_riverFieldOrigin[2] = {0, 0};
+uint32_t g_riverFieldSerial = 0;
+uint32_t g_riverFieldCursor = 0;
+bool g_riverFieldValid = false;
+const void* g_riverFieldEng = nullptr;
+
+struct WaterModuleSpan
+{
+    uintptr_t lo, hi;
+    bool Has(const void* p) const { return reinterpret_cast<uintptr_t>(p) >= lo && reinterpret_cast<uintptr_t>(p) < hi; }
+};
+
+WaterModuleSpan WaterModuleSpanOf(const wchar_t* name)
+{
+    const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(name));
+    if (!base)
+        return {0, 0};
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    return {reinterpret_cast<uintptr_t>(base), reinterpret_cast<uintptr_t>(base) + nt->OptionalHeader.SizeOfImage};
+}
+
+template <class F>
+F WaterGameSlot(const void* object, int k, const WaterModuleSpan& module)
+{
+    if (!object || !module.lo)
+        return nullptr;
+    auto* const* vtable = *static_cast<void* const* const*>(object);
+    if (!module.Has(vtable) || !module.Has(vtable + k))
+        return nullptr;
+    return module.Has(vtable[k]) ? reinterpret_cast<F>(vtable[k]) : nullptr;
+}
+
+// Clean-room client actor world position (Crysis 6156 & Wars compatible via EngineEnv + ModuleSpan validation).
+bool QueryClientActorPos(float outPos[3], float camX, float camY, float camZ)
+{
+    static const WaterModuleSpan game = WaterModuleSpanOf(L"CryGame.dll"), action = WaterModuleSpanOf(L"CryAction.dll"),
+                                 entities = WaterModuleSpanOf(L"CryEntitySystem.dll");
+    const uint8_t* env = EngineEnv();
+    void* const gameObject = env ? *reinterpret_cast<void* const*>(env + 0x08) : nullptr;
+    void* const entitySystem = env ? *reinterpret_cast<void* const*>(env + 0x70) : nullptr;
+    const auto getFramework = WaterGameSlot<void*(__fastcall*)(void*)>(gameObject, 9, game);
+    void* const framework = getFramework ? getFramework(gameObject) : nullptr;
+    const auto getActor = WaterGameSlot<uint8_t*(__fastcall*)(void*)>(framework, 46, action);
+    uint8_t* const actor = getActor ? getActor(framework) : nullptr;
+    const auto getEntity = WaterGameSlot<void*(__fastcall*)(void*, uint32_t)>(entitySystem, 8, entities);
+    if (!actor || !getEntity)
+        return false;
+    const uint32_t id = *reinterpret_cast<const uint32_t*>(actor + 0x10);
+    void* const entity = *reinterpret_cast<void* const*>(actor + 0x18);
+    if (!id || !entity || getEntity(entitySystem, id) != entity)
+        return false;
+    const auto getWorldTm = WaterGameSlot<const float*(__fastcall*)(const void*)>(entity, 22, entities); // IEntity::GetWorldTM
+    const float* const m = getWorldTm ? getWorldTm(entity) : nullptr;
+    if (!m)
+        return false;
+    const float ax = m[3], ay = m[7], az = m[11];
+    if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(az))
+        return false;
+    const float dist = std::sqrt((ax - camX) * (ax - camX) + (ay - camY) * (ay - camY) + (az - camZ) * (az - camZ));
+    if (dist >= 12.0f)
+        return false;
+    outPos[0] = ax;
+    outPos[1] = ay;
+    outPos[2] = az;
+    return true;
+}
+
+// Query physical buoyancy area velocity (River Params -> Speed / pe_params_buoyancy::waterFlow)
+// via ISystemGlobalEnvironment::pPhysicalWorld (+0x58) -> IPhysicalWorld::CheckAreas (vtable[64], Mod SDK 1.2).
+bool QueryBuoyancyFlow(const uint8_t* sEnv, float px, float py, float waterZ, float& outX, float& outY, int zTries)
+{
+    void* phys = sEnv ? *reinterpret_cast<void* const*>(sEnv + 0x58) : nullptr;
+    if (!phys)
+        return false;
+    struct CryMTBuoyancy
+    {
+        int type;
+        float waterDensity, kwaterDensity;
+        float waterDamping;
+        float waterResistance, kwaterResistance;
+        float waterFlow[3];
+        float flowVariance;
+        float waterPlane[6];
+        float waterEmin;
+        int iMedium;
+        uint32_t pad[8];
+    };
+    auto isUnusedF = [](float x) {
+        uint32_t b = 0;
+        memcpy(&b, &x, 4);
+        return (b & 0xFFA00000u) == 0xFFA00000u;
+    };
+    using CheckAreasFn = int(__fastcall*)(void*, const float*, float*, void*, int, const float*, void*, int);
+    auto checkAreas = reinterpret_cast<CheckAreasFn>((*reinterpret_cast<void* const* const*>(phys))[64]);
+    static constexpr float kZOff[2] = {-0.25f, -0.55f};
+    const int nTries = (zTries < 1) ? 1 : (zTries > 2 ? 2 : zTries);
+    for (int zi = 0; zi < nTries; zi++)
+    {
+        CryMTBuoyancy pb{};
+        uint32_t* pf = reinterpret_cast<uint32_t*>(&pb.waterDensity);
+        for (int k = 0; k < 16; k++)
+            pf[k] = 0xFFBFFFFFu;
+        pb.type = 12;
+        pb.iMedium = 0;
+        const float qPt[3] = {px, py, waterZ + kZOff[zi]};
+        float grav[3] = {0.0f, 0.0f, -9.81f};
+        const float zeroV[3] = {0.0f, 0.0f, 0.0f};
+        const int ret = checkAreas(phys, qPt, grav, &pb, 1, zeroV, nullptr, 1);
+        if (ret > 0 && pb.iMedium == 0 && !isUnusedF(pb.waterFlow[0]) && !isUnusedF(pb.waterFlow[1]) &&
+            std::isfinite(pb.waterFlow[0]) && std::isfinite(pb.waterFlow[1]))
+        {
+            const float spd = std::hypot(pb.waterFlow[0], pb.waterFlow[1]);
+            if (spd > 0.05f && spd < 50.0f)
+            {
+                outX = pb.waterFlow[0];
+                outY = pb.waterFlow[1];
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void UpdateRiverField(void* eng, float oceanLevel, float camX, float camY, float camZ, bool active)
+{
+    if (!eng || !active || !std::isfinite(camX) || !std::isfinite(camY) || !std::isfinite(camZ))
+    {
+        if (g_riverFieldValid)
+        {
+            AcquireSRWLockExclusive(&g_riverFieldLock);
+            g_riverFieldValid = false;
+            g_riverFieldEng = nullptr;
+            ReleaseSRWLockExclusive(&g_riverFieldLock);
+        }
+        return;
+    }
+    using GetWaterLevelFn = float(__fastcall*)(void*, const float*, float*);
+    auto getWaterLevel = reinterpret_cast<GetWaterLevelFn>((*reinterpret_cast<void* const* const*>(eng))[27]);
+    if (!getWaterLevel)
+        return;
+
+    const int ox = static_cast<int>(std::floor(camX / 2.0f)) * 2 - kRiverFieldN;
+    const int oy = static_cast<int>(std::floor(camY / 2.0f)) * 2 - kRiverFieldN;
+    const int dxCell = (ox - g_riverFieldOrigin[0]) / 2;
+    const int dyCell = (oy - g_riverFieldOrigin[1]) / 2;
+    const bool full = !g_riverFieldValid || eng != g_riverFieldEng ||
+                      std::abs(dxCell) >= kRiverFieldN || std::abs(dyCell) >= kRiverFieldN;
+
+    float localBuf[kRiverFieldN * kRiverFieldN * 4];
+    uint8_t localAge[kRiverFieldN * kRiverFieldN]{};
+    if (full)
+    {
+        for (int i = 0; i < kRiverFieldN * kRiverFieldN; i++)
+        {
+            localBuf[i * 4 + 0] = 0.0f;
+            localBuf[i * 4 + 1] = 0.0f;
+            localBuf[i * 4 + 2] = -1e5f;
+            localBuf[i * 4 + 3] = 0.0f;
+        }
+    }
+    else if (dxCell != 0 || dyCell != 0)
+    {
+        for (int y = 0; y < kRiverFieldN; y++)
+        {
+            for (int x = 0; x < kRiverFieldN; x++)
+            {
+                const int sx = x + dxCell, sy = y + dyCell;
+                const int di = y * kRiverFieldN + x;
+                if (sx >= 0 && sx < kRiverFieldN && sy >= 0 && sy < kRiverFieldN)
+                {
+                    const int si = sy * kRiverFieldN + sx;
+                    memcpy(&localBuf[di * 4], &g_riverField[si * 4], 4 * sizeof(float));
+                    localAge[di] = g_riverFieldAge[si];
+                }
+                else
+                {
+                    localBuf[di * 4 + 0] = 0.0f;
+                    localBuf[di * 4 + 1] = 0.0f;
+                    localBuf[di * 4 + 2] = -1e5f;
+                    localBuf[di * 4 + 3] = 0.0f;
+                    localAge[di] = 0;
+                }
+            }
+        }
+    }
+    else
+    {
+        memcpy(localBuf, g_riverField, sizeof(localBuf));
+        memcpy(localAge, g_riverFieldAge, sizeof(localAge));
+    }
+
+    const uint8_t* sEnv = EngineEnv();
+    auto evalCell = [&](int idx) {
+        const int x = idx % kRiverFieldN;
+        const int y = idx / kRiverFieldN;
+        const float pt[3] = {static_cast<float>(ox + x * 2) + 1.0f, static_cast<float>(oy + y * 2) + 1.0f, camZ};
+        float flow[3] = {};
+        const float wl = getWaterLevel(eng, pt, flow);
+        if (std::isfinite(wl) && wl > -1e4f && wl < 1e4f && std::fabs(wl - camZ) < 35.0f &&
+            (oceanLevel <= -1e5f || std::fabs(wl - oceanLevel) > 1.0f))
+        {
+            float fx = std::isfinite(flow[0]) ? flow[0] : 0.0f;
+            float fy = std::isfinite(flow[1]) ? flow[1] : 0.0f;
+            if (std::hypot(fx, fy) <= 0.05f && sEnv)
+                QueryBuoyancyFlow(sEnv, pt[0], pt[1], wl, fx, fy, 1);
+            localBuf[idx * 4 + 0] = fx;
+            localBuf[idx * 4 + 1] = fy;
+            localBuf[idx * 4 + 2] = wl;
+            localBuf[idx * 4 + 3] = 1.0f;
+        }
+        else
+        {
+            localBuf[idx * 4 + 0] = 0.0f;
+            localBuf[idx * 4 + 1] = 0.0f;
+            localBuf[idx * 4 + 2] = -1e5f;
+            localBuf[idx * 4 + 3] = 0.0f;
+        }
+        localAge[idx] = 1;
+    };
+
+    int budget = 0;
+    for (int i = 0; i < kRiverFieldN * kRiverFieldN && budget < 256; i++)
+    {
+        if (localAge[i] == 0)
+        {
+            evalCell(i);
+            budget++;
+        }
+    }
+    for (int k = 0; k < 64 && budget < 256; k++)
+    {
+        const uint32_t idx = (g_riverFieldCursor++) & (kRiverFieldN * kRiverFieldN - 1u);
+        evalCell(static_cast<int>(idx));
+        budget++;
+    }
+
+    AcquireSRWLockExclusive(&g_riverFieldLock);
+    memcpy(g_riverField, localBuf, sizeof(localBuf));
+    memcpy(g_riverFieldAge, localAge, sizeof(localAge));
+    g_riverFieldOrigin[0] = ox;
+    g_riverFieldOrigin[1] = oy;
+    g_riverFieldEng = eng;
+    g_riverFieldValid = true;
+    g_riverFieldSerial++;
+    ReleaseSRWLockExclusive(&g_riverFieldLock);
+}
+
 // A lamp for the GI's voxel light from a CDLight (DlssSceneInfo::lamps layout): false for the sun, fake lights, others.
 bool LampData(const uint8_t* l, float* data)
 {
@@ -539,6 +791,9 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
             g_dlssScene.nearWaterValid = 0;
             g_dlssScene.nearWaterZ = -1e9f;
             g_dlssScene.nearWaterFlow[0] = g_dlssScene.nearWaterFlow[1] = 0.0f;
+            g_dlssScene.actorPosValid =
+                QueryClientActorPos(g_dlssScene.actorPos, g_dlssScene.camPos[0], g_dlssScene.camPos[1], g_dlssScene.camPos[2]) ? 1u : 0u;
+            bool riverFound = false;
             if (eng)
             {
                 EnsureWaterSplashHook(eng);
@@ -618,78 +873,31 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
                         }
                         if (found)
                         {
-                            // Query physical buoyancy area velocity (River Params -> Speed / pe_params_buoyancy::waterFlow)
-                            // via ISystemGlobalEnvironment::pPhysicalWorld (+0x58) -> IPhysicalWorld::CheckAreas (vtable[64], Mod SDK 1.2).
                             const float curSpd = std::hypot(bestFx, bestFy);
                             if (curSpd <= 0.05f)
                             {
                                 const uint8_t* sEnv = EngineEnv();
-                                void* phys = sEnv ? *reinterpret_cast<void* const*>(sEnv + 0x58) : nullptr;
-                                if (phys)
-                                {
-                                    struct CryMTBuoyancy
-                                    {
-                                        int type;
-                                        float waterDensity, kwaterDensity;
-                                        float waterDamping;
-                                        float waterResistance, kwaterResistance;
-                                        float waterFlow[3];
-                                        float flowVariance;
-                                        float waterPlane[6];
-                                        float waterEmin;
-                                        int iMedium;
-                                        uint32_t pad[8];
-                                    };
-                                    auto isUnusedF = [](float x) {
-                                        uint32_t b = 0;
-                                        memcpy(&b, &x, 4);
-                                        return (b & 0xFFA00000u) == 0xFFA00000u;
-                                    };
-                                    using CheckAreasFn = int(__fastcall*)(void*, const float*, float*, void*, int, const float*, void*, int);
-                                    auto checkAreas = reinterpret_cast<CheckAreasFn>((*reinterpret_cast<void* const* const*>(phys))[64]);
-                                    auto queryFlowAt = [&](float px, float py, float waterZ, float& outX, float& outY) -> bool {
-                                        static constexpr float kZOff[2] = {-0.15f, -0.55f};
-                                        for (float zo : kZOff)
-                                        {
-                                            CryMTBuoyancy pb{};
-                                            uint32_t* pf = reinterpret_cast<uint32_t*>(&pb.waterDensity);
-                                            for (int k = 0; k < 16; k++)
-                                                pf[k] = 0xFFBFFFFFu;
-                                            pb.type = 12;
-                                            pb.iMedium = 0;
-                                            const float qPt[3] = {px, py, waterZ + zo};
-                                            float grav[3] = {0.0f, 0.0f, -9.81f};
-                                            const float zeroV[3] = {0.0f, 0.0f, 0.0f};
-                                            const int ret = checkAreas(phys, qPt, grav, &pb, 1, zeroV, nullptr, 1);
-                                            if (ret > 0 && pb.iMedium == 0 && !isUnusedF(pb.waterFlow[0]) && !isUnusedF(pb.waterFlow[1]) &&
-                                                std::isfinite(pb.waterFlow[0]) && std::isfinite(pb.waterFlow[1]))
-                                            {
-                                                const float spd = std::hypot(pb.waterFlow[0], pb.waterFlow[1]);
-                                                if (spd > 0.05f && spd < 50.0f)
-                                                {
-                                                    outX = pb.waterFlow[0];
-                                                    outY = pb.waterFlow[1];
-                                                    return true;
-                                                }
-                                            }
-                                        }
-                                        return false;
-                                    };
-                                    if (!queryFlowAt(bestPtX, bestPtY, bestZ, bestFx, bestFy) && flowCandZ > -1e4f)
-                                        queryFlowAt(flowCandX, flowCandY, flowCandZ, bestFx, bestFy);
-                                }
+                                if (!QueryBuoyancyFlow(sEnv, bestPtX, bestPtY, bestZ, bestFx, bestFy, 2) && flowCandZ > -1e4f)
+                                    QueryBuoyancyFlow(sEnv, flowCandX, flowCandY, flowCandZ, bestFx, bestFy, 2);
                             }
                             g_dlssScene.nearWaterZ = bestZ;
                             g_dlssScene.nearWaterFlow[0] = bestFx;
                             g_dlssScene.nearWaterFlow[1] = bestFy;
                             g_dlssScene.nearWaterValid = 1;
+                            riverFound = true;
                         }
                     }
+                    UpdateRiverField(eng, g_dlssScene.oceanLevel, g_dlssScene.camPos[0], g_dlssScene.camPos[1], g_dlssScene.camPos[2], riverFound);
+                }
+                else
+                {
+                    UpdateRiverField(eng, g_dlssScene.oceanLevel, g_dlssScene.camPos[0], g_dlssScene.camPos[1], g_dlssScene.camPos[2], false);
                 }
             }
             else
             {
                 g_dlssScene.oceanParamsValid = 0;
+                UpdateRiverField(nullptr, g_dlssScene.oceanLevel, g_dlssScene.camPos[0], g_dlssScene.camPos[1], g_dlssScene.camPos[2], false);
             }
             UpdateWaterTerrain(eng, terrain, g_dlssScene.oceanLevel, g_dlssScene.camPos[0], g_dlssScene.camPos[1]);
             AcquireSRWLockExclusive(&g_waterSplashLock);
@@ -1263,6 +1471,31 @@ bool CryMTGetWaterTerrain(uint32_t& inOutSerial, int outOrigin[2], float* out128
         outChanged = false;
     }
     ReleaseSRWLockShared(&g_waterTerrainLock);
+    return true;
+}
+
+bool CryMTGetRiverField(uint32_t& inOutSerial, int outOrigin[2], float* out32x32x4, bool& outChanged)
+{
+    AcquireSRWLockShared(&g_riverFieldLock);
+    if (!g_riverFieldValid)
+    {
+        ReleaseSRWLockShared(&g_riverFieldLock);
+        outChanged = false;
+        return false;
+    }
+    outOrigin[0] = g_riverFieldOrigin[0];
+    outOrigin[1] = g_riverFieldOrigin[1];
+    if (inOutSerial != g_riverFieldSerial)
+    {
+        memcpy(out32x32x4, g_riverField, sizeof(g_riverField));
+        inOutSerial = g_riverFieldSerial;
+        outChanged = true;
+    }
+    else
+    {
+        outChanged = false;
+    }
+    ReleaseSRWLockShared(&g_riverFieldLock);
     return true;
 }
 

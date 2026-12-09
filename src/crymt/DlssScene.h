@@ -59,4 +59,6 @@ struct DlssSceneInfo
     float nearWaterZ;          // nearest non-ocean river/lake surface Z near camera (from I3DEngine::GetWaterLevel)
     float nearWaterFlow[2];    // horizontal flow direction/velocity from GetWaterLevel(pvPos, pvFlowDir)
     uint32_t nearWaterValid;   // 1 when a water volume/river exists near camera with |nearWaterZ - oceanLevel| > 1.0m
+    float actorPos[3];         // world position of client actor (for 3rd-person wakes)
+    uint32_t actorPosValid;    // 1 when actorPos is valid and within 12 m of camera
 };

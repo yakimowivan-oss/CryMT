@@ -699,6 +699,8 @@
             m_giNearWaterFlow[0] = info->nearWaterFlow[0];
             m_giNearWaterFlow[1] = info->nearWaterFlow[1];
             m_giNearWaterValid = info->nearWaterValid != 0;
+            memcpy(m_giActorPos, info->actorPos, sizeof(m_giActorPos));
+            m_giActorPosValid = info->actorPosValid != 0;
             if (info->farZ > 1.0f)
                 m_giFarZ = info->farZ;
             m_giShift[0] = info->shiftU;

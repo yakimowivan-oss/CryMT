@@ -61,6 +61,7 @@ int CryMTCBufferVegMode();                      // CryMT.cpp: e_cbuffer vegetati
 int CryMTCBufferVegBase();
 bool CryMTIsEditor();                           // CryMT.cpp: an editor hosts the engine (Editor.exe, CRYMT_EDITOR=1)
 bool CryMTGetWaterTerrain(uint32_t& inOutSerial, int outOrigin[2], float* out128x128, bool& outChanged);
+bool CryMTGetRiverField(uint32_t& inOutSerial, int outOrigin[2], float* out32x32x4, bool& outChanged);
 GiControl g_giControl;
 
 namespace dx12
@@ -1420,6 +1421,10 @@ private:
     float m_giSplashZ[8] = {};
     float m_giNearWaterZ = -1e9f, m_giNearWaterFlow[2] = {};
     bool m_giNearWaterValid = false;
+    float m_giActorPos[3] = {};
+    bool m_giActorPosValid = false;
+    double m_waterFluidPrevActor[2] = {}, m_riverFluidPrevActor[2] = {};
+    bool m_waterFluidPrevActorValid = false, m_riverFluidPrevActorValid = false;
     uint64_t m_waterSplashConsumedFrame = ~0ull, m_riverSplashConsumedFrame = ~0ull;
     TextureCore m_waterFluid[2]{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_waterFluidSrv[2]{}, m_waterFluidUav[2]{};
@@ -1482,15 +1487,27 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE m_riverFluidSrv[2]{}, m_riverFluidUav[2]{};
     TextureCore m_riverVel[2]{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_riverVelSrv[2]{}, m_riverVelUav[2]{};
+    TextureCore m_riverField{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_riverFieldSrv{};
+    TextureCore m_riverPress[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_riverPressSrv[2]{}, m_riverPressUav[2]{};
+    TextureCore m_riverFoamTmp{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_riverFoamTmpSrv{}, m_riverFoamTmpUav{};
     TextureCore m_riverFluidOut{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_riverFluidOutSrv{}, m_riverFluidOutUav{};
     ID3D12PipelineState* m_riverInitPso = nullptr;
     ID3D12PipelineState* m_riverFluxPso = nullptr;
     ID3D12PipelineState* m_riverHeightPso = nullptr;
+    ID3D12PipelineState* m_riverNsDivPso = nullptr;
+    ID3D12PipelineState* m_riverNsJacobiPso = nullptr;
+    ID3D12PipelineState* m_riverNsProjPso = nullptr;
+    ID3D12PipelineState* m_riverFoamFwdPso = nullptr;
+    ID3D12PipelineState* m_riverFoamStepPso = nullptr;
     ID3D12PipelineState* m_riverBuildPso = nullptr;
-    bool m_riverFluidFailed = false, m_riverFluidValid = false;
-    int m_riverFluidCur = 0, m_riverFluidVelCur = 0, m_riverFluidWarmup = 0;
-    int m_riverFluidGrid[2] = {};
+    bool m_riverFluidFailed = false, m_riverFluidValid = false, m_riverFieldReady = false;
+    int m_riverFluidCur = 0, m_riverFluidVelCur = 0, m_riverPressCur = 0, m_riverFluidWarmup = 0;
+    int m_riverFluidGrid[2] = {}, m_riverFieldOrigin[2] = {};
+    uint32_t m_riverFieldSerial = ~0u;
     double m_riverFluidPrevEye[2] = {};
     float m_riverFluidPrevLevel = -1e9f;
     float m_riverFluidAccum = 0.0f, m_riverFluidSimTime = 0.0f;

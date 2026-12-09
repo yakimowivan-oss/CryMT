@@ -276,6 +276,78 @@
         return true;
     }
 
+    bool UploadWaterTerrainIfNeeded()
+    {
+        if (!m_waterTerrain.res)
+        {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = 128;
+            d.Height = 128;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R32_FLOAT;
+            d.SampleDesc.Count = 1;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_waterTerrain.res))))
+            {
+                m_waterTerrain.res = nullptr;
+                return false;
+            }
+            m_waterTerrain.dim = D3D10_RESOURCE_DIMENSION_TEXTURE2D;
+            m_waterTerrain.width = 128;
+            m_waterTerrain.height = 128;
+            m_waterTerrain.depthOrArray = 1;
+            m_waterTerrain.format = DXGI_FORMAT_R32_FLOAT;
+            m_waterTerrain.samples = 1;
+            m_waterTerrain.mips = 1;
+            m_waterTerrain.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (!m_waterTerrainSrv.ptr)
+                m_waterTerrainSrv = g_srvCpu.Alloc();
+            g.dev->CreateShaderResourceView(m_waterTerrain.res, nullptr, m_waterTerrainSrv);
+        }
+
+        // Upload CTerrain 128x128 depth window whenever the CPU heightmap shifted or reloaded
+        static float terrCpu[128 * 128];
+        bool terrChanged = false;
+        int terrOrig[2] = {};
+        const bool haveTerr = CryMTGetWaterTerrain(m_waterTerrainSerial, terrOrig, terrCpu, terrChanged);
+        if (haveTerr && (terrChanged || !m_waterTerrainReady))
+        {
+            float minD = terrCpu[0], maxD = terrCpu[0];
+            for (int i = 1; i < 128 * 128; i++)
+            {
+                minD = std::min(minD, terrCpu[i]);
+                maxD = std::max(maxD, terrCpu[i]);
+            }
+            const UploadAlloc up = FrameUpload(128 * 128 * sizeof(float), 512);
+            if (up.cpu)
+            {
+                memcpy(up.cpu, terrCpu, sizeof(terrCpu));
+                Require(&m_waterTerrain, D3D12_RESOURCE_STATE_COPY_DEST);
+                FlushBarriers();
+                D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+                dst.pResource = m_waterTerrain.res;
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                src.pResource = up.res;
+                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src.PlacedFootprint.Offset = up.offset;
+                src.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_FLOAT, 128, 128, 1, 512};
+                m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                Require(&m_waterTerrain, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                m_waterTerrainOrigin[0] = terrOrig[0];
+                m_waterTerrainOrigin[1] = terrOrig[1];
+                m_waterTerrainMinD = minD;
+                m_waterTerrainMaxD = maxD;
+                m_waterTerrainReady = true;
+                m_waterTerrainUploads++;
+            }
+        }
+        return haveTerr && terrChanged;
+    }
+
     void RunWaterFluid()
     {
         const auto* rt = m_rtv[0] ? static_cast<const TextureCore*>(m_rtv[0]->info) : nullptr;
@@ -381,42 +453,7 @@
         else if (softPause)
             m_waterFluidWarmup = std::max(m_waterFluidWarmup, 3);
 
-        // Upload CTerrain 128x128 depth window whenever the CPU heightmap shifted or reloaded
-        static float terrCpu[128 * 128];
-        bool terrChanged = false;
-        int terrOrig[2] = {};
-        const bool haveTerr = CryMTGetWaterTerrain(m_waterTerrainSerial, terrOrig, terrCpu, terrChanged);
-        if (haveTerr && (terrChanged || !m_waterTerrainReady))
-        {
-            float minD = terrCpu[0], maxD = terrCpu[0];
-            for (int i = 1; i < 128 * 128; i++)
-            {
-                minD = std::min(minD, terrCpu[i]);
-                maxD = std::max(maxD, terrCpu[i]);
-            }
-            const UploadAlloc up = FrameUpload(128 * 128 * sizeof(float), 512);
-            if (up.cpu)
-            {
-                memcpy(up.cpu, terrCpu, sizeof(terrCpu));
-                Require(&m_waterTerrain, D3D12_RESOURCE_STATE_COPY_DEST);
-                FlushBarriers();
-                D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
-                dst.pResource = m_waterTerrain.res;
-                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                src.pResource = up.res;
-                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                src.PlacedFootprint.Offset = up.offset;
-                src.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_FLOAT, 128, 128, 1, 512};
-                m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-                Require(&m_waterTerrain, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                m_waterTerrainOrigin[0] = terrOrig[0];
-                m_waterTerrainOrigin[1] = terrOrig[1];
-                m_waterTerrainMinD = minD;
-                m_waterTerrainMaxD = maxD;
-                m_waterTerrainReady = true;
-                m_waterTerrainUploads++;
-            }
-        }
+        const bool terrChanged = UploadWaterTerrainIfNeeded();
 
         const float dt = std::min(std::max(m_giFrameTime > 0.0f ? m_giFrameTime : (1.0f / 60.0f), 1.0f / 240.0f), 1.0f / 20.0f);
         float velX = 0.0f, velY = 0.0f;
@@ -499,11 +536,33 @@
             foamSeaMul = std::min(std::max(0.12f + wsCurve * 0.98f, 0.12f), 1.15f);
         }
 
-        const float camSpeed = std::sqrt(velX * velX + velY * velY);
-        const float vehBoost = std::min(std::max((camSpeed - 5.5f) / 3.5f, 0.0f), 1.0f);
+        float actorRelX = 0.0f, actorRelY = 0.0f, actorVelX = velX, actorVelY = velY;
+        float actorHAbove = static_cast<float>(eye[2] - m_giOceanLevel);
+        float actorValidFlag = 0.0f;
+        if (m_giActorPosValid)
+        {
+            const float adx = static_cast<float>(m_giActorPos[0] - eye[0]);
+            const float ady = static_cast<float>(m_giActorPos[1] - eye[1]);
+            const float adz = static_cast<float>(m_giActorPos[2] - eye[2]);
+            if (std::isfinite(adx) && std::isfinite(ady) && std::isfinite(adz) && (adx * adx + ady * ady) < 144.0f)
+            {
+                actorRelX = adx;
+                actorRelY = ady;
+                actorHAbove = static_cast<float>(m_giActorPos[2] - m_giOceanLevel);
+                actorValidFlag = 1.0f;
+                if (!reset && !softPause && m_waterFluidPrevActorValid)
+                {
+                    actorVelX = static_cast<float>((m_giActorPos[0] - m_waterFluidPrevActor[0]) / dt);
+                    actorVelY = static_cast<float>((m_giActorPos[1] - m_waterFluidPrevActor[1]) / dt);
+                }
+            }
+        }
+        const float pSpeed = std::sqrt(actorVelX * actorVelX + actorVelY * actorVelY);
+        const float vehBoost = std::min(std::max((pSpeed - 5.5f) / 3.5f, 0.0f), 1.0f);
         const float hMax = 2.8f + vehBoost * 1.4f; // up to 4.2m for fast boats/hovercraft/APC in 1st person
-        const float hAbove = static_cast<float>(eye[2] - m_giOceanLevel);
-        const float inWater = (hAbove > -1.0f && hAbove < hMax) ? std::min(1.0f, std::max(0.0f, (hMax - hAbove) / 1.4f)) : 0.0f;
+        const float minW = actorValidFlag > 0.5f ? -1.5f : -1.0f;
+        const float maxW = actorValidFlag > 0.5f ? std::max(hMax, 2.0f) : hMax;
+        const float inWater = (actorHAbove > minW && actorHAbove < maxW) ? std::min(1.0f, std::max(0.0f, (maxW - actorHAbove) / 1.4f)) : 0.0f;
         const float normalGain = s.waterFluidStrength * (s.waterFluid == 2 ? 0.72f : 0.48f);
         const float foamGain = s.waterFluidFoam * foamSeaMul * (s.waterFluid == 2 ? 1.05f : 0.75f);
         static constexpr float kSurfGains[4] = {0.0f, 0.55f, 1.0f, 1.45f};
@@ -533,7 +592,7 @@
         const float c2 = std::min(0.15f, 16.0f * (kSubDt * kSubDt) / (cellMeters * cellMeters));
         static constexpr float kDamps[3] = {0.009f, 0.015f, 0.025f};
         const float damp = kDamps[std::min(std::max(s.waterFluidDamp, 0), 2)];
-        const float terrValidFlag = (haveTerr && m_waterTerrainReady) ? 1.0f : 0.0f;
+        const float terrValidFlag = m_waterTerrainReady ? 1.0f : 0.0f;
 
         const ResourceInfo* hwInfo = (m_dsv && m_dsv->info && !m_dsv->info->buffer) ? m_dsv->info : m_giSceneDepth;
         TextureCore* hwDepth = (hwInfo && !hwInfo->buffer) ? static_cast<TextureCore*>(const_cast<ResourceInfo*>(hwInfo)) : nullptr;
@@ -583,8 +642,8 @@
             f[25] = c2;
             f[26] = damp;
             f[27] = simTime;
-            f[28] = velX;
-            f[29] = velY;
+            f[28] = actorVelX;
+            f[29] = actorVelY;
             f[30] = inWater;
             f[31] = hwDepth ? 1.0f : 0.0f;
             f[32] = normalGain;
@@ -633,10 +692,14 @@
                          ? static_cast<float>(m_giNearWaterZ - eye[2])
                          : -1e5f;
             f[105] = static_cast<float>(s.riverStyle);
+            f[108] = actorRelX;
+            f[109] = actorRelY;
+            f[110] = actorValidFlag;
+            f[111] = 0.0f;
             return up.res->GetGPUVirtualAddress() + up.offset;
         };
 
-        const bool runJfa = (terrValidFlag > 0.5f) && (reset || !m_waterSdfValid || (haveTerr && terrChanged) || m_waterSdfAge >= 5);
+        const bool runJfa = (terrValidFlag > 0.5f) && (reset || !m_waterSdfValid || terrChanged || m_waterSdfAge >= 5);
         const UINT neededDescs = static_cast<UINT>((runJfa ? 11 : 0) + ticks * 22 + 1) * 15u;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
@@ -1077,6 +1140,16 @@
 
         m_waterFluidPrevEye[0] = eye[0];
         m_waterFluidPrevEye[1] = eye[1];
+        if (actorValidFlag > 0.5f)
+        {
+            m_waterFluidPrevActor[0] = m_giActorPos[0];
+            m_waterFluidPrevActor[1] = m_giActorPos[1];
+            m_waterFluidPrevActorValid = true;
+        }
+        else
+        {
+            m_waterFluidPrevActorValid = false;
+        }
         m_waterFluidPrevLevel = m_giOceanLevel;
         m_waterFluidPrevRange = windowMeters;
         m_waterFluidRtW = rt->width;
@@ -1091,7 +1164,8 @@
 
     bool EnsureRiverFluidPipeline()
     {
-        if (m_riverInitPso && m_riverFluxPso && m_riverHeightPso && m_riverBuildPso)
+        if (m_riverInitPso && m_riverFluxPso && m_riverHeightPso && m_riverNsDivPso &&
+            m_riverNsJacobiPso && m_riverNsProjPso && m_riverFoamFwdPso && m_riverFoamStepPso && m_riverBuildPso)
             return true;
         if (m_riverFluidFailed)
             return false;
@@ -1124,11 +1198,19 @@
         ID3DBlob* initCode = nullptr;
         ID3DBlob* fluxCode = nullptr;
         ID3DBlob* heightCode = nullptr;
+        ID3DBlob* nsDivCode = nullptr;
+        ID3DBlob* nsJacCode = nullptr;
+        ID3DBlob* nsProjCode = nullptr;
+        ID3DBlob* foamFwdCode = nullptr;
+        ID3DBlob* foamStepCode = nullptr;
         ID3DBlob* buildCode = nullptr;
         if (!compileCs("riverInit", &initCode) || !compileCs("riverFlux", &fluxCode) ||
-            !compileCs("riverHeight", &heightCode) || !compileCs("riverBuild", &buildCode))
+            !compileCs("riverHeight", &heightCode) || !compileCs("riverNsDiv", &nsDivCode) ||
+            !compileCs("riverNsJacobi", &nsJacCode) || !compileCs("riverNsProject", &nsProjCode) ||
+            !compileCs("riverFoamAdvectFwd", &foamFwdCode) || !compileCs("riverFoamStep", &foamStepCode) ||
+            !compileCs("riverBuild", &buildCode))
         {
-            for (ID3DBlob* b : {initCode, fluxCode, heightCode, buildCode})
+            for (ID3DBlob* b : {initCode, fluxCode, heightCode, nsDivCode, nsJacCode, nsProjCode, foamFwdCode, foamStepCode, buildCode})
                 if (b) b->Release();
             return false;
         }
@@ -1145,14 +1227,21 @@
         createPso(initCode, m_riverInitPso);
         createPso(fluxCode, m_riverFluxPso);
         createPso(heightCode, m_riverHeightPso);
+        createPso(nsDivCode, m_riverNsDivPso);
+        createPso(nsJacCode, m_riverNsJacobiPso);
+        createPso(nsProjCode, m_riverNsProjPso);
+        createPso(foamFwdCode, m_riverFoamFwdPso);
+        createPso(foamStepCode, m_riverFoamStepPso);
         createPso(buildCode, m_riverBuildPso);
-        for (ID3DBlob* b : {initCode, fluxCode, heightCode, buildCode})
+        for (ID3DBlob* b : {initCode, fluxCode, heightCode, nsDivCode, nsJacCode, nsProjCode, foamFwdCode, foamStepCode, buildCode})
             b->Release();
 
-        if (FAILED(hr) || !m_riverInitPso || !m_riverFluxPso || !m_riverHeightPso || !m_riverBuildPso)
+        if (FAILED(hr) || !m_riverInitPso || !m_riverFluxPso || !m_riverHeightPso || !m_riverNsDivPso ||
+            !m_riverNsJacobiPso || !m_riverNsProjPso || !m_riverFoamFwdPso || !m_riverFoamStepPso || !m_riverBuildPso)
         {
             Log("river fluid pipeline: 0x%08x", static_cast<unsigned>(hr));
-            m_riverInitPso = m_riverFluxPso = m_riverHeightPso = m_riverBuildPso = nullptr;
+            m_riverInitPso = m_riverFluxPso = m_riverHeightPso = m_riverNsDivPso =
+                m_riverNsJacobiPso = m_riverNsProjPso = m_riverFoamFwdPso = m_riverFoamStepPso = m_riverBuildPso = nullptr;
             return false;
         }
         m_riverFluidFailed = false;
@@ -1174,7 +1263,9 @@
         if (!EnsureRiverFluidPipeline())
             return;
 
-        auto allocTex = [](TextureCore& t, D3D12_CPU_DESCRIPTOR_HANDLE& srv, D3D12_CPU_DESCRIPTOR_HANDLE* uav, UINT w, UINT h) {
+        auto allocTex = [](TextureCore& t, D3D12_CPU_DESCRIPTOR_HANDLE& srv, D3D12_CPU_DESCRIPTOR_HANDLE* uav, UINT w, UINT h,
+                           DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT,
+                           D3D12_RESOURCE_STATES initState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
             if (t.res)
                 return true;
             D3D12_HEAP_PROPERTIES hp{};
@@ -1185,10 +1276,10 @@
             d.Height = h;
             d.DepthOrArraySize = 1;
             d.MipLevels = 1;
-            d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            d.Format = fmt;
             d.SampleDesc.Count = 1;
             d.Flags = uav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
-            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, initState, nullptr,
                                                       __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.res))))
             {
                 t.res = nullptr;
@@ -1198,10 +1289,10 @@
             t.width = w;
             t.height = h;
             t.depthOrArray = 1;
-            t.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            t.format = fmt;
             t.samples = 1;
             t.mips = 1;
-            t.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            t.state = initState;
             if (!srv.ptr)
                 srv = g_srvCpu.Alloc();
             g.dev->CreateShaderResourceView(t.res, nullptr, srv);
@@ -1217,8 +1308,43 @@
             !allocTex(m_riverFluid[1], m_riverFluidSrv[1], &m_riverFluidUav[1], 256, 256) ||
             !allocTex(m_riverVel[0], m_riverVelSrv[0], &m_riverVelUav[0], 256, 256) ||
             !allocTex(m_riverVel[1], m_riverVelSrv[1], &m_riverVelUav[1], 256, 256) ||
+            !allocTex(m_riverPress[0], m_riverPressSrv[0], &m_riverPressUav[0], 256, 256) ||
+            !allocTex(m_riverPress[1], m_riverPressSrv[1], &m_riverPressUav[1], 256, 256) ||
+            !allocTex(m_riverFoamTmp, m_riverFoamTmpSrv, &m_riverFoamTmpUav, 256, 256) ||
+            !allocTex(m_riverField, m_riverFieldSrv, nullptr, 32, 32, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
             !allocTex(m_riverFluidOut, m_riverFluidOutSrv, &m_riverFluidOutUav, 256, 515))
             return;
+
+        UploadWaterTerrainIfNeeded();
+
+        static float fieldCpu[32 * 32 * 4];
+        bool fieldChanged = false;
+        int fieldOrig[2] = {};
+        const bool haveField = CryMTGetRiverField(m_riverFieldSerial, fieldOrig, fieldCpu, fieldChanged);
+        if (haveField && (fieldChanged || !m_riverFieldReady))
+        {
+            const UploadAlloc up = FrameUpload(32 * 512, 512);
+            if (up.cpu)
+            {
+                for (int row = 0; row < 32; row++)
+                    memcpy(static_cast<uint8_t*>(up.cpu) + row * 512, fieldCpu + row * 32 * 4, 32 * 4 * sizeof(float));
+                Require(&m_riverField, D3D12_RESOURCE_STATE_COPY_DEST);
+                FlushBarriers();
+                D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+                dst.pResource = m_riverField.res;
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                src.pResource = up.res;
+                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src.PlacedFootprint.Offset = up.offset;
+                src.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, 32, 32, 1, 512};
+                m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                Require(&m_riverField, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                m_riverFieldOrigin[0] = fieldOrig[0];
+                m_riverFieldOrigin[1] = fieldOrig[1];
+                m_riverFieldReady = true;
+            }
+        }
 
         double eye[3];
         CameraPlace(m_giView, m_giCamPos, eye);
@@ -1228,7 +1354,7 @@
         const int gy = static_cast<int>(std::floor(eye[1] / cellMeters)) - 128;
         int shiftX = 0, shiftY = 0;
 
-        const bool hardReset = !m_riverFluidValid || std::fabs(m_giNearWaterZ - m_riverFluidPrevLevel) > 3.0f;
+        const bool hardReset = !m_riverFluidValid || std::fabs(m_giNearWaterZ - m_riverFluidPrevLevel) > 12.0f;
         const bool softPause = (m_riverFluidFrame == ~0ull) || (m_frame > m_riverFluidFrame + 2) ||
                                (m_giFrameTime > 0.10f) || (rt->width != m_riverFluidRtW) || (rt->height != m_riverFluidRtH);
         bool reset = hardReset;
@@ -1273,11 +1399,33 @@
             }
         }
 
-        const float camSpeed = std::sqrt(velX * velX + velY * velY);
-        const float vehBoost = std::min(std::max((camSpeed - 5.5f) / 3.5f, 0.0f), 1.0f);
+        float actorRelX = 0.0f, actorRelY = 0.0f, actorVelX = velX, actorVelY = velY;
+        float actorHAbove = static_cast<float>(eye[2] - m_giNearWaterZ);
+        float actorValidFlag = 0.0f;
+        if (m_giActorPosValid)
+        {
+            const float adx = static_cast<float>(m_giActorPos[0] - eye[0]);
+            const float ady = static_cast<float>(m_giActorPos[1] - eye[1]);
+            const float adz = static_cast<float>(m_giActorPos[2] - eye[2]);
+            if (std::isfinite(adx) && std::isfinite(ady) && std::isfinite(adz) && (adx * adx + ady * ady) < 144.0f)
+            {
+                actorRelX = adx;
+                actorRelY = ady;
+                actorHAbove = static_cast<float>(m_giActorPos[2] - m_giNearWaterZ);
+                actorValidFlag = 1.0f;
+                if (!reset && !softPause && m_riverFluidPrevActorValid)
+                {
+                    actorVelX = static_cast<float>((m_giActorPos[0] - m_riverFluidPrevActor[0]) / dt);
+                    actorVelY = static_cast<float>((m_giActorPos[1] - m_riverFluidPrevActor[1]) / dt);
+                }
+            }
+        }
+        const float pSpeed = std::sqrt(actorVelX * actorVelX + actorVelY * actorVelY);
+        const float vehBoost = std::min(std::max((pSpeed - 5.5f) / 3.5f, 0.0f), 1.0f);
         const float hMax = 3.4f + vehBoost * 1.4f;
-        const float hAbove = static_cast<float>(eye[2] - m_giNearWaterZ);
-        const float inWater = (hAbove > -1.0f && hAbove < hMax) ? std::min(1.0f, std::max(0.0f, (hMax - hAbove) / 1.4f)) : 0.0f;
+        const float minW = actorValidFlag > 0.5f ? -1.5f : -1.0f;
+        const float maxW = actorValidFlag > 0.5f ? std::max(hMax, 2.0f) : hMax;
+        const float inWater = (actorHAbove > minW && actorHAbove < maxW) ? std::min(1.0f, std::max(0.0f, (maxW - actorHAbove) / 1.4f)) : 0.0f;
         const float normalGain = s.waterFluidStrength * (s.waterFluid == 2 ? 0.85f : 0.58f);
         const float foamGain = s.waterFluidFoam * (s.waterFluid == 2 ? 1.15f : 0.88f);
         const float rainGain = (m_rainSeenFrame != ~0ull && m_frame <= m_rainSeenFrame + 4) ? 1.0f : 0.0f;
@@ -1354,8 +1502,8 @@
             f[25] = 0.0f;
             f[26] = damp;
             f[27] = simTime;
-            f[28] = velX;
-            f[29] = velY;
+            f[28] = actorVelX;
+            f[29] = actorVelY;
             f[30] = inWater;
             f[31] = hwDepth ? 1.0f : 0.0f;
             f[32] = normalGain;
@@ -1395,10 +1543,18 @@
                 f[92 + l * 4 + 2] = static_cast<float>(m_voxPrevGrid[l][2]);
                 f[92 + l * 4 + 3] = haveVoxL[l] ? (Gi().voxelSize * static_cast<float>(1 << l)) : 0.0f;
             }
+            f[104] = static_cast<float>(m_riverFieldOrigin[0] - eye[0]);
+            f[105] = static_cast<float>(m_riverFieldOrigin[1] - eye[1]);
+            f[106] = 1.0f / 64.0f;
+            f[107] = m_riverFieldReady ? 1.0f : 0.0f;
+            f[108] = actorRelX;
+            f[109] = actorRelY;
+            f[110] = actorValidFlag;
+            f[111] = 0.0f;
             return up.res->GetGPUVirtualAddress() + up.offset;
         };
 
-        const UINT neededDescs = static_cast<UINT>(ticks * 5 + 1) * 15u;
+        const UINT neededDescs = static_cast<UINT>(ticks * 13 + 1) * 15u;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         while (!m_srvRing.TryAlloc(neededDescs, cpu, gpu))
@@ -1423,7 +1579,8 @@
         voxSd.Texture3D.MipLevels = 1;
 
         auto fillTable = [&](int base, D3D12_CPU_DESCRIPTOR_HANDLE t0, bool t1IsZ, D3D12_CPU_DESCRIPTOR_HANDLE t2,
-                             D3D12_CPU_DESCRIPTOR_HANDLE u0, D3D12_CPU_DESCRIPTOR_HANDLE u1, bool bindVox = false) {
+                             D3D12_CPU_DESCRIPTOR_HANDLE u0, D3D12_CPU_DESCRIPTOR_HANDLE u1, bool bindVox = false,
+                             D3D12_CPU_DESCRIPTOR_HANDLE pressSrv = {}, D3D12_CPU_DESCRIPTOR_HANDLE foamTmpSrv = {}) {
             g.dev->CopyDescriptorsSimple(1, at(base + 0), t0, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             if (t1IsZ)
                 g.dev->CreateShaderResourceView(m_zTarget->res, &zSd, at(base + 1));
@@ -1432,14 +1589,20 @@
             g.dev->CopyDescriptorsSimple(1, at(base + 2), t2, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             for (int k = 3; k <= 8; k++)
             {
-                if (k == 4 && m_waterTerrainReady && m_waterTerrainSrv.ptr)
+                if (k == 3 && m_riverFieldReady && m_riverFieldSrv.ptr)
+                    g.dev->CopyDescriptorsSimple(1, at(base + 3), m_riverFieldSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                else if (k == 4 && m_waterTerrainReady && m_waterTerrainSrv.ptr)
                     g.dev->CopyDescriptorsSimple(1, at(base + 4), m_waterTerrainSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                else if (k == 5 && pressSrv.ptr)
+                    g.dev->CopyDescriptorsSimple(1, at(base + 5), pressSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 else if (k == 6 && t1IsZ && hwDepth)
                 {
                     D3D12_SHADER_RESOURCE_VIEW_DESC hd = zSd;
                     hd.Format = DepthSrvFormat(hwDepth->format);
                     g.dev->CreateShaderResourceView(hwDepth->res, &hd, at(base + 6));
                 }
+                else if (k == 7 && foamTmpSrv.ptr)
+                    g.dev->CopyDescriptorsSimple(1, at(base + 7), foamTmpSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 else
                     g.dev->CopyDescriptorsSimple(1, at(base + k), g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             }
@@ -1457,6 +1620,7 @@
 
         int cur = m_riverFluidCur & 1;
         int velCur = m_riverFluidVelCur & 1;
+        int pCur = m_riverPressCur & 1;
         int tableOff = 0;
         bool voxInSrv[3] = {};
         if (anyVox && ticks > 0)
@@ -1490,6 +1654,8 @@
             Require(m_zTarget, kSrvState);
             if (m_waterTerrainReady)
                 Require(&m_waterTerrain, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (m_riverFieldReady)
+                Require(&m_riverField, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             if (hwDepth)
                 Require(hwDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
@@ -1560,12 +1726,86 @@
                 tableOff += 15;
                 cur = fNxt;
             }
+
+            // 2D incompressible pressure projection (divergence + 4x Jacobi + projection)
+            fillTable(tableOff, m_riverFluidSrv[cur], false, m_riverVelSrv[velCur], m_riverPressUav[pCur], m_waterFluidNullUav);
+            Require(&m_riverFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Require(&m_riverVel[velCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Require(&m_riverPress[pCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            FlushBarriers();
+            m_list->SetPipelineState(m_riverNsDivPso);
+            m_list->SetComputeRootConstantBufferView(0, cbTick);
+            m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
+            m_list->Dispatch(32, 32, 1);
+            tableOff += 15;
+
+            for (int jac = 0; jac < 4; jac++)
+            {
+                const int pNxt = pCur ^ 1;
+                fillTable(tableOff, m_riverFluidSrv[cur], false, m_riverVelSrv[velCur], m_riverPressUav[pNxt], m_waterFluidNullUav, false, m_riverPressSrv[pCur]);
+                Require(&m_riverPress[pCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(&m_riverPress[pNxt], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                FlushBarriers();
+                m_list->SetPipelineState(m_riverNsJacobiPso);
+                m_list->SetComputeRootConstantBufferView(0, cbTick);
+                m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
+                m_list->Dispatch(32, 32, 1);
+                tableOff += 15;
+                pCur = pNxt;
+            }
+
+            {
+                const int velNxt = velCur ^ 1;
+                fillTable(tableOff, m_riverFluidSrv[cur], false, m_riverVelSrv[velCur], m_riverVelUav[velNxt], m_waterFluidNullUav, false, m_riverPressSrv[pCur]);
+                Require(&m_riverFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(&m_riverVel[velCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(&m_riverPress[pCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(&m_riverVel[velNxt], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                FlushBarriers();
+                m_list->SetPipelineState(m_riverNsProjPso);
+                m_list->SetComputeRootConstantBufferView(0, cbTick);
+                m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
+                m_list->Dispatch(32, 32, 1);
+                tableOff += 15;
+                velCur = velNxt;
+            }
+
+            // MacCormack foam advection + bow-wave lift & bow/wake/riffle foam generation
+            {
+                fillTable(tableOff, m_riverFluidSrv[cur], false, m_riverVelSrv[velCur], m_riverFoamTmpUav, m_waterFluidNullUav);
+                Require(&m_riverFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(&m_riverVel[velCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(&m_riverFoamTmp, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                FlushBarriers();
+                m_list->SetPipelineState(m_riverFoamFwdPso);
+                m_list->SetComputeRootConstantBufferView(0, cbTick);
+                m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
+                m_list->Dispatch(32, 32, 1);
+                tableOff += 15;
+
+                const int fNxt = cur ^ 1;
+                fillTable(tableOff, m_riverFluidSrv[cur], false, m_riverVelSrv[velCur], m_riverFluidUav[fNxt], m_waterFluidNullUav, false, m_riverPressSrv[pCur], m_riverFoamTmpSrv);
+                Require(&m_riverFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(&m_riverVel[velCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(&m_riverPress[pCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(&m_riverFoamTmp, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(&m_riverFluid[fNxt], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                FlushBarriers();
+                m_list->SetPipelineState(m_riverFoamStepPso);
+                m_list->SetComputeRootConstantBufferView(0, cbTick);
+                m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
+                m_list->Dispatch(32, 32, 1);
+                tableOff += 15;
+                cur = fNxt;
+            }
+
             if (m_riverFluidWarmup > 0)
                 m_riverFluidWarmup--;
         }
 
         m_riverFluidCur = cur;
         m_riverFluidVelCur = velCur;
+        m_riverPressCur = pCur;
 
         const D3D12_GPU_VIRTUAL_ADDRESS cbBuild =
             fillCb(m_riverFluidGrid[0], m_riverFluidGrid[1], 0, 0, false, m_riverFluidSimTime + m_riverFluidAccum, 0.0f, 0u);
@@ -1574,9 +1814,10 @@
             restoreVox();
             return;
         }
-        fillTable(tableOff, m_riverFluidSrv[cur], false, m_riverVelSrv[velCur], m_riverFluidOutUav, m_waterFluidNullUav);
+        fillTable(tableOff, m_riverFluidSrv[cur], false, m_riverVelSrv[velCur], m_riverFluidOutUav, m_waterFluidNullUav, false, m_riverPressSrv[pCur]);
         Require(&m_riverFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(&m_riverVel[velCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Require(&m_riverPress[pCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(&m_riverFluidOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         FlushBarriers();
         m_list->SetPipelineState(m_riverBuildPso);
@@ -1591,6 +1832,16 @@
 
         m_riverFluidPrevEye[0] = eye[0];
         m_riverFluidPrevEye[1] = eye[1];
+        if (actorValidFlag > 0.5f)
+        {
+            m_riverFluidPrevActor[0] = m_giActorPos[0];
+            m_riverFluidPrevActor[1] = m_giActorPos[1];
+            m_riverFluidPrevActorValid = true;
+        }
+        else
+        {
+            m_riverFluidPrevActorValid = false;
+        }
         m_riverFluidPrevLevel = m_giNearWaterZ;
         m_riverFluidRtW = rt->width;
         m_riverFluidRtH = rt->height;
