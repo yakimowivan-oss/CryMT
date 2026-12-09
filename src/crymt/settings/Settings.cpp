@@ -536,7 +536,7 @@ CryMT_SwashEval CryMT_EvalSwash(float3 posFromEye, float shoreDist, float obsSdf
   float effWs = max(meta3.z, 0.0);
   float effSpd = meta3.w;
 
-  float swScale = (effWs > 0.001) ? min(pow(effWs, 0.35) * 1.48, 1.30) : 0.0;
+  float swScale = (effWs > 0.001) ? min(pow(effWs, 0.35) * 1.48, 1.32) : 0.0;
   swScale *= (effDbg > 1.5 && effDbg < 2.5) ? 1.15 : 1.0;
   if (swScale <= 1e-4)
   {
@@ -545,144 +545,108 @@ CryMT_SwashEval CryMT_EvalSwash(float3 posFromEye, float shoreDist, float obsSdf
   }
 
   float spdS = clamp(effSpd, 0.35, 2.0);
-  float wWarp1 = sin(worldXY.x * 0.21 + worldXY.y * 0.17) * 0.55 + cos(worldXY.x * 0.13 - worldXY.y * 0.24) * 0.45;
-  float wWarp2 = sin(worldXY.x * 0.43 - worldXY.y * 0.37 + 1.4) * 0.20;
-  float obsShadow = saturate(-obsWindward) * smoothstep(2.6, 0.30, obsSdf);
-  float obsAtten = 1.0 - 0.58 * obsShadow;
-  float obsPhaseDelay = 0.55 * obsShadow;
-  float obsImpact = saturate(obsWindward) * smoothstep(2.2, 0.25, obsSdf);
+  float sC = clamp(shoreDist, -6.0, 28.0);
+  float sPhase = 0.54 * sC + (0.60 * 3.8) * atan((sC - 1.5) / 3.8);
+  float dsPhase = 0.54 + 0.60 / (1.0 + ((sC - 1.5) / 3.8) * ((sC - 1.5) / 3.8));
 
-  float alongA = wWarp1 * 0.42 + wWarp2 * 0.24 - obsPhaseDelay;
-  float alongB = (sin(worldXY.x * 0.17 - worldXY.y * 0.22 + 2.1) * 0.50 + cos(worldXY.x * 0.27 + worldXY.y * 0.15) * 0.35) * 0.55 - obsPhaseDelay * 0.8;
-  float reachVar = 1.0 + 0.16 * sin(worldXY.x * 0.16 - worldXY.y * 0.19 + t * 0.16);
+  float wWarp1 = sin(worldXY.x * 0.14 + worldXY.y * 0.11) * 0.72 + cos(worldXY.x * 0.09 - worldXY.y * 0.16) * 0.52;
+  float wWarp2 = sin(worldXY.x * 0.31 - worldXY.y * 0.27 + 1.4) * 0.22;
+  float obsShadow = saturate(-obsWindward) * smoothstep(3.2, 0.35, obsSdf);
+  float obsAtten = 1.0 - 0.55 * obsShadow;
+  float obsPhaseDelay = 0.65 * obsShadow;
+  float obsImpact = saturate(obsWindward) * smoothstep(2.4, 0.25, obsSdf);
+  float alongBreak = smoothstep(0.18, 0.82, 0.5 + 0.5 * sin(worldXY.x * 0.23 - worldXY.y * 0.19 + t * 0.35) * cos(worldXY.x * 0.11 + worldXY.y * 0.29 - t * 0.14));
 
-  float omegaA = 1.12 * spdS;
-  float setModA = 0.5 + 0.5 * sin(t * (0.29 * spdS) - alongA * 0.6);
-  float setAmpA = lerp(0.65, 1.18, setModA);
-  float phA = t * omegaA + alongA;
-  float uA = frac(phA * 0.15915494);
-  float envA = CryMT_SwashEnv(uA);
-  float maxReachA = 2.75 * swScale * setAmpA * reachVar * obsAtten;
-  float frontA = lerp(0.35, -maxReachA, envA);
-  float bfA = shoreDist - frontA;
-  float velA = clamp((CryMT_SwashEnv(frac(uA + 0.005)) - CryMT_SwashEnv(frac(uA - 0.005))) * 100.0 * (omegaA * 0.15915494) * maxReachA, -2.2, 2.8);
+  float alongA = wWarp1 * 0.55 + wWarp2 * 0.30 - obsPhaseDelay;
+  float alongB = (sin(worldXY.x * 0.12 - worldXY.y * 0.17 + 2.1) * 0.62 + cos(worldXY.x * 0.19 + worldXY.y * 0.11) * 0.44) * 0.55 - obsPhaseDelay * 0.8;
+  float alongC = sin(worldXY.x * 0.27 + worldXY.y * 0.23 - 0.7) * 0.32 - obsPhaseDelay * 0.5;
 
-  float omegaB = 0.775 * spdS;
-  float setModB = 0.5 + 0.5 * sin(t * (0.19 * spdS) + 1.9 - alongB * 0.5);
-  float setAmpB = lerp(0.55, 1.15, setModB);
-  float phB = t * omegaB + alongB + 1.37;
-  float uB = frac(phB * 0.15915494);
-  float envB = CryMT_SwashEnv(uB);
-  float maxReachB = 2.35 * swScale * setAmpB * reachVar * obsAtten;
-  float frontB = lerp(0.35, -maxReachB, envB);
-  float bfB = shoreDist - frontB;
-  float velB = clamp((CryMT_SwashEnv(frac(uB + 0.005)) - CryMT_SwashEnv(frac(uB - 0.005))) * 100.0 * (omegaB * 0.15915494) * maxReachB, -2.0, 2.5);
+  float ampShoal = lerp(0.28, 0.48, smoothstep(15.0, 2.8, shoreDist));
+  float ampRunup = smoothstep(-3.8, 0.25, shoreDist);
+  float echelonEnv = ampShoal * ampRunup * smoothstep(20.5, 11.5, shoreDist);
+  float skew = lerp(0.26, 0.68, smoothstep(14.0, 2.0, shoreDist)) * smoothstep(-3.0, 0.2, shoreDist);
+  float crestPow = lerp(1.90, 2.55, smoothstep(8.5, 1.0, shoreDist));
+  float troughDepth = lerp(0.36, 0.12, smoothstep(6.5, 0.4, shoreDist));
 
-  float swashZone = smoothstep(2.6, 0.35, shoreDist);
-  float behindFront = max(bfA, bfB);
-  float covA = smoothstep(-0.08, 0.22, bfA) * swashZone;
-  float covB = smoothstep(-0.08, 0.22, bfB) * swashZone;
+  // Train A (~5.8s primary shoaling/breaking roller + uprush)
+  float omegaA = 1.08 * spdS;
+  float setAmpA = lerp(0.68, 1.22, 0.5 + 0.5 * sin(t * (0.27 * spdS) - alongA * 0.55));
+  float phA = sPhase * 1.05 + t * omegaA + alongA;
+  float wA, cA;
+  sincos(phA + skew * sin(phA), wA, cA);
+  float dwDphA = cA * (1.0 + skew * cos(phA));
+  float u01A = saturate(wA * 0.5 + 0.5);
+  float crestA = pow(u01A, crestPow);
+  float profA = lerp(-troughDepth, 1.0, crestA);
+  float dProfDsA = (1.0 + troughDepth) * crestPow * pow(max(u01A, 1e-4), crestPow - 1.0) * 0.5 * dwDphA * 1.05 * dsPhase;
+  float frontSteepA = saturate((dwDphA - 0.18) * 1.15) * smoothstep(0.46, 0.90, crestA);
+  float rollerCrestA = smoothstep(0.68, 0.96, crestA) * smoothstep(4.2, 0.6, shoreDist) * smoothstep(-2.0, 0.0, shoreDist);
+  float velA = lerp(-1.55 * smoothstep(5.0, -0.5, shoreDist), 2.85, crestA) * smoothstep(-3.6, 0.2, shoreDist);
 
-  float colAB = saturate((velA - 0.10) * 1.4) * saturate((-velB - 0.08) * 1.4) * smoothstep(-0.18, 0.15, bfA) * smoothstep(1.05, 0.20, bfA) * smoothstep(0.0, 0.35, bfB);
-  float colBA = saturate((velB - 0.10) * 1.4) * saturate((-velA - 0.08) * 1.4) * smoothstep(-0.18, 0.15, bfB) * smoothstep(1.05, 0.20, bfB) * smoothstep(0.0, 0.35, bfA);
-  r.swashCollide = saturate((colAB + colBA) * 1.35) * swashZone * saturate(swScale * 1.1);
+  // Train B (~8.4s interference wave set)
+  float omegaB = 0.745 * spdS;
+  float setAmpB = lerp(0.60, 1.18, 0.5 + 0.5 * sin(t * (0.19 * spdS) + 1.9 - alongB * 0.45));
+  float phB = sPhase * 0.76 + t * omegaB + alongB + 1.37;
+  float wB, cB;
+  sincos(phB + skew * 0.85 * sin(phB), wB, cB);
+  float dwDphB = cB * (1.0 + skew * 0.85 * cos(phB));
+  float u01B = saturate(wB * 0.5 + 0.5);
+  float crestB = pow(u01B, crestPow);
+  float profB = lerp(-troughDepth, 1.0, crestB);
+  float dProfDsB = (1.0 + troughDepth) * crestPow * pow(max(u01B, 1e-4), crestPow - 1.0) * 0.5 * dwDphB * 0.76 * dsPhase;
+  float frontSteepB = saturate((dwDphB - 0.18) * 1.15) * smoothstep(0.46, 0.90, crestB);
+  float rollerCrestB = smoothstep(0.68, 0.96, crestB) * smoothstep(4.2, 0.6, shoreDist) * smoothstep(-2.0, 0.0, shoreDist);
+  float velB = lerp(-1.55 * smoothstep(5.0, -0.5, shoreDist), 2.85, crestB) * smoothstep(-3.6, 0.2, shoreDist);
 
-  r.behindFront = behindFront;
-  r.swashMeshCover = smoothstep(-0.60, -0.10, behindFront) * swashZone;
-  r.swashCover = smoothstep(-0.08, 0.22, behindFront) * swashZone;
-  r.swashVel = clamp(velA * covA + velB * covB, -2.5, 3.0);
-  float thickA = (uA < 0.34) ? 1.0 : lerp(1.0, 0.62, smoothstep(0.32, 0.80, uA));
-  float thickB = (uB < 0.34) ? 1.0 : lerp(1.0, 0.62, smoothstep(0.32, 0.80, uB));
-  float thickCycle = max(thickA * covA, thickB * covB * 0.88);
-  r.swashThick = lerp(0.032, 0.055, smoothstep(-0.20, 1.3, behindFront)) * saturate(swScale * 0.95) * max(thickCycle, 0.65) * r.swashMeshCover + 0.025 * r.swashCollide;
+  // Train C (~4.1s short secondary chop)
+  float omegaC = 1.53 * spdS;
+  float phC = sPhase * 1.42 + t * omegaC + alongC + 2.71;
+  float wC, cC;
+  sincos(phC + skew * 0.65 * sin(phC), wC, cC);
+  float dwDphC = cC * (1.0 + skew * 0.65 * cos(phC));
+  float u01C = saturate(wC * 0.5 + 0.5);
+  float crestC = pow(u01C, crestPow);
+  float profC = lerp(-troughDepth, 1.0, crestC);
+  float dProfDsC = (1.0 + troughDepth) * crestPow * pow(max(u01C, 1e-4), crestPow - 1.0) * 0.5 * dwDphC * 1.42 * dsPhase;
 
-  float runupA = (uA < 0.34) ? 1.0 : lerp(1.0, 0.65, smoothstep(0.34, 0.82, uA));
-  float runupB = (uB < 0.34) ? 1.0 : lerp(1.0, 0.65, smoothstep(0.34, 0.82, uB));
-  float edgeFA = smoothstep(-0.02, 0.06, bfA) * smoothstep(0.18, 0.06, bfA) * runupA;
-  float edgeFB = smoothstep(-0.02, 0.06, bfB) * smoothstep(0.18, 0.06, bfB) * runupB * 0.88;
-  r.swashEdgeFoam = max(edgeFA, edgeFB) * swashZone * saturate(swScale * 1.05);
-  r.swashTailFoam = smoothstep(0.10, 0.55, behindFront) * smoothstep(1.90, 0.45, behindFront) * swashZone * 0.32 * saturate(swScale);
+  float colAB = saturate(dwDphA * 1.2) * saturate(-dwDphB * 1.2) * smoothstep(0.25, 0.75, crestA) * smoothstep(5.0, -2.5, shoreDist);
+  float colBA = saturate(dwDphB * 1.2) * saturate(-dwDphA * 1.2) * smoothstep(0.25, 0.75, crestB) * smoothstep(5.0, -2.5, shoreDist);
+  r.swashCollide = saturate((colAB + colBA) * 1.45) * smoothstep(5.0, 0.5, shoreDist) * smoothstep(-3.2, -0.3, shoreDist) * saturate(swScale);
 
-  float brBand = smoothstep(7.5, 2.0, shoreDist) * smoothstep(0.18, 1.35, shoreDist);
-  float brFrontA = 0.0, brFrontB = 0.0;
-  if (brBand > 1e-4)
-  {
-    float skew = 0.56 * smoothstep(6.5, 1.0, shoreDist);
-    float brCnoid = smoothstep(3.5, 0.8, shoreDist);
-    float brNoNeg = smoothstep(2.8, 1.0, shoreDist);
-    float curlBand = smoothstep(7.5, 3.0, shoreDist) * smoothstep(1.8, 3.0, shoreDist);
+  float obsLift = obsImpact * (0.16 * swScale * (0.45 + 0.55 * max(frontSteepA, frontSteepB))) * smoothstep(8.0, 0.0, shoreDist);
+  float collideLift = 0.06 * r.swashCollide;
+  r.breakerZ = echelonEnv * swScale * (profA * 0.72 * setAmpA + profB * 0.42 * setAmpB + profC * 0.18) * obsAtten + obsLift + collideLift;
+  r.breakerSlope = echelonEnv * swScale * (dProfDsA * 0.72 * setAmpA + dProfDsB * 0.42 * setAmpB + dProfDsC * 0.18) * obsAtten;
 
-    float kBrA = 0.85;
-    float brPhA = (shoreDist - 0.6) * kBrA + phA + 1.5708;
-    float brSkewA = brPhA + skew * sin(brPhA);
-    float wBrA, cBrA;
-    sincos(brSkewA, wBrA, cBrA);
-    float dwDphA = cBrA * (1.0 + skew * cos(brPhA));
-    float brAmpA = 0.17 * swScale * setAmpA * brBand;
-    float wBrPosA = pow(saturate(wBrA * 0.5 + 0.5), 1.6);
-    float brZA = brAmpA * lerp(wBrA * 0.75, lerp((wBrPosA - 0.28) * 1.15, wBrPosA * 0.85, brNoNeg), brCnoid);
-    float dPosDphA = 0.8 * pow(saturate(wBrA * 0.5 + 0.5), 0.6) * dwDphA;
-    float brSlopeA = brAmpA * kBrA * lerp(dwDphA * 0.75, dPosDphA * 1.15, brCnoid);
-    brFrontA = saturate(dwDphA * 0.65) * smoothstep(0.10, 0.78, wBrA + 0.15) * smoothstep(4.5, 1.0, shoreDist) * brBand * saturate(swScale);
-    float brCurlA = smoothstep(0.05, 0.85, wBrPosA) * saturate(0.4 + dwDphA * 0.6) * brAmpA * 1.65 * curlBand;
+  float rollerZone = smoothstep(8.0, 2.5, shoreDist) * smoothstep(-2.8, 0.2, shoreDist);
+  r.breakerFront = saturate(((frontSteepA * 1.15 + rollerCrestA * 0.72) * 0.85 + (frontSteepB * 1.15 + rollerCrestB * 0.72) * 0.50 + saturate(dwDphC - 0.25) * crestC * 0.22) * rollerZone * obsAtten * lerp(0.45, 1.15, alongBreak) * saturate(swScale) + obsImpact * 0.48);
+  r.breakerFoam = saturate(r.breakerFront * smoothstep(5.5, 1.0, shoreDist) * smoothstep(-2.2, 0.0, shoreDist) + r.swashCollide * 0.70);
 
-    float kBrB = 0.58;
-    float brPhB = (shoreDist - 0.6) * kBrB + phB + 1.5708;
-    float brSkewB = brPhB + skew * 0.85 * sin(brPhB);
-    float wBrB, cBrB;
-    sincos(brSkewB, wBrB, cBrB);
-    float dwDphB = cBrB * (1.0 + skew * 0.85 * cos(brPhB));
-    float brAmpB = 0.14 * swScale * setAmpB * brBand;
-    float wBrPosB = pow(saturate(wBrB * 0.5 + 0.5), 1.6);
-    float brZB = brAmpB * lerp(wBrB * 0.75, lerp((wBrPosB - 0.28) * 1.15, wBrPosB * 0.85, brNoNeg), brCnoid);
-    float dPosDphB = 0.8 * pow(saturate(wBrB * 0.5 + 0.5), 0.6) * dwDphB;
-    float brSlopeB = brAmpB * kBrB * lerp(dwDphB * 0.75, dPosDphB * 1.15, brCnoid);
-    brFrontB = saturate(dwDphB * 0.65) * smoothstep(0.10, 0.78, wBrB + 0.15) * smoothstep(4.5, 1.0, shoreDist) * brBand * saturate(swScale);
-    float brCurlB = smoothstep(0.05, 0.85, wBrPosB) * saturate(0.4 + dwDphB * 0.6) * brAmpB * 1.50 * curlBand;
+  float curlBand = smoothstep(9.0, 3.0, shoreDist) * smoothstep(0.35, 1.8, shoreDist);
+  r.breakerCurl = clamp((crestA * saturate(0.35 + dwDphA * 0.65) * 0.72 * setAmpA + crestB * saturate(0.35 + dwDphB * 0.65) * 0.42 * setAmpB) * echelonEnv * swScale * 0.55 * curlBand * obsAtten, 0.0, 0.24);
 
-    float obsLift = obsImpact * (0.14 * swScale * (0.45 + 0.55 * max(brFrontA, brFrontB)) + 0.09 * saturate(r.swashVel * 0.4));
-    float brSum = (brZA + brZB * 0.68) * obsAtten;
-    r.breakerZ = lerp(brSum, max(brSum, 0.0), brNoNeg) + obsLift;
-    r.breakerSlope = (brSlopeA + brSlopeB * 0.68) * obsAtten;
-    r.breakerFront = saturate((brFrontA + brFrontB * 0.65) * obsAtten + obsImpact * 0.45);
-    r.breakerFoam = r.breakerFront * smoothstep(4.2, 0.8, shoreDist) * 0.92;
-    r.breakerCurl = clamp((brCurlA + brCurlB * 0.60) * obsAtten, 0.0, 0.22);
-  }
-  else
-  {
-    float obsLift = obsImpact * (0.10 * swScale * saturate(abs(r.swashVel) * 0.45));
-    r.breakerZ = obsLift;
-  }
+  r.swashVel = clamp((velA * 0.65 * setAmpA + velB * 0.40 * setAmpB) * obsAtten * saturate(swScale), -2.6, 3.4);
+  r.swashCover = smoothstep(4.0, -2.5, shoreDist) * saturate(swScale);
+  r.swashMeshCover = r.swashCover;
+  r.obsSplashFoam = obsImpact * saturate(0.35 + 0.65 * max(r.breakerFront, saturate(abs(r.swashVel) * 0.45))) * smoothstep(7.5, 0.0, shoreDist) * saturate(swScale * 1.15);
 
-  r.obsSplashFoam = obsImpact * saturate(0.35 + 0.65 * max(r.breakerFront, saturate(abs(r.swashVel) * 0.45))) * smoothstep(6.0, 0.2, shoreDist) * saturate(swScale * 1.15);
-
-  float dUp = -shoreDist;
   float edgeCurve = wWarp1 * 0.25 + wWarp2 * 0.12;
-  float maxReachCap = max(2.75 * swScale * 1.18, 2.35 * swScale * 1.15) * reachVar * obsAtten + 0.35;
-  r.wetDark = smoothstep(-maxReachCap - 0.50 + edgeCurve, -maxReachCap + 0.25 + edgeCurve, shoreDist);
+  float maxReachCap = 2.65 * swScale * 1.20 * obsAtten + 0.35;
+  r.wetDark = smoothstep(-maxReachCap - 0.55 + edgeCurve, -maxReachCap + 0.25 + edgeCurve, shoreDist);
 
-  float fA0 = lerp(0.35, -maxReachA, envA);
-  float fA1 = lerp(0.35, -maxReachA, CryMT_SwashEnv(frac(uA - 0.12)));
-  float fA2 = lerp(0.35, -maxReachA, CryMT_SwashEnv(frac(uA - 0.25)));
-  float fA3 = lerp(0.35, -maxReachA, CryMT_SwashEnv(frac(uA - 0.40)));
-  float shTrailA = max(max(smoothstep(-0.25, 0.45, shoreDist - fA0) * 1.00,
-                           smoothstep(-0.25, 0.45, shoreDist - fA1) * 0.68),
-                       max(smoothstep(-0.25, 0.45, shoreDist - fA2) * 0.40,
-                           smoothstep(-0.25, 0.45, shoreDist - fA3) * 0.18));
-
-  float fB0 = lerp(0.35, -maxReachB, envB);
-  float fB1 = lerp(0.35, -maxReachB, CryMT_SwashEnv(frac(uB - 0.12)));
-  float fB2 = lerp(0.35, -maxReachB, CryMT_SwashEnv(frac(uB - 0.25)));
-  float fB3 = lerp(0.35, -maxReachB, CryMT_SwashEnv(frac(uB - 0.40)));
-  float shTrailB = max(max(smoothstep(-0.25, 0.45, shoreDist - fB0) * 1.00,
-                           smoothstep(-0.25, 0.45, shoreDist - fB1) * 0.68),
-                       max(smoothstep(-0.25, 0.45, shoreDist - fB2) * 0.40,
-                           smoothstep(-0.25, 0.45, shoreDist - fB3) * 0.18));
-
-  float shTrail = max(shTrailA, shTrailB * 0.92);
-  float maxReachEnv = max(maxReachA, maxReachB * 0.95);
-  float reachMask = smoothstep(maxReachEnv + 0.35, maxReachEnv - 0.55, dUp);
-  float wsRaw = saturate(shTrail) * reachMask * smoothstep(0.45, -0.05, shoreDist) * saturate(swScale * 1.15);
+  float wA1, wA2, wA3, wB1, wB2, wB3, cTmp;
+  float pA1 = phA - 0.6 * omegaA; sincos(pA1 + skew * sin(pA1), wA1, cTmp);
+  float pA2 = phA - 1.4 * omegaA; sincos(pA2 + skew * sin(pA2), wA2, cTmp);
+  float pA3 = phA - 2.3 * omegaA; sincos(pA3 + skew * sin(pA3), wA3, cTmp);
+  float pB1 = phB - 0.6 * omegaB; sincos(pB1 + skew * 0.85 * sin(pB1), wB1, cTmp);
+  float pB2 = phB - 1.4 * omegaB; sincos(pB2 + skew * 0.85 * sin(pB2), wB2, cTmp);
+  float pB3 = phB - 2.3 * omegaB; sincos(pB3 + skew * 0.85 * sin(pB3), wB3, cTmp);
+  float lagA = max(max(crestA * 1.00, pow(saturate(wA1 * 0.5 + 0.5), crestPow) * 0.72),
+                   max(pow(saturate(wA2 * 0.5 + 0.5), crestPow) * 0.44, pow(saturate(wA3 * 0.5 + 0.5), crestPow) * 0.20));
+  float lagB = max(max(crestB * 1.00, pow(saturate(wB1 * 0.5 + 0.5), crestPow) * 0.72),
+                   max(pow(saturate(wB2 * 0.5 + 0.5), crestPow) * 0.44, pow(saturate(wB3 * 0.5 + 0.5), crestPow) * 0.20));
+  float reachMask = smoothstep(maxReachCap + 0.25, maxReachCap - 0.65, -shoreDist) * smoothstep(0.45, -0.05, shoreDist);
+  float wsRaw = saturate(max(lagA, lagB * 0.90)) * reachMask * saturate(swScale * 1.15);
   r.wetSheen = wsRaw * wsRaw * (3.0 - 2.0 * wsRaw);
   return r;
 }
@@ -730,7 +694,7 @@ CryMT_WaveEval CryMT_EvalOceanWaves(float2 worldXY, float t, float2 shoreVec, fl
   float setWave = 0.5 + 0.5 * sin(uMain * 0.044 - t * (0.34 * spdS) + sin(vMain * 0.028) * 1.3);
   float setEnv = lerp(0.42, 1.38, setWave * setWave);
 
-  float depthAtten = smoothstep(1.2, 7.5, sDist);
+  float depthAtten = smoothstep(4.0, 15.0, sDist);
   float crestAcc = 0.0;
 
   static const float kK[4] = {0.34, 0.56, 0.88, 1.48};
@@ -3435,9 +3399,7 @@ std::wstring InstallGi()
                             "      float crymtSimFade = CryMT_WaterFluidFade(crymtRelVS);\n"
                             "      float crymtH = crymtFlowVS.w;\n"
                             "      float crymtWin = saturate(fNearbyCameraAtten * bEdgeDispl);\n"
-                            "      float crymtB = clamp(-crymtAuxVS.z, -2.8, 1.2);\n"
                             "      float crymtInSim = step(1e-4, abs(crymtAuxVS.z) + crymtH) * smoothstep(0.0, 0.15, crymtSimFade);\n"
-                            "      float crymtLandMask = smoothstep(0.02, 0.22, crymtB) * crymtInSim;\n"
                             "      float2 crymtShoreVec = crymtSdfVS.xy;\n"
                             "      float crymtObsSdfVS = crymtSdfVS.z;\n"
                             "      float2 crymtSDirVS = (dot(crymtShoreVec, crymtShoreVec) > 1e-4) ? normalize(crymtShoreVec) : float2(0.0, 0.0);\n"
@@ -3449,22 +3411,12 @@ std::wstring InstallGi()
                             "      }\n"
                             "      CryMT_WaveEval crymtWv = CryMT_EvalOceanWaves(vPosOrig.xy, g_VS_AnimGenParams.z, crymtShoreVec, crymtAuxVS.w, crymtSimFade, fDistToCam, crymtDbgVS);\n"
                             "      CryMT_SwashEval crymtSw = CryMT_EvalSwash(crymtRelVS, crymtAuxVS.w, crymtObsSdfVS, crymtObsWindVS, crymtDbgVS);\n"
-                            "      float crymtBeachOk = smoothstep(0.34, 0.10, crymtB);\n"
                             "      float crymtSweW = crymtWin * crymtSimFade * crymtInSim;\n"
-                            "      float crymtWaveW = crymtWin * (1.0 - crymtLandMask);\n"
-                            "      float crymtBaseZ = vPos.z + crymtWv.disp.z * crymtWaveW;\n"
-                            "      float crymtSweEta = clamp(crymtF.w, -0.35, 0.55) * crymtSweW;\n"
-                            "      float crymtWaterSurfaceEta = crymtWv.disp.z * crymtWaveW + crymtSw.breakerZ * (crymtWin * crymtSimFade) + crymtSweEta;\n"
-                            "      float crymtDryZ = crymtB - 0.045;\n"
-                            "      float crymtSwashMask = saturate(max(crymtSw.swashMeshCover * crymtBeachOk, smoothstep(0.018, 0.055, crymtH) * step(0.0, crymtB)));\n"
-                            "      float crymtSwashZ = crymtB + crymtSw.swashThick * crymtBeachOk;\n"
-                            "      float crymtSmaxK = 0.15;\n"
-                            "      float crymtSmaxH = max(crymtSmaxK - abs(crymtWaterSurfaceEta - crymtSwashZ), 0.0) / crymtSmaxK;\n"
-                            "      float crymtActiveSurf = max(crymtWaterSurfaceEta, crymtSwashZ) + crymtSmaxH * crymtSmaxH * crymtSmaxK * 0.25;\n"
-                            "      float crymtFinalEta = lerp(crymtActiveSurf, lerp(crymtDryZ, crymtActiveSurf, crymtSwashMask), crymtLandMask);\n"
-                            "      vPos.z = lerp(crymtBaseZ, OceanParams1.w + crymtFinalEta, crymtSweW);\n"
-                            "      float crymtChopSafe = smoothstep(1.2, 5.5, max(crymtAuxVS.w, 0.0) + (1.0 - crymtSimFade) * 40.0);\n"
-                            "      vPos.xy += crymtWv.disp.xy * (crymtWaveW * crymtChopSafe) + crymtSDirVS * (crymtSw.breakerCurl * crymtWin * crymtSimFade * (1.0 - crymtLandMask)) + clamp(crymtFlowVS.xy, -2.5, 2.5) * (0.018 * smoothstep(0.12, 0.45, crymtH) * crymtSweW);\n"
+                            "      float crymtSweEta = clamp(crymtF.w, -0.35, 0.60) * crymtSweW;\n"
+                            "      float crymtWaveEta = crymtWv.disp.z * crymtWin + crymtSw.breakerZ * (crymtWin * crymtSimFade) + crymtSweEta;\n"
+                            "      vPos.z = lerp(vPos.z + crymtWv.disp.z * crymtWin, OceanParams1.w + crymtWaveEta, crymtSweW);\n"
+                            "      float crymtChopSafe = smoothstep(2.0, 6.5, max(crymtAuxVS.w, 0.0) + (1.0 - crymtSimFade) * 40.0);\n"
+                            "      vPos.xy += crymtWv.disp.xy * (crymtWin * crymtChopSafe) + crymtSDirVS * (crymtSw.breakerCurl * crymtWin * crymtSimFade) + clamp(crymtFlowVS.xy, -2.5, 2.5) * (0.020 * smoothstep(0.08, 0.40, crymtH) * crymtSweW);\n"
                             "      OUT.crymtWavePos = float4(vPosOrig.xy, g_VS_AnimGenParams.z, crymtWin);\n"
                             "      OUT.crymtShore = float4(crymtShoreVec, crymtSimFade, crymtWv.crest);\n"
                             "    }\n"
@@ -3515,16 +3467,15 @@ std::wstring InstallGi()
                             "      crymtObsWindPS = clamp((crymtSdfPS.z - crymtObsAheadPS) / 0.6, -1.0, 1.0);\n"
                             "    }\n"
                             "    crymtSwPS = CryMT_EvalSwash(-IN.viewVec.xyz, crymtAux.w, crymtSdfPS.z, crymtObsWindPS, crymtFluidDbg);\n"
-                            "    crymtEffFlow += crymtShoreDirPS * (crymtSwPS.swashVel * IN.crymtShore.z * 0.20 * smoothstep(0.8, 0.1, length(crymtFlow.xy)));\n"
+                            "    crymtEffFlow += crymtShoreDirPS * (crymtSwPS.swashVel * IN.crymtShore.z * 0.22 * smoothstep(0.8, 0.1, length(crymtFlow.xy)));\n"
                             "    half crymtRipW = lerp(0.28, 1.35, saturate(crymtWave.crest + crymtSwashSpd * 0.35));\n"
-                            "    float crymtSwashLipN = smoothstep(-0.02, 0.14, crymtSwPS.behindFront) * smoothstep(0.42, 0.14, crymtSwPS.behindFront) * crymtSwPS.swashCover;\n"
-                            "    crymtWaveN = (-crymtWave.grad * lerp(1.0, 0.72, IN.crymtShore.z) + crymtShoreDirPS * (crymtSwPS.breakerSlope + crymtSwashLipN * 0.07) * IN.crymtShore.z - crymtWave.rippleGrad * crymtRipW * 0.16) * IN.crymtWavePos.w;\n"
+                            "    crymtWaveN = (-crymtWave.grad * lerp(1.0, 0.72, IN.crymtShore.z) + crymtShoreDirPS * crymtSwPS.breakerSlope * IN.crymtShore.z - crymtWave.rippleGrad * crymtRipW * 0.16) * IN.crymtWavePos.w;\n"
                             "    crymtWaveN /= (1.0 + length(crymtWaveN) * 1.4);\n"
                             "    crymtWaveCrest = saturate(crymtWave.crest + crymtSwPS.breakerFront * 0.7 * IN.crymtShore.z);\n"
                             "    crymtWaveFront = saturate(crymtWave.frontSlope + crymtSwPS.breakerFront * IN.crymtShore.z);\n"
                             "  }\n"
                             "#endif\n"
-                            "  bumpNormal = normalize(half3(bumpNormal.xy + crymtNorm * (0.62 + crymtSwashLip * 0.20) + crymtWaveN * 0.52, bumpNormal.z));\n") &&
+                            "  bumpNormal = normalize(half3(bumpNormal.xy + crymtNorm * (0.62 + crymtSwashLip * 0.20) + crymtWaveN * 0.72, bumpNormal.z));\n") &&
                     Replace(water, "  // Get foam = 5 alu\n  half fFoam = saturate(tex2D(foamSamplerSec, IN.baseTC.xy - vFinalNormal.xy*0.1).x);                   // 1 alu\n  fFoam += tex2D(foamSampler, IN.baseTC.wz  + vFinalNormal.xy*0.4).x;                        // 2 alu\n",
                             "  // Get foam + dual-phase flow advection & high-freq lace (reuses stock foamSampler/foamSamplerSec)\n"
                             "  half2 crymtMicroN = 0;\n"
@@ -3539,7 +3490,7 @@ std::wstring InstallGi()
                             "#endif\n"
                             "    float2 crymtMicroUV = IN.Wave1.xy * 3.4 + float2(crymtMT * (0.020 + 0.035 * crymtWindN), -crymtMT * (0.012 + 0.024 * crymtWindN)) - crymtEffFlow * 0.030;\n"
                             "    crymtMicroN = (FetchNormalMap(oceanBumpMapSampler, crymtMicroUV).xy * 2.0 - 1.0) * (lerp(0.03, 0.34, crymtWindN) * smoothstep(55.0, 6.0, IN.screenProj.w));\n"
-                            "    half crymtBackwashRip = saturate((-crymtSwPS.swashVel - 0.15) * 0.65) * crymtSwPS.swashCover;\n"
+                            "    half crymtBackwashRip = saturate((-crymtSwPS.swashVel - 0.15) * 0.65) * smoothstep(3.5, -3.5, crymtAux.w) * IN.crymtShore.z;\n"
                             "    if (crymtBackwashRip > 0.005)\n"
                             "    {\n"
                             "      float2 crymtBackUV = IN.Wave1.xy * 7.5 - crymtShoreDirPS * (crymtMT * 0.65);\n"
@@ -3579,24 +3530,11 @@ std::wstring InstallGi()
                             "    fFineSun = lerp(msa, msb, pw);\n"
                             "  }\n"
                             "  half fFoam = saturate(fLarge * 0.65 + fMed * 0.55);\n"
-                            "  half crymtNearDetail = smoothstep(14.0, 2.5, IN.screenProj.w);\n"
-                            "  half crymtVein = pow(saturate(1.0 - abs(fMed * 2.0 - 1.0)), 3.5) * smoothstep(0.25, 0.75, fLarge) * crymtNearDetail;\n"
-                            "  half crymtCellWeb = saturate(fLarge * 0.42 + fMed * 0.34 + fFine * 0.22 + crymtVein * 0.28);\n"
+                            "  half crymtNearDetail = smoothstep(22.0, 3.0, IN.screenProj.w);\n"
+                            "  half crymtVein = pow(saturate(1.0 - abs(fMed * 2.0 - 1.0)), 3.2) * smoothstep(0.24, 0.74, fLarge) * crymtNearDetail;\n"
+                            "  half crymtCellWeb = saturate(fLarge * 0.42 + fMed * 0.34 + fFine * 0.22 + crymtVein * 0.30);\n"
                             "  half crymtWeb = crymtCellWeb;\n"
-                            "  half crymtCoreBubbles = saturate(fLarge * 0.32 + fMed * 0.32 + fFine * 0.38 + crymtVein * 0.22);\n"
-                            "  half crymtOnSand = 0, crymtSwashCovMod = 0, crymtSwashPix = 0, crymtSwashEdgeFade = 0, crymtDryClip = 1.0;\n"
-                            "#if D3D10 && !%WAVE_DECAL\n"
-                            "  if (crymtFluidDbg > 0.5 && crymtFluidDbg < 2.5)\n"
-                            "  {\n"
-                            "    crymtOnSand = smoothstep(0.35, -0.05, crymtAux.w) * IN.crymtShore.z;\n"
-                            "    float crymtEdgeNoise = sin(IN.crymtWavePos.x * 0.65 + cos(IN.crymtWavePos.y * 0.58) * 1.4) * 0.55 + sin(IN.crymtWavePos.x * 1.75 - IN.crymtWavePos.y * 1.45) * 0.30 + (fLarge - 0.5) * 0.65;\n"
-                            "    half crymtSwashModBF = crymtSwPS.behindFront + crymtEdgeNoise * 0.42 + (crymtWeb - 0.5) * 0.24;\n"
-                            "    crymtSwashCovMod = smoothstep(-0.04, 0.22, crymtSwashModBF) * smoothstep(2.4, 0.35, crymtAux.w);\n"
-                            "    crymtSwashPix = smoothstep(0.04, 0.48, crymtSwashCovMod);\n"
-                            "    crymtSwashEdgeFade = smoothstep(0.02, 0.22, crymtSwashCovMod);\n"
-                            "    crymtDryClip = lerp(1.0, crymtSwashPix, crymtOnSand);\n"
-                            "  }\n"
-                            "#endif\n") &&
+                            "  half crymtCoreBubbles = saturate(fLarge * 0.34 + fMed * 0.34 + fFine * 0.36 + crymtVein * 0.24);\n") &&
                     Replace(water, "  half4 reflectColor = tex2D(envMapSamplerRefl, reflNewst);\n\n//  OUT.Color = reflectColor;",
                             "  half4 reflectColor = tex2D(envMapSamplerRefl, reflNewst);\n"
                             "  half crymtThinFlat = lerp(0.35, 1.0, smoothstep(0.01, 0.18, depth));\n"
@@ -3608,7 +3546,7 @@ std::wstring InstallGi()
                             "  float crymtDisp = 0.15;\n"
                             "  if (crymtFluidDbg > 0.5 && crymtFluidDbg < 2.5)\n"
                             "  {\n"
-                            "    refrTC *= smoothstep(0.04, 0.45, depth) * crymtDryClip;\n"
+                            "    refrTC *= smoothstep(0.03, 0.40, depth);\n"
                             "    crymtDisp = 0.07 * smoothstep(0.35, 1.60, depth);\n"
                             "  }\n"
                             "  else\n"
@@ -3645,11 +3583,12 @@ std::wstring InstallGi()
                             "      half crymtSunLum = dot(g_PS_SunColor.xyz, half3(0.299, 0.587, 0.114));\n"
                             "      half crymtDayW = smoothstep(0.25, 1.20, crymtSunLum);\n"
                             "      half crymtBackLit = pow(saturate(dot(-viewVec, normalize(g_PS_SunLightDir.xyz + crymtSpecNormal * 0.50))), 3.0);\n"
-                            "      half crymtCurlBoost = 0;\n"
+                            "      half crymtCurlBoost = 0, crymtCrestFront = 0;\n"
                             "#if D3D10 && !%WAVE_DECAL\n"
                             "      crymtCurlBoost = saturate(crymtSwPS.breakerCurl * 2.4) * IN.crymtShore.z;\n"
+                            "      crymtCrestFront = crymtSwPS.breakerFront * IN.crymtShore.z;\n"
                             "#endif\n"
-                            "      half crymtCrestThin = smoothstep(0.05, 0.28, max(crymtFluid.w, 0.0) + crymtAux.x * 0.24 + crymtWaveCrest * 0.14 + crymtWaveFront * 0.26 + crymtCurlBoost * 0.35) * smoothstep(0.08, 0.45, depth);\n"
+                            "      half crymtCrestThin = smoothstep(0.05, 0.28, max(crymtFluid.w, 0.0) + crymtAux.x * 0.24 + crymtWaveCrest * 0.14 + crymtWaveFront * 0.26 + crymtCrestFront * 0.35 + crymtCurlBoost * 0.35) * smoothstep(0.08, 0.45, depth);\n"
                             "      half3 crymtSssSun = min(g_PS_SunColor.xyz, half3(2.0, 2.0, 2.0));\n"
                             "      half3 crymtSssEnv = normalize(max(g_PS_SkyColor.xyz, half3(0.02, 0.03, 0.04)));\n"
                             "      half3 crymtSssBaseHue = lerp(half3(0.09, 0.44, 0.46), half3(0.04, 0.62, 0.48), saturate(crymtWaveFront + crymtCurlBoost * 0.65));\n"
@@ -3664,16 +3603,16 @@ std::wstring InstallGi()
                             "    half crymtDiv = crymtSdfPS.w;\n"
                             "    half crymtStretch = saturate(crymtDiv * 0.45);\n"
                             "    half crymtConv = saturate(-crymtDiv * 0.55 + crymtSwPS.swashCollide * 0.85);\n"
-                            "    half crymtThr = clamp(lerp(0.86, 0.48, saturate(crymtTrail)) + crymtStretch * 0.14 - crymtConv * 0.10, 0.38, 0.92);\n"
-                            "    half crymtTrailMask = smoothstep(crymtThr - 0.07, crymtThr + 0.07, crymtWeb) * smoothstep(0.10, 0.36, crymtTrail) * lerp(0.68, 0.88, crymtConv);\n"
-                            "    half crymtCoreThr = clamp(lerp(0.78, 0.38, crymtCore) + crymtStretch * 0.10 - crymtConv * 0.10, 0.30, 0.86);\n"
-                            "    half crymtCoreMask = smoothstep(crymtCoreThr - 0.06, crymtCoreThr + 0.06, crymtCoreBubbles) * smoothstep(0.08, 0.32, crymtCore) * 0.90;\n"
-                            "    half crymtSwashEdge = smoothstep(0.18, 0.015, depth) * smoothstep(0.0, 0.008, depth) * saturate(crymtCore * 1.4 + crymtTrail * 1.1 + crymtSwashLip * 0.65);\n"
-                            "    half crymtEdgeLace = crymtSwashEdge * smoothstep(0.38, 0.74, crymtCoreBubbles) * 0.72;\n"
-                            "    half crymtSwashLace = 0, crymtBreakerLace = 0;\n"
+                            "    half crymtRollerNoise = saturate(fLarge * 0.54 + fMed * 0.30 + fFine * 0.16 + crymtVein * 0.22);\n"
+                            "    half crymtThr = clamp(lerp(0.86, 0.50, saturate(crymtTrail)) + crymtStretch * 0.14 - crymtConv * 0.10, 0.44, 0.92);\n"
+                            "    half crymtTrailMask = smoothstep(crymtThr - 0.08, crymtThr + 0.08, crymtWeb) * smoothstep(0.10, 0.36, crymtTrail) * lerp(0.70, 0.90, crymtConv) * smoothstep(0.0, 0.008, depth);\n"
+                            "    half crymtCoreThr = clamp(lerp(0.80, 0.44, crymtCore) + crymtStretch * 0.10 - crymtConv * 0.10, 0.38, 0.88);\n"
+                            "    half crymtCoreMask = smoothstep(crymtCoreThr - 0.07, crymtCoreThr + 0.07, crymtCoreBubbles) * smoothstep(0.08, 0.32, crymtCore) * smoothstep(0.0, 0.008, depth) * 0.92;\n"
+                            "    half crymtRollerFoam = 0;\n"
                             "#if D3D10 && !%WAVE_DECAL\n"
-                            "    crymtSwashLace = (crymtSwPS.swashEdgeFoam * smoothstep(0.36, 0.74, crymtCoreBubbles) * 0.78 + crymtSwPS.swashTailFoam * smoothstep(0.46, 0.80, crymtWeb) * 0.35 + crymtSwPS.swashCollide * smoothstep(0.34, 0.72, crymtWeb) * 0.68 + crymtSwPS.obsSplashFoam * smoothstep(0.32, 0.70, crymtCoreBubbles) * 0.72) * IN.crymtShore.z * smoothstep(0.0, 0.006, depth) * lerp(crymtSwashEdgeFade, 1.0, saturate(crymtSwPS.obsSplashFoam));\n"
-                            "    crymtBreakerLace = crymtSwPS.breakerFoam * smoothstep(0.44, 0.76, crymtWeb) * IN.crymtShore.z * 0.58;\n"
+                            "    half crymtRollerAmt = saturate(crymtSwPS.breakerFoam * 1.05 + crymtSwPS.swashCollide * 0.90 + crymtSwPS.obsSplashFoam * 1.05) * IN.crymtShore.z;\n"
+                            "    half crymtRollerThr = clamp(lerp(0.84, 0.44, crymtRollerAmt), 0.44, 0.86);\n"
+                            "    crymtRollerFoam = smoothstep(crymtRollerThr - 0.10, crymtRollerThr + 0.10, crymtRollerNoise) * smoothstep(0.14, 0.52, crymtRollerAmt) * smoothstep(0.0, 0.012, depth) * 0.90;\n"
                             "#endif\n"
                             "    half crymtCrestLace = crymtWaveFront * smoothstep(0.44, 0.76, crymtCellWeb) * smoothstep(0.12, 0.45, crymtWaveCrest) * 0.65;\n"
                             "    half crymtFarShoreFoam = 0;\n"
@@ -3691,14 +3630,16 @@ std::wstring InstallGi()
                             "      }\n"
                             "    }\n"
                             "#endif\n"
-                            "    crymtFoamCover = saturate(max(max(crymtTrailMask, crymtCoreMask), max(max(crymtEdgeLace, crymtCrestLace), max(max(crymtSwashLace, crymtBreakerLace), crymtFarShoreFoam))));\n"
-                            "    half crymtDenseFoam = max(crymtCoreMask, max(max(crymtEdgeLace, crymtCrestLace), max(max(crymtSwashLace, crymtBreakerLace), crymtFarShoreFoam)));\n"
-                            "    half crymtFoamBump = saturate(0.82 + (fFine - fFineSun) * (1.85 * crymtDenseFoam));\n"
-                            "    half crymtFoamEdgeAO = 1.0 - smoothstep(0.15, 0.85, crymtDenseFoam) * saturate(0.45 - (fFine - 0.35)) * 0.18;\n"
+                            "    crymtFoamCover = saturate(max(max(crymtTrailMask, crymtCoreMask), max(crymtRollerFoam, max(crymtCrestLace, crymtFarShoreFoam))));\n"
+                            "    half crymtDenseFoam = max(crymtCoreMask, max(crymtRollerFoam, max(crymtCrestLace, crymtFarShoreFoam)));\n"
+                            "    half3 crymtFoamN = normalize(half3(crymtWaveN * 1.15 + crymtNorm * 0.45, 1.0));\n"
+                            "    half crymtFoamNdotL = saturate(dot(crymtFoamN, g_PS_SunLightDir.xyz) * 0.65 + 0.35);\n"
+                            "    half crymtFoamBump = saturate(0.70 + (fLarge - 0.5) * 0.48 + (fFine - fFineSun) * (1.80 * crymtDenseFoam));\n"
+                            "    half crymtFoamEdgeAO = 1.0 - smoothstep(0.15, 0.85, crymtDenseFoam) * saturate(0.48 - (fFine - 0.35)) * 0.24;\n"
                             "    half3 crymtFoamSun = min(g_PS_SunColor.xyz, half3(3.4, 3.4, 3.4)) * saturate(g_PS_SunLightDir.z * 2.5);\n"
-                            "    half3 crymtFoamLit = (g_PS_SkyColor.xyz * 0.78 + crymtFoamSun * lerp(1.0, crymtWsVis, crymtWsStr) * crymtFoamBump * 0.86) * crymtFoamEdgeAO;\n"
+                            "    half3 crymtFoamLit = (g_PS_SkyColor.xyz * (0.68 + 0.18 * crymtFoamNdotL) + crymtFoamSun * lerp(1.0, crymtWsVis, crymtWsStr) * crymtFoamBump * crymtFoamNdotL * 0.88) * crymtFoamEdgeAO;\n"
                             "    final += (g_PS_SkyColor.xyz + g_PS_SunColor.xyz * lerp(1.0, crymtWsVis, crymtWsStr)) * cFoamFinal; // CryMT\n"
-                            "    final.xyz = lerp(final.xyz, crymtFoamLit, crymtFoamCover * 0.94); // CryMT crisp white lacy foam\n") &&
+                            "    final.xyz = lerp(final.xyz, crymtFoamLit, crymtFoamCover * 0.88); // CryMT 3D-lit lacy foam & roller crests\n") &&
                     Replace(water, "  final.xyz += vSunGlow.xyz * fShadowOccl * SunMultiplier; \n",
                             "  if (max(vSunGlow.r, max(vSunGlow.g, vSunGlow.b)) > 1e-4)\n"
                             "    fShadowOccl *= CryMT_WaterSunVis(IN.screenProj, g_PS_SunLightDir) * lerp(1.0, crymtWsVis, crymtWsStr); // CryMT: sun occluded by terrain/objects\n"
@@ -3715,10 +3656,9 @@ std::wstring InstallGi()
                             "  else if (crymtFluidDbg >= 4.5)\n"
                             "    final.xyz = lerp(final.xyz, half3(saturate(crymtFlow.z * 2.2), saturate((crymtFluid.z + crymtFlow.z) * 1.4), saturate(crymtFluid.z * 2.2)), crymtDbgW); // CryMT dbg foam\n") &&
                     Replace(water, "  final.xyz = lerp( refractColor, final.xyz, softIntersect * saturate(IN.screenProj.w));",
-                            "  half crymtSwashLiquid = (crymtFluidDbg > 0.5 && crymtFluidDbg < 2.5) ? (crymtSwashPix * smoothstep(0.004, 0.040, depth) * saturate(0.12 + fFresnel * 1.15)) : 0.0;\n"
-                            "  half crymtMeniscus = (crymtFluidDbg > 0.5 && crymtFluidDbg < 2.5) ? (smoothstep(-0.04, 0.03, crymtSwPS.behindFront) * smoothstep(0.18, 0.04, crymtSwPS.behindFront) * crymtOnSand * crymtSwPS.swashCover) : 0.0;\n"
-                            "  refractColor *= (1.0 - crymtMeniscus * 0.22);\n"
-                            "  half crymtEdgeAlpha = max(softIntersect * crymtDryClip, max(crymtSwashLiquid, crymtFoamCover * smoothstep(0.0, 0.015, depth) * lerp(1.0, crymtSwashEdgeFade, crymtOnSand)));\n"
+                            "  half crymtMeniscus = (crymtFluidDbg > 0.5 && crymtFluidDbg < 2.5) ? (smoothstep(0.09, 0.01, depth) * smoothstep(0.0, 0.015, depth) * IN.crymtShore.z) : 0.0;\n"
+                            "  refractColor *= (1.0 - crymtMeniscus * 0.18);\n"
+                            "  half crymtEdgeAlpha = max(softIntersect, crymtFoamCover * smoothstep(0.0, 0.018, depth));\n"
                             "  final.xyz = lerp( refractColor, final.xyz, crymtEdgeAlpha * saturate(IN.screenProj.w));") &&
                     // Interactive shallow-water caustics driven by CryMT_WaterFluid + advected UV + WaterShadow (CommonCausticsPass.cfi).
                     Replace(causticsPass, "sampler2D wavesSampler = sampler_state\n",

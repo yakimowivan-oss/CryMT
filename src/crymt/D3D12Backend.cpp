@@ -1432,7 +1432,7 @@ private:
     TextureCore m_waterTerrain{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_waterTerrainSrv{};
     TextureCore m_waterFluidOut{};
-    D3D12_CPU_DESCRIPTOR_HANDLE m_waterFluidOutSrv{}, m_waterFluidOutUav{}, m_waterFluidNullUav{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_waterFluidOutSrv{}, m_waterFluidOutUav{}, m_waterFluidNullUav{}, m_waterFluidNullVoxSrv{};
     ID3D12RootSignature* m_waterFluidRoot = nullptr;
     ID3D12PipelineState* m_waterFluidInitPso = nullptr;
     ID3D12PipelineState* m_waterFluidFluxPso = nullptr;

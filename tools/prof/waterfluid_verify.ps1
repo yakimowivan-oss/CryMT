@@ -52,7 +52,7 @@ for ($k = 0; $k -lt [math]::Min($inOrder.Count, $stampsIN.Count); $k++) {
 # 2. Island day run (9:30 AM, top-down 64m check + sunlit shore & SSS)
 Write-Host "=== Island day verification run (CRYMT_D3D12DEBUG=1, 9:30) ==="
 $beforeID = @(Get-ChildItem $play -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-$idOrder = @('top_wf1', 'top_t2', 'top_t4', 'top_wf2', 'i1479_wf1', 'i1479_wf0', 'i827_wf1', 'swash_t0', 'swash_t2', 'swash_t4', 'beach820_t0', 'beach820_t2', 'beach820_t4', 'shallow1197_wf1', 'cove1678_wf1', 'spit1573_wf1')
+$idOrder = @('top_wf1', 'top_t2', 'top_t4', 'top_wf2', 'i1479_wf1', 'i1479_wf0', 'i827_wf1', 'swash_t0', 'swash_t2', 'swash_t4', 'beach820_t0', 'beach820_t2', 'beach820_t4', 'shallow1197_wf1', 'cove1678_wf1', 'cove1678_turn1', 'cove1678_turn2', 'spit1573_wf1', 'i1589_t0', 'i1589_t2', 'i1589_t4', 'i1524_t0', 'i1524_t2', 'pier_a', 'pier_b', 'pier_dbg3')
 $idCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;ai_IgnorePlayer 1;crymt_wait 2;#g_localActor:EnablePhysics(false);crymt_wait 1;" +
          (MoveCmd 1729 3130 125 -47 45) + ";crymt_wait 5;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
          "crymt_gictl waterfluid 2;crymt_wait 2.5;crymt_capture 1;crymt_wait 1.5;" +
@@ -62,11 +62,19 @@ $idCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;ai_IgnorePlayer 1;crymt_w
          (MoveCmd 1469 2718 100 -25 40) + ";crymt_wait 5;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
          (MoveCmd 820 3008 101 -7 87) + ";crymt_wait 5;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
          (MoveCmd 1197 3137 101 -10 -54) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
-         (MoveCmd 1678 2927 101 -12 17) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
-         (MoveCmd 1573 2117 102 -5 76) + ";crymt_wait 4;crymt_capture 1;crymt_wait 5;quit"
+         (MoveCmd 1678 2927 101 -12 17) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1;" +
+         (MoveCmd 1678 2927 101 -12 -163) + ";crymt_wait 3;" +
+         (MoveCmd 1678 2927 101 -12 17) + ";crymt_wait 0.4;crymt_capture 1;crymt_wait 1.5;crymt_capture 1;crymt_wait 1.5;" +
+         (MoveCmd 1573 2117 102 -5 76) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
+         (MoveCmd 1589 2113 101 -5 -76) + ";crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
+         (MoveCmd 1524 2717 101 -2 64) + ";crymt_wait 4;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
+         (MoveCmd 1571 3237 102 -23 -150) + ";crymt_wait 4;crymt_capture 1;crymt_wait 0.5;" +
+         (MoveCmd 1569 3239 102 -23 -150) + ";crymt_wait 0.8;" +
+         (MoveCmd 1571 3237 102 -23 -150) + ";crymt_wait 0.5;crymt_capture 1;crymt_wait 0.5;" +
+         "crymt_gictl waterfluid 3;crymt_wait 1.5;crymt_capture 1;crymt_wait 0.5;crymt_gictl waterfluid 1;crymt_wait 4;quit"
 
 $rid = Invoke-GameRun -Mode 'dlaa' -Gi '1' -Map 'island' -Commands $idCmd -Out "$outRoot\island_day" `
-    -Dll $dll -Pak $pak -Width 2560 -Height 1440 -Limit 320 -GameArgs '+sys_spec 4' `
+    -Dll $dll -Pak $pak -Width 2560 -Height 1440 -Limit 420 -GameArgs '+sys_spec 4' `
     -Env @{CRYMT_D3D12DEBUG = '1'; CRYMT_MARKERS = '1'; CRYMT_GPUPASSES = '1'; CRYMT_GI_STARTTIME = '9.5'}
 Write-Host "Island day: $($rid | ConvertTo-Json -Compress)"
 

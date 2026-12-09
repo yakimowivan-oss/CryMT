@@ -66,8 +66,8 @@
             return false;
         }
 
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 9, 0, 0, 0},
-                                            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 9}};
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 12, 0, 0, 0},
+                                            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 12}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].Descriptor.ShaderRegister = 0;
@@ -147,6 +147,16 @@
             ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             g.dev->CreateUnorderedAccessView(nullptr, nullptr, &ud, m_waterFluidNullUav);
+        }
+        if (!m_waterFluidNullVoxSrv.ptr)
+        {
+            m_waterFluidNullVoxSrv = g_srvCpu.Alloc();
+            D3D12_SHADER_RESOURCE_VIEW_DESC vd{};
+            vd.Format = DXGI_FORMAT_R32_UINT;
+            vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            vd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            vd.Texture3D.MipLevels = 1;
+            g.dev->CreateShaderResourceView(nullptr, &vd, m_waterFluidNullVoxSrv);
         }
         return true;
     }
@@ -534,6 +544,11 @@
         const float waterCubeScale = waterCube.info ? (waterCube.kind != 0 ? EngineCubeScale() : WaterSky()) : 0.0f;
         const float waterCubeKind = waterCube.info ? static_cast<float>(waterCube.kind) : -1.0f;
 
+        bool haveVoxL[3] = {};
+        for (int l = 0; l < 3; l++)
+            haveVoxL[l] = m_voxValid && Gi().geometry && m_voxOcc[l] && (m_voxPrevGrid[l][0] > -(1 << 20));
+        const bool anyVox = haveVoxL[0] || haveVoxL[1] || haveVoxL[2];
+
         auto fillCb = [&](int gridX, int gridY, int sx, int sy, bool rst, float simTime, float warmupFlag, uint32_t splashN,
                           float jfaStep = 0.0f) -> D3D12_GPU_VIRTUAL_ADDRESS {
             const UploadAlloc up = FrameUpload(512, 256);
@@ -592,11 +607,19 @@
             f[88] = waterCubeScale;
             f[89] = waterCubeKind;
             f[90] = jfaStep;
+            f[91] = m_giOceanLevel;
+            for (int l = 0; l < 3; l++)
+            {
+                f[92 + l * 4 + 0] = static_cast<float>(m_voxPrevGrid[l][0]);
+                f[92 + l * 4 + 1] = static_cast<float>(m_voxPrevGrid[l][1]);
+                f[92 + l * 4 + 2] = static_cast<float>(m_voxPrevGrid[l][2]);
+                f[92 + l * 4 + 3] = haveVoxL[l] ? (Gi().voxelSize * static_cast<float>(1 << l)) : 0.0f;
+            }
             return up.res->GetGPUVirtualAddress() + up.offset;
         };
 
         const bool runJfa = (terrValidFlag > 0.5f) && (reset || !m_waterSdfValid || (haveTerr && terrChanged) || m_waterSdfAge >= 5);
-        const UINT neededDescs = static_cast<UINT>((runJfa ? 11 : 0) + ticks * 20 + 1) * 12u;
+        const UINT neededDescs = static_cast<UINT>((runJfa ? 11 : 0) + ticks * 22 + 1) * 15u;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         while (!m_srvRing.TryAlloc(neededDescs, cpu, gpu))
@@ -616,11 +639,17 @@
         zSd.Texture2D.MipLevels = 1;
 
         const D3D12_CPU_DESCRIPTOR_HANDLE terrSrv = terrValidFlag > 0.5f ? m_waterTerrainSrv : g_nullSrv;
+        D3D12_SHADER_RESOURCE_VIEW_DESC voxSd{};
+        voxSd.Format = DXGI_FORMAT_R32_UINT;
+        voxSd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        voxSd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        voxSd.Texture3D.MipLevels = 1;
         auto fillTable = [&](int base, D3D12_CPU_DESCRIPTOR_HANDLE t0, bool t1IsZ, D3D12_CPU_DESCRIPTOR_HANDLE t2,
                              D3D12_CPU_DESCRIPTOR_HANDLE t3, D3D12_CPU_DESCRIPTOR_HANDLE t4,
                              D3D12_CPU_DESCRIPTOR_HANDLE t5, D3D12_CPU_DESCRIPTOR_HANDLE t7,
                              D3D12_CPU_DESCRIPTOR_HANDLE t8, D3D12_CPU_DESCRIPTOR_HANDLE u0,
-                             D3D12_CPU_DESCRIPTOR_HANDLE u1, D3D12_CPU_DESCRIPTOR_HANDLE u2) {
+                             D3D12_CPU_DESCRIPTOR_HANDLE u1, D3D12_CPU_DESCRIPTOR_HANDLE u2,
+                             bool bindVox = false) {
             g.dev->CopyDescriptorsSimple(1, at(base + 0), t0, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             if (t1IsZ)
                 g.dev->CreateShaderResourceView(m_zTarget->res, &zSd, at(base + 1));
@@ -640,9 +669,16 @@
                 g.dev->CopyDescriptorsSimple(1, at(base + 6), g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, at(base + 7), t7, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, at(base + 8), t8, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, at(base + 9), u0, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, at(base + 10), u1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, at(base + 11), u2, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            for (int l = 0; l < 3; l++)
+            {
+                if (bindVox && haveVoxL[l])
+                    g.dev->CreateShaderResourceView(m_voxOcc[l], &voxSd, at(base + 9 + l));
+                else
+                    g.dev->CopyDescriptorsSimple(1, at(base + 9 + l), m_waterFluidNullVoxSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            g.dev->CopyDescriptorsSimple(1, at(base + 12), u0, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, at(base + 13), u1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, at(base + 14), u2, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         };
 
         int cur = m_waterFluidCur & 1;
@@ -653,6 +689,33 @@
         int tableOff = 0;
         const bool haveSdfNow = (terrValidFlag > 0.5f && m_waterSdfValid);
         const D3D12_CPU_DESCRIPTOR_HANDLE sdfTickSrv = haveSdfNow ? m_waterSdfSrv : g_nullSrv;
+
+        bool voxInSrv[3] = {};
+        if (anyVox && (ticks > 0 || runJfa))
+        {
+            for (int l = 0; l < 3; l++)
+            {
+                if (haveVoxL[l])
+                {
+                    m_barriers.push_back(Transition(m_voxOcc[l], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                    voxInSrv[l] = true;
+                }
+            }
+        }
+        auto restoreVox = [&]() {
+            bool anyToRestore = false;
+            for (int l = 0; l < 3; l++)
+            {
+                if (voxInSrv[l])
+                {
+                    m_barriers.push_back(Transition(m_voxOcc[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    voxInSrv[l] = false;
+                    anyToRestore = true;
+                }
+            }
+            if (anyToRestore)
+                FlushBarriers();
+        };
 
         if (ticks > 0)
         {
@@ -683,6 +746,7 @@
                 fillCb(tickGridX, tickGridY, tickShiftX, tickShiftY, tickReset, m_waterFluidSimTime, warmupFlag, splashN);
             if (!cbTick)
             {
+                restoreVox();
                 PassNameEnd();
                 return;
             }
@@ -693,7 +757,7 @@
             const int extNxtInit = extCur ^ 1;
             fillTable(tableOff, m_waterFluidSrv[cur], true, m_waterVelSrv[velCur], m_waterExtraSrv[extCur], terrSrv,
                       g_nullSrv, g_nullSrv, g_nullSrv,
-                      m_waterFluidUav[nxtInit], m_waterVelUav[velNxtInit], m_waterExtraUav[extNxtInit]);
+                      m_waterFluidUav[nxtInit], m_waterVelUav[velNxtInit], m_waterExtraUav[extNxtInit], true);
             Require(&m_waterFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             Require(&m_waterVel[velCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             Require(&m_waterExtra[extCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -705,7 +769,7 @@
             m_list->SetComputeRootConstantBufferView(0, cbTick);
             m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
             m_list->Dispatch(64, 64, 1);
-            tableOff += 12;
+            tableOff += 15;
             cur = nxtInit;
             velCur = velNxtInit;
             extCur = extNxtInit;
@@ -725,7 +789,7 @@
                 m_list->SetComputeRootConstantBufferView(0, cbTick);
                 m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
                 m_list->Dispatch(64, 64, 1);
-                tableOff += 12;
+                tableOff += 15;
                 velCur = velNxt;
 
                 const int fNxt = cur ^ 1;
@@ -743,7 +807,7 @@
                 m_list->SetComputeRootConstantBufferView(0, cbTick);
                 m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
                 m_list->Dispatch(64, 64, 1);
-                tableOff += 12;
+                tableOff += 15;
                 cur = fNxt;
                 extCur = eNxt;
             }
@@ -766,7 +830,7 @@
             m_list->SetComputeRootConstantBufferView(0, cbTick);
             m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
             m_list->Dispatch(64, 64, 1);
-            tableOff += 12;
+            tableOff += 15;
             flowCur = flowNxt1;
 
             // 3b. nsDiv
@@ -783,11 +847,11 @@
             m_list->SetComputeRootConstantBufferView(0, cbTick);
             m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
             m_list->Dispatch(64, 64, 1);
-            tableOff += 12;
+            tableOff += 15;
             pressCur = pressNxtDiv;
 
-            // 3c. 6x nsJacobi
-            for (int ji = 0; ji < 6; ji++)
+            // 3c. 8x nsJacobi
+            for (int ji = 0; ji < 8; ji++)
             {
                 const int pressNxt = pressCur ^ 1;
                 fillTable(tableOff, m_waterFluidSrv[cur], false, m_waterPressSrv[pressCur], g_nullSrv, g_nullSrv,
@@ -801,7 +865,7 @@
                 m_list->SetComputeRootConstantBufferView(0, cbTick);
                 m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
                 m_list->Dispatch(64, 64, 1);
-                tableOff += 12;
+                tableOff += 15;
                 pressCur = pressNxt;
             }
 
@@ -820,7 +884,7 @@
             m_list->SetComputeRootConstantBufferView(0, cbTick);
             m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
             m_list->Dispatch(64, 64, 1);
-            tableOff += 12;
+            tableOff += 15;
             flowCur = flowNxt2;
 
             // 3e. foamAdvectFwd -> foamStep (BFECC / MacCormack)
@@ -836,7 +900,7 @@
             m_list->SetComputeRootConstantBufferView(0, cbTick);
             m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
             m_list->Dispatch(64, 64, 1);
-            tableOff += 12;
+            tableOff += 15;
 
             const int fNxtFoam = cur ^ 1;
             const int eNxtFoam = extCur ^ 1;
@@ -855,7 +919,7 @@
             m_list->SetComputeRootConstantBufferView(0, cbTick);
             m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
             m_list->Dispatch(64, 64, 1);
-            tableOff += 12;
+            tableOff += 15;
             cur = fNxtFoam;
             extCur = eNxtFoam;
 
@@ -879,12 +943,13 @@
                 fillCb(m_waterFluidGrid[0], m_waterFluidGrid[1], 0, 0, false, m_waterFluidSimTime + m_waterFluidAccum, 0.0f, 0u, 0.0f);
             if (!cbJfaBase)
             {
+                restoreVox();
                 PassNameEnd();
                 return;
             }
             fillTable(tableOff, m_waterFluidSrv[cur], false, g_nullSrv, m_waterExtraSrv[extCur], terrSrv,
                       g_nullSrv, g_nullSrv, g_nullSrv,
-                      m_waterJfaUav[0], m_waterFluidNullUav, m_waterFluidNullUav);
+                      m_waterJfaUav[0], m_waterFluidNullUav, m_waterFluidNullUav, true);
             Require(&m_waterFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             Require(&m_waterExtra[extCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             Require(&m_waterJfa[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -893,7 +958,7 @@
             m_list->SetComputeRootConstantBufferView(0, cbJfaBase);
             m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
             m_list->Dispatch(32, 32, 1);
-            tableOff += 12;
+            tableOff += 15;
 
             int jfaCur = 0;
             for (int stepPx = 128; stepPx >= 1; stepPx >>= 1)
@@ -903,6 +968,7 @@
                            0.0f, 0u, static_cast<float>(stepPx));
                 if (!cbStep)
                 {
+                    restoreVox();
                     PassNameEnd();
                     return;
                 }
@@ -917,7 +983,7 @@
                 m_list->SetComputeRootConstantBufferView(0, cbStep);
                 m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
                 m_list->Dispatch(32, 32, 1);
-                tableOff += 12;
+                tableOff += 15;
                 jfaCur = jfaNxt;
             }
 
@@ -932,7 +998,7 @@
             m_list->SetComputeRootConstantBufferView(0, cbJfaBase);
             m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
             m_list->Dispatch(32, 32, 1);
-            tableOff += 12;
+            tableOff += 15;
 
             fillTable(tableOff, m_waterJfaSrv[jfaRes], false, g_nullSrv, g_nullSrv, g_nullSrv,
                       g_nullSrv, g_nullSrv, g_nullSrv,
@@ -944,7 +1010,7 @@
             m_list->SetComputeRootConstantBufferView(0, cbJfaBase);
             m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
             m_list->Dispatch(32, 32, 1);
-            tableOff += 12;
+            tableOff += 15;
 
             m_waterSdfValid = true;
             m_waterSdfAge = 0;
@@ -959,15 +1025,19 @@
         const D3D12_GPU_VIRTUAL_ADDRESS cbBuild =
             fillCb(m_waterFluidGrid[0], m_waterFluidGrid[1], 0, 0, false, m_waterFluidSimTime + m_waterFluidAccum, 0.0f, 0u);
         if (!cbBuild)
+        {
+            restoreVox();
             return;
+        }
         const D3D12_CPU_DESCRIPTOR_HANDLE sdfSrv = (terrValidFlag > 0.5f && m_waterSdfValid) ? m_waterSdfSrv : g_nullSrv;
         fillTable(tableOff, m_waterFluidSrv[cur], false, m_waterVelSrv[velCur], m_waterExtraSrv[extCur], g_nullSrv,
-                  sdfSrv, m_waterFlowSrv[flowCur], g_nullSrv,
+                  sdfSrv, m_waterFlowSrv[flowCur], m_waterPressSrv[pressCur],
                   m_waterFluidOutUav, m_waterFluidNullUav, m_waterFluidNullUav);
         Require(&m_waterFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(&m_waterVel[velCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(&m_waterExtra[extCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(&m_waterFlow[flowCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Require(&m_waterPress[pressCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (terrValidFlag > 0.5f && m_waterSdfValid)
             Require(&m_waterSdf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(&m_waterFluidOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -977,6 +1047,7 @@
         m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
         m_list->Dispatch(64, 64, 1);
 
+        restoreVox();
         Require(&m_waterFluidOut, kSrvState);
         FlushBarriers();
         RestoreListState();
