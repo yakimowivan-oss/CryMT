@@ -52,17 +52,19 @@ for ($k = 0; $k -lt [math]::Min($inOrder.Count, $stampsIN.Count); $k++) {
 # 2. Island day run (9:30 AM, top-down 64m check + sunlit shore & SSS)
 Write-Host "=== Island day verification run (CRYMT_D3D12DEBUG=1, 9:30) ==="
 $beforeID = @(Get-ChildItem $play -File -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
-$idOrder = @('top_wf1', 'top_wf2', 'i1479_wf1', 'i1479_wf0', 'i827_wf1', 'swash_t0', 'swash_t2', 'swash_t4')
+$idOrder = @('top_wf1', 'top_wf2', 'i1479_wf1', 'i1479_wf0', 'i827_wf1', 'swash_t0', 'swash_t2', 'swash_t4', 'beach820_t0', 'beach820_t2', 'beach820_t4', 'shallow1197_wf1')
 $idCmd = "crymt_waitlevel;r_MotionBlur 0;c_shakeMult 0;ai_IgnorePlayer 1;crymt_wait 2;#g_localActor:EnablePhysics(false);crymt_wait 1;" +
          (MoveCmd 1729 3130 125 -47 45) + ";crymt_wait 5;crymt_capture 1;crymt_wait 1.5;" +
          "crymt_gictl waterfluid 2;crymt_wait 2.5;crymt_capture 1;crymt_wait 1.5;" +
          "crymt_gictl waterfluid 1;" + (MoveCmd 1479 2718 101 -10 40) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
          "crymt_gictl waterfluid 0;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
          "crymt_gictl waterfluid 1;" + (MoveCmd 827 2692 100.5 -10 50) + ";crymt_wait 4;crymt_capture 1;crymt_wait 1.5;" +
-         (MoveCmd 1469 2718 100 -25 40) + ";crymt_wait 5;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 5;quit"
+         (MoveCmd 1469 2718 100 -25 40) + ";crymt_wait 5;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
+         (MoveCmd 820 3008 101 -7 87) + ";crymt_wait 5;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 2;crymt_capture 1;crymt_wait 1.5;" +
+         (MoveCmd 1197 3137 101 -10 -54) + ";crymt_wait 4;crymt_capture 1;crymt_wait 5;quit"
 
 $rid = Invoke-GameRun -Mode 'dlaa' -Gi '1' -Map 'island' -Commands $idCmd -Out "$outRoot\island_day" `
-    -Dll $dll -Pak $pak -Width 2560 -Height 1440 -Limit 240 -GameArgs '+sys_spec 4' `
+    -Dll $dll -Pak $pak -Width 2560 -Height 1440 -Limit 300 -GameArgs '+sys_spec 4' `
     -Env @{CRYMT_D3D12DEBUG = '1'; CRYMT_MARKERS = '1'; CRYMT_GPUPASSES = '1'; CRYMT_GI_STARTTIME = '9.5'}
 Write-Host "Island day: $($rid | ConvertTo-Json -Compress)"
 

@@ -189,10 +189,10 @@ void initStep(uint3 id : SV_DispatchThreadID)
     qX *= edgeA;
     qY *= edgeA;
   }
-  else if (hEq > 1.10)
+  else if (hEq > 0.05)
   {
-    float holdW = smoothstep(1.10, 2.00, hEq);
-    H = lerp(H, hEq, dt * 0.18 * holdW);
+    float holdW = smoothstep(0.05, 0.60, hEq);
+    H = lerp(H, hEq, dt * 0.14 * holdW);
   }
 
   float etaCur = bEff + H;
@@ -255,59 +255,7 @@ void initStep(uint3 id : SV_DispatchThreadID)
       }
     }
 
-    // Resonant wave-set generator in deep water (H_eq > 0.95m); ~5.5-6s period matched to SWE c_deep ~ 4.05 m/s
-    float deepGen = smoothstep(0.95, 1.75, hEq) * sponge * radialSurf;
-    if (extra.z > 0.01 && deepGen > 0.005 && objObs < 0.55)
-    {
-      float2 gradTerr = SampleTerrGrad(pRelXY, terrDepthRaw);
-      float2 dir1, perp1;
-      ComputeSurfDirs(gradTerr, dir1, perp1);
-      float2 wPos = pRelXY + jitter.zw;
-
-      float freqS = lerp(0.86, 1.12, saturate(oceanAnim.y * 0.45));
-      float spdS = clamp(oceanAnim.x / 2.20, 0.75, 1.25);
-      float uCoord = dot(wPos, dir1);
-      float vCoord = dot(wPos, perp1);
-
-      float setWarp = Noise2D(float2(uCoord * 0.016, vCoord * 0.020 + sim.w * 0.014)) * 4.2;
-      float setWave = 0.5 + 0.5 * sin(uCoord * 0.048 - sim.w * 0.34 + setWarp);
-      float setEnv = lerp(0.35, 1.65, setWave * setWave);
-      float groupNoise = smoothstep(0.18, 0.85, Noise2D(float2(uCoord * 0.032 - sim.w * 0.08, vCoord * 0.024 + sim.w * 0.02))) * setEnv;
-      float vortN = (Noise2D(float2(uCoord * 0.045 - sim.w * 0.10, vCoord * 0.055 - sim.w * 0.05)) - 0.5) * 1.4;
-
-      float k1 = 0.28 * freqS;
-      float ang1 = vortN * 0.24;
-      float2 d1 = dir1 * cos(ang1) + perp1 * sin(ang1);
-      float ph1 = dot(wPos, d1) * k1 - sim.w * (k1 * 4.05 * spdS) + vortN * 1.1;
-      float w1 = sin(ph1) * groupNoise;
-
-      float k2 = 0.46 * freqS;
-      float ang2 = -0.26 - vortN * 0.20;
-      float2 d2 = dir1 * cos(ang2) + perp1 * sin(ang2);
-      float ph2 = dot(wPos, d2) * k2 - sim.w * (k2 * 3.85 * spdS) + setWarp * 0.35;
-      float w2 = sin(ph2) * (0.45 + 0.55 * setWave) * 0.42;
-
-      float ampGuard = saturate(1.0 - abs(etaCur) / 0.18);
-      float sDrive = (w1 * 0.85 + w2 * 0.38) * deepGen * smoothstep(0.85, 0.35, length(gradTerr)) * ampGuard * extra.z;
-      H = clamp(H + sDrive * dt * 0.18, 0.0, 5.5);
-      float qDrive = sDrive * dt * 0.68;
-      qX += d1.x * qDrive * min(hEq, 2.0);
-      qY += d1.y * qDrive * min(hEq, 2.0);
-    }
-
-    // Zero-mean open-water wind chop driven by OceanAnimation WindSpeed (no DC drift)
-    if (weather.z > 0.3 && objObs < 0.55 && H > 0.25 && sponge > 0.15)
-    {
-      float2 wPosW = pRelXY + jitter.zw;
-      float wSpd = saturate((weather.z - 0.3) / 9.0);
-      float wDirP = dot(wPosW, weather.xy);
-      float wPerpP = dot(wPosW, float2(-weather.y, weather.x));
-      float wChop = sin(wDirP * 1.45 - sim.w * (2.6 + wSpd * 2.4) + sin(wPerpP * 0.85) * 1.1)
-                  * cos(wPerpP * 1.15 + sim.w * 1.3);
-      float wGain = wChop * wSpd * sponge * smoothstep(0.25, 0.70, H) * dt * 0.095;
-      qX += weather.x * wGain * min(H, 1.0);
-      qY += weather.y * wGain * min(H, 1.0);
-    }
+    // v5.4: coastal breaker & swash run-up moved to analytic shoreDist layer (CryMT_EvalSwash); SWE is pure interactive wakes/splashes/obstacles
 
     // Player & 1st-person vehicle wakes where actual water exists (H > 0.02m); strictly mass-conserving
     if (player.z > 0.01 && objObs < 0.55 && H > 0.02)
@@ -448,8 +396,8 @@ void fluxStep(uint3 id : SV_DispatchThreadID)
     float steepX = (HC > 0.03 && HR > 0.03) ? saturate((abs(dEtaX) / dx - 0.28) * 1.8) : 0.0;
     qX -= dtSub * (gEff + steepX * 2.4) * hEdge * dEtaX / dx;
     float qXAvg = 0.25 * (vL.r + vR.r + vU.r + vD.r);
-    qX = lerp(qX, qXAvg, lerp(0.025, 0.075, smoothstep(0.22, 0.03, hEdge)));
-    float fric = lerp(0.85, 0.16, smoothstep(0.006, 0.18, hEdge));
+    qX = lerp(qX, qXAvg, 0.025);
+    float fric = lerp(0.70, 0.12, smoothstep(0.01, 0.20, hEdge));
     qX *= exp(-dtSub * fric) * lerp(0.88, 1.0, sponge);
     float maxQ = maxSpeed * hEdge;
     qX = clamp(qX, -maxQ, maxQ);
@@ -482,8 +430,8 @@ void fluxStep(uint3 id : SV_DispatchThreadID)
     float steepY = (HC > 0.03 && HU > 0.03) ? saturate((abs(dEtaY) / dx - 0.28) * 1.8) : 0.0;
     qY -= dtSub * (gEff + steepY * 2.4) * hEdge * dEtaY / dx;
     float qYAvg = 0.25 * (vL.g + vR.g + vU.g + vD.g);
-    qY = lerp(qY, qYAvg, lerp(0.025, 0.075, smoothstep(0.22, 0.03, hEdge)));
-    float fric = lerp(0.85, 0.16, smoothstep(0.006, 0.18, hEdge));
+    qY = lerp(qY, qYAvg, 0.025);
+    float fric = lerp(0.70, 0.12, smoothstep(0.01, 0.20, hEdge));
     qY *= exp(-dtSub * fric) * lerp(0.88, 1.0, sponge);
     float maxQ = maxSpeed * hEdge;
     qY = clamp(qY, -maxQ, maxQ);
@@ -641,23 +589,14 @@ void foamStep(uint3 id : SV_DispatchThreadID)
   float foamCoreNext = saturate(foamCore * exp(-dt * 1.45)) * lerp(0.84, 1.0, sponge);
   float foamTrailNext = saturate(foamAvg * exp(-dt * 0.52)) * lerp(0.84, 1.0, sponge);
 
-  // Two-phase wet-sand cycle: swash surges to 1.0, fast soak (1.0->0.55 in ~2.5-4s), slow dry (0.55->0 in ~12-20s)
+  // Interactive splash wetness on shore (additive complement to synchronized analytic swash wet-sand cycle)
   if (terrMap.w > 0.5 && extra.y < 0.5)
   {
-    float2 pRel = float2(grid.x + ((float)id.x + 0.5) * dx, grid.y + ((float)id.y + 0.5) * dx);
-    float2 wPos = pRel + jitter.zw;
-    float wetNoise = (Noise2D(wPos * 0.85) - 0.5) * 0.035 + (Noise2D(wPos * 2.4) - 0.5) * 0.018;
-    float wetTarget = (H > 0.010) ? 1.0 : smoothstep(-0.030, 0.012, terrDepthRaw + wetNoise) * 0.52;
-    float dryNoise = Noise2D(wPos * 0.42 + float2(17.3, 9.1));
-    float soakRate = lerp(0.115, 0.185, smoothstep(-0.01, -0.22, terrDepthRaw)) * (0.75 + 0.50 * dryNoise);
-    float dryRate  = lerp(0.028, 0.048, smoothstep(-0.01, -0.22, terrDepthRaw)) * (0.65 + 0.70 * dryNoise);
+    float wetTarget = (H > 0.020 && terrDepthRaw < 0.02) ? 1.0 : 0.0;
     if (wetTarget > wetMask)
-      wetMask = lerp(wetMask, wetTarget, min(dt * 12.0, 0.75));
+      wetMask = lerp(wetMask, wetTarget, min(dt * 10.0, 0.70));
     else
-    {
-      float rate = (wetMask > 0.55) ? soakRate : dryRate;
-      wetMask = max(wetMask - dt * rate, wetTarget);
-    }
+      wetMask = max(wetMask - dt * 0.16, 0.0);
   }
 
   nextOut[id.xy]    = float4(H, foamTrailNext, foamCoreNext, objObs);
@@ -790,12 +729,20 @@ void build(uint3 id : SV_DispatchThreadID)
   float wRU = LoadClampedExtra(c + int2( 2,  2)).g;
   float wetSmooth = (4.0 * wC + 2.0 * (wL + wR + wD + wU) + (wLD + wRD + wLU + wRU)) / 16.0;
 
-  float dC  = eC.a;
-  float dL1 = LoadClampedExtra(c + int2(-6,  0)).a, dR1 = LoadClampedExtra(c + int2( 6,  0)).a;
-  float dD1 = LoadClampedExtra(c + int2( 0, -6)).a, dU1 = LoadClampedExtra(c + int2( 0,  6)).a;
-  float dL2 = LoadClampedExtra(c + int2(-12, 0)).a, dR2 = LoadClampedExtra(c + int2( 12, 0)).a;
-  float dD2 = LoadClampedExtra(c + int2( 0,-12)).a, dU2 = LoadClampedExtra(c + int2( 0, 12)).a;
-  float dSmooth = (4.0 * dC + 2.0 * (dL1 + dR1 + dD1 + dU1) + (dL2 + dR2 + dD2 + dU2)) / 16.0;
+  float shoreDist = 48.0;
+  if (terrMap.w > 0.5)
+  {
+    float dC  = eC.a;
+    float dL1 = LoadClampedExtra(c + int2(-3, 0)).a, dR1 = LoadClampedExtra(c + int2( 3, 0)).a;
+    float dD1 = LoadClampedExtra(c + int2( 0,-3)).a, dU1 = LoadClampedExtra(c + int2( 0, 3)).a;
+    float dL2 = LoadClampedExtra(c + int2(-7, 0)).a, dR2 = LoadClampedExtra(c + int2( 7, 0)).a;
+    float dD2 = LoadClampedExtra(c + int2( 0,-7)).a, dU2 = LoadClampedExtra(c + int2( 0, 7)).a;
+    float dSmooth = (4.0 * dC + 2.0 * (dL1 + dR1 + dD1 + dU1) + (dL2 + dR2 + dD2 + dU2)) * (1.0 / 16.0);
+    float2 gD1 = float2(dR1 - dL1, dU1 - dD1) / (6.0 * grid.z);
+    float2 gD2 = float2(dR2 - dL2, dU2 - dD2) / (14.0 * grid.z);
+    float rawSlope = length(0.55 * gD1 + 0.45 * gD2);
+    shoreDist = clamp(dSmooth / clamp(rawSlope, 0.08, 0.24), -16.0, 48.0);
+  }
 
   float hSmooth = (
       4.0 * H +
@@ -808,7 +755,7 @@ void build(uint3 id : SV_DispatchThreadID)
   float4 outTop = float4(nx * edgeFade, ny * edgeFade, crispTrail * style.y * edgeFade, topW);
   float4 outBot = float4(u.x * edgeFade, u.y * edgeFade, crispCore * style.y * edgeFade,
                          (style.z >= 2.5 && style.z < 3.5) ? eC.r : hSmooth);
-  float4 outAux = float4(comp, wetSmooth, eC.a, dSmooth);
+  float4 outAux = float4(comp, wetSmooth, eC.a, shoreDist);
 
   nextOut[c] = outTop;
   if (id.y == 511)
