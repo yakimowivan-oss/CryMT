@@ -9,7 +9,7 @@ Texture2D<float4> prevVel      : register(t2); // vel[cur/nxt]:   (qX, qY, curl,
 Texture2D<float4> prevExtra    : register(t3); // extra[cur/nxt]: (obsStatic, wetMask, comp, terrDepthRaw)
 Texture2D<float>  terrDepthTex : register(t4); // 128x128 R32F: oceanLevel - terrainZ (>0 water, <0 land)
 Texture2D<float4> unusedTex5   : register(t5);
-Texture2D<float>  unusedTex6   : register(t6);
+Texture2D<float>  hwDepthTex   : register(t6);
 RWTexture2D<float4> nextOut    : register(u0); // fluid / vel / waterFluidOut
 RWTexture2D<float4> nextVelOut : register(u1); // vel / extra
 RWTexture2D<float4> nextExtOut : register(u2); // extra
@@ -22,7 +22,7 @@ cbuffer C : register(b0)
   float4 grid;           // xy: originRelEye.xy, z: cellMeters (window/512), w: oceanLevel - eye.z
   float4 shift;          // xy: integer texel shift on tick 0, z: farZ, w: resetFlag
   float4 sim;            // x: dtSub (1/240), y: c2, z: damp, w: simTime
-  float4 player;         // xy: playerVelXY, z: playerInWater (0..1), w: substepIndex
+  float4 player;         // xy: playerVelXY, z: playerInWater (0..1), w: hasHwDepth (1/0)
   float4 style;          // x: normalGain, y: foamGain, z: mode (1=on, 2=strong, 3..5=debug), w: 4244.0
   float4 jitter;         // xy: shiftU, shiftV, zw: eye.xy (world meters)
   float4 extra;          // x: dtTick (1/60), y: warmupActive (1/0), z: surfGain, w: vortScale
@@ -116,6 +116,8 @@ float ComputeWaterlineObs(uint2 id, float prevObjObs, float curEta, float terrDe
     if (all(uv > 0.005) && all(uv < 0.995))
     {
       float sceneW = zTarget.SampleLevel(pointClamp, uv, 0) * shift.z;
+      if (sceneW < 1.05 || (player.w > 0.5 && hwDepthTex.SampleLevel(pointClamp, uv, 0) < 0.1))
+        return prevObjObs;
       float opaqueZ = pRel.z * (sceneW / clip.w) - grid.w;
       float terrMargin = lerp(0.45, 0.28, smoothstep(0.0, 1.5, terrDepthRaw));
       bool aboveTerrain = (terrMap.w < 0.5) || (opaqueZ > -terrDepthRaw + terrMargin);
@@ -765,9 +767,8 @@ void build(uint3 id : SV_DispatchThreadID)
 
   float2 u = (H > 0.008 && fC.a <= 0.55) ? (0.5 * float2(vC.r + vL.r, vC.g + vD.g) / max(H, 0.06)) : float2(0.0, 0.0);
 
-  float edgeDist = min(min((float)id.x, 511.0 - (float)id.x), min((float)id.y, 511.0 - (float)id.y));
   float distNorm = length((float2(id.xy) - 255.5) / 255.5);
-  float edgeFade = smoothstep(0.98, 0.70, distNorm) * smoothstep(0.0, 18.0, edgeDist);
+  float edgeFade = smoothstep(0.96, 0.55, distNorm);
 
   float topW = etaSmooth * edgeFade;
   if (style.z >= 2.5)
@@ -784,11 +785,18 @@ void build(uint3 id : SV_DispatchThreadID)
   float wRU = LoadClampedExtra(c + int2( 2,  2)).g;
   float wetSmooth = (4.0 * wC + 2.0 * (wL + wR + wD + wU) + (wLD + wRD + wLU + wRU)) / 16.0;
 
+  float dC  = eC.a;
+  float dL1 = LoadClampedExtra(c + int2(-6,  0)).a, dR1 = LoadClampedExtra(c + int2( 6,  0)).a;
+  float dD1 = LoadClampedExtra(c + int2( 0, -6)).a, dU1 = LoadClampedExtra(c + int2( 0,  6)).a;
+  float dL2 = LoadClampedExtra(c + int2(-12, 0)).a, dR2 = LoadClampedExtra(c + int2( 12, 0)).a;
+  float dD2 = LoadClampedExtra(c + int2( 0,-12)).a, dU2 = LoadClampedExtra(c + int2( 0, 12)).a;
+  float dSmooth = (4.0 * dC + 2.0 * (dL1 + dR1 + dD1 + dU1) + (dL2 + dR2 + dD2 + dU2)) / 16.0;
+
   float comp = eC.b * edgeFade;
   float4 outTop = float4(nx * edgeFade, ny * edgeFade, crispTrail * style.y * edgeFade, topW);
   float4 outBot = float4(u.x * edgeFade, u.y * edgeFade, crispCore * style.y * edgeFade,
                          (style.z >= 2.5 && style.z < 3.5) ? eC.r : H);
-  float4 outAux = float4(comp, wetSmooth * edgeFade, eC.a, vC.b * edgeFade);
+  float4 outAux = float4(comp, wetSmooth, eC.a, dSmooth);
 
   nextOut[c] = outTop;
   if (id.y == 511)
@@ -805,6 +813,10 @@ void build(uint3 id : SV_DispatchThreadID)
   else if (id.y == 0 && id.x >= 4 && id.x < 8)
     nextOut[int2(id.x, 1539)] = float4(style.x, style.y, style.z, sim.w);
   else if (id.y == 0 && id.x >= 8 && id.x < 12)
-    nextOut[int2(id.x, 1539)] = float4(jitter.z, jitter.w, weather.z, 0.0);
+    nextOut[int2(id.x, 1539)] = float4(jitter.z, jitter.w, weather.z, grid.w);
+  else if (id.y == 0 && id.x >= 12 && id.x < 16)
+    nextOut[int2(id.x, 1539)] = float4(weather.x, weather.y, oceanAnim.z, oceanAnim.x);
+  else if (id.y == 0 && id.x >= 16 && id.x < 20)
+    nextOut[int2(id.x, 1539)] = float4(oceanAnim.y, extra.z, 0.0, 0.0);
 }
 )CRYMT"

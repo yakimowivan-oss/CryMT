@@ -197,7 +197,7 @@
                                            // particles' 200% made the path under palms too dark, the user 2026-11-14)
         int vfogVolumes = 1;               // CRYMT_VFOG_VOLUMES: volumetric GI & sun shadows in local FogVolumes (0 off, 1 on, 2 strong)
         int waterShadow = 1;               // CRYMT_WATER_SHADOW: sun shadows on water (0 off, 1 on, 2 strong)
-        int waterFluid = 0;                // CRYMT_WATER_FLUID: interactive GPU ocean waves & foam (0 off, 1 on, 2 strong, 3..5 debug)
+        int waterFluid = 1;                // CRYMT_WATER_FLUID: interactive GPU ocean waves & foam (0 off, 1 on, 2 strong, 3..5 debug)
         float waterFluidStrength = 1.0f;   // CRYMT_WATER_FLUID_STRENGTH: normal ripple strength (percent 50..200 -> 0.5..2.0)
         float waterFluidFoam = 1.0f;       // CRYMT_WATER_FLUID_FOAM: dynamic wake/ripple foam (percent 0..200 -> 0.0..2.0)
         int waterFluidSurf = 2;            // CRYMT_WATERFLUID_SURF: shore surf / shoaling waves (0 off, 1 light, 2 normal, 3 strong)

@@ -438,9 +438,9 @@
         }
         else
         {
-            const float wsCurve = (waveSize <= 0.001f) ? 0.0f : std::pow(waveSize, 0.45f);
-            surfMul = std::min(std::max(wsCurve * 1.25f, 0.0f), 1.50f);
-            foamSeaMul = std::min(std::max(0.10f + wsCurve * 0.95f, 0.10f), 1.12f);
+            const float wsCurve = (waveSize <= 0.001f) ? 0.0f : std::pow(waveSize, 0.38f);
+            surfMul = std::min(std::max(wsCurve * 1.38f, 0.0f), 1.55f);
+            foamSeaMul = std::min(std::max(0.12f + wsCurve * 0.98f, 0.12f), 1.15f);
         }
 
         const float camSpeed = std::sqrt(velX * velX + velY * velY);
@@ -479,6 +479,11 @@
         const float damp = kDamps[std::min(std::max(s.waterFluidDamp, 0), 2)];
         const float terrValidFlag = (haveTerr && m_waterTerrainReady) ? 1.0f : 0.0f;
 
+        const ResourceInfo* hwInfo = (m_dsv && m_dsv->info && !m_dsv->info->buffer) ? m_dsv->info : m_giSceneDepth;
+        TextureCore* hwDepth = (hwInfo && !hwInfo->buffer) ? static_cast<TextureCore*>(const_cast<ResourceInfo*>(hwInfo)) : nullptr;
+        if (hwDepth && (hwDepth->width != m_zTarget->width || hwDepth->height != m_zTarget->height || hwDepth->samples != 1 || !hwDepth->res))
+            hwDepth = nullptr;
+
         auto fillCb = [&](int gridX, int gridY, int sx, int sy, bool rst, float simTime, float warmupFlag, uint32_t splashN) -> D3D12_GPU_VIRTUAL_ADDRESS {
             const UploadAlloc up = FrameUpload(512, 256);
             if (!up.cpu)
@@ -501,7 +506,7 @@
             f[28] = velX;
             f[29] = velY;
             f[30] = inWater;
-            f[31] = 0.0f;
+            f[31] = hwDepth ? 1.0f : 0.0f;
             f[32] = normalGain;
             f[33] = foamGain;
             f[34] = static_cast<float>(s.waterFluid);
@@ -568,7 +573,14 @@
             g.dev->CopyDescriptorsSimple(1, at(base + 3), t3, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, at(base + 4), t4, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, at(base + 5), g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, at(base + 6), g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if (t1IsZ && hwDepth)
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC hd = zSd;
+                hd.Format = DepthSrvFormat(hwDepth->format);
+                g.dev->CreateShaderResourceView(hwDepth->res, &hd, at(base + 6));
+            }
+            else
+                g.dev->CopyDescriptorsSimple(1, at(base + 6), g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, at(base + 7), u0, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, at(base + 8), u1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, at(base + 9), u2, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -580,7 +592,11 @@
         int tableOff = 0;
 
         if (ticks > 0)
+        {
             Require(m_zTarget, kSrvState);
+            if (hwDepth)
+                Require(hwDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
         m_list->SetComputeRootSignature(m_waterFluidRoot);
 
         for (int t = 0; t < ticks; t++)
