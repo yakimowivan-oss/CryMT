@@ -628,6 +628,18 @@
     void GiFrameCamera(const DlssSceneInfo* info)
     {
         m_pastScene = false;
+        if (info && info->valid && info->sceneVp[2] > 0 && info->sceneVp[3] > 0)
+        {
+            m_sceneExpectW = static_cast<UINT>(info->sceneVp[2]);
+            m_sceneExpectH = static_cast<UINT>(info->sceneVp[3]);
+        }
+        if (m_sceneCurFrame != m_frame)
+        {
+            Bind(m_sceneColorRtv, static_cast<Rtv12*>(nullptr));
+            Bind(m_sceneDepthDsv, static_cast<Dsv12*>(nullptr));
+            m_sceneVpCurValid = false;
+            m_sceneCurFrame = m_frame;
+        }
         if (info->valid && g_jitterPlaceholder)
             UpdateFrameTexture(info);
         if (info->valid)

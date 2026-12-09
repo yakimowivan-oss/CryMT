@@ -514,8 +514,8 @@ void RunTestCommands()
                 g_giControl.stream = v, keepGi = true;
             else if (_stricmp(name, "panel") == 0) // the panel shown 1 / 0 (tests hide it)
                 g_giControl.panel = v != 0, keepGi = true;
-            else if (_stricmp(name, "glowaa") == 0) // the glow's halos resolved over time 1 / 0
-                g_giControl.glowAa = v, keepGi = true;
+            else if (_stricmp(name, "glowaa") == 0) // glow AA: 0 off, 1 temporal clamped, 2 spatial (no trails)
+                g_giControl.glowAa = std::min(std::max(v, 0), 2), keepGi = true;
             else if (_stricmp(name, "taasharpen") == 0) // TAA: the output's sharpening 0..100 (50)
                 g_giControl.taaSharpen = v, keepGi = true;
             else if (_stricmp(name, "smaa") == 0) // SMAA 1x 1 / no anti-aliasing 0

@@ -1881,7 +1881,12 @@ void motion(uint3 id : SV_DispatchThreadID)
     {
         V = ViewPosAt(uv, d);
         float4 prevClip = mul(float4(V.xy, -V.z, 1), reproj);
-        mv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5 - uv;
+        if (prevClip.w > 1e-4)
+        {
+            float2 cand = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5 - uv;
+            if (all(isfinite(cand)))
+                mv = clamp(cand, -2.0, 2.0);
+        }
     }
     // Taken only where the object is this pixel's (its distance matches the scene's; the weapon's is in its own range)
     // and the move stays under a quarter of the screen a frame.
@@ -1920,6 +1925,8 @@ void motion(uint3 id : SV_DispatchThreadID)
         if (all(abs(bent) < 0.1) && all(bent == bent))
             mv += bent;
     }
+    if (!all(isfinite(mv)))
+        mv = 0;
     outTex[id.xy] = float4(mv, 0, 0);
 }
 

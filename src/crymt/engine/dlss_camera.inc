@@ -283,11 +283,17 @@ float g_jitterSign = 1.0f;
 uint64_t g_jitteredCameras[2], g_suspendedCameras; // main / weapon cameras given the jitter; cameras skipped while suspended
 float g_mainProjPlain[16], g_mainProjJittered[16]; // the main camera's projection this frame without / with the jitter
 uint32_t g_mainProjFrame = ~0u;                      // ... the scene (g_dlssFrame) they belong to
+uint32_t g_mainProjWidth = 0, g_mainProjHeight = 0;  // ... the viewport size it was built for
 uint64_t g_rejitteredLists;                          // batch lists whose projection lost the jitter, given it back
 bool g_jitterSuspended; // after the scene is handed over, until the next frame's first camera (or top-level flush)
+bool g_inTopFlush;      // true while inside top-level EF_EndEf3D replay on the render thread
 uint64_t g_flushUnsuspends; // flushes that ended the suspension themselves (the frame's level-0 camera not seen)
 bool g_topJittered;     // the projection on top of the stack carries this frame's jitter
 uint32_t g_topJitterWidth, g_topJitterHeight; // the size that jitter was made for (undone with the same)
+std::atomic<uint64_t> g_aaCamSkipLevel{0}, g_aaEditorVpRelaxed{0}, g_aaRejitterNear{0}, g_aaRejitterMiss{0}, g_aaFlushJitterFix{0};
+std::atomic<uint64_t> g_aaRefuse[7]{}; // 1..6 refuse reasons in DlssBeforeList
+uint32_t g_aaDiagLogLines = 0;
+bool g_jitterCheck;
 bool g_dlssReset = true;
 DWORD g_jitterSwitchTick;
 // CRYMT_DLSS_JITTER="seq:<start s>:<step s>:<mode>,<mode>,..." for image comparisons: each mode is two signs (x, y)
@@ -344,6 +350,24 @@ void ApplyJitter(float* proj, uint32_t width, uint32_t height, float scale)
 {
     proj[8] -= scale * 2.0f * g_jitterX / static_cast<float>(width);
     proj[9] += scale * 2.0f * g_jitterY / static_cast<float>(height);
+}
+
+bool ClearTopJitter(uintptr_t renderer)
+{
+    const bool hadFlag = g_topJittered;
+    g_topJittered = false;
+    if (!g_topJitterWidth || !g_topJitterHeight || (g_jitterX == 0.0f && g_jitterY == 0.0f))
+        return false;
+    float* p = **reinterpret_cast<float***>(renderer + kProjStackOffset);
+    const float expX = -2.0f * g_jitterX / static_cast<float>(g_topJitterWidth);
+    const float expY = 2.0f * g_jitterY / static_cast<float>(g_topJitterHeight);
+    if (!hadFlag && (std::fabs(p[8] - expX) > 1e-5f || std::fabs(p[9] - expY) > 1e-5f))
+        return false;
+    if (std::fabs(p[8] - expX) > 1e-5f || std::fabs(p[9] - expY) > 1e-5f)
+        return false;
+    ApplyJitter(p, g_topJitterWidth, g_topJitterHeight, -1.0f);
+    reinterpret_cast<void (*)(uintptr_t)>(kViewProjUpdateFn)(renderer);
+    return true;
 }
 
 // Forward+ test (DlssSceneInfo::fplusLamps): the level's point lamps without shadow maps, once a frame at its first main
@@ -440,6 +464,12 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
     const bool dlss = D3DLayerDlssScreen(&width, &height);
     if (!dlss && !D3DLayerScreen(&width, &height))
         return;
+    if (level > 1)
+    {
+        g_aaCamSkipLevel.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    int sceneVp[4] = {0, 0, static_cast<int>(width), static_cast<int>(height)};
     if (g_editor)
     {
         // The editor (GetMainViewport.patch): a preview shares the device and may have the camera's size, but only a
@@ -450,10 +480,14 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
         const int* vp = reinterpret_cast<const int*>(renderer + kViewportOffset);
         const float vpAspect = *reinterpret_cast<const float*>(camera + kCamAspect);
         if (!mainViewport || !ValidViewportRect(vp) || PackViewportRect(vp) != mainViewport ||
-            std::fabs(vpAspect - static_cast<float>(vp[2]) / static_cast<float>(vp[3])) > 0.02f || level > 1)
+            std::fabs(vpAspect - static_cast<float>(vp[2]) / static_cast<float>(vp[3])) > 0.02f)
             return;
         width = static_cast<uint32_t>(vp[2]);
         height = static_cast<uint32_t>(vp[3]);
+        sceneVp[0] = vp[0];
+        sceneVp[1] = vp[1];
+        sceneVp[2] = vp[2];
+        sceneVp[3] = vp[3];
     }
     g_topJittered = false;
     static float frameFov = 1.0f; // the frame's camera as the 3D engine sets it (level 0)
@@ -488,6 +522,7 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
         g_dlssScene.fov = fov;
         g_dlssScene.aspect = aspect;
         g_dlssScene.valid = 1;
+        memcpy(g_dlssScene.sceneVp, sceneVp, sizeof(sceneVp));
         g_dlssScene.shiftU = dlss ? g_jitterX / static_cast<float>(width) : 0.0f;
         g_dlssScene.shiftV = dlss ? g_jitterY / static_cast<float>(height) : 0.0f;
         if (level <= 1) // not a reflection's camera
@@ -547,6 +582,8 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
     {
         memcpy(g_mainProjJittered, proj, sizeof(g_mainProjJittered));
         g_mainProjFrame = g_dlssFrame;
+        g_mainProjWidth = width;
+        g_mainProjHeight = height;
     }
     g_topJittered = true;
     g_topJitterWidth = width;
@@ -560,23 +597,66 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
 // tests failed and the terrain went grey, flickering with the jitter). The jitter is put back on that exact matrix.
 void RejitterList(uintptr_t renderer)
 {
-    if (g_giControl.aaDebug == 5 || g_jitterSuspended || g_mainProjFrame != g_dlssFrame || (g_jitterX == 0.0f && g_jitterY == 0.0f) ||
-        *reinterpret_cast<const int*>(kRecurseLevel) != 1)
+    if (g_giControl.aaDebug == 5 || g_jitterSuspended || g_mainProjFrame != g_dlssFrame || !g_mainProjWidth || !g_mainProjHeight ||
+        (g_jitterX == 0.0f && g_jitterY == 0.0f) || *reinterpret_cast<const int*>(kRecurseLevel) != 1)
+        return;
+    const int list = *reinterpret_cast<const int*>(renderer + kBatchListOffset);
+    if (list >= kListHdrPostProcess && list <= 11)
         return;
     float* p = **reinterpret_cast<float***>(renderer + kProjStackOffset);
-    if (memcmp(p, g_mainProjPlain, sizeof(g_mainProjPlain)) != 0)
+    if (memcmp(p, g_mainProjPlain, sizeof(g_mainProjPlain)) == 0)
+    {
+        p[8] = g_mainProjJittered[8];
+        p[9] = g_mainProjJittered[9];
+        reinterpret_cast<void (*)(uintptr_t)>(kViewProjUpdateFn)(renderer);
+        g_topJittered = true;
+        g_topJitterWidth = g_mainProjWidth;
+        g_topJitterHeight = g_mainProjHeight;
+        g_rejitteredLists++;
         return;
-    p[8] = g_mainProjJittered[8];
-    p[9] = g_mainProjJittered[9];
-    reinterpret_cast<void (*)(uintptr_t)>(kViewProjUpdateFn)(renderer);
-    g_rejitteredLists++;
+    }
+    if (p[8] == 0.0f && p[9] == 0.0f && std::fabs(p[11] + 1.0f) < 1e-4f && std::fabs(p[15]) < 1e-4f)
+    {
+        const bool offDiagZero = std::fabs(p[1]) < 1e-5f && std::fabs(p[2]) < 1e-5f && std::fabs(p[3]) < 1e-5f &&
+                                 std::fabs(p[4]) < 1e-5f && std::fabs(p[6]) < 1e-5f && std::fabs(p[7]) < 1e-5f &&
+                                 std::fabs(p[12]) < 1e-5f && std::fabs(p[13]) < 1e-5f;
+        const bool sameScale = std::fabs(p[0] - g_mainProjPlain[0]) <= 1e-3f * std::fabs(g_mainProjPlain[0]) + 1e-5f &&
+                               std::fabs(p[5] - g_mainProjPlain[5]) <= 1e-3f * std::fabs(g_mainProjPlain[5]) + 1e-5f;
+        bool vpOk = true;
+        const int* vp = reinterpret_cast<const int*>(renderer + kViewportOffset);
+        if (g_editor)
+        {
+            const uint64_t mainViewport = g_mainViewport.load(std::memory_order_acquire);
+            vpOk = (mainViewport && ValidViewportRect(vp) && PackViewportRect(vp) == mainViewport) ||
+                   (vp[2] == static_cast<int>(g_mainProjWidth) && vp[3] == static_cast<int>(g_mainProjHeight));
+        }
+        if (offDiagZero && sameScale && vpOk)
+        {
+            p[8] = g_mainProjJittered[8];
+            p[9] = g_mainProjJittered[9];
+            reinterpret_cast<void (*)(uintptr_t)>(kViewProjUpdateFn)(renderer);
+            g_topJittered = true;
+            g_topJitterWidth = g_mainProjWidth;
+            g_topJitterHeight = g_mainProjHeight;
+            g_rejitteredLists++;
+            g_aaRejitterNear.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        g_aaRejitterMiss.fetch_add(1, std::memory_order_relaxed);
+        if (g_jitterCheck || g_aaDiagLogLines < 20)
+        {
+            g_aaDiagLogLines++;
+            FocusLog("rejitter miss frame %llu list %d vp %d,%d %dx%d p=%.5g,%.5g,%.5g,%.5g vs plain %.5g,%.5g",
+                     static_cast<unsigned long long>(g_frame), list, vp[0], vp[1], vp[2], vp[3], p[0], p[5], p[10], p[14],
+                     g_mainProjPlain[0], g_mainProjPlain[5]);
+        }
+    }
 }
 
 // CRYMT_JITTERCHECK=1 (diagnosis 2026-11-21, Sandbox X's game mode: in ~3 % of frames most of the scene went pale for one
 // frame with a temporal anti-aliasing): every top-scene batch list of the main renderer, after RejitterList, against this
 // frame's jitter; a frame with lists off it gets one focus line at its scene hand-over (g_frame matches the frame stream's
 // ids): per batch filter, lists without jitter / with another one.
-bool g_jitterCheck;
 uint32_t g_jcLists, g_jcNone[13], g_jcOther[13];
 float g_jcOtherX, g_jcOtherY;
 uint64_t g_jcFrames, g_jcBadFrames;
@@ -689,6 +769,7 @@ void DlssBeforeList(uintptr_t renderer)
         g_jcHdr++;
     if (g_dlssSceneFrame == g_dlssFrame)
     {
+        g_aaRefuse[1].fetch_add(1, std::memory_order_relaxed);
         g_jcRefuse = 1;
         return;
     }
@@ -696,19 +777,46 @@ void DlssBeforeList(uintptr_t renderer)
     {
         // The editor: only the main renderer's post-processing on the main viewport, with this frame's camera seen
         // (GetMainViewport.patch); a preview's does not hand its picture over as the scene.
+        const uintptr_t mainR = g_mainRenderer.load(std::memory_order_acquire);
         const uint64_t mainViewport = g_mainViewport.load(std::memory_order_acquire);
         const int* vp = reinterpret_cast<const int*>(renderer + kViewportOffset);
-        const int refuse = renderer != g_mainRenderer.load(std::memory_order_acquire) ? 2
-                           : !g_dlssScene.valid                                     ? 3
-                           : !mainViewport                                          ? 4
-                           : !ValidViewportRect(vp)                                 ? 5
-                           : PackViewportRect(vp) != mainViewport                   ? 6
-                                                                                    : 0;
+        int refuse = renderer != mainR               ? 2
+                     : !g_dlssScene.valid            ? 3
+                     : !mainViewport                 ? 4
+                     : !ValidViewportRect(vp)        ? 5
+                     : PackViewportRect(vp) != mainViewport ? 6
+                                                     : 0;
+        if (refuse == 6 && g_dlssScene.valid && g_mainProjFrame == g_dlssFrame && g_inTopFlush)
+        {
+            g_aaEditorVpRelaxed.fetch_add(1, std::memory_order_relaxed);
+            if (g_jitterCheck || g_aaDiagLogLines < 40)
+            {
+                g_aaDiagLogLines++;
+                FocusLog("aa diag frame %llu: editor vp relaxed before HDRPP (vp %d,%d %dx%d vs main %d,%d %ux%u)",
+                         static_cast<unsigned long long>(g_frame), vp[0], vp[1], vp[2], vp[3],
+                         static_cast<int16_t>(mainViewport), static_cast<int16_t>(mainViewport >> 16),
+                         static_cast<unsigned>(static_cast<uint16_t>(mainViewport >> 32)),
+                         static_cast<unsigned>(static_cast<uint16_t>(mainViewport >> 48)));
+            }
+            refuse = 0;
+        }
         if (refuse)
         {
+            g_aaRefuse[refuse].fetch_add(1, std::memory_order_relaxed);
             g_jcRefuse = refuse;
             memcpy(g_jcVp, vp, sizeof(g_jcVp));
             g_jcMainVp = mainViewport;
+            if (g_jitterCheck || g_aaDiagLogLines < 40)
+            {
+                g_aaDiagLogLines++;
+                FocusLog("aa diag frame %llu: DlssBeforeList refuse=%d vp %d,%d %dx%d main %d,%d %ux%u valid %d topFlush %d",
+                         static_cast<unsigned long long>(g_frame), refuse, vp[0], vp[1], vp[2], vp[3],
+                         static_cast<int16_t>(mainViewport), static_cast<int16_t>(mainViewport >> 16),
+                         static_cast<unsigned>(static_cast<uint16_t>(mainViewport >> 32)),
+                         static_cast<unsigned>(static_cast<uint16_t>(mainViewport >> 48)), g_dlssScene.valid ? 1 : 0, g_inTopFlush ? 1 : 0);
+            }
+            if (renderer == mainR && g_inTopFlush)
+                ClearTopJitter(renderer);
             return;
         }
     }
@@ -903,22 +1011,32 @@ void DlssBeforeList(uintptr_t renderer)
                  g_topJitterHeight);
     }
     JitterCheckScene();
+    // Commit deferred render targets and depth before hand-over so SceneDone sees the real targets.
+    reinterpret_cast<void(__fastcall*)(uintptr_t, int)>(kSetTargetsFn)(renderer, 0);
     D3DLayerSceneDone(&g_dlssScene);
     g_dlssScene.valid = 0;
     // Post-processing and the HUD see the camera without jitter: undo it on the current projection.
     // With the size the jitter was made for (the editor's viewport is not the screen's: GetMainViewport.patch).
-    uint32_t width, height;
-    if (g_topJittered && D3DLayerScreen(&width, &height) && g_topJitterWidth && g_topJitterHeight)
-    {
-        width = g_topJitterWidth;
-        height = g_topJitterHeight;
-        ApplyJitter(**reinterpret_cast<float***>(renderer + kProjStackOffset), width, height, -1.0f);
-        reinterpret_cast<void (*)(uintptr_t)>(kViewProjUpdateFn)(renderer);
-        g_topJittered = false;
-    }
+    ClearTopJitter(renderer);
     g_jitterSuspended = true;
     g_dlssFrame++;
     NextJitter();
+}
+
+void DlssFlushEnd(uintptr_t renderer)
+{
+    if (!g_dlssOn)
+        return;
+    if (ClearTopJitter(renderer))
+    {
+        g_aaFlushJitterFix.fetch_add(1, std::memory_order_relaxed);
+        g_jitterSuspended = true;
+        if (g_aaDiagLogLines < 40)
+        {
+            g_aaDiagLogLines++;
+            FocusLog("aa diag frame %llu: flush ended with jitter still on proj stack, cleared", static_cast<unsigned long long>(g_frame));
+        }
+    }
 }
 
 // LightSortHook's counts: frames sorted, with more than 32 lights in view, lights that came in for another; the most in view.
@@ -946,7 +1064,20 @@ void DlssWriteStats(FILE* f)
     fprintf(f, "\nlights: frames %llu, with more than 32 past the engine's tests %llu (most %d), lights that came in for another %llu\n",
             static_cast<unsigned long long>(g_lightPickFrames), static_cast<unsigned long long>(g_lightPickOver), g_lightPickMost,
             static_cast<unsigned long long>(g_lightPickSwaps));
-    fprintf(f, "dlss: batch lists given the jitter back (their projection had lost it) %llu\n", static_cast<unsigned long long>(g_rejitteredLists));
+    fprintf(f, "dlss: batch lists given the jitter back (their projection had lost it) %llu (nearZ/farZ fallback %llu, missed %llu)\n",
+            static_cast<unsigned long long>(g_rejitteredLists),
+            static_cast<unsigned long long>(g_aaRejitterNear.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_aaRejitterMiss.load(std::memory_order_relaxed)));
+    fprintf(f, "dlss: cam skip level>1 %llu, editor vp relaxed %llu, flush jitter fixes %llu, refuse[1..6] %llu %llu %llu %llu %llu %llu\n",
+            static_cast<unsigned long long>(g_aaCamSkipLevel.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_aaEditorVpRelaxed.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_aaFlushJitterFix.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_aaRefuse[1].load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_aaRefuse[2].load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_aaRefuse[3].load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_aaRefuse[4].load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_aaRefuse[5].load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_aaRefuse[6].load(std::memory_order_relaxed)));
     fprintf(f, "dlss: top-level flushes that ended the jitter's suspension (the frame's level-0 camera unseen) %llu\n",
             static_cast<unsigned long long>(g_flushUnsuspends));
     if (g_jitterCheck)

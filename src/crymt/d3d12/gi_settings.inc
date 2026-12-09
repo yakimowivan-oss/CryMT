@@ -571,11 +571,11 @@
 
     // The finished scene kept for the SSR's previous frame (the water's and the materials') where the GI, whose copy it is
     // otherwise, is off.
-    void SceneCopyDone(const DlssSceneInfo* info)
+    void SceneCopyDone(const DlssSceneInfo* info, TextureCore* colorOverride = nullptr, TextureCore* depthOverride = nullptr)
     {
-        if (!WaterSsrOn() || !GiSolidFill() || !info || !info->valid || !m_rtv[0])
+        TextureCore* color = colorOverride ? colorOverride : (m_rtv[0] && m_rtv[0]->info && !m_rtv[0]->info->buffer ? static_cast<TextureCore*>(m_rtv[0]->info) : nullptr);
+        if (!WaterSsrOn() || !GiSolidFill() || !info || !info->valid || !color)
             return;
-        auto* color = static_cast<TextureCore*>(m_rtv[0]->info);
         if (!color->res || color->samples != 1 || color->format != DXGI_FORMAT_R16G16B16A16_FLOAT)
             return;
         if (!m_sceneCopy || m_sceneCopyW != color->width || m_sceneCopyH != color->height || m_sceneCopyFormat != color->format)
@@ -607,7 +607,7 @@
             m_sceneCopyFormat = color->format;
             Log("SSR without the GI: the previous frame's scene %ux%u", m_sceneCopyW, m_sceneCopyH);
         }
-        TextureCore* depth = m_dsv ? static_cast<TextureCore*>(m_dsv->info) : nullptr;
+        TextureCore* depth = depthOverride ? depthOverride : (m_dsv ? static_cast<TextureCore*>(m_dsv->info) : nullptr);
         if (!CopySceneMasked(color, depth, m_sceneCopy, m_sceneCopyUav, color->width, color->height))
         {
             Require(color, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -619,27 +619,27 @@
         m_sceneCopyFrame = m_frame;
     }
 
-    void GiSceneDone(const DlssSceneInfo* info)
+    void GiSceneDone(const DlssSceneInfo* info, TextureCore* colorOverride = nullptr, TextureCore* depthOverride = nullptr)
     {
         if (!Gi().on)
-            SceneCopyDone(info);
-        if (!Gi().on || !GiSolidFill() || !info || !info->valid || !m_rtv[0] || !m_dsv)
+            SceneCopyDone(info, colorOverride, depthOverride);
+        TextureCore* color = colorOverride ? colorOverride : (m_rtv[0] && m_rtv[0]->info && !m_rtv[0]->info->buffer ? static_cast<TextureCore*>(m_rtv[0]->info) : nullptr);
+        TextureCore* depth = depthOverride ? depthOverride : (m_dsv && m_dsv->info && !m_dsv->info->buffer ? static_cast<TextureCore*>(m_dsv->info) : nullptr);
+        if (!Gi().on || !GiSolidFill() || !info || !info->valid || !color || !depth)
             return;
-        auto* color = static_cast<TextureCore*>(m_rtv[0]->info);
-        auto* depth = static_cast<TextureCore*>(m_dsv->info);
         if (depth->width < color->width || depth->height < color->height || color->samples != 1 || depth->samples != 1 ||
             !EnsureGi(color->width, color->height, color->format))
             return;
-        m_giSceneDepth = m_dsv->info;
+        m_giSceneDepth = depth;
         memcpy(m_giSun, info->sun, sizeof(m_giSun));
         memcpy(m_giLamps, info->lamps, sizeof(m_giLamps));
         m_giLampCount = std::min<uint32_t>(info->lampCount, kGiLamps);
         memcpy(m_giVisAreas, info->visAreas, sizeof(m_giVisAreas));
         m_giVisAreaCount = std::min<uint32_t>(info->visAreaCount, 16);
-        if (m_rtv[0]->info != m_giSceneColor)
+        if (color != m_giSceneColor)
         {
             m_giSceneColorPrev = m_giSceneColor;
-            m_giSceneColor = m_rtv[0]->info;
+            m_giSceneColor = color;
         }
         if (!m_giColorHasUav || !CopySceneMasked(color, depth, m_giColor, m_giColorUav, color->width, color->height))
         {

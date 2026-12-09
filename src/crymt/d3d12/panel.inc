@@ -109,6 +109,7 @@
     {
         static const char* const fullOpacity[] = {"КАК В ИГРЕ (БЛЕДНЕЮТ)|AS THE GAME (PALE)", "ИСПРАВЛЕНО|FIXED"};
         static const char* const onOff[] = {"ВЫКЛ|OFF", "ВКЛ|ON"};
+        static const char* const glowAaModes[] = {"ВЫКЛ|OFF", "ТЕМПОРАЛЬНЫЙ (КЛАМП)|TEMPORAL (CLAMPED)", "ПРОСТРАНСТВЕННЫЙ (БЕЗ ШЛЕЙФОВ)|SPATIAL (NO TRAILS)"};
         static const char* const nearShadows[] = {"SSS|SSS", "СТАРЫЕ 12 ШАГОВ|OLD 12 STEPS"};
         static const char* const ao[] = {"SSAO ИГРЫ|GAME'S SSAO", "GTAO"};
         static const char* const leafAo[] = {"GTAO, СЛАБЕЕ НА ЛИСТВЕ|GTAO, WEAKER ON LEAVES", "SSAO ИГРЫ|GAME'S SSAO", "GTAO ЦЕЛИКОМ НА ЛИСТВЕ|GTAO IN FULL ON LEAVES",
@@ -754,8 +755,8 @@
             {4, "Декали и стекло при >4 ламп|Decals, glass under >4 lights", 0, 1, 1, true, fullOpacity, 0, nullptr, [] { return CryMTFullOpacity(); },
              [] { return CryMTFullOpacityBase(); }, [](int v) { g_giControl.fullOpacity = v; }, true, nullptr},
             // The glow's halos resolved over time (glow.inc) and TAA's still lines (taa.hlsl), off to compare (2026-11-25).
-            {4, "Ореолы свечения без дрожания|Steady glow halos", 0, 1, 1, true, onOff, 0, nullptr, [] { return GlowAaOn() ? 1 : 0; },
-             [] { return GlowAaBase() ? 1 : 0; }, [](int v) { g_giControl.glowAa = v; }, true, nullptr},
+            {4, "Сглаживание Glow/Emissive|Glow/Emissive AA", 0, 2, 1, true, glowAaModes, 0, nullptr, [] { return GlowAaMode(); },
+             [] { return GlowAaBase(); }, [](int v) { g_giControl.glowAa = v; }, true, nullptr},
             {4, "TAA: тонкие линии в покое|TAA: thin still lines", 0, 1, 1, true, onOff, 0, nullptr, [] { return TaaStatic() > 0 ? 1 : 0; },
              [] { return TaaStaticBase() > 0 ? 1 : 0; }, [](int v) { g_giControl.taaStatic = v ? std::max(TaaStaticBase(), 5) : 0; }, true, nullptr},
             // The last tone curve: the engine's, Khronos PBR Neutral, AgX, AgX punchy (kTonemapDecl), to compare; the

@@ -177,7 +177,7 @@
     // The scene's depth at width x height for the GI: the depth target itself when it has that size (the game); the
     // editor's viewport (viewport 0 when it lies in the target, else the top-left corner) copied into an R32F texture of
     // that size when the depth target is the window's.
-    TextureCore* SceneDepth(TextureCore* depth, UINT width, UINT height)
+    TextureCore* SceneDepth(TextureCore* depth, UINT width, UINT height, const DlssSceneInfo* info = nullptr)
     {
         if (!depth || depth->samples != 1 || !width || !height || depth->width < width || depth->height < height)
             return nullptr;
@@ -185,16 +185,44 @@
             return depth;
         if (!EnsureDepthAlignPipeline())
             return nullptr;
+        const auto vpFits = [&](const D3D10_VIEWPORT& vp) {
+            return vp.Width == width && vp.Height == height && vp.TopLeftX >= 0 && vp.TopLeftY >= 0 &&
+                   static_cast<UINT>(vp.TopLeftX) + vp.Width <= depth->width &&
+                   static_cast<UINT>(vp.TopLeftY) + vp.Height <= depth->height;
+        };
         float rect[4] = {0, 0, static_cast<float>(width), static_cast<float>(height)};
-        if (m_numViewports)
+        if (m_numViewports && vpFits(m_vp10[0]))
         {
-            const D3D10_VIEWPORT& vp = m_vp10[0];
-            if (vp.Width && vp.Height && vp.TopLeftX + vp.Width <= depth->width && vp.TopLeftY + vp.Height <= depth->height)
+            rect[0] = static_cast<float>(m_vp10[0].TopLeftX);
+            rect[1] = static_cast<float>(m_vp10[0].TopLeftY);
+            rect[2] = static_cast<float>(m_vp10[0].Width);
+            rect[3] = static_cast<float>(m_vp10[0].Height);
+        }
+        else
+        {
+            if (m_numViewports)
             {
-                rect[0] = static_cast<float>(vp.TopLeftX);
-                rect[1] = static_cast<float>(vp.TopLeftY);
-                rect[2] = static_cast<float>(vp.Width);
-                rect[3] = static_cast<float>(vp.Height);
+                m_stats.aaDepthVpFix++;
+                LogLimited("depthvp", "scene depth: ignored viewport %d,%d %ux%u for %ux%u (depth %ux%u)",
+                           m_vp10[0].TopLeftX, m_vp10[0].TopLeftY, m_vp10[0].Width, m_vp10[0].Height,
+                           width, height, depth->width, depth->height);
+            }
+            if (m_sceneCurFrame == m_frame && m_sceneVpCurValid && vpFits(m_sceneVpCur))
+            {
+                rect[0] = static_cast<float>(m_sceneVpCur.TopLeftX);
+                rect[1] = static_cast<float>(m_sceneVpCur.TopLeftY);
+                rect[2] = static_cast<float>(m_sceneVpCur.Width);
+                rect[3] = static_cast<float>(m_sceneVpCur.Height);
+            }
+            else if (info && info->sceneVp[2] == static_cast<int32_t>(width) && info->sceneVp[3] == static_cast<int32_t>(height) &&
+                     info->sceneVp[0] >= 0 && info->sceneVp[1] >= 0 &&
+                     static_cast<UINT>(info->sceneVp[0] + info->sceneVp[2]) <= depth->width &&
+                     static_cast<UINT>(info->sceneVp[1] + info->sceneVp[3]) <= depth->height)
+            {
+                rect[0] = static_cast<float>(info->sceneVp[0]);
+                rect[1] = static_cast<float>(info->sceneVp[1]);
+                rect[2] = static_cast<float>(info->sceneVp[2]);
+                rect[3] = static_cast<float>(info->sceneVp[3]);
             }
         }
         if (!m_depthAligned.res || m_depthAligned.width != width || m_depthAligned.height != height)

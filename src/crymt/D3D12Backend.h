@@ -21,6 +21,13 @@ bool Dx12OwnsDevice(IUnknown* device);
 HRESULT Dx12CreateSwapChain(IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** out);
 void Dx12WriteStats(FILE* f, double frames);
 void Dx12ResetStats(); // test command crymt_statsreset: the census counts from the next Present on (one place, not the session)
+struct Dx12AaDiag
+{
+    uint64_t scenes, applied;
+    uint64_t skipNoBind, skipSize, skipInvalid, skipEvalFail;
+    uint64_t fallbackTarget, targetResets, depthVpFix;
+};
+void Dx12GetAaDiag(Dx12AaDiag* out);
 struct DlssSceneInfo;
 // Context thread: the scene is complete before HDR post-processing (DLSS runs here).
 void Dx12SceneDone(const DlssSceneInfo* info);

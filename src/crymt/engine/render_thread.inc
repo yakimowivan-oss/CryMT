@@ -78,6 +78,7 @@ void ExecuteCommand(Command& c)
             g_jitterSuspended = false;
             g_flushUnsuspends++;
         }
+        g_inTopFlush = true;
         FlushLightsBegin();
         g_flushStartTick = Now();
         g_phaseFrames++;
@@ -120,6 +121,8 @@ void ExecuteCommand(Command& c)
     }
     if (c.slot == kEndEf3DSlot)
     {
+        g_inTopFlush = false;
+        DlssFlushEnd(reinterpret_cast<uintptr_t>(renderer));
         if (g_threadLevel && GetCurrentThreadId() == g_rtTid)
             SetThreadRenderLevel(-1);
         GpuMark(kGpuAfterFlush << 28);
@@ -1991,7 +1994,7 @@ struct Overlay
     uint64_t lastFrame, lastMainWait, lastBarrierWait, lastRtBusy;
     std::vector<OverlayThread> threads;
     std::vector<uint64_t> coreIdle, coreTotal;
-    char lines[6][320];
+    char lines[7][320];
     int lineCount;
 };
 Overlay g_overlay;
@@ -2122,6 +2125,26 @@ void RefreshOverlay()
             o.coreTotal[i] = tot;
         }
         o.lineCount = line + 1;
+    }
+    if (g_dlssOn && o.lineCount < 7)
+    {
+        Dx12AaDiag d{};
+        Dx12GetAaDiag(&d);
+        snprintf(o.lines[o.lineCount++], sizeof(o.lines[0]),
+                 "AA: sc %llu ok %llu | skip nb %llu sz %llu inv %llu ef %llu | fb %llu rst %llu vp %llu | ref %llu/%llu/%llu/%llu/%llu lv %llu rjm %llu fj %llu",
+                 static_cast<unsigned long long>(d.scenes), static_cast<unsigned long long>(d.applied),
+                 static_cast<unsigned long long>(d.skipNoBind), static_cast<unsigned long long>(d.skipSize),
+                 static_cast<unsigned long long>(d.skipInvalid), static_cast<unsigned long long>(d.skipEvalFail),
+                 static_cast<unsigned long long>(d.fallbackTarget), static_cast<unsigned long long>(d.targetResets),
+                 static_cast<unsigned long long>(d.depthVpFix),
+                 static_cast<unsigned long long>(g_aaRefuse[2].load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_aaRefuse[3].load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_aaRefuse[4].load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_aaRefuse[5].load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_aaRefuse[6].load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_aaCamSkipLevel.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_aaRejitterMiss.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_aaFlushJitterFix.load(std::memory_order_relaxed)));
     }
     o.lastTick = now;
     o.lastFrame = g_frame;

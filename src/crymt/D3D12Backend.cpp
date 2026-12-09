@@ -699,12 +699,37 @@ public:
             RunMatSsr(false, true);
             PassNameEnd();
         }
+        const UINT expectW = info && info->sceneVp[2] > 0 ? static_cast<UINT>(info->sceneVp[2]) : m_sceneExpectW;
+        const UINT expectH = info && info->sceneVp[3] > 0 ? static_cast<UINT>(info->sceneVp[3]) : m_sceneExpectH;
+        auto* curColor = m_rtv[0] && m_rtv[0]->info && !m_rtv[0]->info->buffer ? static_cast<TextureCore*>(m_rtv[0]->info) : nullptr;
+        auto* curDepth = m_dsv && m_dsv->info && !m_dsv->info->buffer ? static_cast<TextureCore*>(m_dsv->info) : nullptr;
+        TextureCore* sceneColor = curColor;
+        TextureCore* sceneDepth = curDepth;
+        if (!IsMainSceneHdrTarget(curColor, curDepth, expectW, expectH) && m_sceneCurFrame == m_frame &&
+            m_sceneColorRtv && m_sceneDepthDsv && m_sceneColorRtv->info && m_sceneDepthDsv->info &&
+            !m_sceneColorRtv->info->buffer && !m_sceneDepthDsv->info->buffer)
+        {
+            auto* trackedColor = static_cast<TextureCore*>(m_sceneColorRtv->info);
+            auto* trackedDepth = static_cast<TextureCore*>(m_sceneDepthDsv->info);
+            if (IsMainSceneHdrTarget(trackedColor, trackedDepth, expectW, expectH))
+            {
+                sceneColor = trackedColor;
+                sceneDepth = trackedDepth;
+                m_stats.aaFallbackTarget++;
+                LogLimited("dlssfallback", "scene done: using tracked scene %ux%u (cur %ux%u fmt %d / depth %ux%u)",
+                           sceneColor->width, sceneColor->height,
+                           curColor ? curColor->width : 0, curColor ? curColor->height : 0,
+                           curColor ? static_cast<int>(curColor->format) : -1,
+                           curDepth ? curDepth->width : 0, curDepth ? curDepth->height : 0);
+            }
+        }
         m_stats.scenes++;
         if (m_postLog)
-            PostLogText("--- scene done", m_rtv[0] ? m_rtv[0]->info : nullptr, m_dsv ? m_dsv->info : nullptr);
+            PostLogText("--- scene done", sceneColor ? sceneColor : (m_rtv[0] ? m_rtv[0]->info : nullptr),
+                        sceneDepth ? sceneDepth : (m_dsv ? m_dsv->info : nullptr));
         m_pastScene = true;
         m_sceneForPresent = true;
-        m_doneColour = m_rtv[0] ? m_rtv[0]->info : nullptr;
+        m_doneColour = sceneColor ? static_cast<const ResourceInfo*>(sceneColor) : (m_rtv[0] ? m_rtv[0]->info : nullptr);
         m_doneWidth = 0;
         if (m_doneColour && !m_doneColour->buffer)
         {
@@ -720,7 +745,7 @@ public:
             m_note.jx = info->jitterX;
             m_note.jy = info->jitterY;
         }
-        GiSceneDone(info);
+        GiSceneDone(info, sceneColor, sceneDepth);
         GiCamera(info);
         m_giInScene = false; // until the next frame's camera
         // CRYMT_DLSS_NOEVAL: jitter alone, to check it; "after:N" from N seconds after start (a reference in the same run).
@@ -755,25 +780,29 @@ public:
         const int aaDebug = g_giControl.aaDebug; // the panel's temporal AA debug (GiControl.h)
         if (!(dlaa || useFsr || smaaT2x || taa) || !info || !info->valid || noEval || aaDebug == 4)
         {
-            if (SsmsOn() && m_rtv[0] && m_dsv && !m_rtv[0]->info->buffer && !m_dsv->info->buffer)
-                RunSsms(static_cast<TextureCore*>(m_rtv[0]->info), static_cast<TextureCore*>(m_dsv->info));
+            if ((dlaa || useFsr || smaaT2x || taa) && !noEval && aaDebug != 4 && (!info || !info->valid))
+                m_stats.aaSkipInvalid++;
+            if (SsmsOn() && sceneColor && sceneDepth)
+                RunSsms(sceneColor, sceneDepth);
             return;
         }
-        if (!m_rtv[0] || !m_dsv)
+        if (!sceneColor || !sceneDepth)
         {
+            m_stats.aaSkipNoBind++;
             LogLimited("dlssbind", "scene: no render target or depth bound, DLSS skipped");
             return;
         }
-        auto* color = static_cast<TextureCore*>(m_rtv[0]->info);
-        auto* depth = static_cast<TextureCore*>(m_dsv->info);
+        auto* color = sceneColor;
+        auto* depth = sceneDepth;
         // The editor draws a viewport's scene into a colour target smaller than its depth target (the window's): the
         // viewport's depth cut out at the colour's size (SceneDepth, R32F, as the GI's) serves the motion vectors and the
         // temporal anti-aliasing (2026-11-20; before, they were skipped there and the jitter alone shook the picture).
         if (aaDebug != 3 && color->samples == 1 && (color->width != depth->width || color->height != depth->height))
-            if (TextureCore* aligned = SceneDepth(depth, color->width, color->height))
+            if (TextureCore* aligned = SceneDepth(depth, color->width, color->height, info))
                 depth = aligned;
         if (color->width != depth->width || color->height != depth->height || color->samples != 1)
         {
+            m_stats.aaSkipSize++;
             LogLimited("dlsssize", "scene: color %ux%u and depth %ux%u differ, DLSS skipped", color->width, color->height, depth->width, depth->height);
             return;
         }
@@ -942,7 +971,10 @@ public:
         if (sanitized)
             m_barriers.push_back(Transition(m_dlssIn, kSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         if (!done)
+        {
+            m_stats.aaSkipEvalFail++;
             return;
+        }
         if (compare && m_dlssOut2)
         {
             // The right half from the comparison's DLSS; the halves meet at the screen's middle.
@@ -1118,6 +1150,24 @@ private:
     ID3D10Texture2D* m_foliageTex = nullptr;
     Rtv12* m_foliageRtv = nullptr;
     Rtv12* m_shadowMaskRtv = nullptr; // the deferred shadow pass's target (the sun's shadow in red), for GTAO
+    Rtv12* m_sceneColorRtv = nullptr; // main HDR scene color target tracked during the frame
+    Dsv12* m_sceneDepthDsv = nullptr; // main scene depth buffer tracked alongside m_sceneColorRtv
+    D3D10_VIEWPORT m_sceneVpCur{};
+    bool m_sceneVpCurValid = false;
+    uint64_t m_sceneCurFrame = ~0ull;
+    uint32_t m_sceneExpectW = 0, m_sceneExpectH = 0;
+    static bool IsMainSceneHdrTarget(const TextureCore* c, const TextureCore* d, UINT expectW, UINT expectH)
+    {
+        if (!c || !d || c->buffer || d->buffer || c->samples != 1 || d->samples != 1 || c->depthOrArray != 1 || c->mips != 1)
+            return false;
+        if (c->format != DXGI_FORMAT_R16G16B16A16_FLOAT && c->format != DXGI_FORMAT_R16G16B16A16_TYPELESS)
+            return false;
+        if (c->width < 64 || c->height < 64 || d->width < c->width || d->height < c->height)
+            return false;
+        if (expectW && expectH && (c->width != expectW || c->height != expectH))
+            return false;
+        return true;
+    }
     float m_ssaoParams[4] = {1, 0, 2, 2};  // the engine's SSAO pass's constants (NoteSsaoParams) and the last frame it drew
     uint64_t m_ssaoFrame = ~0ull;
     uint64_t m_maskSunFrame = ~0ull;  // the last frame it drew the sun (else its red is a lamp's)
@@ -2041,6 +2091,25 @@ void Dx12SceneDone(const DlssSceneInfo* info)
         dx12::g_device->SceneDone(info);
 }
 
+void Dx12GetAaDiag(Dx12AaDiag* out)
+{
+    if (!out)
+        return;
+    memset(out, 0, sizeof(*out));
+    if (!dx12::g_device)
+        return;
+    const dx12::Stats& s = dx12::g_device->m_stats;
+    out->scenes = s.scenes;
+    out->applied = s.dlssFrames + s.smaaT2x;
+    out->skipNoBind = s.aaSkipNoBind;
+    out->skipSize = s.aaSkipSize;
+    out->skipInvalid = s.aaSkipInvalid;
+    out->skipEvalFail = s.aaSkipEvalFail;
+    out->fallbackTarget = s.aaFallbackTarget;
+    out->targetResets = s.aaTargetResets;
+    out->depthVpFix = s.aaDepthVpFix;
+}
+
 void Dx12Camera(const DlssSceneInfo* info)
 {
     if (dx12::g_device)
@@ -2395,6 +2464,11 @@ void Dx12WriteStats(FILE* f, double frames)
             static_cast<unsigned long long>(s.dlssFrames), static_cast<unsigned long long>(s.motionPasses), static_cast<unsigned long long>(s.objectMotionPasses),
             static_cast<unsigned long long>(s.giPasses), static_cast<unsigned long long>(s.voxPasses), static_cast<unsigned long long>(s.giLateReads),
             static_cast<unsigned long long>(s.giOtherDepth));
+    fprintf(f, "  AA diag: skip noBind %llu size %llu invalid %llu evalFail %llu; fallbackTarget %llu, targetResets %llu, depthVpFix %llu\n",
+            static_cast<unsigned long long>(s.aaSkipNoBind), static_cast<unsigned long long>(s.aaSkipSize),
+            static_cast<unsigned long long>(s.aaSkipInvalid), static_cast<unsigned long long>(s.aaSkipEvalFail),
+            static_cast<unsigned long long>(s.aaFallbackTarget), static_cast<unsigned long long>(s.aaTargetResets),
+            static_cast<unsigned long long>(s.aaDepthVpFix));
     fprintf(f, "  GI geometry: z-prepass draws voxelized %.1f per frame (with their material %.1f), foliage left out %.1f, skipped without the camera matrix %.1f, other %.1f, without a pipeline %.1f; pipelines %llu\n",
             s.voxGeomDraws / frames, s.voxGeomMaterial / frames, s.voxGeomFoliage / frames, s.voxGeomNoCamera / frames, s.voxGeomSkipped / frames, s.voxGeomNoPso / frames, static_cast<unsigned long long>(s.voxGeomPsos));
     fprintf(f, "  GI geometry, z-prepass draws by their pixel shader: plain %.1f, diffuse map only %.1f, discard only (LOD dissolve) %.1f, discard and diffuse map (alpha test: foliage) %.1f per frame\n",

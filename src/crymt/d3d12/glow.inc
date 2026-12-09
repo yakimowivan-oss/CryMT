@@ -16,6 +16,7 @@
     TextureCore m_glowHist[2]{}, m_glowOut{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_glowHistSrv[2]{}, m_glowHistUav[2]{}, m_glowOutUav{};
     int m_glowCur = 0;
+    int m_glowPrevMode = -1;
     uint64_t m_glowScene = ~0ull; // the scene (m_stats.scenes) its history was last written in
 
     void NoteGlowCopy(TextureCore* t)
@@ -90,24 +91,28 @@
                EnsureSmaaTexture(m_glowOut, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, true, nullptr, &m_glowOutUav);
     }
 
-    static bool GlowAaBase()
+    static int GlowAaBase()
     {
-        static const bool on = [] {
+        static const int mode = [] {
             char v[8] = {};
-            return !(GetEnvironmentVariableA("CRYMT_GLOWAA", v, sizeof(v)) && atoi(v) == 0);
+            if (!GetEnvironmentVariableA("CRYMT_GLOWAA", v, sizeof(v)) || !v[0])
+                return 1;
+            const int n = atoi(v);
+            return n == 0 ? 0 : n == 2 ? 2 : 1;
         }();
-        return on;
+        return mode;
     }
-    static bool GlowAaOn()
+    static int GlowAaMode()
     {
         const int live = g_giControl.glowAa;
-        return live >= 0 ? live != 0 : GlowAaBase();
+        return live >= 0 ? std::min(std::max(live, 0), 2) : GlowAaBase();
     }
 
     // After DLAA, FSR or TAA at the scene's hand-over: the half-size glow copy resolved over time, back into itself.
     void RunGlow(const DlssSceneInfo& info, UINT sceneW, UINT sceneH, bool motion)
     {
-        if (!GlowAaOn() || m_glowCopyFrame != m_frame || !m_glowCopy || !m_dlssMvec)
+        const int mode = GlowAaMode();
+        if (mode == 0 || m_glowCopyFrame != m_frame || !m_glowCopy || !m_dlssMvec)
             return;
         TextureCore* copy = m_glowCopy;
         const UINT w = copy->width, h = copy->height;
@@ -119,7 +124,8 @@
         }
         if (!EnsureGlow(w, h))
             return;
-        const bool reset = info.reset || m_glowScene == ~0ull || m_glowScene + 1 != m_stats.scenes;
+        const bool reset = info.reset || m_glowScene == ~0ull || m_glowScene + 1 != m_stats.scenes || m_glowPrevMode != mode;
+        m_glowPrevMode = mode;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         while (!m_srvRing.TryAlloc(5, cpu, gpu))
@@ -142,7 +148,8 @@
         g.dev->CopyDescriptorsSimple(1, at(3), m_glowHistUav[m_glowCur], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         g.dev->CopyDescriptorsSimple(1, at(4), m_glowOutUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         const float c[16] = {static_cast<float>(w), static_cast<float>(h), 1.0f / w, 1.0f / h, info.jitterX * 0.5f, info.jitterY * 0.5f, reset ? 1.0f : 0.0f,
-                             motion ? 1.0f : 0.0f, static_cast<float>(sceneW), static_cast<float>(sceneH), 0.06f, 0.5f, 4.0f, 0.03f, 0.0f, 0.0f};
+                             motion ? 1.0f : 0.0f, static_cast<float>(sceneW), static_cast<float>(sceneH), 0.08f, 0.65f, 3.0f, 0.02f,
+                             static_cast<float>(mode), 0.08f};
         PassName("CryMT glow resolve");
         m_list->SetComputeRootSignature(m_glowRoot);
         m_list->SetComputeRoot32BitConstants(0, 16, c, 0);

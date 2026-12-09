@@ -54,4 +54,5 @@ struct DlssSceneInfo
     uint32_t waterSplashCount;
     uint32_t padOcean[2];
     float waterSplashes[8][4]; // world x, world y, strength, radius
+    int32_t sceneVp[4];        // x, y, width, height of the main scene viewport (0 when unknown)
 };

@@ -52,6 +52,13 @@ void D3DLayerSceneDone(const DlssSceneInfo* info);
 void D3DLayerCamera(const DlssSceneInfo* info);
 void D3DLayerPassName(const char* text); // a pass name for frame debuggers, in stream order (null ends it)
 bool D3DLayerDlssScreen(uint32_t* width, uint32_t* height);
+struct Dx12AaDiag
+{
+    uint64_t scenes, applied;
+    uint64_t skipNoBind, skipSize, skipInvalid, skipEvalFail;
+    uint64_t fallbackTarget, targetResets, depthVpFix;
+};
+void Dx12GetAaDiag(Dx12AaDiag* out);
 void Dx12CaptureNow(int frames, int flags); // D3D12Backend.cpp: the capture key
 void Dx12SetObjectMotion(bool on);           // D3D12Backend.cpp: object velocities in DLSS's motion vectors
 bool Dx12DlssActive();                       // D3D12Backend.cpp: DLSS runs (Streamline started on an RTX card)

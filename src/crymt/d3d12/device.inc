@@ -443,6 +443,8 @@ void Device::SyncStreamBindMode(bool want)
     visit(m_depth);
     visit(m_raster);
     visit(m_shadowMaskRtv);
+    visit(m_sceneColorRtv);
+    visit(m_sceneDepthDsv);
     for (SunMap& s : m_sunMaps)
         visit(s.view);
     g_streamBindActive = want;
@@ -855,6 +857,32 @@ bool Device::ApplyOnce(bool indexed)
             PassNameEnd();
         }
         UnbindReflTargets();
+    }
+    if (m_giInScene && !m_pastScene && !m_engineCubePass && !m_glowList && !(m_vs && m_vs->motionBlur) && m_rtv[0] && m_dsv)
+    {
+        const auto* c = m_rtv[0]->info && !m_rtv[0]->info->buffer ? static_cast<const TextureCore*>(m_rtv[0]->info) : nullptr;
+        const auto* d = m_dsv->info && !m_dsv->info->buffer ? static_cast<const TextureCore*>(m_dsv->info) : nullptr;
+        if (IsMainSceneHdrTarget(c, d, m_sceneExpectW, m_sceneExpectH))
+        {
+            const bool accept = m_sceneExpectW != 0 || !m_sceneColorRtv ||
+                                (c->width * c->height >= static_cast<const TextureCore*>(m_sceneColorRtv->info)->width *
+                                                             static_cast<const TextureCore*>(m_sceneColorRtv->info)->height);
+            if (accept)
+            {
+                if (m_sceneColorRtv != m_rtv[0])
+                    Bind(m_sceneColorRtv, m_rtv[0]);
+                if (m_sceneDepthDsv != m_dsv)
+                    Bind(m_sceneDepthDsv, m_dsv);
+                if (m_numViewports > 0 && static_cast<UINT>(m_vp10[0].Width) == c->width && static_cast<UINT>(m_vp10[0].Height) == c->height &&
+                    m_vp10[0].TopLeftX >= 0 && m_vp10[0].TopLeftY >= 0 &&
+                    static_cast<UINT>(m_vp10[0].TopLeftX) + m_vp10[0].Width <= d->width &&
+                    static_cast<UINT>(m_vp10[0].TopLeftY) + m_vp10[0].Height <= d->height)
+                {
+                    m_sceneVpCur = m_vp10[0];
+                    m_sceneVpCurValid = true;
+                }
+            }
+        }
     }
     if (m_glowList && m_rtv[0])
     {

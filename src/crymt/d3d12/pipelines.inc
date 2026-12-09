@@ -267,6 +267,7 @@ struct Stats
     uint64_t vfogVolDraws, vfogLocalRuns, ssmsRuns; // local FogVolume draws, local-only vfog runs, SSMS runs
     uint64_t waterShadowDraws, waterShadowRuns;     // water shadow draws, atlas dispatch runs
     uint64_t waterFluidDraws, waterFluidRuns;       // water fluid draws, simulation runs
+    uint64_t aaSkipNoBind, aaSkipSize, aaSkipInvalid, aaSkipEvalFail, aaFallbackTarget, aaTargetResets, aaDepthVpFix;
 };
 
 // GPU busy time: a timestamp at the start and the end of every main list, resolved with the list.

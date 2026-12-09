@@ -7,6 +7,12 @@
     {
         if (m_dlssOut && width == m_dlssWidth && height == m_dlssHeight && format == m_dlssFormat)
             return true;
+        if (m_dlssOut)
+        {
+            m_stats.aaTargetResets++;
+            Log("DLSS targets reset: %ux%u fmt %d -> %ux%u fmt %d", m_dlssWidth, m_dlssHeight, static_cast<int>(m_dlssFormat),
+                width, height, static_cast<int>(format));
+        }
         DeferRelease(m_dlssOut);
         DeferRelease(m_dlssMvec);
         DeferRelease(m_dlssIn);
