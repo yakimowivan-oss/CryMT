@@ -733,15 +733,20 @@ void build(uint3 id : SV_DispatchThreadID)
   if (terrMap.w > 0.5)
   {
     float dC  = eC.a;
-    float dL1 = LoadClampedExtra(c + int2(-3, 0)).a, dR1 = LoadClampedExtra(c + int2( 3, 0)).a;
-    float dD1 = LoadClampedExtra(c + int2( 0,-3)).a, dU1 = LoadClampedExtra(c + int2( 0, 3)).a;
-    float dL2 = LoadClampedExtra(c + int2(-7, 0)).a, dR2 = LoadClampedExtra(c + int2( 7, 0)).a;
-    float dD2 = LoadClampedExtra(c + int2( 0,-7)).a, dU2 = LoadClampedExtra(c + int2( 0, 7)).a;
+    float dL1 = LoadClampedExtra(c + int2(-2, 0)).a, dR1 = LoadClampedExtra(c + int2( 2, 0)).a;
+    float dD1 = LoadClampedExtra(c + int2( 0,-2)).a, dU1 = LoadClampedExtra(c + int2( 0, 2)).a;
+    float dL2 = LoadClampedExtra(c + int2(-4, 0)).a, dR2 = LoadClampedExtra(c + int2( 4, 0)).a;
+    float dD2 = LoadClampedExtra(c + int2( 0,-4)).a, dU2 = LoadClampedExtra(c + int2( 0, 4)).a;
     float dSmooth = (4.0 * dC + 2.0 * (dL1 + dR1 + dD1 + dU1) + (dL2 + dR2 + dD2 + dU2)) * (1.0 / 16.0);
-    float2 gD1 = float2(dR1 - dL1, dU1 - dD1) / (6.0 * grid.z);
-    float2 gD2 = float2(dR2 - dL2, dU2 - dD2) / (14.0 * grid.z);
+    float2 gD1 = float2(dR1 - dL1, dU1 - dD1) / (4.0 * grid.z);
+    float2 gD2 = float2(dR2 - dL2, dU2 - dD2) / (8.0 * grid.z);
     float rawSlope = length(0.55 * gD1 + 0.45 * gD2);
     shoreDist = clamp(dSmooth / clamp(rawSlope, 0.08, 0.24), -16.0, 48.0);
+    if (dC < 0.0)
+      shoreDist = min(shoreDist, dC / 0.12);
+    else if (dC > 0.0)
+      shoreDist = max(shoreDist, dC / 0.22);
+    shoreDist = clamp(shoreDist, -16.0, 48.0);
   }
 
   float hSmooth = (
@@ -777,5 +782,13 @@ void build(uint3 id : SV_DispatchThreadID)
     nextOut[int2(id.x, 1539)] = float4(weather.x, weather.y, oceanAnim.z, oceanAnim.x);
   else if (id.y == 0 && id.x >= 16 && id.x < 20)
     nextOut[int2(id.x, 1539)] = float4(oceanAnim.y, extra.z, envMeta.x, envMeta.y);
+  else if (id.y == 0 && id.x >= 20 && id.x < 24)
+  {
+    float tFloor = floor(sim.w);
+    float tHi = floor(tFloor / 1024.0) * 1024.0;
+    float tLo = tFloor - tHi;
+    float tFrac = sim.w - tFloor;
+    nextOut[int2(id.x, 1539)] = float4(tLo, tFrac, tHi, 0.0);
+  }
 }
 )CRYMT"

@@ -712,7 +712,7 @@
 
         // 4. build (every rendered frame so eye-relative grid origin stays exact on 145+ FPS even when ticks == 0)
         const D3D12_GPU_VIRTUAL_ADDRESS cbBuild =
-            fillCb(m_waterFluidGrid[0], m_waterFluidGrid[1], 0, 0, false, m_waterFluidSimTime, 0.0f, 0u);
+            fillCb(m_waterFluidGrid[0], m_waterFluidGrid[1], 0, 0, false, m_waterFluidSimTime + m_waterFluidAccum, 0.0f, 0u);
         if (!cbBuild)
             return;
         fillTable(tableOff, m_waterFluidSrv[cur], false, m_waterVelSrv[velCur], m_waterExtraSrv[extCur], g_nullSrv,
