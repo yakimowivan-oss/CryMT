@@ -968,6 +968,8 @@ public:
     int waterShadowSlot = -1; // CryMT_WaterShadowSampler (sun shadow atlas on water)
     int waterFluidSlot = -1;  // CryMT_WaterFluidSampler (interactive ocean ripples & foam)
     int waterFluidSamplerSlot = -1; // CryMT_WaterFluidSampler sampler slot (forced linear clamp in VS & PS)
+    int riverFluidSlot = -1;  // CryMT_RiverFluidSampler (local 256x256 river/lake layer or ocean fallback)
+    int riverFluidSamplerSlot = -1; // CryMT_RiverFluidSampler sampler slot (forced linear clamp in PS)
     int postParamSlot = -1; // the patched final HDR pass's CryMT_PostParamSampler slot (tone mapping: UpdatePostParams)
     int pbrSlot = -1;       // CryMT_PbrSampler (_ra.dds)
     int pbrEmisSlot = -1;   // CryMT_PbrEmisTex (_emis.dds)
@@ -1088,6 +1090,10 @@ public:
                 waterFluidSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "CryMT_WaterFluidSampler") == 0)
                 waterFluidSamplerSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_RiverFluidSampler") == 0)
+                riverFluidSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "CryMT_RiverFluidSampler") == 0)
+                riverFluidSamplerSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "rainEnvMap") == 0)
                 rainPass = true;
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PostParamSampler") == 0)

@@ -343,6 +343,10 @@ const char* const kWaterFluidShader =
 #include "shaders/waterfluid.hlsl"
     ;
 
+const char* const kRiverFluidShader =
+#include "shaders/riverfluid.hlsl"
+    ;
+
 // The depth pyramid for screen-space reflections (RunHiz): level 0 = near / view depth from the z-prepass's linear depth
 // (w / far), 0 for the sky and the first-person view (the hardware depth under 0.1: rays pass it); each further level the
 // largest of 2x2 (inverted depth: the nearest). Constants: x, y the level's size, z, w the source level's size, near / far,
@@ -1413,6 +1417,10 @@ private:
     float m_giOceanParams0[4] = {}, m_giOceanParams1[4] = {};
     uint32_t m_giOceanParamsValid = 0, m_giSplashCount = 0;
     float m_giSplashes[8][4] = {};
+    float m_giSplashZ[8] = {};
+    float m_giNearWaterZ = -1e9f, m_giNearWaterFlow[2] = {};
+    bool m_giNearWaterValid = false;
+    uint64_t m_waterSplashConsumedFrame = ~0ull, m_riverSplashConsumedFrame = ~0ull;
     TextureCore m_waterFluid[2]{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_waterFluidSrv[2]{}, m_waterFluidUav[2]{};
     TextureCore m_waterVel[2]{};
@@ -1470,6 +1478,26 @@ private:
     UINT m_waterMeshIndexCount = 0;
     bool m_waterMeshFailed = false;
     uint64_t m_waterMeshDraws = 0;
+    TextureCore m_riverFluid[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_riverFluidSrv[2]{}, m_riverFluidUav[2]{};
+    TextureCore m_riverVel[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_riverVelSrv[2]{}, m_riverVelUav[2]{};
+    TextureCore m_riverFluidOut{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_riverFluidOutSrv{}, m_riverFluidOutUav{};
+    ID3D12PipelineState* m_riverInitPso = nullptr;
+    ID3D12PipelineState* m_riverFluxPso = nullptr;
+    ID3D12PipelineState* m_riverHeightPso = nullptr;
+    ID3D12PipelineState* m_riverBuildPso = nullptr;
+    bool m_riverFluidFailed = false, m_riverFluidValid = false;
+    int m_riverFluidCur = 0, m_riverFluidVelCur = 0, m_riverFluidWarmup = 0;
+    int m_riverFluidGrid[2] = {};
+    double m_riverFluidPrevEye[2] = {};
+    float m_riverFluidPrevLevel = -1e9f;
+    float m_riverFluidAccum = 0.0f, m_riverFluidSimTime = 0.0f;
+    UINT m_riverFluidRtW = 0, m_riverFluidRtH = 0;
+    uint64_t m_riverFluidTriedFrame = ~0ull, m_riverFluidFrame = ~0ull;
+    const ResourceInfo* m_riverFluidTarget = nullptr;
+    uint64_t m_riverFluidRuns = 0, m_riverFluidDraws = 0;
     ID3D12PipelineState* m_giPso = nullptr;       // trace
     ID3D12PipelineState* m_giPsoFilter = nullptr; // blur + temporal blend
     ID3D12Resource* m_giRaw = nullptr;            // traced result before the filter (unordered access between passes)
@@ -1742,14 +1770,16 @@ public:
     uint32_t WaterShadowCascadesUsed() const { return m_waterShadowCascadesUsed; }
     void WriteWaterFluidStats(FILE* f, const Stats& s) const
     {
-        fprintf(f, "  water fluid: runs %llu, draws %llu, meshDraws %llu (oceanAnim=%u wind=%.1f ws=%.2f wa=%.2f sz=%.2f dir=%.2f,%.2f rainFrame=%lld terr=(ready=%d uploads=%llu depth=%.1f..%.1f))\n",
+        fprintf(f, "  water fluid: runs %llu, draws %llu, meshDraws %llu (oceanAnim=%u wind=%.1f ws=%.2f wa=%.2f sz=%.2f dir=%.2f,%.2f rainFrame=%lld terr=(ready=%d uploads=%llu depth=%.1f..%.1f)); river fluid: runs %llu, draws %llu (nearValid=%d nearZ=%.2f flow=%.2f,%.2f)\n",
                 static_cast<unsigned long long>(s.waterFluidRuns), static_cast<unsigned long long>(s.waterFluidDraws),
                 static_cast<unsigned long long>(m_waterMeshDraws),
                 m_giOceanParamsValid, m_giOceanParams0[1], m_giOceanParams0[2], m_giOceanParams0[3], m_giOceanParams1[0],
                 m_giOceanParams1[1], m_giOceanParams1[2],
                 m_rainSeenFrame == ~0ull ? -1LL : static_cast<long long>(m_rainSeenFrame),
                 m_waterTerrainReady ? 1 : 0, static_cast<unsigned long long>(m_waterTerrainUploads),
-                m_waterTerrainMinD, m_waterTerrainMaxD);
+                m_waterTerrainMinD, m_waterTerrainMaxD,
+                static_cast<unsigned long long>(m_riverFluidRuns), static_cast<unsigned long long>(m_riverFluidDraws),
+                m_giNearWaterValid ? 1 : 0, m_giNearWaterZ, m_giNearWaterFlow[0], m_giNearWaterFlow[1]);
     }
     // GPU time per pass (CRYMT_GPUPASSES=1 with CRYMT_MARKERS): a timestamp at the start and end of every main list and at
     // every pass name boundary; each span counts for the innermost open name, or "after <last closed name>" between

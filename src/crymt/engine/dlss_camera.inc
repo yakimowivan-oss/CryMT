@@ -52,7 +52,7 @@ void NoteCamera(uintptr_t caller, int level, bool real, const uint8_t* camera)
 DlssSceneInfo g_dlssScene; // render thread: the main camera of the scene being rendered
 
 SRWLOCK g_waterSplashLock = SRWLOCK_INIT;
-float g_waterSplashes[32][4]{};
+float g_waterSplashes[32][5]{};
 uint32_t g_waterSplashWrite = 0;
 uint32_t g_waterSplashRead = 0;
 std::atomic<uint64_t> g_waterSplashHits{0};
@@ -62,7 +62,7 @@ static AddWaterSplashFn g_origAddWaterSplash = nullptr;
 
 static void __fastcall HookAddWaterSplash(void* self, const float* vPos, int eST, float fForce, int Id)
 {
-    if (vPos && std::isfinite(vPos[0]) && std::isfinite(vPos[1]))
+    if (vPos && std::isfinite(vPos[0]) && std::isfinite(vPos[1]) && std::isfinite(vPos[2]))
     {
         const float f = std::min(std::max(std::fabs(fForce), 0.05f), 25.0f);
         // Scale impulse & radius from force (gentle steps/small ripples for f < 1.5, full blast for vehicles/explosions)
@@ -76,6 +76,7 @@ static void __fastcall HookAddWaterSplash(void* self, const float* vPos, int eST
         g_waterSplashes[idx][1] = vPos[1];
         g_waterSplashes[idx][2] = strength;
         g_waterSplashes[idx][3] = radius;
+        g_waterSplashes[idx][4] = vPos[2];
         ReleaseSRWLockExclusive(&g_waterSplashLock);
         g_waterSplashHits.fetch_add(1, std::memory_order_relaxed);
     }
@@ -534,6 +535,9 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
             g_dlssScene.frameTime = g_timerSnap ? g_tFrame[0] : 0.0f;
             g_dlssScene.time = g_timerSnap ? g_tCurr[0] : 0.0f;
             void* eng = *reinterpret_cast<void**>(k3DEngineGlobal);
+            g_dlssScene.nearWaterValid = 0;
+            g_dlssScene.nearWaterZ = -1e9f;
+            g_dlssScene.nearWaterFlow[0] = g_dlssScene.nearWaterFlow[1] = 0.0f;
             if (eng)
             {
                 EnsureWaterSplashHook(eng);
@@ -551,6 +555,50 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
                 {
                     g_dlssScene.oceanParamsValid = 0;
                 }
+                if (g_giControl.waterFluid.load(std::memory_order_relaxed) > 0)
+                {
+                    using GetWaterLevelFn = float(__fastcall*)(void*, const float*, float*);
+                    auto getWaterLevel = reinterpret_cast<GetWaterLevelFn>((*reinterpret_cast<void* const* const*>(eng))[27]);
+                    if (getWaterLevel)
+                    {
+                        static constexpr float kProbeOff[13][2] = {
+                            {0.0f, 0.0f},   {6.0f, 0.0f},  {-6.0f, 0.0f},  {0.0f, 6.0f},   {0.0f, -6.0f},
+                            {14.0f, 0.0f}, {-14.0f, 0.0f}, {0.0f, 14.0f},  {0.0f, -14.0f}, {10.0f, 10.0f},
+                            {-10.0f, 10.0f}, {10.0f, -10.0f}, {-10.0f, -10.0f}};
+                        float bestDist2 = 1e9f;
+                        float bestDz = 1e9f;
+                        float bestZ = -1e9f, bestFx = 0.0f, bestFy = 0.0f;
+                        bool found = false;
+                        for (const auto& off : kProbeOff)
+                        {
+                            const float pt[3] = {g_dlssScene.camPos[0] + off[0], g_dlssScene.camPos[1] + off[1], g_dlssScene.camPos[2]};
+                            float flow[3] = {};
+                            const float wl = getWaterLevel(eng, pt, flow);
+                            if (std::isfinite(wl) && wl > -1e4f && wl < 1e4f && std::fabs(wl - g_dlssScene.camPos[2]) < 35.0f &&
+                                (g_dlssScene.oceanLevel <= -1e5f || std::fabs(wl - g_dlssScene.oceanLevel) > 1.0f))
+                            {
+                                const float d2 = off[0] * off[0] + off[1] * off[1];
+                                const float dz = std::fabs(wl - g_dlssScene.camPos[2]);
+                                if (!found || d2 < bestDist2 - 1e-3f || (std::fabs(d2 - bestDist2) <= 1e-3f && dz < bestDz))
+                                {
+                                    found = true;
+                                    bestDist2 = d2;
+                                    bestDz = dz;
+                                    bestZ = wl;
+                                    bestFx = std::isfinite(flow[0]) ? flow[0] : 0.0f;
+                                    bestFy = std::isfinite(flow[1]) ? flow[1] : 0.0f;
+                                }
+                            }
+                        }
+                        if (found)
+                        {
+                            g_dlssScene.nearWaterZ = bestZ;
+                            g_dlssScene.nearWaterFlow[0] = bestFx;
+                            g_dlssScene.nearWaterFlow[1] = bestFy;
+                            g_dlssScene.nearWaterValid = 1;
+                        }
+                    }
+                }
             }
             else
             {
@@ -566,7 +614,11 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
             }
             const uint32_t take = avail > 8u ? 8u : avail;
             for (uint32_t i = 0; i < take; i++)
-                memcpy(g_dlssScene.waterSplashes[i], g_waterSplashes[(g_waterSplashRead + i) & 31u], 4 * sizeof(float));
+            {
+                const uint32_t idx = (g_waterSplashRead + i) & 31u;
+                memcpy(g_dlssScene.waterSplashes[i], g_waterSplashes[idx], 4 * sizeof(float));
+                g_dlssScene.waterSplashZ[i] = g_waterSplashes[idx][4];
+            }
             g_waterSplashRead += take;
             ReleaseSRWLockExclusive(&g_waterSplashLock);
             g_dlssScene.waterSplashCount = take;

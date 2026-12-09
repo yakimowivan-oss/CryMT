@@ -55,4 +55,8 @@ struct DlssSceneInfo
     uint32_t padOcean[2];
     float waterSplashes[8][4]; // world x, world y, strength, radius
     int32_t sceneVp[4];        // x, y, width, height of the main scene viewport (0 when unknown)
+    float waterSplashZ[8];     // world z for each entry in waterSplashes[0..waterSplashCount-1]
+    float nearWaterZ;          // nearest non-ocean river/lake surface Z near camera (from I3DEngine::GetWaterLevel)
+    float nearWaterFlow[2];    // horizontal flow direction/velocity from GetWaterLevel(pvPos, pvFlowDir)
+    uint32_t nearWaterValid;   // 1 when a water volume/river exists near camera with |nearWaterZ - oceanLevel| > 1.0m
 };

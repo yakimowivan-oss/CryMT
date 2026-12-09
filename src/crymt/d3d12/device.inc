@@ -811,6 +811,27 @@ bool Device::ApplyOnce(bool indexed)
             PassNameEnd();
         }
     }
+    if (m_ps && m_ps->riverFluidSlot >= 0)
+    {
+        m_riverFluidDraws++;
+        const bool wantRiverLayer = Gi().on && Gi().waterFluid > 0 && m_giNearWaterValid && !m_engineCubePass &&
+                                    (m_giOceanLevel <= -1e5f || std::fabs(m_giNearWaterZ - m_giOceanLevel) > 1.0f);
+        if (wantRiverLayer)
+        {
+            if (m_riverFluidTriedFrame != m_frame)
+            {
+                PassName("CryMT RiverFluid");
+                RunRiverFluid();
+                PassNameEnd();
+            }
+        }
+        else if (m_waterFluidTriedFrame != m_frame && !m_engineCubePass)
+        {
+            PassName("CryMT WaterFluid");
+            RunWaterFluid();
+            PassNameEnd();
+        }
+    }
     if (!m_vs || m_topology == D3D10_PRIMITIVE_TOPOLOGY_UNDEFINED)
     {
         m_stats.skippedDraws++;
@@ -1171,6 +1192,17 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOut.res && !isBoundOutput(&m_waterFluidOut))
             Require(&m_waterFluidOut, kSrvState);
     }
+    if (s == kPS && m_ps && m_ps->riverFluidSlot >= 0)
+    {
+        const bool riverValid = m_riverFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                m_rtv[0]->info == m_riverFluidTarget && m_riverFluidOut.res && !isBoundOutput(&m_riverFluidOut);
+        const bool oceanValid = m_waterFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOut.res && !isBoundOutput(&m_waterFluidOut);
+        if (riverValid)
+            Require(&m_riverFluidOut, kSrvState);
+        else if (oceanValid)
+            Require(&m_waterFluidOut, kSrvState);
+    }
     // A material's .pbr _ra.dds in place of Textures/CryMT/pbr.dds (Illum's CryMT_PbrSampler), found by the diffuse texture
     // it draws with (Dx12PbrRegister); the placeholder stays where there is none (its alpha 0: the shader keeps the .mtl's).
     Srv12* pbrView = nullptr;
@@ -1323,11 +1355,19 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                                        m_rtv[0]->info == m_waterShadowTarget && m_waterShadowSrv.ptr;
                     src[m_ps->waterShadowSlot] = valid ? m_waterShadowSrv : g_nullSrv;
                 }
-                if (m_ps->waterFluidSlot >= 0 && static_cast<UINT>(m_ps->waterFluidSlot) < kTableSrvs)
+                if (static_cast<UINT>(m_ps->waterFluidSlot) < kTableSrvs)
                 {
                     const bool valid = m_waterFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
                                        m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
                     src[m_ps->waterFluidSlot] = valid ? m_waterFluidOutSrv : g_nullSrv;
+                }
+                if (m_ps->riverFluidSlot >= 0 && static_cast<UINT>(m_ps->riverFluidSlot) < kTableSrvs)
+                {
+                    const bool riverValid = m_riverFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                            m_rtv[0]->info == m_riverFluidTarget && m_riverFluidOutSrv.ptr;
+                    const bool oceanValid = m_waterFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                            m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
+                    src[m_ps->riverFluidSlot] = riverValid ? m_riverFluidOutSrv : (oceanValid ? m_waterFluidOutSrv : g_nullSrv);
                 }
             }
             if (s == kVS && m_vs && m_vs->waterFluidSlot >= 0 && static_cast<UINT>(m_vs->waterFluidSlot) < kTableSrvs)
@@ -1460,6 +1500,14 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                                        m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
                     src[i] = valid ? m_waterFluidOutSrv : g_nullSrv;
                 }
+                if (s == kPS && m_ps && m_ps->riverFluidSlot >= 0 && static_cast<int>(i) == m_ps->riverFluidSlot)
+                {
+                    const bool riverValid = m_riverFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                            m_rtv[0]->info == m_riverFluidTarget && m_riverFluidOutSrv.ptr;
+                    const bool oceanValid = m_waterFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                            m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
+                    src[i] = riverValid ? m_riverFluidOutSrv : (oceanValid ? m_waterFluidOutSrv : g_nullSrv);
+                }
             }
             const uint64_t epoch = g_srvCpuEpoch.load(std::memory_order_relaxed);
             if (g_giControl.cpuOpt.load(std::memory_order_relaxed) && st.srvTableValid && st.srvTableEpoch == epoch &&
@@ -1500,10 +1548,16 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                                  ? m_ps->waterEnvSamplerSlot : -1;
     const bool wfActive = m_waterFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
                           m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
+    const bool rfActive = !m_engineCubePass &&
+                          ((m_riverFluidFrame == m_frame && m_rtv[0] && m_rtv[0]->info == m_riverFluidTarget && m_riverFluidOutSrv.ptr) ||
+                           wfActive);
     const int wfSamplerRaw = s == kPS && m_ps ? m_ps->waterFluidSamplerSlot
                                               : (s == kVS && m_vs ? m_vs->waterFluidSamplerSlot : -1);
     const int wfSampler = wfActive && wfSamplerRaw >= 0 && wfSamplerRaw < static_cast<int>(samplerEnd) ? wfSamplerRaw : -1;
-    if (waterSampler >= 0 || wfSampler >= 0)
+    const int rfSampler = (rfActive && s == kPS && m_ps && m_ps->riverFluidSamplerSlot >= 0 &&
+                           m_ps->riverFluidSamplerSlot < static_cast<int>(samplerEnd))
+                              ? m_ps->riverFluidSamplerSlot : -1;
+    if (waterSampler >= 0 || wfSampler >= 0 || rfSampler >= 0)
     {
         st.samplerDirty = true;
         if (!m_trilinearClamp.ptr)
@@ -1551,6 +1605,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             key.ids[waterSampler] = 0xFFFFFFF0u; // m_trilinearClamp
         if (wfSampler >= 0)
             key.ids[wfSampler] = 0xFFFFFFF0u; // m_trilinearClamp
+        if (rfSampler >= 0)
+            key.ids[rfSampler] = 0xFFFFFFF0u; // m_trilinearClamp
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         const auto found = m_samplerTables.find(key);
         if (found != m_samplerTables.end())

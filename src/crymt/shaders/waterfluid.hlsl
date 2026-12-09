@@ -182,8 +182,8 @@ float ComputeWaterlineObs(uint2 id, float prevObjObs, float curEta, float terrDe
       float opaqueZ = pRel.z * (sceneW / clip.w) - grid.w;
       float terrMargin = lerp(0.45, 0.28, smoothstep(0.0, 1.5, terrDepthRaw));
       bool aboveTerrain = (terrMap.w < 0.5) || (opaqueZ > -terrDepthRaw + terrMargin);
-      bool hitWaterline = aboveTerrain && opaqueZ > hSurf - 0.20 && opaqueZ < hSurf + 0.42 &&
-                          abs(sceneW - clip.w) < 0.60 && (terrMap.w < 0.5 || terrDepthRaw > -0.35);
+      bool hitWaterline = aboveTerrain && opaqueZ > hSurf - 0.20 && opaqueZ < hSurf + 0.48 &&
+                          sceneW >= clip.w - 1.80 && sceneW <= clip.w + 0.45 && (terrMap.w < 0.5 || terrDepthRaw > -0.35);
       if (sceneW > clip.w + 0.18 || opaqueZ < hSurf - 0.28)
       {
         inView = true;
@@ -279,7 +279,7 @@ void initStep(uint3 id : SV_DispatchThreadID)
     if (extra.y > 0.5 || shift.w > 0.5)
       obsStaticNew = voxRaw;
     else
-      obsStaticNew = (voxRaw > obsStaticPrev) ? lerp(obsStaticPrev, voxRaw, min(dt * 1.6, 0.12))
+      obsStaticNew = (voxRaw > obsStaticPrev) ? lerp(obsStaticPrev, voxRaw, min(dt * 0.45, 0.05))
                                               : lerp(obsStaticPrev, voxRaw, min(dt * 2.2, 0.16));
     objObs = max(voxRaw, obsInView ? zObs : (objObsPrev * exp(-dt * 0.45)));
   }
@@ -291,18 +291,16 @@ void initStep(uint3 id : SV_DispatchThreadID)
     objObs = obsInView ? zObs : max(objObsPrev * exp(-dt * 0.25), obsStaticPrev);
   }
   float viewAgeNew = obsInView ? min(viewAgePrev + 1.0, 6.0) : 0.0;
-  if (abs(sh.x) + abs(sh.y) > 0)
-    viewAgeNew = min(viewAgeNew, 4.0);
 
   float dynMask = saturate(1.0 - obsStaticPrev * 1.6);
-  bool allowDyn = (extra.y < 0.5) && (shift.w < 0.5) && obsInView && (viewAgePrev >= 5.5) && (obsStaticPrev < 0.45);
+  bool allowDyn = (extra.y < 0.5) && (shift.w < 0.5) && obsInView && (viewAgePrev >= 2.5) && (obsStaticPrev < 0.45);
   float dObs = allowDyn ? (zObs - objObsPrev) : 0.0;
 
   if (extra.y < 0.5)
   {
     // Dynamic obstacle push (boats, hovercraft, tanks, LTV, APC, debris):
     // dObs is ALREADY per-tick (no * dt); inject momentum & foam into wet halo cells (objObs <= 0.55) around moving hulls
-    // only after viewAge >= 5.5 ticks and when not marked static in m_voxOcc.
+    // only after viewAge >= 2.5 ticks and when not marked static in m_voxOcc.
     if (H > 0.02)
     {
       if (objObs <= 0.55)
@@ -321,7 +319,7 @@ void initStep(uint3 id : SV_DispatchThreadID)
           float4 eN = LoadClampedExtra(nc);
           float statN = UnpackObsStatic(eN.r);
           float ageN = UnpackViewAge(eN.r);
-          float dynN = (ageN >= 5.5 && statN < 0.45) ? saturate(obsN - statN * 1.4) : 0.0;
+          float dynN = (ageN >= 2.5 && statN < 0.45) ? saturate(obsN - statN * 1.4) : 0.0;
           if (dynN > 0.12)
           {
             float wDist = (hk < 4) ? 1.0 : ((hk < 8) ? 0.85 : 0.55);
@@ -423,14 +421,14 @@ void initStep(uint3 id : SV_DispatchThreadID)
         float2 away = distP > 1e-3 ? (pRelXY / distP) : float2(0, 0);
         float hFoot = min(H, lerp(0.20, 0.75, vehFactor));
         float spdCap = min(speed, lerp(6.0, 16.0, vehFactor));
-        float2 pImpulse = (player.xy * lerp(0.22, 0.16, vehFactor) + away * spdCap * lerp(0.16, 0.30, vehFactor)) * (g * pw * dt * lerp(2.2, 6.0, vehFactor) * tpSuppress);
+        float2 pImpulse = (player.xy * lerp(0.22, 0.16, vehFactor) + away * spdCap * lerp(0.16, 0.30, vehFactor)) * (g * pw * dt * lerp(3.5, 6.0, vehFactor) * tpSuppress);
         qX += pImpulse.x * hFoot;
         qY += pImpulse.y * hFoot;
         if (speed > 0.15)
         {
           float foamMul = lerp(1.0, 1.65, vehFactor);
-          foamCore = saturate(foamCore + g * clamp(speed * 0.25, 0.0, 1.2) * pw * dt * lerp(0.75, 2.2, vehFactor) * foamMul * tpSuppress);
-          foamTrail = saturate(foamTrail + g * clamp(speed * 0.18, 0.0, 0.95) * pw * dt * lerp(0.60, 1.8, vehFactor) * foamMul * tpSuppress);
+          foamCore = saturate(foamCore + g * clamp(speed * 0.25, 0.0, 1.2) * pw * dt * lerp(1.15, 2.2, vehFactor) * foamMul * tpSuppress);
+          foamTrail = saturate(foamTrail + g * clamp(speed * 0.18, 0.0, 0.95) * pw * dt * lerp(0.95, 1.8, vehFactor) * foamMul * tpSuppress);
         }
         else
         {
