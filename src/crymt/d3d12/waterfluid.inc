@@ -1728,16 +1728,19 @@
             }
 
             // 2D incompressible pressure projection (divergence + 4x Jacobi + projection)
-            fillTable(tableOff, m_riverFluidSrv[cur], false, m_riverVelSrv[velCur], m_riverPressUav[pCur], m_waterFluidNullUav);
+            const int pNxtDiv = pCur ^ 1;
+            fillTable(tableOff, m_riverFluidSrv[cur], false, m_riverVelSrv[velCur], m_riverPressUav[pNxtDiv], m_waterFluidNullUav, false, m_riverPressSrv[pCur]);
             Require(&m_riverFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             Require(&m_riverVel[velCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Require(&m_riverPress[pCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Require(&m_riverPress[pCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Require(&m_riverPress[pNxtDiv], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             FlushBarriers();
             m_list->SetPipelineState(m_riverNsDivPso);
             m_list->SetComputeRootConstantBufferView(0, cbTick);
             m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
             m_list->Dispatch(32, 32, 1);
             tableOff += 15;
+            pCur = pNxtDiv;
 
             for (int jac = 0; jac < 4; jac++)
             {

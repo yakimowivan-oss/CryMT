@@ -623,7 +623,10 @@ void riverNsDiv(uint3 id : SV_DispatchThreadID)
   float2 uD = IsRiverSolid(p + int2( 0,-1)) ? float2(uC.x, 0.0) : LoadClampedVel(p + int2( 0,-1)).ba;
   float2 uU = IsRiverSolid(p + int2( 0, 1)) ? float2(uC.x, 0.0) : LoadClampedVel(p + int2( 0, 1)).ba;
   float divPre = 0.5 * ((uR.x - uL.x) + (uU.y - uD.y)) / dx;
-  float pWarm = clamp(riverPressTex.Load(int3(p, 0)).r * 0.82, -2.5, 2.5);
+  int2 sh = int2(round(shift.x), round(shift.y));
+  int2 c = p + sh;
+  bool oob = (shift.w > 0.5) || (c.x < 0 || c.y < 0 || c.x >= 256 || c.y >= 256);
+  float pWarm = oob ? 0.0 : clamp(riverPressTex.Load(int3(c, 0)).r * 0.82, -2.5, 2.5);
   nextOut[id.xy] = float4(pWarm, clamp(divPre, -12.0, 12.0), 0.0, 0.0);
 }
 
@@ -773,18 +776,18 @@ void riverFoamStep(uint3 id : SV_DispatchThreadID)
         float bowWave = (0.045 * windwardP + 0.015 * sin(sim.w * 7.5 - pRelXY.x * 3.0)) * nearObs * saturate(flowSpd * 0.65);
         H = clamp(H + bowWave * dt * 8.0, 0.15, 2.8);
       }
-      float bowFoam = nearObs * saturate(max((prC.r - 0.10) * 4.5, (-prC.g - 0.24) * 1.8)) * saturate(flowSpd * 0.65);
+      float bowHit = (prC.r > 0.14 && -prC.g > 0.40) ? 1.0 : 0.0;
+      float bowFoam = nearObs * bowHit * saturate((prC.r - 0.14) * 4.0) * saturate((-prC.g - 0.40) * 1.5) * saturate(flowSpd * 0.65);
       float curlV = abs((vR.a - vL.a - vU.b + vD.b) / (2.0 * dx));
-      float wakeShear = nearObs * saturate((curlV - 1.35) * 0.45) * saturate(flowSpd * 0.65);
-      bool shallowRap = (terrZ > -1e4) && ((localZ - terrZ) < 0.42) && (length(vC.ba) > 0.80);
-      float riffleFoam = ((shallowRap ? 0.45 : 0.0) + saturate((length(surfGrad) - 0.035) * 8.5)) * saturate(flowSpd * 0.55);
-      foam = saturate(foam + (bowFoam * 1.10 + wakeShear * 0.65 + riffleFoam * 0.55) * dt * 2.2);
+      float wakeShear = nearObs * bowHit * saturate((curlV - 1.45) * 0.45) * saturate(flowSpd * 0.65);
+      float riffleFoam = saturate((length(surfGrad) - 0.055) * 6.0) * saturate(flowSpd * 0.45);
+      foam = saturate(foam + (bowFoam * 1.00 + wakeShear * 0.60 + riffleFoam * 0.22) * dt * 0.95);
     }
   }
 
   float edgeDist = min(min((float)id.x, 255.0 - (float)id.x), min((float)id.y, 255.0 - (float)id.y));
   float sponge = saturate(edgeDist / 16.0);
-  foam = saturate(foam * exp(-dt * 0.26)) * lerp(0.80, 1.0, sponge);
+  foam = saturate(foam * exp(-dt * 0.42)) * lerp(0.80, 1.0, sponge);
   nextOut[id.xy] = float4(H, foam, objObs, fC.a);
 }
 

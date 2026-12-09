@@ -1874,10 +1874,10 @@ half2 CryMT_RiverFoamTexGloss(sampler2D glossSamp, float2 worldXY, float2 effFlo
   half gCell = lerp(tex2D(glossSamp, wA * 1.60).r, tex2D(glossSamp, wB2 * 1.60).r, wB);
   half nearAA = smoothstep(36.0, 4.0, dist);
   half gFine = lerp(0.5, lerp(tex2D(glossSamp, wA * 3.20).r, tex2D(glossSamp, wB2 * 3.20).r, wB), nearAA);
-  half ridge1 = pow(saturate(1.0 - abs(gCell * 2.0 - 1.0)), 1.65);
-  half ridge2 = pow(saturate(1.0 - abs(gFine * 2.0 - 1.0)), 2.10);
+  half ridge1 = pow(saturate(1.0 - abs(gCell * 2.0 - 1.0)), 3.2);
+  half ridge2 = pow(saturate(1.0 - abs(gFine * 2.0 - 1.0)), 3.8);
   half body = lerp(gBase, gStr, streakMix * max(flowMix, saturate(simLen * 0.8)));
-  half lace = saturate(ridge1 * 0.56 + ridge2 * 0.48 + body * 0.28);
+  half lace = saturate(max(ridge1 * 0.85, ridge2 * 0.95) * lerp(0.55, 1.15, body));
   return half2(body, lace);
 }
 
@@ -1904,10 +1904,10 @@ half2 CryMT_RiverFoamTexProc(float2 worldXY, float2 effFlow, float tSec, float f
   half nearAA = smoothstep(32.0, 4.0, dist);
   half cFine = lerp(0.5, lerp(1.0 - abs(CryMT_RiverNoise(wA * 3.20) * 2.0 - 1.0),
                               1.0 - abs(CryMT_RiverNoise(wB2 * 3.20) * 2.0 - 1.0), wB), nearAA);
-  half ridge1 = pow(saturate(cBase), 1.65);
-  half ridge2 = pow(saturate(cFine), 2.10);
+  half ridge1 = pow(saturate(cBase), 3.2);
+  half ridge2 = pow(saturate(cFine), 3.8);
   half body = lerp(cBase, cStr, streakMix * max(flowMix, saturate(simLen * 0.8)));
-  half lace = saturate(ridge1 * 0.56 + ridge2 * 0.48 + body * 0.28);
+  half lace = saturate(max(ridge1 * 0.85, ridge2 * 0.95) * lerp(0.55, 1.15, body));
   return half2(body, lace);
 }
 
@@ -1952,19 +1952,18 @@ void CryMT_RiverOpticsAndFoam(CryMT_RiverInfo R, float2 splineUV, float2 worldXY
   half leeW = R.leeWake * 0.85;
   half rapW = R.riverSlope * 1.00;
   half edgeW = shoreLace * 0.36;
-  half simW = R.simFoam * 1.45;
+  half simW = R.simFoam * 0.95;
   half foamEdge = smoothstep(0.008, 0.065, depth);
 
   half rawFoam = saturate((bowW + leeW + rapW + edgeW) * foamScale + simW + extraFoam * 0.85 * foamScale);
-  half laceMask = smoothstep(0.58 - rawFoam * 0.42, 0.78 - rawFoam * 0.26, fTex.y);
-  half denseCore = smoothstep(0.75, 0.96, rawFoam);
-  half foamMask = saturate(max(laceMask, denseCore * 0.88)) * saturate(rawFoam * 1.55);
+  half laceMask = smoothstep(0.62 - rawFoam * 0.26, 0.84 - rawFoam * 0.16, fTex.y);
+  half foamMask = saturate(laceMask + R.bowImpact * 0.22 * fTex.x) * saturate(rawFoam * 1.25);
   half foamAlpha = saturate(foamMask) * foamEdge * max(foamMul, 0.35);
 
   half NdotL = saturate(dot(normalize(foamNormal + half3(0, 0, 1.35)), normalize(sunDir)));
   half3 foamLit = (max(sunCol, half3(0, 0, 0)) * NdotL * shMul + max(skyCol, half3(0.18, 0.20, 0.24)) * lerp(0.55, 0.85, shMul)) *
                   lerp(0.76, 1.0, fTex.x);
-  foamLit = clamp(foamLit, 0.0, 2.2);
+  foamLit = clamp(foamLit, 0.0, 1.6);
   half foamLuma = dot(foamLit, half3(0.299, 0.587, 0.114));
   foamLit = lerp(foamLuma.xxx * half3(0.96, 0.98, 1.02), foamLit, 0.48);
 
@@ -1980,8 +1979,8 @@ void CryMT_RiverOpticsAndFoam(CryMT_RiverInfo R, float2 splineUV, float2 worldXY
     waterColor += refractColor * max(sunCol, half3(0, 0, 0)) * (cA * cB * 1.45 * cGate * ((rStyle > 1.5) ? 0.55 : 0.32));
   }
 
-  reflectCol *= (1.0 - foamAlpha * 0.72);
-  waterColor = lerp(waterColor, foamLit, foamAlpha * 0.78);
+  reflectCol *= (1.0 - foamAlpha * 0.58);
+  waterColor = lerp(waterColor, foamLit, foamAlpha * 0.65);
   foamSuppress = 1.0 - saturate(foamAlpha * 0.85);
 }
 #else
