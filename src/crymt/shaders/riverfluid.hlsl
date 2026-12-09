@@ -273,24 +273,24 @@ void riverInit(uint3 id : SV_DispatchThreadID)
       if (objObs < 0.55)
       {
         float2 sd = pRelXY - splashes[k].xy;
-        float sr = max(splashes[k].w, 0.30);
+        float sr = max(splashes[k].w, 0.62);
         float r2 = dot(sd, sd);
         if (r2 < sr * sr * 2.50)
         {
-          float smallScale = lerp(0.45, 1.0, smoothstep(0.30, 0.70, sr));
+          float smallScale = lerp(0.88, 1.0, smoothstep(0.45, 0.90, sr));
           float bigSplash = smoothstep(0.9, 2.2, sr);
           float sg = exp(-r2 / (sr * sr * 0.42));
           float dist = sqrt(r2) + 1e-4;
           float normR = dist / sr;
           float ringWave = -cos(min(normR, 1.55) * 3.8);
           float2 spDir = sd / dist;
-          float spImp = splashes[k].z * sg * lerp(2.8, 5.4, bigSplash) * 0.95;
+          float spImp = splashes[k].z * sg * lerp(3.8, 6.2, bigSplash);
           qX += spDir.x * spImp;
           qY += spDir.y * spImp;
-          float hKick = sg * lerp(0.28 + 0.18 * (0.5 + 0.5 * ringWave), 0.34 * ringWave, bigSplash) * splashes[k].z * smallScale;
+          float hKick = sg * lerp(0.36 + 0.24 * (0.5 + 0.5 * ringWave), 0.42 * ringWave, bigSplash) * splashes[k].z * smallScale;
           H = clamp(H + hKick, 0.15, 2.8);
           float ringFoam = lerp(sg, smoothstep(0.15, 0.55, normR) * smoothstep(1.45, 0.70, normR), bigSplash * 0.75);
-          foam = saturate(foam + ringFoam * splashes[k].z * 0.75 * smallScale);
+          foam = saturate(foam + ringFoam * splashes[k].z * 0.95 * smallScale);
         }
       }
     }
@@ -420,8 +420,8 @@ void riverBuild(uint3 id : SV_DispatchThreadID)
   float HR = LoadClampedState(c + int2(1, 0)).r;
   float HD = LoadClampedState(c + int2(0, -1)).r;
   float HU = LoadClampedState(c + int2(0, 1)).r;
-  float nx = clamp(-(HR - HL) / (2.0 * grid.z) * 0.78 * style.x, -0.75, 0.75);
-  float ny = clamp(-(HU - HD) / (2.0 * grid.z) * 0.78 * style.x, -0.75, 0.75);
+  float nx = clamp(-(HR - HL) / (2.0 * grid.z) * 1.05 * style.x, -0.85, 0.85);
+  float ny = clamp(-(HU - HD) / (2.0 * grid.z) * 1.05 * style.x, -0.85, 0.85);
 
   float eta = fC.r - kEqH;
   float2 u = float2(0.5 * (vC.r + vL.r), 0.5 * (vC.g + vD.g)) / max(fC.r, 0.25);
@@ -429,7 +429,7 @@ void riverBuild(uint3 id : SV_DispatchThreadID)
   float obsStatic = UnpackObsStatic(fC.a);
 
   float distNorm = length((float2(id.xy) - 127.5) / 127.5);
-  float edgeFade = smoothstep(0.96, 0.55, distNorm);
+  float edgeFade = smoothstep(0.99, 0.82, distNorm);
 
   float4 outTop = float4(nx * edgeFade, ny * edgeFade, foam * edgeFade, eta * edgeFade);
   float4 outBot = float4(u.x * edgeFade, u.y * edgeFade, obsStatic, fC.r);

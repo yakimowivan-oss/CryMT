@@ -1216,7 +1216,7 @@
 
         double eye[3];
         CameraPlace(m_giView, m_giCamPos, eye);
-        constexpr float windowMeters = 48.0f;
+        constexpr float windowMeters = 64.0f;
         constexpr float cellMeters = windowMeters / 256.0f;
         const int gx = static_cast<int>(std::floor(eye[0] / cellMeters)) - 128;
         const int gy = static_cast<int>(std::floor(eye[1] / cellMeters)) - 128;
