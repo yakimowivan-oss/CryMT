@@ -1501,6 +1501,11 @@ void build(uint3 id : SV_DispatchThreadID)
   float pR = SamplePressSmooth(c + int2( 1,  0));
   float pD = SamplePressSmooth(c + int2( 0, -1));
   float pU = SamplePressSmooth(c + int2( 0,  1));
+  float pLD = SamplePressSmooth(c + int2(-1, -1));
+  float pRD = SamplePressSmooth(c + int2( 1, -1));
+  float pLU = SamplePressSmooth(c + int2(-1,  1));
+  float pRU = SamplePressSmooth(c + int2( 1,  1));
+  float pWpoSmooth = (4.0 * pSmooth + 2.0 * (pL + pR + pD + pU) + (pLD + pRD + pLU + pRU)) * (1.0 / 16.0);
   float dpDx = (pR - pL) * (0.5 / max(grid.z, 0.05));
   float dpDy = (pU - pD) * (0.5 / max(grid.z, 0.05));
   float cL = abs(LoadClampedFlow(c + int2(-1,  0)).z);
@@ -1509,7 +1514,7 @@ void build(uint3 id : SV_DispatchThreadID)
   float cU = abs(LoadClampedFlow(c + int2( 0,  1)).z);
   float dcDx = (cR - cL) * (0.5 / max(grid.z, 0.05));
   float dcDy = (cU - cD) * (0.5 / max(grid.z, 0.05));
-  float pWpo = clamp(pSmooth * 0.028, -0.07, 0.14) * (1.0 - step(0.55, fC.a));
+  float pWpo = clamp(pWpoSmooth * 0.024, -0.06, 0.12) * (1.0 - step(0.55, fC.a));
   etaSmooth += pWpo;
   nx += (-dpDx * 0.045 - dcDx * 0.008) * style.x * wetPresence;
   ny += (-dpDy * 0.045 - dcDy * 0.008) * style.x * wetPresence;
@@ -1543,9 +1548,15 @@ void build(uint3 id : SV_DispatchThreadID)
     if (all(sdfUv > 0.004) && all(sdfUv < 0.996))
     {
       float4 sdf = sdfTex.SampleLevel(linearClamp, sdfUv, 0);
-      shoreDist = sdf.r;
+      float2 sdfStep = float2(1.5 / 256.0, 1.5 / 256.0);
+      float4 sdfL = sdfTex.SampleLevel(linearClamp, clamp(sdfUv + float2(-sdfStep.x, 0.0), 0.002, 0.998), 0);
+      float4 sdfR = sdfTex.SampleLevel(linearClamp, clamp(sdfUv + float2( sdfStep.x, 0.0), 0.002, 0.998), 0);
+      float4 sdfD = sdfTex.SampleLevel(linearClamp, clamp(sdfUv + float2(0.0, -sdfStep.y), 0.002, 0.998), 0);
+      float4 sdfU = sdfTex.SampleLevel(linearClamp, clamp(sdfUv + float2(0.0,  sdfStep.y), 0.002, 0.998), 0);
+      shoreDist = (4.0 * sdf.r + sdfL.r + sdfR.r + sdfD.r + sdfU.r) * 0.125;
       obsSDF = sdf.g;
-      shoreN = sdf.ba;
+      float2 snSum = sdf.ba * 4.0 + sdfL.ba + sdfR.ba + sdfD.ba + sdfU.ba;
+      shoreN = (dot(snSum, snSum) > 1e-4) ? normalize(snSum) : sdf.ba;
     }
   }
 
@@ -1580,11 +1591,18 @@ void build(uint3 id : SV_DispatchThreadID)
     nextOut[int2(id.x, 2051)] = outSdf;
 
   if (id.y == 0 && id.x < 4)
-    nextOut[int2(id.x, 2052)] = float4(grid.x, grid.y, 1.0 / (512.0 * grid.z), style.w);
+  {
+    float2 gridInt = floor(grid.xy);
+    nextOut[int2(id.x, 2052)] = float4(gridInt.x, gridInt.y, 1.0 / (512.0 * grid.z), style.w);
+  }
   else if (id.y == 0 && id.x >= 4 && id.x < 8)
     nextOut[int2(id.x, 2052)] = float4(style.x, style.y, style.z, sim.w);
   else if (id.y == 0 && id.x >= 8 && id.x < 12)
-    nextOut[int2(id.x, 2052)] = float4(jitter.z, jitter.w, weather.z, grid.w);
+  {
+    float2 eyeHi = floor(jitter.zw / 1024.0) * 1024.0;
+    float2 eyeLo = floor(jitter.zw - eyeHi);
+    nextOut[int2(id.x, 2052)] = float4(eyeLo.x, eyeLo.y, weather.z, grid.w);
+  }
   else if (id.y == 0 && id.x >= 12 && id.x < 16)
     nextOut[int2(id.x, 2052)] = float4(weather.x, weather.y, oceanAnim.z, oceanAnim.x);
   else if (id.y == 0 && id.x >= 16 && id.x < 20)
@@ -1596,6 +1614,19 @@ void build(uint3 id : SV_DispatchThreadID)
     float tLo = tFloor - tHi;
     float tFrac = sim.w - tFloor;
     nextOut[int2(id.x, 2052)] = float4(tLo, tFrac, tHi, extra.w);
+  }
+  else if (id.y == 0 && id.x >= 24 && id.x < 28)
+  {
+    float2 eyeHi = floor(jitter.zw / 1024.0) * 1024.0;
+    float2 eyeLo = floor(jitter.zw - eyeHi);
+    float2 eyeFrac = jitter.zw - eyeHi - eyeLo;
+    nextOut[int2(id.x, 2052)] = float4(eyeHi.x, eyeHi.y, eyeFrac.x, eyeFrac.y);
+  }
+  else if (id.y == 0 && id.x >= 28 && id.x < 32)
+  {
+    float2 gridInt = floor(grid.xy);
+    float2 gridFrac = grid.xy - gridInt;
+    nextOut[int2(id.x, 2052)] = float4(gridFrac.x, gridFrac.y, 0.0, 0.0);
   }
 }
 )CRYMT"

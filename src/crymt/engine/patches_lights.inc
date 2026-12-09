@@ -1953,9 +1953,21 @@ void* PatchModuleExport(uintptr_t base, const char* name, const void* hook)
             continue;
         DWORD* entry = &funcs[ordinals[i]];
         void* old = reinterpret_cast<void*>(base + *entry);
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        const uintptr_t maxUser = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+        const uintptr_t imgEnd = (base + nt->OptionalHeader.SizeOfImage + 0xFFFF) & ~uintptr_t(0xFFFF);
         uint8_t* cave = nullptr;
-        for (uintptr_t hint = base + 0x10000000; hint < base + 0xF0000000 && !cave; hint += 0x10000)
-            cave = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(hint), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+        auto tryRange = [&](uintptr_t lo, uintptr_t hi) {
+            if (hi > maxUser)
+                hi = maxUser;
+            for (uintptr_t hint = lo; hint + 4096 <= hi && !cave; hint += 0x10000)
+                cave = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(hint), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+        };
+        if (base + 0x10000000ULL < maxUser)
+            tryRange(base + 0x10000000ULL, base + 0xF0000000ULL);
+        if (!cave)
+            tryRange(imgEnd, base + 0x10000000ULL);
         if (!cave)
             return nullptr;
         const auto target = reinterpret_cast<uint64_t>(hook);

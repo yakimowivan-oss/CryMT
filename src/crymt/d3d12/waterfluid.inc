@@ -687,8 +687,6 @@
         int flowCur = m_waterFlowCur & 1;
         int pressCur = m_waterPressCur & 1;
         int tableOff = 0;
-        const bool haveSdfNow = (terrValidFlag > 0.5f && m_waterSdfValid);
-        const D3D12_CPU_DESCRIPTOR_HANDLE sdfTickSrv = haveSdfNow ? m_waterSdfSrv : g_nullSrv;
 
         bool voxInSrv[3] = {};
         if (anyVox && (ticks > 0 || runJfa))
@@ -724,6 +722,97 @@
                 Require(hwDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         m_list->SetComputeRootSignature(m_waterFluidRoot);
+
+        // 1. 256x256 GPU JFA SDF (shoreSDF + obsSDF + shoreNormal) before ticks so nsStep/foamStep see fresh SDF synced with m_waterTerrainOrigin
+        if (runJfa)
+        {
+            PassName("CryMT WaterFluid JFA");
+            const int jfaGridX = reset ? gx : m_waterFluidGrid[0];
+            const int jfaGridY = reset ? gy : m_waterFluidGrid[1];
+            const D3D12_GPU_VIRTUAL_ADDRESS cbJfaBase =
+                fillCb(jfaGridX, jfaGridY, 0, 0, false, m_waterFluidSimTime + m_waterFluidAccum, 0.0f, 0u, 0.0f);
+            if (!cbJfaBase)
+            {
+                restoreVox();
+                PassNameEnd();
+                return;
+            }
+            fillTable(tableOff, m_waterFluidSrv[cur], false, g_nullSrv, m_waterExtraSrv[extCur], terrSrv,
+                      g_nullSrv, g_nullSrv, g_nullSrv,
+                      m_waterJfaUav[0], m_waterFluidNullUav, m_waterFluidNullUav, true);
+            Require(&m_waterFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Require(&m_waterExtra[extCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Require(&m_waterJfa[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            FlushBarriers();
+            m_list->SetPipelineState(m_waterFluidJfaSeedPso);
+            m_list->SetComputeRootConstantBufferView(0, cbJfaBase);
+            m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
+            m_list->Dispatch(32, 32, 1);
+            tableOff += 15;
+
+            int jfaCur = 0;
+            for (int stepPx = 128; stepPx >= 1; stepPx >>= 1)
+            {
+                const D3D12_GPU_VIRTUAL_ADDRESS cbStep =
+                    fillCb(jfaGridX, jfaGridY, 0, 0, false, m_waterFluidSimTime + m_waterFluidAccum,
+                           0.0f, 0u, static_cast<float>(stepPx));
+                if (!cbStep)
+                {
+                    restoreVox();
+                    PassNameEnd();
+                    return;
+                }
+                const int jfaNxt = jfaCur ^ 1;
+                fillTable(tableOff, m_waterJfaSrv[jfaCur], false, g_nullSrv, g_nullSrv, g_nullSrv,
+                          g_nullSrv, g_nullSrv, g_nullSrv,
+                          m_waterJfaUav[jfaNxt], m_waterFluidNullUav, m_waterFluidNullUav);
+                Require(&m_waterJfa[jfaCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(&m_waterJfa[jfaNxt], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                FlushBarriers();
+                m_list->SetPipelineState(m_waterFluidJfaStepPso);
+                m_list->SetComputeRootConstantBufferView(0, cbStep);
+                m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
+                m_list->Dispatch(32, 32, 1);
+                tableOff += 15;
+                jfaCur = jfaNxt;
+            }
+
+            const int jfaRes = jfaCur ^ 1;
+            fillTable(tableOff, m_waterJfaSrv[jfaCur], false, g_nullSrv, g_nullSrv, terrSrv,
+                      g_nullSrv, g_nullSrv, g_nullSrv,
+                      m_waterJfaUav[jfaRes], m_waterFluidNullUav, m_waterFluidNullUav);
+            Require(&m_waterJfa[jfaCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Require(&m_waterJfa[jfaRes], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            FlushBarriers();
+            m_list->SetPipelineState(m_waterFluidJfaResolvePso);
+            m_list->SetComputeRootConstantBufferView(0, cbJfaBase);
+            m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
+            m_list->Dispatch(32, 32, 1);
+            tableOff += 15;
+
+            fillTable(tableOff, m_waterJfaSrv[jfaRes], false, g_nullSrv, g_nullSrv, g_nullSrv,
+                      g_nullSrv, g_nullSrv, g_nullSrv,
+                      m_waterSdfUav, m_waterFluidNullUav, m_waterFluidNullUav);
+            Require(&m_waterJfa[jfaRes], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Require(&m_waterSdf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            FlushBarriers();
+            m_list->SetPipelineState(m_waterFluidJfaNormPso);
+            m_list->SetComputeRootConstantBufferView(0, cbJfaBase);
+            m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
+            m_list->Dispatch(32, 32, 1);
+            tableOff += 15;
+
+            m_waterSdfValid = true;
+            m_waterSdfAge = 0;
+            PassNameEnd();
+        }
+        else if (terrValidFlag > 0.5f)
+        {
+            m_waterSdfAge++;
+        }
+
+        const bool haveSdfNow = (terrValidFlag > 0.5f && m_waterSdfValid);
+        const D3D12_CPU_DESCRIPTOR_HANDLE sdfTickSrv = haveSdfNow ? m_waterSdfSrv : g_nullSrv;
 
         if (ticks > 0)
             PassName("CryMT WaterFluid Sim");
@@ -934,92 +1023,6 @@
         m_waterFluidExtraCur = extCur;
         m_waterFlowCur = flowCur;
         m_waterPressCur = pressCur;
-
-        // 3b. 256x256 GPU JFA SDF (shoreSDF + obsSDF + shoreNormal), amortized every ~5 frames or terrain change
-        if (runJfa)
-        {
-            PassName("CryMT WaterFluid JFA");
-            const D3D12_GPU_VIRTUAL_ADDRESS cbJfaBase =
-                fillCb(m_waterFluidGrid[0], m_waterFluidGrid[1], 0, 0, false, m_waterFluidSimTime + m_waterFluidAccum, 0.0f, 0u, 0.0f);
-            if (!cbJfaBase)
-            {
-                restoreVox();
-                PassNameEnd();
-                return;
-            }
-            fillTable(tableOff, m_waterFluidSrv[cur], false, g_nullSrv, m_waterExtraSrv[extCur], terrSrv,
-                      g_nullSrv, g_nullSrv, g_nullSrv,
-                      m_waterJfaUav[0], m_waterFluidNullUav, m_waterFluidNullUav, true);
-            Require(&m_waterFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Require(&m_waterExtra[extCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Require(&m_waterJfa[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            FlushBarriers();
-            m_list->SetPipelineState(m_waterFluidJfaSeedPso);
-            m_list->SetComputeRootConstantBufferView(0, cbJfaBase);
-            m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
-            m_list->Dispatch(32, 32, 1);
-            tableOff += 15;
-
-            int jfaCur = 0;
-            for (int stepPx = 128; stepPx >= 1; stepPx >>= 1)
-            {
-                const D3D12_GPU_VIRTUAL_ADDRESS cbStep =
-                    fillCb(m_waterFluidGrid[0], m_waterFluidGrid[1], 0, 0, false, m_waterFluidSimTime + m_waterFluidAccum,
-                           0.0f, 0u, static_cast<float>(stepPx));
-                if (!cbStep)
-                {
-                    restoreVox();
-                    PassNameEnd();
-                    return;
-                }
-                const int jfaNxt = jfaCur ^ 1;
-                fillTable(tableOff, m_waterJfaSrv[jfaCur], false, g_nullSrv, g_nullSrv, g_nullSrv,
-                          g_nullSrv, g_nullSrv, g_nullSrv,
-                          m_waterJfaUav[jfaNxt], m_waterFluidNullUav, m_waterFluidNullUav);
-                Require(&m_waterJfa[jfaCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                Require(&m_waterJfa[jfaNxt], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                FlushBarriers();
-                m_list->SetPipelineState(m_waterFluidJfaStepPso);
-                m_list->SetComputeRootConstantBufferView(0, cbStep);
-                m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
-                m_list->Dispatch(32, 32, 1);
-                tableOff += 15;
-                jfaCur = jfaNxt;
-            }
-
-            const int jfaRes = jfaCur ^ 1;
-            fillTable(tableOff, m_waterJfaSrv[jfaCur], false, g_nullSrv, g_nullSrv, terrSrv,
-                      g_nullSrv, g_nullSrv, g_nullSrv,
-                      m_waterJfaUav[jfaRes], m_waterFluidNullUav, m_waterFluidNullUav);
-            Require(&m_waterJfa[jfaCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Require(&m_waterJfa[jfaRes], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            FlushBarriers();
-            m_list->SetPipelineState(m_waterFluidJfaResolvePso);
-            m_list->SetComputeRootConstantBufferView(0, cbJfaBase);
-            m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
-            m_list->Dispatch(32, 32, 1);
-            tableOff += 15;
-
-            fillTable(tableOff, m_waterJfaSrv[jfaRes], false, g_nullSrv, g_nullSrv, g_nullSrv,
-                      g_nullSrv, g_nullSrv, g_nullSrv,
-                      m_waterSdfUav, m_waterFluidNullUav, m_waterFluidNullUav);
-            Require(&m_waterJfa[jfaRes], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Require(&m_waterSdf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            FlushBarriers();
-            m_list->SetPipelineState(m_waterFluidJfaNormPso);
-            m_list->SetComputeRootConstantBufferView(0, cbJfaBase);
-            m_list->SetComputeRootDescriptorTable(1, gpuAt(tableOff));
-            m_list->Dispatch(32, 32, 1);
-            tableOff += 15;
-
-            m_waterSdfValid = true;
-            m_waterSdfAge = 0;
-            PassNameEnd();
-        }
-        else if (terrValidFlag > 0.5f)
-        {
-            m_waterSdfAge++;
-        }
 
         // 4. build (every rendered frame so eye-relative grid origin stays exact on 145+ FPS even when ticks == 0)
         const D3D12_GPU_VIRTUAL_ADDRESS cbBuild =
