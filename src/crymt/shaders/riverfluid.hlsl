@@ -3,12 +3,12 @@ R"CRYMT(
 Texture2D<float4> prevState       : register(t0); // riverFluid[cur/nxt]: (H, foam, objObs, packedObsStaticAndViewAge)
 Texture2D<float>  zTarget         : register(t1); // scene Z or null
 Texture2D<float4> prevVel         : register(t2); // riverVel[cur/nxt]: (qX, qY, uV.x, uV.y)
-Texture2D<float4> riverFieldTex   : register(t3); // 32x32 RGBA32F (64x64m, 2m/cell): (flowX, flowY, riverZ, inRiver)
+Texture2D<float4> riverFieldTex   : register(t3); // 64x64 RGBA32F (64x64m, 1m/cell): (flowX, flowY, riverZ, inRiver)
 Texture2D<float>  terrMapTex      : register(t4); // CTerrain 128x128 oceanLevel - terrZ (m)
-Texture2D<float4> riverPressTex   : register(t5); // riverPress[cur/nxt]: (P, divPre, 0, 0)
+Texture2D<float4> riverPressTex   : register(t5); // riverPress[cur/nxt]: (P, divPre, foamCore, 0)
 Texture2D<float>  hwDepthTex      : register(t6);
-Texture2D<float4> riverFoamTmpTex : register(t7); // 256x256 RGBA16F: (foamHat, 0, 0, 0)
-Texture2D<float4> unused8         : register(t8);
+Texture2D<float4> riverFoamTmpTex : register(t7); // 256x256 RGBA16F: (foamTrailHat, foamCoreHat, 0, 0)
+Texture2D<float4> riverObsSdfTex  : register(t8); // 128x128 RGBA16F: (obsSDF, obsGrad.x, obsGrad.y, bankSDF)
 Texture3D<uint>   voxOcc0         : register(t9);
 Texture3D<uint>   voxOcc1         : register(t10);
 Texture3D<uint>   voxOcc2         : register(t11);
@@ -32,7 +32,7 @@ cbuffer C : register(b0)
   float4 oceanAnim;      // xyz: unused, w: splashCount (0..8)
   float4 splashes[8];    // xy: splashRelEye.xy, z: strength, w: radius
   float4 terrMap;        // xy: terrOrigin - eye.xy, z: 1.0/128.0, w: valid (1/0)
-  float4 envMeta;        // x: oceanLevelWorld, yz: unused, w: riverZWorld
+  float4 envMeta;        // x: oceanLevelWorld, y: jfaStepPx, z: obsSdfValid (1/0), w: riverZWorld
   float4 voxGrid0;       // xyz: prevGridMin[0], w: cellSize[0] (0 if invalid)
   float4 voxGrid1;       // xyz: prevGridMin[1], w: cellSize[1] (0 if invalid)
   float4 voxGrid2;       // xyz: prevGridMin[2], w: cellSize[2] (0 if invalid)
@@ -63,7 +63,7 @@ float SampleRiverTerrZ(float2 pRelXY)
 
 float4 LoadRiverFieldCell(int2 p)
 {
-  return riverFieldTex.Load(int3(clamp(p, int2(0, 0), int2(31, 31)), 0));
+  return riverFieldTex.Load(int3(clamp(p, int2(0, 0), int2(63, 63)), 0));
 }
 
 void SampleRiverField(float2 pRelXY, out float2 flowXY, out float localZ, out float inRiver, out float2 surfGrad)
@@ -83,48 +83,58 @@ void SampleRiverField(float2 pRelXY, out float2 flowXY, out float localZ, out fl
     flowXY = weather.xy;
     return;
   }
-  float2 fPos = uv * 32.0 - 0.5;
-  int2 ci = clamp((int2)round(fPos), int2(0, 0), int2(31, 31));
+  float2 fPos = uv * 64.0 - 0.5;
+  int2 ci = clamp((int2)round(fPos), int2(0, 0), int2(63, 63));
   float4 cc = LoadRiverFieldCell(ci);
   inRiver = cc.w;
   if (inRiver > 0.5)
   {
     localZ = cc.z;
     flowXY = cc.xy;
-    // Compute 3x3 smoothed water-surface slope fallback only when CheckAreas returned no buoyancy flow
+    // Compute 5x5 smoothed water-surface slope with one-sided fallback for narrow creeks when CheckAreas has no buoyancy flow
     if (length(flowXY) < 0.10)
     {
       float2 gSum = float2(0.0, 0.0);
       float wSum = 0.0;
-      [unroll] for (int oy = -1; oy <= 1; oy++)
+      [unroll] for (int oy = -2; oy <= 2; oy++)
       {
-        [unroll] for (int ox = -1; ox <= 1; ox++)
+        [unroll] for (int ox = -2; ox <= 2; ox++)
         {
           int2 q = ci + int2(ox, oy);
+          if (q.x < 0 || q.y < 0 || q.x > 63 || q.y > 63)
+            continue;
           float4 cq = LoadRiverFieldCell(q);
-          if (cq.w > 0.5 && abs(cq.z - cc.z) < 1.2)
+          if (cq.w > 0.5 && abs(cq.z - cc.z) < 0.85)
           {
-            float4 cL = LoadRiverFieldCell(q + int2(-1, 0));
-            float4 cR = LoadRiverFieldCell(q + int2( 1, 0));
-            float4 cD = LoadRiverFieldCell(q + int2( 0,-1));
-            float4 cU = LoadRiverFieldCell(q + int2( 0, 1));
-            float gx = (cL.w > 0.5 && cR.w > 0.5 && abs(cL.z - cq.z) < 1.2 && abs(cR.z - cq.z) < 1.2) ? ((cR.z - cL.z) * 0.25) : 0.0;
-            float gy = (cD.w > 0.5 && cU.w > 0.5 && abs(cD.z - cq.z) < 1.2 && abs(cU.z - cq.z) < 1.2) ? ((cU.z - cD.z) * 0.25) : 0.0;
-            float w = (ox == 0 && oy == 0) ? 2.0 : 1.0;
+            bool hasL = (q.x > 0);
+            bool hasR = (q.x < 63);
+            bool hasD = (q.y > 0);
+            bool hasU = (q.y < 63);
+            float4 cL = hasL ? LoadRiverFieldCell(q + int2(-1, 0)) : float4(0, 0, 0, 0);
+            float4 cR = hasR ? LoadRiverFieldCell(q + int2( 1, 0)) : float4(0, 0, 0, 0);
+            float4 cD = hasD ? LoadRiverFieldCell(q + int2( 0,-1)) : float4(0, 0, 0, 0);
+            float4 cU = hasU ? LoadRiverFieldCell(q + int2( 0, 1)) : float4(0, 0, 0, 0);
+            bool okL = hasL && (cL.w > 0.5) && (abs(cL.z - cq.z) < 0.85);
+            bool okR = hasR && (cR.w > 0.5) && (abs(cR.z - cq.z) < 0.85);
+            bool okD = hasD && (cD.w > 0.5) && (abs(cD.z - cq.z) < 0.85);
+            bool okU = hasU && (cU.w > 0.5) && (abs(cU.z - cq.z) < 0.85);
+            float gx = (okL && okR) ? ((cR.z - cL.z) * 0.5) : (okR ? (cR.z - cq.z) : (okL ? (cq.z - cL.z) : 0.0));
+            float gy = (okD && okU) ? ((cU.z - cD.z) * 0.5) : (okU ? (cU.z - cq.z) : (okD ? (cq.z - cD.z) : 0.0));
             if (abs(gx) + abs(gy) > 1e-4)
             {
+              float w = 1.0 / (1.0 + (float)(abs(ox) + abs(oy)));
               gSum += float2(gx, gy) * w;
               wSum += w;
             }
           }
         }
       }
-      if (wSum > 0.5)
+      if (wSum > 0.25)
       {
         surfGrad = gSum / wSum;
         float gLen = length(surfGrad);
-        if (gLen > 0.015 && gLen < 0.60)
-          flowXY = -(surfGrad / gLen) * clamp(gLen * 20.0, 0.55, 3.4);
+        if (gLen > 0.008 && gLen < 0.55)
+          flowXY = -(surfGrad / gLen) * clamp(gLen * 28.0, 0.85, 3.6);
       }
     }
   }
@@ -194,7 +204,7 @@ bool IsRiverSolid(int2 p)
     float2 uv = (pRel - riverFieldMeta.xy) * riverFieldMeta.z;
     if (all(uv > 0.004) && all(uv < 0.996))
     {
-      int2 ci = clamp((int2)round(uv * 32.0 - 0.5), int2(0, 0), int2(31, 31));
+      int2 ci = clamp((int2)round(uv * 64.0 - 0.5), int2(0, 0), int2(63, 63));
       if (LoadRiverFieldCell(ci).w < 0.25)
         return true;
     }
@@ -243,6 +253,121 @@ float ComputeRiverWaterlineObs(uint2 id, float prevObjObs, float curEta, float t
   return obsNew;
 }
 
+// Step 0a: Seed 128x128 JFA (0.5 m/px) for obstacles in river (.xy) & river bank contour (.zw)
+[numthreads(8, 8, 1)]
+void riverJfaSeed(uint3 id : SV_DispatchThreadID)
+{
+  if (id.x >= 128 || id.y >= 128)
+    return;
+  float2 pRelXY = float2(grid.x + ((float)id.x + 0.5) * 0.5, grid.y + ((float)id.y + 0.5) * 0.5);
+  float2 localFlow = float2(0.0, 0.0), surfGrad = float2(0.0, 0.0);
+  float localRiverZ = envMeta.w, inRiver = 1.0;
+  SampleRiverField(pRelXY, localFlow, localRiverZ, inRiver, surfGrad);
+  float terrZ = SampleRiverTerrZ(pRelXY);
+  float voxRaw = SampleVoxRiverSlice(pRelXY + jitter.zw, terrZ, localRiverZ);
+
+  float objObs2x2 = 0.0;
+  if (shift.w < 0.5)
+  {
+    int2 sh = int2(round(shift.x), round(shift.y));
+    int2 base = int2(id.xy) * 2 + sh;
+    [unroll] for (int oy = 0; oy <= 1; oy++)
+    {
+      [unroll] for (int ox = 0; ox <= 1; ox++)
+      {
+        int2 q = base + int2(ox, oy);
+        if (q.x >= 0 && q.y >= 0 && q.x < 256 && q.y < 256)
+          objObs2x2 = max(objObs2x2, prevState.Load(int3(q, 0)).b);
+      }
+    }
+  }
+  bool isObs = (inRiver > 0.5) && ((voxRaw > 0.5) || (objObs2x2 > 0.55));
+
+  bool isBank = false;
+  if (inRiver < 0.25 && riverFieldMeta.w > 0.5)
+  {
+    float2 uv = (pRelXY - riverFieldMeta.xy) * riverFieldMeta.z;
+    if (all(uv > 0.004) && all(uv < 0.996))
+    {
+      int2 ci = clamp((int2)round(uv * 64.0 - 0.5), int2(0, 0), int2(63, 63));
+      if ((ci.x > 0  && LoadRiverFieldCell(ci + int2(-1, 0)).w > 0.5) ||
+          (ci.x < 63 && LoadRiverFieldCell(ci + int2( 1, 0)).w > 0.5) ||
+          (ci.y > 0  && LoadRiverFieldCell(ci + int2( 0,-1)).w > 0.5) ||
+          (ci.y < 63 && LoadRiverFieldCell(ci + int2( 0, 1)).w > 0.5))
+        isBank = true;
+    }
+  }
+  nextOut[id.xy] = float4(isObs  ? float2(id.xy) : float2(-1000.0, -1000.0),
+                          isBank ? float2(id.xy) : float2(-1000.0, -1000.0));
+}
+
+// Step 0b: 7-pass 128x128 Jump Flooding step (stepPx in envMeta.y: 64, 32, 16, 8, 4, 2, 1)
+[numthreads(8, 8, 1)]
+void riverJfaStep(uint3 id : SV_DispatchThreadID)
+{
+  if (id.x >= 128 || id.y >= 128)
+    return;
+  int stepPx = max((int)round(envMeta.y), 1);
+  float2 pos = float2(id.xy);
+  float2 bestObs = float2(-1000.0, -1000.0);
+  float2 bestBank = float2(-1000.0, -1000.0);
+  float bestObsD2 = 1e12;
+  float bestBankD2 = 1e12;
+  [unroll] for (int dy = -1; dy <= 1; dy++)
+  {
+    [unroll] for (int dx = -1; dx <= 1; dx++)
+    {
+      int2 q = clamp(int2(id.xy) + int2(dx, dy) * stepPx, int2(0, 0), int2(127, 127));
+      float4 s = prevState.Load(int3(q, 0));
+      if (s.x > -500.0)
+      {
+        float2 d = s.xy - pos;
+        float d2 = dot(d, d);
+        if (d2 < bestObsD2) { bestObsD2 = d2; bestObs = s.xy; }
+      }
+      if (s.z > -500.0)
+      {
+        float2 d = s.zw - pos;
+        float d2 = dot(d, d);
+        if (d2 < bestBankD2) { bestBankD2 = d2; bestBank = s.zw; }
+      }
+    }
+  }
+  nextOut[id.xy] = float4(bestObs, bestBank);
+}
+
+float EvalRiverObsSdfPx(int2 q)
+{
+  float2 s = prevState.Load(int3(clamp(q, int2(0, 0), int2(127, 127)), 0)).xy;
+  return (s.x > -500.0) ? clamp(length(float2(q) - s) * 0.5, 0.0, 16.0) : 16.0;
+}
+
+// Step 0c: Resolve 128x128 (obsSDF, obsGrad.x, obsGrad.y, bankSDF) in meters
+[numthreads(8, 8, 1)]
+void riverJfaResolve(uint3 id : SV_DispatchThreadID)
+{
+  if (id.x >= 128 || id.y >= 128)
+    return;
+  int2 p = int2(id.xy);
+  float4 jfa = prevState.Load(int3(p, 0));
+  float obsSDF = (jfa.x > -500.0) ? clamp(length(float2(p) - jfa.xy) * 0.5, 0.0, 16.0) : 16.0;
+  float bankSDF = (jfa.z > -500.0) ? clamp(length(float2(p) - jfa.zw) * 0.5, 0.0, 16.0) : 16.0;
+
+  float sL  = EvalRiverObsSdfPx(p + int2(-1,  0));
+  float sR  = EvalRiverObsSdfPx(p + int2( 1,  0));
+  float sD  = EvalRiverObsSdfPx(p + int2( 0, -1));
+  float sU  = EvalRiverObsSdfPx(p + int2( 0,  1));
+  float sLD = EvalRiverObsSdfPx(p + int2(-1, -1));
+  float sRD = EvalRiverObsSdfPx(p + int2( 1, -1));
+  float sLU = EvalRiverObsSdfPx(p + int2(-1,  1));
+  float sRU = EvalRiverObsSdfPx(p + int2( 1,  1));
+  float2 obsGrad = float2((sRU + 2.0 * sR + sRD) - (sLU + 2.0 * sL + sLD),
+                          (sLU + 2.0 * sU + sRU) - (sLD + 2.0 * sD + sRD));
+  float gLen = length(obsGrad);
+  obsGrad = (gLen > 1e-4) ? (obsGrad / gLen) : float2(0.0, 0.0);
+  nextOut[id.xy] = float4(obsSDF, obsGrad.x, obsGrad.y, bankSDF);
+}
+
 // Step 1 (60 Hz): shift 256x256 window, sample local river height/flow & voxel slice & screen waterline, inject player/splashes
 [numthreads(8, 8, 1)]
 void riverInit(uint3 id : SV_DispatchThreadID)
@@ -274,13 +399,17 @@ void riverInit(uint3 id : SV_DispatchThreadID)
     float vInit = hasVox ? voxRaw : 0.0;
     nextOut[id.xy]    = float4(kEqH, 0.0, vInit, PackObsAndAge(vInit, 0.0, false));
     nextVelOut[id.xy] = float4(0.0, 0.0, localFlow.x * 0.75, localFlow.y * 0.75);
+    nextExtOut[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
     return;
   }
 
   float4 fC = prevState.Load(int3(c, 0));
   float4 vC = prevVel.Load(int3(c, 0));
+  float4 prPrev = riverPressTex.Load(int3(c, 0));
   float H = max(fC.r, 0.0);
-  float foam = fC.g;
+  float foamTrail = fC.g;
+  float foamCore = prPrev.b;
+  float pPrev = prPrev.r;
   float objObsPrev = fC.b;
   float obsStaticPrev = UnpackObsStatic(fC.a);
   float viewAgePrev = UnpackViewAge(fC.a);
@@ -317,8 +446,6 @@ void riverInit(uint3 id : SV_DispatchThreadID)
       obsStaticNew = (voxRaw > 0.5) ? 1.0 : (obsInView ? min(zObs, 0.30) : 0.0);
     else if (voxRaw > 0.5)
       obsStaticNew = lerp(obsStaticPrev, 1.0, min(dt * 0.45, 0.05));
-    else if (obsInView && zDiff > 0.06)
-      obsStaticNew = lerp(obsStaticPrev, 0.0, min(dt * 12.0, 0.45));
     else if (obsInView && zObs > 0.35 && zDiff < 0.08)
       obsStaticNew = min(lerp(obsStaticPrev, zObs, min(dt * 2.8, 0.18)), 0.30);
     else
@@ -327,25 +454,25 @@ void riverInit(uint3 id : SV_DispatchThreadID)
   }
   else
   {
-    if (obsInView && zDiff > 0.06)
-      obsStaticNew = lerp(obsStaticPrev, 0.0, min(dt * 12.0, 0.45));
-    else if (obsInView && zObs > 0.35 && zDiff < 0.08)
-      obsStaticNew = lerp(obsStaticPrev, zObs, min(dt * 2.8, 0.18));
+    if (obsInView && zObs > 0.35 && zDiff < 0.08)
+      obsStaticNew = min(lerp(obsStaticPrev, zObs, min(dt * 2.8, 0.18)), 0.30);
     else if (obsInView)
       obsStaticNew = (zObs > obsStaticPrev) ? lerp(obsStaticPrev, zObs, min(dt * 1.4, 0.25))
                                             : lerp(obsStaticPrev, zObs, min(dt * 0.65, 0.12));
     objObs = obsInView ? zObs : max(objObsPrev * exp(-dt * 0.25), obsStaticPrev);
   }
+  float bankSDF = (envMeta.z > 0.5) ? riverObsSdfTex.SampleLevel(linearClamp, (float2(id.xy) + 0.5) / 256.0, 0).w : 16.0;
+  bool openWater = (inRiver > 0.5) && (bankSDF > 0.60) && (terrZ < localRiverZ - 0.18);
   float viewAgeNew = obsInView ? min(viewAgePrev + 1.0, 6.0) : 0.0;
   float dynMask = saturate(1.0 - obsStaticPrev * 1.6);
-  bool allowDyn = (extra.y < 0.5) && (shift.w < 0.5) && obsInView && (viewAgePrev >= 2.5) && (obsStaticPrev < 0.45);
+  bool allowDyn = (extra.y < 0.5) && (shift.w < 0.5) && obsInView && (viewAgePrev >= 4.0) && (obsStaticPrev < 0.25) && openWater;
   float dObs = allowDyn ? (zObs - objObsPrev) : 0.0;
-  bool cellMoving = allowDyn && (abs(dObs) > 0.045) && (dynMask > 0.25);
+  bool cellMoving = allowDyn && (abs(dObs) > 0.14) && (dynMask > 0.25);
 
   if (extra.y < 0.5)
   {
-    // Moving objects / boats / 3rd-person wading in river (only neighbors with real frame-to-frame motion)
-    if (objObs <= 0.55)
+    // Moving objects / boats in open water (strict bankSDF & dObs thresholds prevent dry-bank noise)
+    if (objObs <= 0.55 && openWater)
     {
       int2 haloOff[8] = {
         int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
@@ -358,7 +485,7 @@ void riverInit(uint3 id : SV_DispatchThreadID)
         float4 sN = LoadClampedState(c + haloOff[hk]);
         float statN = UnpackObsStatic(sN.a);
         float ageN = UnpackViewAge(sN.a);
-        float dynN = (sN.a < -0.5 && ageN >= 2.5 && statN < 0.45) ? saturate(sN.b - statN * 1.4) : 0.0;
+        float dynN = (sN.a < -0.5 && ageN >= 4.0 && statN < 0.25) ? saturate(sN.b - statN * 1.4) : 0.0;
         if (dynN > 0.12)
         {
           float wDist = (hk < 4) ? 1.0 : 0.85;
@@ -366,7 +493,7 @@ void riverInit(uint3 id : SV_DispatchThreadID)
           dynMax = max(dynMax, dynN * wDist);
         }
       }
-      float wakeAmt = max(dynMax * 0.85, abs(dObs) * dynMask);
+      float wakeAmt = max(dynMax * 0.85, (abs(dObs) > 0.14 ? abs(dObs) : 0.0) * dynMask);
       if (wakeAmt > 0.05)
       {
         float pLen = length(pushSum);
@@ -381,12 +508,21 @@ void riverInit(uint3 id : SV_DispatchThreadID)
           uVY += (pushDir.y * 0.65 + tang.y * 0.45 * sign(dObs + 1e-4)) * pushImp * 0.65;
         }
         H = clamp(H + clamp(dObs * 0.04 * dynMask, -0.04, 0.05), 0.15, 2.6);
-        foam = saturate(foam + min(wakeAmt * 0.42, 0.52));
+        foamCore = saturate(foamCore + min(wakeAmt * 0.42, 0.52));
       }
     }
 
-    // Player wake in river/pond (1st-person or real 3rd-person actorPosRel)
-    if (player.z > 0.01 && objObs < 0.55)
+    // Player wake in river/pond (verified inRiver & below bank under actor's feet so dry bank walking emits 0 wakes)
+    bool actorInRiver = true;
+    if (actorPosRel.z > 0.5)
+    {
+      float2 fA, sgA;
+      float locZA, inRivA;
+      SampleRiverField(actorPosRel.xy, fA, locZA, inRivA, sgA);
+      float terrZA = SampleRiverTerrZ(actorPosRel.xy);
+      actorInRiver = (inRivA > 0.5) && (terrZA < locZA - 0.02);
+    }
+    if (player.z > 0.01 && objObs < 0.55 && actorInRiver)
     {
       float speed = length(player.xy);
       float vehFactor = smoothstep(5.5, 11.0, speed);
@@ -405,7 +541,7 @@ void riverInit(uint3 id : SV_DispatchThreadID)
         uVX += pImpulse.x * 0.65;
         uVY += pImpulse.y * 0.65;
         if (speed > 0.15)
-          foam = saturate(foam + g * clamp(speed * 0.25, 0.0, 1.2) * player.z * dt * lerp(1.25, 2.2, vehFactor));
+          foamCore = saturate(foamCore + g * clamp(speed * 0.25, 0.0, 1.2) * player.z * dt * lerp(1.25, 2.2, vehFactor));
         else
         {
           float idleRip = sin(sim.w * 3.2) * 0.065 * g * player.z * dt;
@@ -439,7 +575,7 @@ void riverInit(uint3 id : SV_DispatchThreadID)
           float hKick = sg * lerp(0.36 + 0.24 * (0.5 + 0.5 * ringWave), 0.42 * ringWave, bigSplash) * splashes[k].z * smallScale;
           H = clamp(H + hKick, 0.15, 2.8);
           float ringFoam = lerp(sg, smoothstep(0.15, 0.55, normR) * smoothstep(1.45, 0.70, normR), bigSplash * 0.75);
-          foam = saturate(foam + ringFoam * splashes[k].z * 0.95 * smallScale);
+          foamCore = saturate(foamCore + ringFoam * splashes[k].z * 0.95 * smallScale);
         }
       }
     }
@@ -461,6 +597,8 @@ void riverInit(uint3 id : SV_DispatchThreadID)
     qY = 0.0;
     uVX = 0.0;
     uVY = 0.0;
+    foamCore = 0.0;
+    pPrev = 0.0;
   }
   else
   {
@@ -468,8 +606,9 @@ void riverInit(uint3 id : SV_DispatchThreadID)
     uVY = lerp(uVY, localFlow.y * 0.95, min(dt * 2.2, 0.25));
   }
 
-  nextOut[id.xy]    = float4(H, foam, objObs, PackObsAndAge(obsStaticNew, viewAgeNew, cellMoving));
+  nextOut[id.xy]    = float4(H, foamTrail, objObs, PackObsAndAge(obsStaticNew, viewAgeNew, cellMoving));
   nextVelOut[id.xy] = float4(qX, qY, clamp(uVX, -4.5, 4.5), clamp(uVY, -4.5, 4.5));
+  nextExtOut[id.xy] = float4(clamp(pPrev * 0.82, -2.5, 2.5), 0.0, saturate(foamCore), 0.0);
 }
 
 // Step 2 (2 substeps per 60 Hz tick, dtSub = 1/120): Staggered SWE flux + NS advection & vorticity confinement
@@ -546,7 +685,7 @@ void riverFlux(uint3 id : SV_DispatchThreadID)
     {
       etaN /= etaLen;
       float vortGain = max(extra.w, 0.35);
-      uV += float2(etaN.y, -etaN.x) * (clamp(curlC, -16.0, 16.0) * 0.24 * vortGain * dtSub);
+      uV += float2(etaN.y, -etaN.x) * (clamp(curlC, -16.0, 16.0) * 0.36 * vortGain * dtSub);
     }
 
     float2 pRelXY = float2(grid.x + ((float)id.x + 0.5) * dx, grid.y + ((float)id.y + 0.5) * dx);
@@ -563,18 +702,46 @@ void riverFlux(uint3 id : SV_DispatchThreadID)
       uV = lerp(uV, localFlow, min(dtSub * 1.1, 0.08));
     }
 
-    // Free-slip / no-penetration deflection around rocks & banks
-    float oL = IsRiverSolid(p + int2(-1, 0)) ? 1.0 : LoadClampedState(p + int2(-1, 0)).b;
-    float oR = IsRiverSolid(p + int2( 1, 0)) ? 1.0 : LoadClampedState(p + int2( 1, 0)).b;
-    float oD = IsRiverSolid(p + int2( 0,-1)) ? 1.0 : LoadClampedState(p + int2( 0,-1)).b;
-    float oU = IsRiverSolid(p + int2( 0, 1)) ? 1.0 : LoadClampedState(p + int2( 0, 1)).b;
-    float2 obsGrad = float2(oR - oL, oU - oD);
-    if (dot(obsGrad, obsGrad) > 0.04)
+    // JFA obsSDF free-slip deflection + Karman vortex shedding behind river rocks
+    bool usedSdf = false;
+    if (envMeta.z > 0.5)
     {
-      float2 nObs = normalize(obsGrad);
-      float vn = dot(uV, nObs);
-      if (vn > 0.0)
-        uV -= nObs * vn;
+      float4 sdf = riverObsSdfTex.SampleLevel(linearClamp, (float2(id.xy) + 0.5) / 256.0, 0);
+      float obsSDF = sdf.x;
+      float gLen = length(sdf.yz);
+      if (obsSDF < 2.2 && flowSpd > 0.20 && gLen > 1e-4)
+      {
+        usedSdf = true;
+        float2 obsN = sdf.yz / gLen;
+        float2 tang = float2(-obsN.y, obsN.x);
+        float2 flowDir = localFlow / max(flowSpd, 1e-4);
+        float obsWind = -dot(flowDir, obsN);
+        float slipW = smoothstep(0.30, 2.20, obsSDF);
+        float vn = dot(uV, obsN);
+        if (vn < 0.0)
+        {
+          float signT = (dot(uV, tang) >= 0.0) ? 1.0 : -1.0;
+          uV -= obsN * vn;
+          uV += tang * (signT * (-vn * 0.85) * (1.0 - slipW * 0.35));
+        }
+        if (obsWind < -0.1 && obsSDF < 2.0)
+          uV += tang * (sin(sim.w * 2.2 + dot(pRelXY, flowDir) * 1.6) * 0.85 * flowSpd * dtSub * smoothstep(2.0, 0.35, obsSDF));
+      }
+    }
+    if (!usedSdf)
+    {
+      float oL = IsRiverSolid(p + int2(-1, 0)) ? 1.0 : LoadClampedState(p + int2(-1, 0)).b;
+      float oR = IsRiverSolid(p + int2( 1, 0)) ? 1.0 : LoadClampedState(p + int2( 1, 0)).b;
+      float oD = IsRiverSolid(p + int2( 0,-1)) ? 1.0 : LoadClampedState(p + int2( 0,-1)).b;
+      float oU = IsRiverSolid(p + int2( 0, 1)) ? 1.0 : LoadClampedState(p + int2( 0, 1)).b;
+      float2 obsGrad = float2(oR - oL, oU - oD);
+      if (dot(obsGrad, obsGrad) > 0.04)
+      {
+        float2 nObs = normalize(obsGrad);
+        float vn = dot(uV, nObs);
+        if (vn > 0.0)
+          uV -= nObs * vn;
+      }
     }
 
     float2 sweU = float2(0.5 * (qX + vL.r), 0.5 * (qY + vD.g)) / max(HC, 0.25);
@@ -604,7 +771,7 @@ void riverHeight(uint3 id : SV_DispatchThreadID)
   nextOut[id.xy] = float4(H, fC.g, fC.b, fC.a);
 }
 
-// Step 4a (once per 60 Hz tick): velocity divergence for 2D NS pressure solver
+// Step 4a (once per 60 Hz tick): velocity divergence for 2D NS pressure solver (preserves foamCore in .b; already shifted by riverInit)
 [numthreads(8, 8, 1)]
 void riverNsDiv(uint3 id : SV_DispatchThreadID)
 {
@@ -623,14 +790,11 @@ void riverNsDiv(uint3 id : SV_DispatchThreadID)
   float2 uD = IsRiverSolid(p + int2( 0,-1)) ? float2(uC.x, 0.0) : LoadClampedVel(p + int2( 0,-1)).ba;
   float2 uU = IsRiverSolid(p + int2( 0, 1)) ? float2(uC.x, 0.0) : LoadClampedVel(p + int2( 0, 1)).ba;
   float divPre = 0.5 * ((uR.x - uL.x) + (uU.y - uD.y)) / dx;
-  int2 sh = int2(round(shift.x), round(shift.y));
-  int2 c = p + sh;
-  bool oob = (shift.w > 0.5) || (c.x < 0 || c.y < 0 || c.x >= 256 || c.y >= 256);
-  float pWarm = oob ? 0.0 : clamp(riverPressTex.Load(int3(c, 0)).r * 0.82, -2.5, 2.5);
-  nextOut[id.xy] = float4(pWarm, clamp(divPre, -12.0, 12.0), 0.0, 0.0);
+  float4 prC = riverPressTex.Load(int3(p, 0));
+  nextOut[id.xy] = float4(clamp(prC.r, -2.5, 2.5), clamp(divPre, -12.0, 12.0), prC.b, 0.0);
 }
 
-// Step 4b (4 iterations per tick): Neumann pressure Jacobi solve around rocks & banks
+// Step 4b (6 iterations per tick): Neumann pressure Jacobi solve around rocks & banks (preserves foamCore in .b)
 [numthreads(8, 8, 1)]
 void riverNsJacobi(uint3 id : SV_DispatchThreadID)
 {
@@ -650,7 +814,7 @@ void riverNsJacobi(uint3 id : SV_DispatchThreadID)
   float pD = IsRiverSolid(p + int2( 0,-1)) ? pC : LoadClampedPress(p + int2( 0,-1)).r;
   float pU = IsRiverSolid(p + int2( 0, 1)) ? pC : LoadClampedPress(p + int2( 0, 1)).r;
   float pNew = clamp(0.25 * (pL + pR + pD + pU - prC.g * dx * dx), -2.5, 2.5);
-  nextOut[id.xy] = float4(pNew, prC.g, 0.0, 0.0);
+  nextOut[id.xy] = float4(pNew, prC.g, prC.b, 0.0);
 }
 
 // Step 4c: project NS velocity to divergence-free flow around rocks
@@ -676,7 +840,7 @@ void riverNsProject(uint3 id : SV_DispatchThreadID)
   nextOut[id.xy] = float4(vC.rg, clamp(uV, -4.5, 4.5));
 }
 
-// Step 5a: forward semi-Lagrangian estimate for MacCormack/BFECC river foam transport
+// Step 5a: forward semi-Lagrangian estimate for MacCormack/BFECC 2-channel river foam (foamTrail + foamCore)
 [numthreads(8, 8, 1)]
 void riverFoamAdvectFwd(uint3 id : SV_DispatchThreadID)
 {
@@ -684,7 +848,8 @@ void riverFoamAdvectFwd(uint3 id : SV_DispatchThreadID)
     return;
   int2 p = int2(id.xy);
   float4 fC = prevState.Load(int3(p, 0));
-  float foamHat = fC.g;
+  float foamTrailHat = fC.g;
+  float foamCoreHat = riverPressTex.Load(int3(p, 0)).b;
   if (extra.y < 0.5 && fC.b <= 0.55)
   {
     float dt = extra.x;
@@ -699,13 +864,16 @@ void riverFoamAdvectFwd(uint3 id : SV_DispatchThreadID)
     {
       float4 adv = prevState.SampleLevel(linearClamp, backUv, 0);
       if (adv.b <= 0.55)
-        foamHat = adv.g;
+      {
+        foamTrailHat = adv.g;
+        foamCoreHat = riverPressTex.SampleLevel(linearClamp, backUv, 0).b;
+      }
     }
   }
-  nextOut[id.xy] = float4(foamHat, 0.0, 0.0, 0.0);
+  nextOut[id.xy] = float4(foamTrailHat, foamCoreHat, 0.0, 0.0);
 }
 
-// Step 5b: MacCormack/BFECC clamped foam advection + bow-impact/wake/riffle foam spawn & bow wave lift
+// Step 5b: MacCormack/BFECC 2-channel foam advection + JFA windward rock bow-wave & leeward shear wakes
 [numthreads(8, 8, 1)]
 void riverFoamStep(uint3 id : SV_DispatchThreadID)
 {
@@ -714,7 +882,7 @@ void riverFoamStep(uint3 id : SV_DispatchThreadID)
   int2 p = int2(id.xy);
   float4 fC = prevState.Load(int3(p, 0));
   float H = fC.r;
-  float foam = fC.g;
+  float foamTrail = fC.g;
   float objObs = fC.b;
 
   float dt = extra.x;
@@ -726,11 +894,11 @@ void riverFoamStep(uint3 id : SV_DispatchThreadID)
   float4 vD = LoadClampedVel(p + int2( 0,-1));
   float4 vU = LoadClampedVel(p + int2( 0, 1));
   float4 prC = riverPressTex.Load(int3(p, 0));
+  float foamCore = prC.b;
 
   float2 localFlow, surfGrad;
   float localZ, inRiv;
   SampleRiverField(pRelXY, localFlow, localZ, inRiv, surfGrad);
-  float terrZ = SampleRiverTerrZ(pRelXY);
   float flowSpd = (inRiv > 0.5) ? length(localFlow) : 0.0;
 
   if (extra.y < 0.5 && objObs <= 0.55)
@@ -745,50 +913,75 @@ void riverFoamStep(uint3 id : SV_DispatchThreadID)
       {
         float2 backPix = backUv * 256.0 - 0.5;
         int2 b0 = clamp((int2)floor(backPix), int2(0, 0), int2(255, 255));
-        float g00 = LoadClampedState(b0).g;
-        float g10 = LoadClampedState(b0 + int2(1, 0)).g;
-        float g01 = LoadClampedState(b0 + int2(0, 1)).g;
-        float g11 = LoadClampedState(b0 + int2(1, 1)).g;
-        float gMin = min(min(g00, g10), min(g01, g11));
-        float gMax = max(max(g00, g10), max(g01, g11));
-        float phiBwd = prevState.SampleLevel(linearClamp, backUv, 0).g;
+        float t00 = LoadClampedState(b0).g;
+        float t10 = LoadClampedState(b0 + int2(1, 0)).g;
+        float t01 = LoadClampedState(b0 + int2(0, 1)).g;
+        float t11 = LoadClampedState(b0 + int2(1, 1)).g;
+        float tMin = min(min(t00, t10), min(t01, t11));
+        float tMax = max(max(t00, t10), max(t01, t11));
+        float tBwd = prevState.SampleLevel(linearClamp, backUv, 0).g;
+
+        float c00 = LoadClampedPress(b0).b;
+        float c10 = LoadClampedPress(b0 + int2(1, 0)).b;
+        float c01 = LoadClampedPress(b0 + int2(0, 1)).b;
+        float c11 = LoadClampedPress(b0 + int2(1, 1)).b;
+        float cMin = min(min(c00, c10), min(c01, c11));
+        float cMax = max(max(c00, c10), max(c01, c11));
+        float cBwd = riverPressTex.SampleLevel(linearClamp, backUv, 0).b;
+
         float2 fwdUv = (float2(p) + advFlow * (dt / dx) + 0.5) / 256.0;
-        float phiRet = all(fwdUv > 0.002) && all(fwdUv < 0.998) ? riverFoamTmpTex.SampleLevel(linearClamp, fwdUv, 0).r : phiBwd;
-        foam = clamp(phiBwd + 0.5 * (fC.g - phiRet), gMin, gMax);
+        float tRet = tBwd, cRet = cBwd;
+        if (all(fwdUv > 0.002) && all(fwdUv < 0.998))
+        {
+          float4 tmpRet = riverFoamTmpTex.SampleLevel(linearClamp, fwdUv, 0);
+          tRet = tmpRet.r;
+          cRet = tmpRet.g;
+        }
+        foamTrail = clamp(tBwd + 0.5 * (fC.g - tRet), tMin, tMax);
+        foamCore  = clamp(cBwd + 0.5 * (prC.b - cRet), cMin, cMax);
       }
     }
 
     if (flowSpd > 0.25 && inRiv > 0.5)
     {
-      float nearObs = 0.0;
-      [unroll] for (int oy = -2; oy <= 2; oy++)
+      float obsSDF = 16.0, bankSDF = 16.0, obsWind = 0.0;
+      if (envMeta.z > 0.5)
       {
-        [unroll] for (int ox = -2; ox <= 2; ox++)
-        {
-          if (LoadClampedState(p + int2(ox, oy)).b > 0.55)
-            nearObs = max(nearObs, (abs(ox) <= 1 && abs(oy) <= 1) ? 1.0 : 0.65);
-        }
+        float4 sdf = riverObsSdfTex.SampleLevel(linearClamp, (float2(id.xy) + 0.5) / 256.0, 0);
+        obsSDF = sdf.x;
+        bankSDF = sdf.w;
+        float gLen = length(sdf.yz);
+        if (gLen > 1e-4)
+          obsWind = -dot(localFlow / flowSpd, sdf.yz / gLen);
       }
-      float windwardP = saturate(prC.r * 5.0) * saturate((-prC.g - 0.15) * 1.4);
-      if (nearObs > 0.1 && (prC.r > 0.08 || -prC.g > 0.20))
+
+      // Smooth static bow-wave lift on windward faces of real rocks (no oscillating bank sin wave)
+      if (obsSDF < 1.2 && obsWind > 0.20 && bankSDF > 0.50)
       {
-        // Bow wave height lift on windward rock faces + standing ripple oscillation
-        float bowWave = (0.045 * windwardP + 0.015 * sin(sim.w * 7.5 - pRelXY.x * 3.0)) * nearObs * saturate(flowSpd * 0.65);
-        H = clamp(H + bowWave * dt * 8.0, 0.15, 2.8);
+        float lift = 0.045 * smoothstep(1.2, 0.25, obsSDF) * smoothstep(0.20, 0.85, obsWind) * saturate(flowSpd * 0.65);
+        H = clamp(H + lift * dt * 6.0, 0.15, 2.8);
       }
-      float bowHit = (prC.r > 0.14 && -prC.g > 0.40) ? 1.0 : 0.0;
-      float bowFoam = nearObs * bowHit * saturate((prC.r - 0.14) * 4.0) * saturate((-prC.g - 0.40) * 1.5) * saturate(flowSpd * 0.65);
-      float curlV = abs((vR.a - vL.a - vU.b + vD.b) / (2.0 * dx));
-      float wakeShear = nearObs * bowHit * saturate((curlV - 1.45) * 0.45) * saturate(flowSpd * 0.65);
+
+      float bowSpawn = (obsSDF < 1.35 && obsWind > 0.15 && bankSDF > 0.45)
+                           ? smoothstep(1.35, 0.25, obsSDF) * smoothstep(0.15, 0.80, obsWind) * saturate(flowSpd * 0.65)
+                           : 0.0;
       float riffleFoam = saturate((length(surfGrad) - 0.055) * 6.0) * saturate(flowSpd * 0.45);
-      foam = saturate(foam + (bowFoam * 1.00 + wakeShear * 0.60 + riffleFoam * 0.22) * dt * 0.95);
+      foamCore = saturate(foamCore + (bowSpawn * 0.90 + riffleFoam * 0.25) * dt * 1.15);
+
+      float curlV = abs((vR.a - vL.a - vU.b + vD.b) / (2.0 * dx));
+      float wakeShear = (obsSDF < 2.4 && bankSDF > 0.45)
+                            ? smoothstep(2.4, 0.35, obsSDF) * saturate((curlV - 0.85) * 0.55) * saturate(flowSpd * 0.65)
+                            : 0.0;
+      foamTrail = saturate(foamTrail + foamCore * dt * 0.34 + wakeShear * dt * 0.70);
     }
   }
 
   float edgeDist = min(min((float)id.x, 255.0 - (float)id.x), min((float)id.y, 255.0 - (float)id.y));
   float sponge = saturate(edgeDist / 16.0);
-  foam = saturate(foam * exp(-dt * 0.42)) * lerp(0.80, 1.0, sponge);
-  nextOut[id.xy] = float4(H, foam, objObs, fC.a);
+  foamCore  = saturate(foamCore  * exp(-dt * 1.35)) * lerp(0.80, 1.0, sponge);
+  foamTrail = saturate(foamTrail * exp(-dt * 0.30)) * lerp(0.80, 1.0, sponge);
+  nextOut[id.xy]    = float4(H, foamTrail, objObs, fC.a);
+  nextVelOut[id.xy] = float4(prC.r, prC.g, foamCore, 0.0);
 }
 
 // Step 6 (once per rendered frame): pack 256x515 RGBA16F output + metadata
@@ -822,7 +1015,8 @@ void riverBuild(uint3 id : SV_DispatchThreadID)
 
   float eta = clamp((fC.r - kEqH) + pWpo, -0.35, 0.65);
   float2 u = float2(0.5 * (vC.r + vL.r), 0.5 * (vC.g + vD.g)) / max(fC.r, 0.25);
-  float foam = saturate(fC.g * style.y);
+  float foamTrail = saturate(fC.g * style.y);
+  float foamCore = saturate(LoadClampedPress(c).b * style.y);
 
   float2 vCL = LoadClampedVel(c + int2(-1, 0)).ba;
   float2 vCR = LoadClampedVel(c + int2(1, 0)).ba;
@@ -833,8 +1027,8 @@ void riverBuild(uint3 id : SV_DispatchThreadID)
   float distNorm = length((float2(id.xy) - 127.5) / 127.5);
   float edgeFade = smoothstep(0.99, 0.82, distNorm);
 
-  float4 outTop = float4(nx * edgeFade, ny * edgeFade, foam * edgeFade, eta * edgeFade);
-  float4 outBot = float4((u.x + vC.b) * edgeFade, (u.y + vC.a) * edgeFade, clamp(curlV * 0.45, -2.5, 2.5) * edgeFade, fC.r);
+  float4 outTop = float4(nx * edgeFade, ny * edgeFade, foamTrail * edgeFade, eta * edgeFade);
+  float4 outBot = float4((u.x + vC.b) * edgeFade, (u.y + vC.a) * edgeFade, clamp(curlV * 0.45, -2.5, 2.5) * edgeFade, foamCore * edgeFade);
 
   nextOut[c] = outTop;
   if (id.y == 255)

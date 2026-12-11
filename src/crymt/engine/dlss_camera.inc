@@ -190,8 +190,8 @@ void UpdateWaterTerrain(void* eng, const void* terrain, float oceanLevel, float 
     ReleaseSRWLockExclusive(&g_waterTerrainLock);
 }
 
-// Local 32x32 (64x64 m, 2.0 m/cell) river elevation + physical flow cache populated amortized from GetWaterLevel + CheckAreas.
-constexpr int kRiverFieldN = 32;
+// Local 64x64 (64x64 m, 1.0 m/cell) river elevation + physical flow cache populated amortized from GetWaterLevel + CheckAreas.
+constexpr int kRiverFieldN = 64;
 SRWLOCK g_riverFieldLock = SRWLOCK_INIT;
 float g_riverField[kRiverFieldN * kRiverFieldN * 4]{};
 uint8_t g_riverFieldAge[kRiverFieldN * kRiverFieldN]{};
@@ -200,6 +200,8 @@ uint32_t g_riverFieldSerial = 0;
 uint32_t g_riverFieldCursor = 0;
 bool g_riverFieldValid = false;
 const void* g_riverFieldEng = nullptr;
+int g_riverFieldWet = 0, g_riverFieldPhys = 0, g_riverFieldSlope = 0;
+float g_riverFieldAvgSlopeSpd = 0.0f;
 
 struct WaterModuleSpan
 {
@@ -327,6 +329,10 @@ void UpdateRiverField(void* eng, float oceanLevel, float camX, float camY, float
             AcquireSRWLockExclusive(&g_riverFieldLock);
             g_riverFieldValid = false;
             g_riverFieldEng = nullptr;
+            g_riverFieldWet = 0;
+            g_riverFieldPhys = 0;
+            g_riverFieldSlope = 0;
+            g_riverFieldAvgSlopeSpd = 0.0f;
             ReleaseSRWLockExclusive(&g_riverFieldLock);
         }
         return;
@@ -336,15 +342,15 @@ void UpdateRiverField(void* eng, float oceanLevel, float camX, float camY, float
     if (!getWaterLevel)
         return;
 
-    const int ox = static_cast<int>(std::floor(camX / 2.0f)) * 2 - kRiverFieldN;
-    const int oy = static_cast<int>(std::floor(camY / 2.0f)) * 2 - kRiverFieldN;
-    const int dxCell = (ox - g_riverFieldOrigin[0]) / 2;
-    const int dyCell = (oy - g_riverFieldOrigin[1]) / 2;
+    const int ox = static_cast<int>(std::floor(camX)) - 32;
+    const int oy = static_cast<int>(std::floor(camY)) - 32;
+    const int dxCell = ox - g_riverFieldOrigin[0];
+    const int dyCell = oy - g_riverFieldOrigin[1];
     const bool full = !g_riverFieldValid || eng != g_riverFieldEng ||
                       std::abs(dxCell) >= kRiverFieldN || std::abs(dyCell) >= kRiverFieldN;
 
-    float localBuf[kRiverFieldN * kRiverFieldN * 4];
-    uint8_t localAge[kRiverFieldN * kRiverFieldN]{};
+    static float localBuf[kRiverFieldN * kRiverFieldN * 4];
+    static uint8_t localAge[kRiverFieldN * kRiverFieldN];
     if (full)
     {
         for (int i = 0; i < kRiverFieldN * kRiverFieldN; i++)
@@ -353,6 +359,7 @@ void UpdateRiverField(void* eng, float oceanLevel, float camX, float camY, float
             localBuf[i * 4 + 1] = 0.0f;
             localBuf[i * 4 + 2] = -1e5f;
             localBuf[i * 4 + 3] = 0.0f;
+            localAge[i] = 0;
         }
     }
     else if (dxCell != 0 || dyCell != 0)
@@ -390,7 +397,7 @@ void UpdateRiverField(void* eng, float oceanLevel, float camX, float camY, float
     auto evalCell = [&](int idx) {
         const int x = idx % kRiverFieldN;
         const int y = idx / kRiverFieldN;
-        const float pt[3] = {static_cast<float>(ox + x * 2) + 1.0f, static_cast<float>(oy + y * 2) + 1.0f, camZ};
+        const float pt[3] = {static_cast<float>(ox + x) + 0.5f, static_cast<float>(oy + y) + 0.5f, camZ};
         float flow[3] = {};
         const float wl = getWaterLevel(eng, pt, flow);
         if (std::isfinite(wl) && wl > -1e4f && wl < 1e4f && std::fabs(wl - camZ) < 35.0f &&
@@ -416,6 +423,18 @@ void UpdateRiverField(void* eng, float oceanLevel, float camX, float camY, float
     };
 
     int budget = 0;
+    for (int y = 16; y < 48 && budget < 256; y++)
+    {
+        for (int x = 16; x < 48 && budget < 256; x++)
+        {
+            const int i = y * kRiverFieldN + x;
+            if (localAge[i] == 0)
+            {
+                evalCell(i);
+                budget++;
+            }
+        }
+    }
     for (int i = 0; i < kRiverFieldN * kRiverFieldN && budget < 256; i++)
     {
         if (localAge[i] == 0)
@@ -431,6 +450,52 @@ void UpdateRiverField(void* eng, float oceanLevel, float camX, float camY, float
         budget++;
     }
 
+    int wetCells = 0, physCells = 0, slopeCells = 0;
+    float slopeSpdSum = 0.0f;
+    for (int y = 0; y < kRiverFieldN; y++)
+    {
+        for (int x = 0; x < kRiverFieldN; x++)
+        {
+            const int i = y * kRiverFieldN + x;
+            if (localBuf[i * 4 + 3] <= 0.5f)
+                continue;
+            wetCells++;
+            const float fx = localBuf[i * 4 + 0];
+            const float fy = localBuf[i * 4 + 1];
+            if (std::hypot(fx, fy) > 0.05f)
+            {
+                physCells++;
+                continue;
+            }
+            const float zc = localBuf[i * 4 + 2];
+            auto cellAt = [&](int cx, int cy, float& zOut) -> bool {
+                if (cx < 0 || cy < 0 || cx >= kRiverFieldN || cy >= kRiverFieldN)
+                    return false;
+                const int ci = cy * kRiverFieldN + cx;
+                if (localBuf[ci * 4 + 3] <= 0.5f)
+                    return false;
+                const float z = localBuf[ci * 4 + 2];
+                if (std::fabs(z - zc) >= 0.85f)
+                    return false;
+                zOut = z;
+                return true;
+            };
+            float zL = 0, zR = 0, zD = 0, zU = 0;
+            const bool hL = cellAt(x - 1, y, zL);
+            const bool hR = cellAt(x + 1, y, zR);
+            const bool hD = cellAt(x, y - 1, zD);
+            const bool hU = cellAt(x, y + 1, zU);
+            const float gx = (hL && hR) ? ((zR - zL) * 0.5f) : (hR ? (zR - zc) : (hL ? (zc - zL) : 0.0f));
+            const float gy = (hD && hU) ? ((zU - zD) * 0.5f) : (hU ? (zU - zc) : (hD ? (zc - zD) : 0.0f));
+            const float gLen = std::hypot(gx, gy);
+            if (gLen > 0.008f && gLen < 0.55f)
+            {
+                slopeCells++;
+                slopeSpdSum += std::min(std::max(gLen * 28.0f, 0.85f), 3.6f);
+            }
+        }
+    }
+
     AcquireSRWLockExclusive(&g_riverFieldLock);
     memcpy(g_riverField, localBuf, sizeof(localBuf));
     memcpy(g_riverFieldAge, localAge, sizeof(localAge));
@@ -438,6 +503,10 @@ void UpdateRiverField(void* eng, float oceanLevel, float camX, float camY, float
     g_riverFieldOrigin[1] = oy;
     g_riverFieldEng = eng;
     g_riverFieldValid = true;
+    g_riverFieldWet = wetCells;
+    g_riverFieldPhys = physCells;
+    g_riverFieldSlope = slopeCells;
+    g_riverFieldAvgSlopeSpd = slopeCells ? (slopeSpdSum / static_cast<float>(slopeCells)) : 0.0f;
     g_riverFieldSerial++;
     ReleaseSRWLockExclusive(&g_riverFieldLock);
 }
@@ -1474,7 +1543,7 @@ bool CryMTGetWaterTerrain(uint32_t& inOutSerial, int outOrigin[2], float* out128
     return true;
 }
 
-bool CryMTGetRiverField(uint32_t& inOutSerial, int outOrigin[2], float* out32x32x4, bool& outChanged)
+bool CryMTGetRiverField(uint32_t& inOutSerial, int outOrigin[2], float* out64x64x4, bool& outChanged)
 {
     AcquireSRWLockShared(&g_riverFieldLock);
     if (!g_riverFieldValid)
@@ -1487,7 +1556,7 @@ bool CryMTGetRiverField(uint32_t& inOutSerial, int outOrigin[2], float* out32x32
     outOrigin[1] = g_riverFieldOrigin[1];
     if (inOutSerial != g_riverFieldSerial)
     {
-        memcpy(out32x32x4, g_riverField, sizeof(g_riverField));
+        memcpy(out64x64x4, g_riverField, sizeof(g_riverField));
         inOutSerial = g_riverFieldSerial;
         outChanged = true;
     }
@@ -1497,6 +1566,26 @@ bool CryMTGetRiverField(uint32_t& inOutSerial, int outOrigin[2], float* out32x32
     }
     ReleaseSRWLockShared(&g_riverFieldLock);
     return true;
+}
+
+void CryMTGetRiverFieldStats(int& wetCells, int& physCells, int& slopeCells, float& avgSlopeSpd)
+{
+    AcquireSRWLockShared(&g_riverFieldLock);
+    if (!g_riverFieldValid)
+    {
+        wetCells = 0;
+        physCells = 0;
+        slopeCells = 0;
+        avgSlopeSpd = 0.0f;
+    }
+    else
+    {
+        wetCells = g_riverFieldWet;
+        physCells = g_riverFieldPhys;
+        slopeCells = g_riverFieldSlope;
+        avgSlopeSpd = g_riverFieldAvgSlopeSpd;
+    }
+    ReleaseSRWLockShared(&g_riverFieldLock);
 }
 
 bool CryMtPassMatrices(float* out)

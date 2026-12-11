@@ -61,7 +61,8 @@ int CryMTCBufferVegMode();                      // CryMT.cpp: e_cbuffer vegetati
 int CryMTCBufferVegBase();
 bool CryMTIsEditor();                           // CryMT.cpp: an editor hosts the engine (Editor.exe, CRYMT_EDITOR=1)
 bool CryMTGetWaterTerrain(uint32_t& inOutSerial, int outOrigin[2], float* out128x128, bool& outChanged);
-bool CryMTGetRiverField(uint32_t& inOutSerial, int outOrigin[2], float* out32x32x4, bool& outChanged);
+bool CryMTGetRiverField(uint32_t& inOutSerial, int outOrigin[2], float* out64x64x4, bool& outChanged);
+void CryMTGetRiverFieldStats(int& wetCells, int& physCells, int& slopeCells, float& avgSlopeSpd);
 GiControl g_giControl;
 
 namespace dx12
@@ -1493,6 +1494,10 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE m_riverPressSrv[2]{}, m_riverPressUav[2]{};
     TextureCore m_riverFoamTmp{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_riverFoamTmpSrv{}, m_riverFoamTmpUav{};
+    TextureCore m_riverJfa[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_riverJfaSrv[2]{}, m_riverJfaUav[2]{};
+    TextureCore m_riverObsSdf{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_riverObsSdfSrv{}, m_riverObsSdfUav{};
     TextureCore m_riverFluidOut{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_riverFluidOutSrv{}, m_riverFluidOutUav{};
     ID3D12PipelineState* m_riverInitPso = nullptr;
@@ -1504,8 +1509,13 @@ private:
     ID3D12PipelineState* m_riverFoamFwdPso = nullptr;
     ID3D12PipelineState* m_riverFoamStepPso = nullptr;
     ID3D12PipelineState* m_riverBuildPso = nullptr;
-    bool m_riverFluidFailed = false, m_riverFluidValid = false, m_riverFieldReady = false;
+    ID3D12PipelineState* m_riverJfaSeedPso = nullptr;
+    ID3D12PipelineState* m_riverJfaStepPso = nullptr;
+    ID3D12PipelineState* m_riverJfaResolvePso = nullptr;
+    bool m_riverFluidFailed = false, m_riverFluidValid = false, m_riverFieldReady = false, m_riverObsSdfValid = false;
     int m_riverFluidCur = 0, m_riverFluidVelCur = 0, m_riverPressCur = 0, m_riverFluidWarmup = 0;
+    uint32_t m_riverObsSdfAge = 0;
+    int m_riverFieldLastWet = -1, m_riverFieldLastSlope = -1;
     int m_riverFluidGrid[2] = {}, m_riverFieldOrigin[2] = {};
     uint32_t m_riverFieldSerial = ~0u;
     double m_riverFluidPrevEye[2] = {};
@@ -1790,10 +1800,47 @@ private:
     uint64_t m_stampedSerial = 0; // main lists up to this one are counted in gpuTicks
 
 public:
+    ~Device() { ReleaseRiverJfaAndResources(); }
+    void ReleaseRiverJfaAndResources()
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            if (m_riverJfa[i].res)
+            {
+                m_riverJfa[i].res->Release();
+                m_riverJfa[i].res = nullptr;
+                m_riverJfa[i].state = D3D12_RESOURCE_STATE_COMMON;
+            }
+            m_riverJfaSrv[i] = {};
+            m_riverJfaUav[i] = {};
+        }
+        if (m_riverObsSdf.res)
+        {
+            m_riverObsSdf.res->Release();
+            m_riverObsSdf.res = nullptr;
+            m_riverObsSdf.state = D3D12_RESOURCE_STATE_COMMON;
+        }
+        m_riverObsSdfSrv = {};
+        m_riverObsSdfUav = {};
+        for (ID3D12PipelineState** p : {&m_riverJfaSeedPso, &m_riverJfaStepPso, &m_riverJfaResolvePso})
+        {
+            if (*p)
+            {
+                (*p)->Release();
+                *p = nullptr;
+            }
+        }
+        m_riverObsSdfValid = false;
+        m_riverObsSdfAge = 0;
+    }
+    bool HasRiverStats() const { return m_riverFluidRuns != 0 || m_riverFluidDraws != 0; }
     uint32_t WaterShadowCascadesUsed() const { return m_waterShadowCascadesUsed; }
     void WriteWaterFluidStats(FILE* f, const Stats& s) const
     {
-        fprintf(f, "  water fluid: runs %llu, draws %llu, meshDraws %llu (oceanAnim=%u wind=%.1f ws=%.2f wa=%.2f sz=%.2f dir=%.2f,%.2f rainFrame=%lld terr=(ready=%d uploads=%llu depth=%.1f..%.1f)); river fluid: runs %llu, draws %llu (nearValid=%d nearZ=%.2f flow=%.2f,%.2f)\n",
+        int wetC = 0, physC = 0, slopeC = 0;
+        float avgSpd = 0.0f;
+        CryMTGetRiverFieldStats(wetC, physC, slopeC, avgSpd);
+        fprintf(f, "  water fluid: runs %llu, draws %llu, meshDraws %llu (oceanAnim=%u wind=%.1f ws=%.2f wa=%.2f sz=%.2f dir=%.2f,%.2f rainFrame=%lld terr=(ready=%d uploads=%llu depth=%.1f..%.1f)); river fluid: runs %llu, draws %llu (nearValid=%d nearZ=%.2f flow=%.2f,%.2f field=(wet=%d phys=%d slope=%d avgSpd=%.2f))\n",
                 static_cast<unsigned long long>(s.waterFluidRuns), static_cast<unsigned long long>(s.waterFluidDraws),
                 static_cast<unsigned long long>(m_waterMeshDraws),
                 m_giOceanParamsValid, m_giOceanParams0[1], m_giOceanParams0[2], m_giOceanParams0[3], m_giOceanParams1[0],
@@ -1802,7 +1849,8 @@ public:
                 m_waterTerrainReady ? 1 : 0, static_cast<unsigned long long>(m_waterTerrainUploads),
                 m_waterTerrainMinD, m_waterTerrainMaxD,
                 static_cast<unsigned long long>(m_riverFluidRuns), static_cast<unsigned long long>(m_riverFluidDraws),
-                m_giNearWaterValid ? 1 : 0, m_giNearWaterZ, m_giNearWaterFlow[0], m_giNearWaterFlow[1]);
+                m_giNearWaterValid ? 1 : 0, m_giNearWaterZ, m_giNearWaterFlow[0], m_giNearWaterFlow[1],
+                wetC, physC, slopeC, avgSpd);
     }
     // GPU time per pass (CRYMT_GPUPASSES=1 with CRYMT_MARKERS): a timestamp at the start and end of every main list and at
     // every pass name boundary; each span counts for the innermost open name, or "after <last closed name>" between
@@ -2581,7 +2629,7 @@ void Dx12WriteStats(FILE* f, double frames)
         fprintf(f, "  water shadow: runs %llu, draws %llu, cascades %u\n",
                 static_cast<unsigned long long>(s.waterShadowRuns), static_cast<unsigned long long>(s.waterShadowDraws),
                 g_device ? g_device->WaterShadowCascadesUsed() : 0u);
-    if (s.waterFluidDraws || s.waterFluidRuns)
+    if (s.waterFluidDraws || s.waterFluidRuns || (g_device && g_device->HasRiverStats()))
     {
         if (g_device)
             g_device->WriteWaterFluidStats(f, s);
