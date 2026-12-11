@@ -41,6 +41,11 @@
 
     void FlushBarriers()
     {
+        if (g.deviceLost.load(std::memory_order_acquire))
+        {
+            m_barriers.clear();
+            return;
+        }
         for (size_t i = 0; i < m_barriers.size(); i++)
         {
             if (m_barriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)
@@ -143,6 +148,8 @@
 
     void CopyBuffer(Buffer12* dst, uint64_t dstOffset, Buffer12* src, uint64_t srcOffset, uint64_t bytes)
     {
+        if (g.deviceLost.load(std::memory_order_acquire))
+            return;
         if (dst->Dynamic() || !dst->Res() || !src->Res() || !bytes)
         {
             LogLimited("copybuf", "buffer copy into a dynamic buffer is not supported");
@@ -187,6 +194,8 @@
 
     void CopyTexture(TextureCore* dst, UINT dstSub, UINT x, UINT y, UINT z, TextureCore* src, UINT srcSub, const D3D10_BOX* box)
     {
+        if (g.deviceLost.load(std::memory_order_acquire))
+            return;
         if (dstSub >= dst->subresources || srcSub >= src->subresources)
             return;
         // An empty box copies nothing in D3D10; D3D12 calls it invalid (undefined behaviour). The texture streamer sends
@@ -281,6 +290,8 @@
 
     void UploadPending(TextureCore* t, UINT sub, const TextureCore::Pending& p)
     {
+        if (g.deviceLost.load(std::memory_order_acquire))
+            return;
         Require(t, D3D12_RESOURCE_STATE_COPY_DEST);
         FlushBarriers();
         D3D12_TEXTURE_COPY_LOCATION d{};

@@ -109,8 +109,22 @@ bool Device::Init()
 
 void Device::BeginList()
 {
+    if (g.deviceLost.load(std::memory_order_acquire))
+        return;
     m_alloc = m_allocs.Get();
-    m_list->Reset(m_alloc, nullptr);
+    const HRESULT resetHr = m_list->Reset(m_alloc, nullptr);
+    if (FAILED(resetHr))
+    {
+        g.deviceLost.store(true, std::memory_order_release);
+        if (!m_removedLogged)
+        {
+            Log("BeginList: command list Reset failed %08lx (device removed %08lx)", static_cast<unsigned long>(resetHr),
+                static_cast<unsigned long>(g.dev->GetDeviceRemovedReason()));
+            m_removedLogged = true;
+            LogDred();
+        }
+        return;
+    }
     RestoreListState();
     for (const std::wstring& name : m_passNames)
         m_list->BeginEvent(0, name.c_str(), static_cast<UINT>((name.size() + 1) * sizeof(wchar_t)));
@@ -144,6 +158,8 @@ void Device::RestoreListState()
 
 void Device::PassName(const char* text)
 {
+    if (g.deviceLost.load(std::memory_order_acquire))
+        return;
     // CryMT.cpp before the frame's first Scaleform draw (the HUD): SMAA 1x on the scene's frame now (no debugger mark).
     if (!strcmp(text, "CryMT HUD"))
     {
@@ -272,6 +288,8 @@ void Device::PassName(const char* text)
 
 void Device::PassNameEnd()
 {
+    if (g.deviceLost.load(std::memory_order_acquire))
+        return;
     if (!m_passNamesOn || m_passNames.empty())
         return;
     m_passLastEnded = std::string(m_passNames.back().begin(), m_passNames.back().end());
@@ -283,6 +301,11 @@ void Device::PassNameEnd()
 void Device::Submit()
 {
     std::lock_guard<std::recursive_mutex> guard(g.lock);
+    if (g.deviceLost.load(std::memory_order_acquire))
+    {
+        m_barriers.clear();
+        return;
+    }
     SplitQueries(true);
     FlushBarriers();
     if (m_listStamps)
@@ -306,6 +329,7 @@ void Device::Submit()
         Log("device removed: %08lx (after main list %llu)", static_cast<unsigned long>(g.dev->GetDeviceRemovedReason()),
             static_cast<unsigned long long>(g_mainSerial));
         m_removedLogged = true;
+        g.deviceLost.store(true, std::memory_order_release);
         LogDred();
     }
     g_inFlight.push_back({g_mainSerial, fence});
@@ -342,9 +366,12 @@ void Device::Submit()
     m_frameRing.Reclaim();
     m_srvRing.Reclaim();
     g_initRing.Reclaim();
-    BeginList();
-    PoisonBlocks();
-    SplitQueries(false);
+    if (!g.deviceLost.load(std::memory_order_acquire))
+    {
+        BeginList();
+        PoisonBlocks();
+        SplitQueries(false);
+    }
     m_stats.submissions++;
     DrainDebugMessages();
 }
@@ -352,6 +379,15 @@ void Device::Submit()
 void Device::WaitIdle()
 {
     DropVoxDraws(); // what their hold keeps must go too (swap chain buffers before a resize)
+    if (g.deviceLost.load(std::memory_order_acquire))
+    {
+        std::lock_guard<std::recursive_mutex> guard(g.lock);
+        if (g_streamBindActive)
+            SweepStreamHeld(false);
+        Retire();
+        RunDeferred();
+        return;
+    }
     Submit();
     WaitFence(g.signaled);
     std::lock_guard<std::recursive_mutex> guard(g.lock);
@@ -663,6 +699,8 @@ bool Device::Apply(bool indexed)
 
 bool Device::ApplyOnce(bool indexed)
 {
+    if (g.deviceLost.load(std::memory_order_acquire))
+        return false;
     if (m_ps && m_ps->fogSlot[5] >= 0 && m_giInScene)
     {
         if (const float* sky = PsFogConstant(5, 12))

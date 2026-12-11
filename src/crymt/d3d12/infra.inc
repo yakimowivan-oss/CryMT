@@ -74,20 +74,29 @@ struct Core
     bool tearing = false;
     std::recursive_mutex lock; // allocators, uploads and submissions shared with creation on other threads
     ReflectShaderFn reflect = nullptr;
+    std::atomic<bool> deviceLost{false};
 };
 Core g;
 
 uint64_t PollFence()
 {
     g.completed = g.fence->GetCompletedValue();
+    if (g.completed == UINT64_MAX)
+        g.deviceLost.store(true, std::memory_order_release);
     return g.completed;
 }
 
 void WaitFence(uint64_t value)
 {
-    if (PollFence() >= value)
+    if (g.deviceLost.load(std::memory_order_acquire))
         return;
-    g.fence->SetEventOnCompletion(value, nullptr); // blocks until reached
+    if (PollFence() >= value || g.deviceLost.load(std::memory_order_acquire))
+        return;
+    if (FAILED(g.fence->SetEventOnCompletion(value, nullptr))) // blocks until reached
+    {
+        g.deviceLost.store(true, std::memory_order_release);
+        return;
+    }
     PollFence();
 }
 

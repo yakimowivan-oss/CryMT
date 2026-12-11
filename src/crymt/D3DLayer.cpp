@@ -405,6 +405,7 @@ enum SyncReason
     kSyncTextureUnmap,
     kSyncAsyncGetData,
     kSyncOcclusionGetData,
+    kSyncSwapChainRelease,
     kSyncReasons
 };
 const char* const kSyncReasonNames[kSyncReasons - 101] = {"Buffer::Map (read/write)",
@@ -419,7 +420,8 @@ const char* const kSyncReasonNames[kSyncReasons - 101] = {"Buffer::Map (read/wri
                                                           "Buffer::Map NO_OVERWRITE (own uploads)",
                                                           "Texture::Unmap",
                                                           "Asynchronous::GetData",
-                                                          "Asynchronous::GetData (occlusion, stream behind the End)"};
+                                                          "Asynchronous::GetData (occlusion, stream behind the End)",
+                                                          "SwapChain::Release"};
 uint64_t g_syncs[kSyncReasons], g_syncWaits[kSyncReasons], g_syncWaitTicks[kSyncReasons];
 
 struct CmdHeader
@@ -450,6 +452,7 @@ constexpr uint32_t kOpWrap = 0xFFFF;
 // Recording is meant to come from one thread at a time (the render thread, or main while it is idle); thread changes
 // are counted to check that.
 DWORD g_recorderThread;
+std::atomic<DWORD> g_streamTid{0};
 uint64_t g_recorderSwitches;
 CRITICAL_SECTION g_recordLock;
 bool g_recordLockReady = false;
@@ -693,7 +696,7 @@ void ReleaseHeld(bool keepRecent)
 // Waits until the stream thread has executed everything recorded so far.
 void StreamSync(int reason)
 {
-    if (!g_streamDevice)
+    if (!g_streamDevice || GetCurrentThreadId() == g_streamTid.load(std::memory_order_acquire))
         return;
     g_syncs[reason]++;
     const uint64_t target = g_recordPos.load(std::memory_order_acquire);
@@ -1634,6 +1637,7 @@ void Execute(const CmdHeader* h)
 // per run of work, not per command.
 DWORD WINAPI StreamMain(void*)
 {
+    g_streamTid.store(GetCurrentThreadId(), std::memory_order_release);
     LARGE_INTEGER runStart{};
     bool running = false;
     // CRYMT_STREAMSLOW=<microseconds> (tests): the stream thread spins that long after every command, as the D3D12 debug
@@ -2848,6 +2852,15 @@ HRESULT WINAPI HookD3D10CreateDevice(IDXGIAdapter* adapter, D3D10_DRIVER_TYPE ty
 ID3D10Device* D3DLayerPublicDevice()
 {
     return g_publicDevice;
+}
+
+void D3DLayerSyncStream()
+{
+    if (!g_streamDevice)
+        return;
+    if (GetCurrentThreadId() == g_streamTid.load(std::memory_order_acquire))
+        return;
+    StreamSync(kSyncSwapChainRelease);
 }
 
 bool D3DLayerIsDirectBuffer(ID3D10Buffer* buffer)

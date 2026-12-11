@@ -2413,6 +2413,7 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
         }
         RunPendingMaterialDeletes(); // the previous flush is done (WaitIdle 295)
         SnapshotTimer();
+        UpdateMainWaterSnapshot(reinterpret_cast<uintptr_t>(self));
         if (g_fillOn)
         {
             CopyRendererToFake(static_cast<const uint8_t*>(self));

@@ -203,6 +203,22 @@ const void* g_riverFieldEng = nullptr;
 int g_riverFieldWet = 0, g_riverFieldPhys = 0, g_riverFieldSlope = 0;
 float g_riverFieldAvgSlopeSpd = 0.0f;
 
+struct MainWaterSnapshot
+{
+    float oceanLevel = -1e9f;
+    float oceanParams0[4]{};
+    float oceanParams1[4]{};
+    uint32_t oceanParamsValid = 0;
+    float nearWaterZ = -1e9f;
+    float nearWaterFlow[2]{};
+    uint32_t nearWaterValid = 0;
+    float actorPos[3]{};
+    uint32_t actorPosValid = 0;
+    bool valid = false;
+};
+SRWLOCK g_mainWaterSnapLock = SRWLOCK_INIT;
+MainWaterSnapshot g_mainWaterSnap{};
+
 struct WaterModuleSpan
 {
     uintptr_t lo, hi;
@@ -304,7 +320,7 @@ bool QueryBuoyancyFlow(const uint8_t* sEnv, float px, float py, float waterZ, fl
         const float qPt[3] = {px, py, waterZ + kZOff[zi]};
         float grav[3] = {0.0f, 0.0f, -9.81f};
         const float zeroV[3] = {0.0f, 0.0f, 0.0f};
-        const int ret = checkAreas(phys, qPt, grav, &pb, 1, zeroV, nullptr, 1);
+        const int ret = checkAreas(phys, qPt, grav, &pb, 1, zeroV, nullptr, 0);
         if (ret > 0 && pb.iMedium == 0 && !isUnusedF(pb.waterFlow[0]) && !isUnusedF(pb.waterFlow[1]) &&
             std::isfinite(pb.waterFlow[0]) && std::isfinite(pb.waterFlow[1]))
         {
@@ -782,6 +798,142 @@ const float* CamTraceProj(uintptr_t renderer)
     return **reinterpret_cast<float* const* const*>(renderer + kProjStackOffset);
 }
 
+// Runs on the main thread at the frame barrier (after WaitIdle(295)), never on the render thread.
+void UpdateMainWaterSnapshot(uintptr_t renderer)
+{
+    if (!renderer)
+        return;
+    if (g_editor)
+    {
+        if (renderer != g_mainRenderer.load(std::memory_order_acquire) || !g_mainViewport.load(std::memory_order_acquire))
+            return;
+    }
+    const float* cam = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(renderer) + kCameraOffset);
+    float camX = cam[3], camY = cam[7], camZ = cam[11];
+    if (!std::isfinite(camX) || !std::isfinite(camY) || !std::isfinite(camZ) ||
+        (camX == 0.0f && camY == 0.0f && camZ == 0.0f))
+    {
+        if (!g_dlssScene.valid || !std::isfinite(g_dlssScene.camPos[0]) || !std::isfinite(g_dlssScene.camPos[1]) ||
+            !std::isfinite(g_dlssScene.camPos[2]))
+            return;
+        camX = g_dlssScene.camPos[0];
+        camY = g_dlssScene.camPos[1];
+        camZ = g_dlssScene.camPos[2];
+    }
+
+    MainWaterSnapshot snap{};
+    const auto* terrain = *reinterpret_cast<const uint8_t* const*>(kTerrainGlobal);
+    snap.oceanLevel = terrain ? *reinterpret_cast<const float*>(terrain + kTerrainOceanLevel) : -1e9f;
+    void* eng = *reinterpret_cast<void**>(k3DEngineGlobal);
+    snap.actorPosValid = QueryClientActorPos(snap.actorPos, camX, camY, camZ) ? 1u : 0u;
+    bool riverFound = false;
+    if (eng)
+    {
+        EnsureWaterSplashHook(eng);
+        auto getOceanAnim = reinterpret_cast<void(__fastcall*)(const void*, float*, float*)>(
+            (*reinterpret_cast<void* const* const*>(eng))[30]);
+        float p0[4] = {}, p1[4] = {};
+        getOceanAnim(eng, p0, p1);
+        if (std::isfinite(p0[1]) && std::isfinite(p1[0]) && std::isfinite(p1[1]) && std::isfinite(p1[2]))
+        {
+            memcpy(snap.oceanParams0, p0, sizeof(p0));
+            memcpy(snap.oceanParams1, p1, sizeof(p1));
+            snap.oceanParamsValid = 1;
+        }
+        const int wfCtl = g_giControl.waterFluid.load(std::memory_order_relaxed);
+        bool wfOn = wfCtl > 0;
+        if (wfCtl < 0)
+        {
+            static const bool kEnvWfOn = [] {
+                wchar_t buf[16] = {};
+                if (GetEnvironmentVariableW(L"CRYMT_WATER_FLUID", buf, 16) > 0)
+                    return _wtoi(buf) > 0;
+                return true;
+            }();
+            wfOn = kEnvWfOn || g_giControl.waterTerrainWanted.load(std::memory_order_relaxed);
+        }
+        if (wfOn)
+        {
+            using GetWaterLevelFn = float(__fastcall*)(void*, const float*, float*);
+            auto getWaterLevel = reinterpret_cast<GetWaterLevelFn>((*reinterpret_cast<void* const* const*>(eng))[27]);
+            if (getWaterLevel)
+            {
+                static constexpr float kProbeOff[17][2] = {
+                    {0.0f, 0.0f},    {2.5f, 0.0f},  {-2.5f, 0.0f},  {0.0f, 2.5f},   {0.0f, -2.5f},
+                    {6.0f, 0.0f},    {-6.0f, 0.0f},  {0.0f, 6.0f},   {0.0f, -6.0f},
+                    {14.0f, 0.0f},   {-14.0f, 0.0f}, {0.0f, 14.0f},  {0.0f, -14.0f}, {10.0f, 10.0f},
+                    {-10.0f, 10.0f}, {10.0f, -10.0f}, {-10.0f, -10.0f}};
+                float bestDist2 = 1e9f;
+                float bestDz = 1e9f;
+                float bestZ = -1e9f, bestFx = 0.0f, bestFy = 0.0f;
+                float bestPtX = camX, bestPtY = camY;
+                float flowCandD2 = 1e9f;
+                float flowCandX = 0.0f, flowCandY = 0.0f, flowCandZ = -1e9f;
+                bool found = false;
+                for (const auto& off : kProbeOff)
+                {
+                    const float pt[3] = {camX + off[0], camY + off[1], camZ};
+                    float flow[3] = {};
+                    const float wl = getWaterLevel(eng, pt, flow);
+                    if (std::isfinite(wl) && wl > -1e4f && wl < 1e4f && std::fabs(wl - camZ) < 35.0f &&
+                        (snap.oceanLevel <= -1e5f || std::fabs(wl - snap.oceanLevel) > 1.0f))
+                    {
+                        const float d2 = off[0] * off[0] + off[1] * off[1];
+                        const float dz = std::fabs(wl - camZ);
+                        if (!found || d2 < bestDist2 - 1e-3f || (std::fabs(d2 - bestDist2) <= 1e-3f && dz < bestDz))
+                        {
+                            found = true;
+                            bestDist2 = d2;
+                            bestDz = dz;
+                            bestZ = wl;
+                            bestPtX = pt[0];
+                            bestPtY = pt[1];
+                            bestFx = std::isfinite(flow[0]) ? flow[0] : 0.0f;
+                            bestFy = std::isfinite(flow[1]) ? flow[1] : 0.0f;
+                        }
+                        if (d2 < flowCandD2)
+                        {
+                            flowCandD2 = d2;
+                            flowCandX = pt[0];
+                            flowCandY = pt[1];
+                            flowCandZ = wl;
+                        }
+                    }
+                }
+                if (found)
+                {
+                    const float curSpd = std::hypot(bestFx, bestFy);
+                    if (curSpd <= 0.05f)
+                    {
+                        const uint8_t* sEnv = EngineEnv();
+                        if (!QueryBuoyancyFlow(sEnv, bestPtX, bestPtY, bestZ, bestFx, bestFy, 2) && flowCandZ > -1e4f)
+                            QueryBuoyancyFlow(sEnv, flowCandX, flowCandY, flowCandZ, bestFx, bestFy, 2);
+                    }
+                    snap.nearWaterZ = bestZ;
+                    snap.nearWaterFlow[0] = bestFx;
+                    snap.nearWaterFlow[1] = bestFy;
+                    snap.nearWaterValid = 1;
+                    riverFound = true;
+                }
+            }
+            UpdateRiverField(eng, snap.oceanLevel, camX, camY, camZ, riverFound);
+        }
+        else
+        {
+            UpdateRiverField(eng, snap.oceanLevel, camX, camY, camZ, false);
+        }
+    }
+    else
+    {
+        UpdateRiverField(nullptr, snap.oceanLevel, camX, camY, camZ, false);
+    }
+    UpdateWaterTerrain(eng, terrain, snap.oceanLevel, camX, camY);
+    snap.valid = true;
+    AcquireSRWLockExclusive(&g_mainWaterSnapLock);
+    g_mainWaterSnap = snap;
+    ReleaseSRWLockExclusive(&g_mainWaterSnapLock);
+}
+
 void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
 {
     uint32_t width, height;
@@ -852,123 +1004,34 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
         g_dlssScene.shiftV = dlss ? g_jitterY / static_cast<float>(height) : 0.0f;
         if (level <= 1) // not a reflection's camera
         {
-            const auto* terrain = *reinterpret_cast<const uint8_t* const*>(kTerrainGlobal);
-            g_dlssScene.oceanLevel = terrain ? *reinterpret_cast<const float*>(terrain + kTerrainOceanLevel) : -1e9f;
             g_dlssScene.frameTime = g_timerSnap ? g_tFrame[0] : 0.0f;
             g_dlssScene.time = g_timerSnap ? g_tCurr[0] : 0.0f;
-            void* eng = *reinterpret_cast<void**>(k3DEngineGlobal);
-            g_dlssScene.nearWaterValid = 0;
-            g_dlssScene.nearWaterZ = -1e9f;
-            g_dlssScene.nearWaterFlow[0] = g_dlssScene.nearWaterFlow[1] = 0.0f;
-            g_dlssScene.actorPosValid =
-                QueryClientActorPos(g_dlssScene.actorPos, g_dlssScene.camPos[0], g_dlssScene.camPos[1], g_dlssScene.camPos[2]) ? 1u : 0u;
-            bool riverFound = false;
-            if (eng)
+            MainWaterSnapshot snap{};
+            AcquireSRWLockShared(&g_mainWaterSnapLock);
+            snap = g_mainWaterSnap;
+            ReleaseSRWLockShared(&g_mainWaterSnapLock);
+            if (snap.valid)
             {
-                EnsureWaterSplashHook(eng);
-                auto getOceanAnim = reinterpret_cast<void(__fastcall*)(const void*, float*, float*)>(
-                    (*reinterpret_cast<void* const* const*>(eng))[30]);
-                float p0[4] = {}, p1[4] = {};
-                getOceanAnim(eng, p0, p1);
-                if (std::isfinite(p0[1]) && std::isfinite(p1[0]) && std::isfinite(p1[1]) && std::isfinite(p1[2]))
-                {
-                    memcpy(g_dlssScene.oceanParams0, p0, sizeof(p0));
-                    memcpy(g_dlssScene.oceanParams1, p1, sizeof(p1));
-                    g_dlssScene.oceanParamsValid = 1;
-                }
-                else
-                {
-                    g_dlssScene.oceanParamsValid = 0;
-                }
-                const int wfCtl = g_giControl.waterFluid.load(std::memory_order_relaxed);
-                bool wfOn = wfCtl > 0;
-                if (wfCtl < 0)
-                {
-                    static const bool kEnvWfOn = [] {
-                        wchar_t buf[16] = {};
-                        if (GetEnvironmentVariableW(L"CRYMT_WATER_FLUID", buf, 16) > 0)
-                            return _wtoi(buf) > 0;
-                        return true;
-                    }();
-                    wfOn = kEnvWfOn || g_giControl.waterTerrainWanted.load(std::memory_order_relaxed);
-                }
-                if (wfOn)
-                {
-                    using GetWaterLevelFn = float(__fastcall*)(void*, const float*, float*);
-                    auto getWaterLevel = reinterpret_cast<GetWaterLevelFn>((*reinterpret_cast<void* const* const*>(eng))[27]);
-                    if (getWaterLevel)
-                    {
-                        static constexpr float kProbeOff[17][2] = {
-                            {0.0f, 0.0f},    {2.5f, 0.0f},  {-2.5f, 0.0f},  {0.0f, 2.5f},   {0.0f, -2.5f},
-                            {6.0f, 0.0f},    {-6.0f, 0.0f},  {0.0f, 6.0f},   {0.0f, -6.0f},
-                            {14.0f, 0.0f},   {-14.0f, 0.0f}, {0.0f, 14.0f},  {0.0f, -14.0f}, {10.0f, 10.0f},
-                            {-10.0f, 10.0f}, {10.0f, -10.0f}, {-10.0f, -10.0f}};
-                        float bestDist2 = 1e9f;
-                        float bestDz = 1e9f;
-                        float bestZ = -1e9f, bestFx = 0.0f, bestFy = 0.0f;
-                        float bestPtX = g_dlssScene.camPos[0], bestPtY = g_dlssScene.camPos[1];
-                        float flowCandD2 = 1e9f;
-                        float flowCandX = 0.0f, flowCandY = 0.0f, flowCandZ = -1e9f;
-                        bool found = false;
-                        for (const auto& off : kProbeOff)
-                        {
-                            const float pt[3] = {g_dlssScene.camPos[0] + off[0], g_dlssScene.camPos[1] + off[1], g_dlssScene.camPos[2]};
-                            float flow[3] = {};
-                            const float wl = getWaterLevel(eng, pt, flow);
-                            if (std::isfinite(wl) && wl > -1e4f && wl < 1e4f && std::fabs(wl - g_dlssScene.camPos[2]) < 35.0f &&
-                                (g_dlssScene.oceanLevel <= -1e5f || std::fabs(wl - g_dlssScene.oceanLevel) > 1.0f))
-                            {
-                                const float d2 = off[0] * off[0] + off[1] * off[1];
-                                const float dz = std::fabs(wl - g_dlssScene.camPos[2]);
-                                if (!found || d2 < bestDist2 - 1e-3f || (std::fabs(d2 - bestDist2) <= 1e-3f && dz < bestDz))
-                                {
-                                    found = true;
-                                    bestDist2 = d2;
-                                    bestDz = dz;
-                                    bestZ = wl;
-                                    bestPtX = pt[0];
-                                    bestPtY = pt[1];
-                                    bestFx = std::isfinite(flow[0]) ? flow[0] : 0.0f;
-                                    bestFy = std::isfinite(flow[1]) ? flow[1] : 0.0f;
-                                }
-                                if (d2 < flowCandD2)
-                                {
-                                    flowCandD2 = d2;
-                                    flowCandX = pt[0];
-                                    flowCandY = pt[1];
-                                    flowCandZ = wl;
-                                }
-                            }
-                        }
-                        if (found)
-                        {
-                            const float curSpd = std::hypot(bestFx, bestFy);
-                            if (curSpd <= 0.05f)
-                            {
-                                const uint8_t* sEnv = EngineEnv();
-                                if (!QueryBuoyancyFlow(sEnv, bestPtX, bestPtY, bestZ, bestFx, bestFy, 2) && flowCandZ > -1e4f)
-                                    QueryBuoyancyFlow(sEnv, flowCandX, flowCandY, flowCandZ, bestFx, bestFy, 2);
-                            }
-                            g_dlssScene.nearWaterZ = bestZ;
-                            g_dlssScene.nearWaterFlow[0] = bestFx;
-                            g_dlssScene.nearWaterFlow[1] = bestFy;
-                            g_dlssScene.nearWaterValid = 1;
-                            riverFound = true;
-                        }
-                    }
-                    UpdateRiverField(eng, g_dlssScene.oceanLevel, g_dlssScene.camPos[0], g_dlssScene.camPos[1], g_dlssScene.camPos[2], riverFound);
-                }
-                else
-                {
-                    UpdateRiverField(eng, g_dlssScene.oceanLevel, g_dlssScene.camPos[0], g_dlssScene.camPos[1], g_dlssScene.camPos[2], false);
-                }
+                g_dlssScene.oceanLevel = snap.oceanLevel;
+                memcpy(g_dlssScene.oceanParams0, snap.oceanParams0, sizeof(snap.oceanParams0));
+                memcpy(g_dlssScene.oceanParams1, snap.oceanParams1, sizeof(snap.oceanParams1));
+                g_dlssScene.oceanParamsValid = snap.oceanParamsValid;
+                g_dlssScene.nearWaterValid = snap.nearWaterValid;
+                g_dlssScene.nearWaterZ = snap.nearWaterZ;
+                g_dlssScene.nearWaterFlow[0] = snap.nearWaterFlow[0];
+                g_dlssScene.nearWaterFlow[1] = snap.nearWaterFlow[1];
+                g_dlssScene.actorPosValid = snap.actorPosValid;
+                memcpy(g_dlssScene.actorPos, snap.actorPos, sizeof(snap.actorPos));
             }
             else
             {
+                g_dlssScene.oceanLevel = -1e9f;
                 g_dlssScene.oceanParamsValid = 0;
-                UpdateRiverField(nullptr, g_dlssScene.oceanLevel, g_dlssScene.camPos[0], g_dlssScene.camPos[1], g_dlssScene.camPos[2], false);
+                g_dlssScene.nearWaterValid = 0;
+                g_dlssScene.nearWaterZ = -1e9f;
+                g_dlssScene.nearWaterFlow[0] = g_dlssScene.nearWaterFlow[1] = 0.0f;
+                g_dlssScene.actorPosValid = 0;
             }
-            UpdateWaterTerrain(eng, terrain, g_dlssScene.oceanLevel, g_dlssScene.camPos[0], g_dlssScene.camPos[1]);
             AcquireSRWLockExclusive(&g_waterSplashLock);
             uint32_t avail = g_waterSplashWrite - g_waterSplashRead;
             if (avail > 32u)

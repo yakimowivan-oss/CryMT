@@ -431,6 +431,8 @@ void CaptureWrite(int index)
 
 HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, TextureCore* backbuffer, UINT sync, UINT flags)
 {
+    if (g.deviceLost.load(std::memory_order_acquire))
+        return DXGI_ERROR_DEVICE_REMOVED;
     DropVoxDraws(); // of a frame whose GI pass did not take them
     m_note.frame = m_frame;
     m_notes[m_frame % 16] = m_note;
@@ -628,7 +630,17 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
     if (g_streamBindActive)
         SweepStreamHeld(true);
     const HRESULT hr = chain->Present(sync, flags);
-    if (FAILED(hr) && !m_removedLogged)
+    if (FAILED(hr) && g.dev->GetDeviceRemovedReason() != S_OK)
+    {
+        g.deviceLost.store(true, std::memory_order_release);
+        if (!m_removedLogged)
+        {
+            Log("Present failed %08lx, device removed reason %08lx", static_cast<unsigned long>(hr), static_cast<unsigned long>(g.dev->GetDeviceRemovedReason()));
+            m_removedLogged = true;
+            LogDred();
+        }
+    }
+    else if (FAILED(hr) && !m_removedLogged)
     {
         Log("Present failed %08lx, device removed reason %08lx", static_cast<unsigned long>(hr), static_cast<unsigned long>(g.dev->GetDeviceRemovedReason()));
         m_removedLogged = true;
@@ -810,6 +822,7 @@ public:
         const ULONG refs = m_refs.fetch_sub(1) - 1;
         if (refs == 0)
         {
+            ::D3DLayerSyncStream();
             g_device->WaitIdle();
             ReleaseBuffers();
             g_device->ForgetChain(chain);

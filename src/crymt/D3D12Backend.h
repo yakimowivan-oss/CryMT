@@ -10,6 +10,7 @@
 // The device the engine holds (D3DLayer.cpp: the wrapper, with the command stream recording its calls), or null: what a
 // resource's GetDevice gives, so code that takes the device from a texture (D3DX10) goes the engine's way.
 ID3D10Device* D3DLayerPublicDevice();
+void D3DLayerSyncStream();
 // Render-thread constant buffer fast helpers (D3DLayer.cpp).
 bool D3DLayerIsDirectBuffer(ID3D10Buffer* buffer);
 void* D3DLayerFastCbDiscard(ID3D10Buffer* buffer);

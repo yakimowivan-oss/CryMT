@@ -756,6 +756,8 @@
     // ---- clears, copies, updates
     void STDMETHODCALLTYPE ClearRenderTargetView(ID3D10RenderTargetView* view, const FLOAT color[4]) override
     {
+        if (g.deviceLost.load(std::memory_order_acquire))
+            return;
         KeepObjectMotion();
         auto* v = static_cast<Rtv12*>(view);
         if (!v)
@@ -771,6 +773,8 @@
 
     void STDMETHODCALLTYPE ClearDepthStencilView(ID3D10DepthStencilView* view, UINT flags, FLOAT depth, UINT8 stencil) override
     {
+        if (g.deviceLost.load(std::memory_order_acquire))
+            return;
         auto* v = static_cast<Dsv12*>(view);
         if (!v)
             return;
@@ -783,6 +787,8 @@
 
     void STDMETHODCALLTYPE CopyResource(ID3D10Resource* dst, ID3D10Resource* src) override
     {
+        if (g.deviceLost.load(std::memory_order_acquire))
+            return;
         KeepObjectMotion();
         if (!dst || !src)
             return;
@@ -816,6 +822,8 @@
     void STDMETHODCALLTYPE CopySubresourceRegion(ID3D10Resource* dst, UINT dstSub, UINT x, UINT y, UINT z, ID3D10Resource* src, UINT srcSub,
                                                  const D3D10_BOX* box) override
     {
+        if (g.deviceLost.load(std::memory_order_acquire))
+            return;
         KeepObjectMotion();
         if (!dst || !src)
             return;
@@ -845,6 +853,8 @@
 
     void STDMETHODCALLTYPE ResolveSubresource(ID3D10Resource* dst, UINT dstSub, ID3D10Resource* src, UINT srcSub, DXGI_FORMAT format) override
     {
+        if (g.deviceLost.load(std::memory_order_acquire))
+            return;
         KeepObjectMotion();
         TextureCore* dt = AsTexture(dst);
         TextureCore* st = AsTexture(src);

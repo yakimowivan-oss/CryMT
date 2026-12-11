@@ -66,7 +66,7 @@ HRESULT Device::CreateQuery(const D3D10_QUERY_DESC* desc, ID3D10Query** out)
 
 void Device::QueryBegin(Query12* q)
 {
-    if (!OcclusionQuery(q))
+    if (g.deviceLost.load(std::memory_order_acquire) || !OcclusionQuery(q))
         return;
     if (std::find(g_activeQueries.begin(), g_activeQueries.end(), q) != g_activeQueries.end())
         return;
@@ -80,6 +80,8 @@ void Device::QueryBegin(Query12* q)
 // and begin again in the new one.
 void Device::SplitQueries(bool end)
 {
+    if (g.deviceLost.load(std::memory_order_acquire))
+        return;
     for (Query12* q : g_activeQueries)
     {
         const D3D12_QUERY_TYPE type = OcclusionType(q);
@@ -98,6 +100,8 @@ void Device::SplitQueries(bool end)
 
 void Device::QueryEnd(Query12* q)
 {
+    if (g.deviceLost.load(std::memory_order_acquire))
+        return;
     if (OcclusionQuery(q))
     {
         const auto it = std::find(g_activeQueries.begin(), g_activeQueries.end(), q);
@@ -199,7 +203,8 @@ void Device::QueryFree(Query12* q)
     const auto it = std::find(g_activeQueries.begin(), g_activeQueries.end(), q);
     if (it != g_activeQueries.end())
     {
-        m_list->EndQuery(m_occlusionHeap, OcclusionType(q), q->heapIndex); // released while active
+        if (!g.deviceLost.load(std::memory_order_acquire))
+            m_list->EndQuery(m_occlusionHeap, OcclusionType(q), q->heapIndex); // released while active
         g_activeQueries.erase(it);
         m_activeQueries = g_activeQueries.size();
     }
