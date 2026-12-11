@@ -551,6 +551,60 @@ float CryMT_WaterNearRelZ()
   return meta7.z;
 }
 
+float2 CryMT_WaterWorldXY(float3 posFromEye)
+{
+  float4 meta0 = tex2Dlod(CryMT_WaterFluidSampler, float4(2.0 / 512.0, 2052.5 / 2053.0, 0, 0));
+  if (meta0.w < 4243.5 || meta0.w > 4244.5)
+    return posFromEye.xy;
+  float4 meta2 = tex2Dlod(CryMT_WaterFluidSampler, float4(10.0 / 512.0, 2052.5 / 2053.0, 0, 0));
+  float4 meta6 = tex2Dlod(CryMT_WaterFluidSampler, float4(26.0 / 512.0, 2052.5 / 2053.0, 0, 0));
+  return posFromEye.xy + meta6.xy + meta2.xy + meta6.zw;
+}
+
+void CryMT_BubbleCell(float2 p, float t, float seedScale, out half outEdge, out half outCenterHole, out half2 outNorm)
+{
+  float2 i = floor(p - 0.5);
+  float2 f = p - i;
+  float minD = 8.0;
+  float2 minV = 0;
+  float bestLife = 0;
+  [unroll] for (int oy = 0; oy <= 1; oy++)
+  {
+    [unroll] for (int ox = 0; ox <= 1; ox++)
+    {
+      float2 off = float2((float)ox, (float)oy);
+      float2 cid = i + off;
+      float2 h2 = frac(sin(float2(dot(cid, float2(127.1, 311.7)), dot(cid, float2(269.5, 183.3)))) * 43758.5453);
+      float lifePh = frac(t * 0.35 + h2.x * 6.283 + h2.y * 3.17);
+      float lifeFade = sin(lifePh * 3.14159);
+      float2 diff = f - (off + lerp(0.18, 0.82, h2));
+      float d = length(diff);
+      if (d < minD && lifeFade > 0.08)
+      {
+        minD = d;
+        minV = diff;
+        bestLife = lifeFade;
+      }
+    }
+  }
+  float rad = 0.34 * seedScale;
+  outEdge = smoothstep(rad * 0.42, rad * 0.85, minD) * smoothstep(rad * 1.15, rad * 0.85, minD) * bestLife;
+  outCenterHole = smoothstep(rad * 0.78, rad * 0.15, minD) * bestLife;
+  outNorm = (minD > 1e-4) ? (minV / max(minD, 0.05) * bestLife) : half2(0, 0);
+}
+
+half4 CryMT_FoamBubbles(float2 uvWorld, float t)
+{
+  half e0 = 0, h0 = 0, e1 = 0, h1 = 0;
+  half2 n0 = 0, n1 = 0;
+  CryMT_BubbleCell(uvWorld * 22.0, t, 1.0, e0, h0, n0);
+  CryMT_BubbleCell(uvWorld * 52.0 + float2(7.3, 4.1), t * 1.35, 0.92, e1, h1, n1);
+  half rim = saturate(e0 * 0.85 + e1 * 0.95);
+  half hole = saturate(h0 * 0.85 + h1 * 0.45);
+  half2 nrm = clamp(n0 * 0.65 + n1 * 0.55, -1.0, 1.0);
+  return half4(rim, hole, nrm.x, nrm.y);
+}
+
 half CryMT_SandNoise(float2 p)
 {
   float2 i = floor(p);
@@ -565,26 +619,26 @@ half CryMT_SandNoise(float2 p)
 
 half CryMT_EvalSandStreakPhase(float2 p, float2 backDir, float2 backPerp)
 {
-  half wL1 = CryMT_SandNoise(p * 0.65) - 0.5;
-  half wL2 = CryMT_SandNoise(p * 0.65 + float2(7.3, 4.1)) - 0.5;
-  half wM1 = CryMT_SandNoise(p * 1.80 + float2(3.1, 9.7)) - 0.5;
-  half wM2 = CryMT_SandNoise(p * 1.80 + float2(11.4, 2.3)) - 0.5;
-  float sAlongW = dot(p, backDir) + wL2 * 0.50 + wM2 * 0.44;
-  float sPerpW  = dot(p, backPerp) + wL1 * 1.10 + wM1 * 0.44;
-  half n1 = CryMT_SandNoise(float2(sAlongW * 0.34, sPerpW * 1.55));
-  half n2 = CryMT_SandNoise(float2(sAlongW * 0.28 + 3.7, sPerpW * 1.82 + 1.9));
-  half rib1 = pow(saturate(1.0 - abs(n1 * 2.0 - 1.0)), 3.2);
-  half rib2 = pow(saturate(1.0 - abs(n2 * 2.0 - 1.0)), 3.8);
-  half clumpMask = smoothstep(0.54, 0.84, CryMT_SandNoise(float2(sAlongW * 0.45 + 1.3, sPerpW * 0.85 + 5.2)));
-  return saturate((rib1 * 0.55 + rib2 * 0.70) * clumpMask);
+  half wA = CryMT_SandNoise(p * 0.90) - 0.5;
+  half wB = CryMT_SandNoise(p * 0.90 + float2(7.3, 4.1)) - 0.5;
+  float2 pW1 = p + float2(wA, wB) * 1.85;
+  half wC = CryMT_SandNoise(pW1 * 2.40 + float2(3.1, 9.7)) - 0.5;
+  half wD = CryMT_SandNoise(pW1 * 2.40 + float2(11.4, 2.3)) - 0.5;
+  float2 pW2 = pW1 + float2(wC, wD) * 0.95;
+  float sAlongW = dot(pW2, backDir);
+  float sPerpW  = dot(pW2, backPerp);
+  half n1 = CryMT_SandNoise(float2(sAlongW * 0.95, sPerpW * 2.35));
+  half n2 = CryMT_SandNoise(float2(sAlongW * 1.45 + 3.7, sPerpW * 3.80 + 1.9));
+  half clumpMask = smoothstep(0.46, 0.82, CryMT_SandNoise(float2(sAlongW * 0.85 + 1.3, sPerpW * 1.40 + 5.2)));
+  return smoothstep(0.48, 0.86, n1 * 0.55 + n2 * 0.45) * clumpMask;
 }
 
 half CryMT_SandBackStreaks(float3 posFromEye, half wetSmooth, half wetFade, float depth, half swashVel)
 {
-  if (wetFade < 0.05 || wetSmooth < 0.83 || depth > 0.030)
+  if (wetFade < 0.05 || wetSmooth < 0.88 || depth > 0.025 || swashVel >= 0.0)
     return 0;
-  half recedeGate = smoothstep(0.25, -0.15, swashVel);
-  half lifeFade = smoothstep(0.83, 0.97, wetSmooth) * recedeGate;
+  half recedeGate = smoothstep(0.0, -0.22, swashVel);
+  half lifeFade = smoothstep(0.88, 0.98, wetSmooth) * recedeGate;
   if (lifeFade < 0.004)
     return 0;
   float4 meta0 = tex2Dlod(CryMT_WaterFluidSampler, float4(2.0 / 512.0, 2052.5 / 2053.0, 0, 0));
@@ -593,65 +647,27 @@ half CryMT_SandBackStreaks(float3 posFromEye, half wetSmooth, half wetFade, floa
   half4 sdf = CryMT_WaterFluidSdf(posFromEye);
   if (dot(sdf.xy, sdf.xy) <= 1e-4)
     return 0;
-  float4 meta2 = tex2Dlod(CryMT_WaterFluidSampler, float4(10.0 / 512.0, 2052.5 / 2053.0, 0, 0));
   float4 meta5 = tex2Dlod(CryMT_WaterFluidSampler, float4(22.0 / 512.0, 2052.5 / 2053.0, 0, 0));
-  float4 meta6 = tex2Dlod(CryMT_WaterFluidSampler, float4(26.0 / 512.0, 2052.5 / 2053.0, 0, 0));
   half dummyT = 0, dummyDbg = 0;
   half4 fl = CryMT_WaterFluidFlow(posFromEye, dummyT);
   half4 wf = CryMT_WaterFluid(posFromEye, dummyDbg);
+  half foamMod = smoothstep(0.05, 0.30, wf.z);
+  if (foamMod < 0.004)
+    return 0;
   float2 backDir = -normalize(sdf.xy);
   float2 backPerp = float2(-backDir.y, backDir.x);
-  float2 wp = posFromEye.xy + meta6.xy + meta2.xy + meta6.zw;
+  float2 wp = CryMT_WaterWorldXY(posFromEye);
   float2 flowDir = backDir + clamp(fl.xy, -2.5, 2.5) * 0.45;
   float t = meta5.z + meta5.x + meta5.y;
   float cyc0 = frac(t * 0.65);
   float cyc1 = frac(cyc0 + 0.5);
   half wB = abs(cyc0 * 2.0 - 1.0);
-  half st0 = CryMT_EvalSandStreakPhase(wp - flowDir * (cyc0 * 1.35), backDir, backPerp);
-  half st1 = CryMT_EvalSandStreakPhase(wp - flowDir * (cyc1 * 1.35) + float2(3.1, 1.7), backDir, backPerp);
+  half st0 = CryMT_EvalSandStreakPhase(wp - flowDir * (cyc0 * 0.95), backDir, backPerp);
+  half st1 = CryMT_EvalSandStreakPhase(wp - flowDir * (cyc1 * 0.95) + float2(3.1, 1.7), backDir, backPerp);
   half st = lerp(st0, st1, wB);
-  half foamMod = lerp(0.35, 1.0, smoothstep(0.04, 0.35, wf.z));
-  half distFade = smoothstep(26.0, 4.0, length(posFromEye));
-  half depthFade = smoothstep(0.030, -0.004, depth);
+  half distFade = smoothstep(22.0, 3.5, length(posFromEye));
+  half depthFade = smoothstep(0.025, -0.004, depth);
   return saturate(st * foamMod) * lifeFade * depthFade * wetFade * distFade;
-}
-
-half CryMT_ObjWetFactor(float3 posFromEye, float3 worldNormal)
-{
-  half wAct = 0;
-  float oceanRelZ = CryMT_WaterOceanRelZ(wAct);
-  float nearRelZ = CryMT_WaterNearRelZ();
-  float dist = length(posFromEye);
-  if (dist > 140.0)
-    return 0;
-  float4 meta0 = tex2Dlod(CryMT_WaterFluidSampler, float4(2.0 / 512.0, 2052.5 / 2053.0, 0, 0));
-  if (meta0.w < 4243.5 || meta0.w > 4244.5)
-    return 0;
-  float4 meta2 = tex2Dlod(CryMT_WaterFluidSampler, float4(10.0 / 512.0, 2052.5 / 2053.0, 0, 0));
-  float4 meta6 = tex2Dlod(CryMT_WaterFluidSampler, float4(26.0 / 512.0, 2052.5 / 2053.0, 0, 0));
-  float2 wp = posFromEye.xy + meta6.xy + meta2.xy + meta6.zw;
-  half nEdge = (CryMT_SandNoise(wp * 1.45) - 0.5) * 0.14;
-  half wet = 0;
-  if (wAct > 0.5)
-  {
-    half4 aux = CryMT_WaterFluidAux(posFromEye);
-    half wetFade = CryMT_WaterWetFade(posFromEye);
-    float hOc = posFromEye.z - oceanRelZ;
-    half shoreGate = lerp(1.0, smoothstep(-5.5, -1.2, aux.w), wetFade);
-    float maxH = lerp(0.34, 0.62, smoothstep(0.06, 0.88, aux.y)) + nEdge;
-    half ocBand = smoothstep(maxH, maxH - 0.22, hOc) * smoothstep(-2.4, -0.05, hOc);
-    wet = max(wet, ocBand * shoreGate);
-  }
-  if (nearRelZ > -1000.0 && dist < 48.0)
-  {
-    float hRiv = posFromEye.z - nearRelZ;
-    float maxRH = 0.34 + nEdge * 0.65;
-    half rivBand = smoothstep(maxRH, maxRH - 0.16, hRiv) * smoothstep(-1.4, -0.04, hRiv) * smoothstep(48.0, 20.0, dist);
-    wet = max(wet, rivBand);
-  }
-  half normMask = smoothstep(-0.75, 0.10, worldNormal.z) * 0.40 + 0.60;
-
-  return saturate(wet * normMask) * smoothstep(140.0, 65.0, dist);
 }
 
 struct CryMT_SwashEval
@@ -709,9 +725,9 @@ CryMT_SwashEval CryMT_EvalSwash(float3 posFromEye, float shoreDist, float obsSdf
   }
 
   float spdS = clamp(effSpd, 0.35, 2.0);
-  float sC = clamp(shoreDist, -6.0, 28.0);
-  float sPhase = 0.54 * sC + (0.60 * 3.8) * atan((sC - 1.5) / 3.8);
-  float dsPhase = 0.54 + 0.60 / (1.0 + ((sC - 1.5) / 3.8) * ((sC - 1.5) / 3.8));
+  float sC = clamp(shoreDist, -6.5, 28.0);
+  float sPhase = 0.48 * sC + (0.36 * 4.5) * atan((sC - 2.0) / 4.5);
+  float dsPhase = 0.48 + 0.36 / (1.0 + ((sC - 2.0) / 4.5) * ((sC - 2.0) / 4.5));
 
   float wWarp1 = sin(worldXY.x * 0.14 + worldXY.y * 0.11) * 0.72 + cos(worldXY.x * 0.09 - worldXY.y * 0.16) * 0.52;
   float wWarp2 = sin(worldXY.x * 0.31 - worldXY.y * 0.27 + 1.4) * 0.22;
@@ -737,53 +753,53 @@ CryMT_SwashEval CryMT_EvalSwash(float3 posFromEye, float shoreDist, float obsSdf
                    saturate(0.5 + 0.5 * sin(t * (0.197 * spdS) + 2.4 - pktSpace2 * 1.3));
   float ninthWave = pow(surgeRaw, 2.2);
 
-  float ampShoal = lerp(0.28, 0.48, smoothstep(15.0, 2.8, shoreDist));
-  float ampRunup = smoothstep(-3.8, 0.25, shoreDist);
+  float ampShoal = lerp(0.20, 0.28, smoothstep(15.0, 4.5, shoreDist)) * lerp(0.45, 1.0, smoothstep(-1.5, 3.5, shoreDist));
+  float ampRunup = smoothstep(-6.5, 0.6, shoreDist);
   float echelonEnv = ampShoal * ampRunup * smoothstep(20.5, 11.5, shoreDist);
-  float skew = lerp(0.22, 0.48, smoothstep(14.0, 2.0, shoreDist)) * smoothstep(-3.0, 0.2, shoreDist);
-  float crestPow = lerp(1.75, 2.15, smoothstep(8.5, 1.0, shoreDist));
-  float troughDepth = lerp(0.36, 0.12, smoothstep(6.5, 0.4, shoreDist));
+  float skew = lerp(0.14, 0.26, smoothstep(14.0, 2.5, shoreDist)) * smoothstep(-3.0, 0.4, shoreDist);
+  float crestPow = lerp(1.55, 1.80, smoothstep(8.5, 1.5, shoreDist));
+  float troughDepth = lerp(0.30, 0.10, smoothstep(6.5, 0.4, shoreDist));
 
   // Train A (~5.8s primary shoaling/breaking roller + uprush)
   float omegaA = 1.08 * spdS;
-  float setAmpA = clamp(lerp(0.42, 1.24, pktTimeA * 0.62 + pktLocal * 0.38) + ninthWave * 0.36, 0.40, 1.50);
-  float phA = sPhase * 1.05 + t * omegaA + alongA;
+  float setAmpA = clamp(lerp(0.42, 1.18, pktTimeA * 0.62 + pktLocal * 0.38) + ninthWave * 0.26, 0.40, 1.40);
+  float phA = sPhase * 1.00 + t * omegaA + alongA;
   float wA, cA;
   sincos(phA + skew * sin(phA), wA, cA);
   float dwDphA = cA * (1.0 + skew * cos(phA));
   float u01A = saturate(wA * 0.5 + 0.5);
   float crestA = pow(u01A, crestPow);
   float profA = lerp(-troughDepth, 1.0, crestA);
-  float dProfDsA = (1.0 + troughDepth) * crestPow * pow(max(u01A, 1e-4), crestPow - 1.0) * 0.5 * dwDphA * 1.05 * dsPhase;
+  float dProfDsA = (1.0 + troughDepth) * crestPow * pow(max(u01A, 1e-4), crestPow - 1.0) * 0.5 * dwDphA * 1.00 * dsPhase;
   float frontSteepA = saturate((dwDphA - 0.18) * 1.15) * smoothstep(0.46, 0.90, crestA);
   float rollerCrestA = smoothstep(0.68, 0.96, crestA) * smoothstep(4.2, 0.6, shoreDist) * smoothstep(-2.0, 0.0, shoreDist);
   float velA = lerp(-1.55 * smoothstep(5.0, -0.5, shoreDist), 2.85, crestA) * smoothstep(-3.6, 0.2, shoreDist);
 
   // Train B (~8.4s interference wave set)
   float omegaB = 0.745 * spdS;
-  float setAmpB = clamp(lerp(0.40, 1.18, pktTimeB * 0.60 + pktLocal * 0.40) + ninthWave * 0.32, 0.38, 1.46);
-  float phB = sPhase * 0.76 + t * omegaB + alongB + 1.37;
+  float setAmpB = clamp(lerp(0.40, 1.12, pktTimeB * 0.60 + pktLocal * 0.40) + ninthWave * 0.24, 0.38, 1.36);
+  float phB = sPhase * 0.74 + t * omegaB + alongB + 1.37;
   float wB, cB;
   sincos(phB + skew * 0.85 * sin(phB), wB, cB);
   float dwDphB = cB * (1.0 + skew * 0.85 * cos(phB));
   float u01B = saturate(wB * 0.5 + 0.5);
   float crestB = pow(u01B, crestPow);
   float profB = lerp(-troughDepth, 1.0, crestB);
-  float dProfDsB = (1.0 + troughDepth) * crestPow * pow(max(u01B, 1e-4), crestPow - 1.0) * 0.5 * dwDphB * 0.76 * dsPhase;
+  float dProfDsB = (1.0 + troughDepth) * crestPow * pow(max(u01B, 1e-4), crestPow - 1.0) * 0.5 * dwDphB * 0.74 * dsPhase;
   float frontSteepB = saturate((dwDphB - 0.18) * 1.15) * smoothstep(0.46, 0.90, crestB);
   float rollerCrestB = smoothstep(0.68, 0.96, crestB) * smoothstep(4.2, 0.6, shoreDist) * smoothstep(-2.0, 0.0, shoreDist);
   float velB = lerp(-1.55 * smoothstep(5.0, -0.5, shoreDist), 2.85, crestB) * smoothstep(-3.6, 0.2, shoreDist);
 
   // Train C (~4.1s short secondary chop)
   float omegaC = 1.53 * spdS;
-  float phC = sPhase * 1.42 + t * omegaC + alongC + 2.71;
+  float phC = sPhase * 1.30 + t * omegaC + alongC + 2.71;
   float wC, cC;
   sincos(phC + skew * 0.65 * sin(phC), wC, cC);
   float dwDphC = cC * (1.0 + skew * 0.65 * cos(phC));
   float u01C = saturate(wC * 0.5 + 0.5);
   float crestC = pow(u01C, crestPow);
   float profC = lerp(-troughDepth, 1.0, crestC);
-  float dProfDsC = (1.0 + troughDepth) * crestPow * pow(max(u01C, 1e-4), crestPow - 1.0) * 0.5 * dwDphC * 1.42 * dsPhase;
+  float dProfDsC = (1.0 + troughDepth) * crestPow * pow(max(u01C, 1e-4), crestPow - 1.0) * 0.5 * dwDphC * 1.30 * dsPhase;
 
   float colAB = saturate(dwDphA * 1.2) * saturate(-dwDphB * 1.2) * smoothstep(0.25, 0.75, crestA) * smoothstep(5.0, -2.5, shoreDist);
   float colBA = saturate(dwDphB * 1.2) * saturate(-dwDphA * 1.2) * smoothstep(0.25, 0.75, crestB) * smoothstep(5.0, -2.5, shoreDist);
@@ -791,8 +807,8 @@ CryMT_SwashEval CryMT_EvalSwash(float3 posFromEye, float shoreDist, float obsSdf
 
   float obsLift = obsImpact * (0.16 * swScale * (0.45 + 0.55 * max(frontSteepA, frontSteepB))) * smoothstep(8.0, 0.0, shoreDist);
   float collideLift = 0.06 * r.swashCollide;
-  r.breakerZ = echelonEnv * swScale * (profA * 0.72 * setAmpA + profB * 0.42 * setAmpB + profC * 0.18) * obsAtten + obsLift + collideLift;
-  r.breakerSlope = echelonEnv * swScale * (dProfDsA * 0.72 * setAmpA + dProfDsB * 0.42 * setAmpB + dProfDsC * 0.18) * obsAtten;
+  r.breakerZ = clamp(echelonEnv * swScale * (profA * 0.68 * setAmpA + profB * 0.38 * setAmpB + profC * 0.14) * obsAtten + obsLift + collideLift, -0.22, 0.52);
+  r.breakerSlope = clamp(echelonEnv * swScale * (dProfDsA * 0.68 * setAmpA + dProfDsB * 0.38 * setAmpB + dProfDsC * 0.14) * obsAtten, -0.45, 0.45);
 
   float rollerZone = smoothstep(8.0, 2.5, shoreDist) * smoothstep(-2.8, 0.2, shoreDist);
   r.breakerFront = saturate(((frontSteepA * 1.15 + rollerCrestA * 0.72) * 0.85 + (frontSteepB * 1.15 + rollerCrestB * 0.72) * 0.50 + saturate(dwDphC - 0.25) * crestC * 0.22) * rollerZone * obsAtten * lerp(0.45, 1.15, alongBreak) * saturate(swScale) + obsImpact * 0.48);
@@ -916,6 +932,61 @@ CryMT_WaveEval CryMT_EvalOceanWaves(float2 worldXY, float t, float2 shoreVec, fl
 
   return r;
 }
+
+half2 CryMT_ObjWetFactor(float3 posFromEye, float3 worldNormal)
+{
+  half wAct = 0;
+  float oceanRelZ = CryMT_WaterOceanRelZ(wAct);
+  float dist = length(posFromEye);
+  if (dist > 140.0)
+    return 0;
+  float4 meta0 = tex2Dlod(CryMT_WaterFluidSampler, float4(2.0 / 512.0, 2052.5 / 2053.0, 0, 0));
+  bool hasOceanMeta = (meta0.w >= 4243.5 && meta0.w <= 4244.5);
+  float2 wp = hasOceanMeta ? CryMT_WaterWorldXY(posFromEye) : posFromEye.xy;
+  half nEdge = (CryMT_SandNoise(wp * 1.45) - 0.5) * 0.14 + (CryMT_SandNoise(wp * 4.10) - 0.5) * 0.08 + (1.0 - abs(worldNormal.z)) * 0.05;
+  half wetDark = 0, wetGloss = 0;
+  if (hasOceanMeta && wAct > 0.5)
+  {
+    half dbgDum = 0;
+    half4 wf = CryMT_WaterFluid(posFromEye, dbgDum);
+    half4 aux = CryMT_WaterFluidAux(posFromEye);
+    half4 sdf = CryMT_WaterFluidSdf(posFromEye);
+    half wetFade = CryMT_WaterWetFade(posFromEye);
+    float2 sDir = (dot(sdf.xy, sdf.xy) > 1e-4) ? normalize(sdf.xy) : float2(0.0, 0.0);
+    float obsWind = (dot(sDir, sDir) > 0.5) ? clamp(dot(-worldNormal.xy, sDir), -1.0, 1.0) : 0.0;
+    CryMT_SwashEval sw = CryMT_EvalSwash(posFromEye, aux.w, sdf.z, max(obsWind, 0.0), 0);
+    float waveZ = (sw.breakerZ + clamp(wf.w, -0.25, 0.50)) * wetFade;
+    half shoreGate = lerp(1.0, smoothstep(-5.5, -1.2, aux.w), wetFade);
+    float hWave = posFromEye.z - (oceanRelZ + waveZ);
+    float liveReach = 0.10 + sw.obsSplashFoam * 0.28 + max(obsWind, 0.0) * 0.18 + nEdge * 0.7;
+    half liveGloss = smoothstep(liveReach, liveReach - 0.14, hWave) * smoothstep(-2.4, -0.04, hWave);
+    float hOc = posFromEye.z - oceanRelZ;
+    float maxH = lerp(0.18, 0.48, smoothstep(0.05, 0.85, aux.y)) + max(obsWind, 0.0) * 0.22 + max(waveZ, 0.0) * 0.55 + nEdge;
+    half residDark = smoothstep(maxH, maxH - 0.22, hOc) * smoothstep(-2.4, -0.05, hOc);
+    wetDark = max(wetDark, max(residDark, liveGloss) * shoreGate);
+    wetGloss = max(wetGloss, max(liveGloss, residDark * 0.42) * shoreGate);
+  }
+#ifdef CRYMT_RIVER_WET_DECL
+  if (dist < 64.0)
+  {
+    CryMT_RiverWet rw = CryMT_RiverWetInfo(posFromEye);
+    if (rw.edge > 0.005)
+    {
+      float riverSurfRelZ = rw.localRelZ + clamp(rw.riverEta, -0.20, 0.35);
+      float hRiv = posFromEye.z - riverSurfRelZ;
+      half channelGate = smoothstep(-2.8, -0.35, rw.bankSDF) * rw.edge;
+      float maxRH = lerp(0.18, 0.42, saturate(rw.wetMask + length(rw.riverFlow) * 0.25)) + nEdge;
+      half rivBand = smoothstep(maxRH, maxRH - 0.16, hRiv) * smoothstep(-1.6, -0.04, hRiv) * channelGate;
+      half rivLive = smoothstep(0.10 + nEdge * 0.5, -0.02, hRiv) * smoothstep(-1.6, -0.04, hRiv) * channelGate;
+      wetDark = max(wetDark, rivBand);
+      wetGloss = max(wetGloss, max(rivLive, rivBand * 0.48));
+    }
+  }
+#endif
+  half normMask = smoothstep(-0.75, 0.10, worldNormal.z) * 0.40 + 0.60;
+  half distF = smoothstep(140.0, 65.0, dist);
+  return saturate(half2(wetDark, wetGloss) * normMask) * distF;
+}
 #else
 half4 CryMT_WaterFluid(float3 posFromEye, out half outDebugMode)
 {
@@ -975,12 +1046,22 @@ float CryMT_WaterNearRelZ()
   return -1e5;
 }
 
+float2 CryMT_WaterWorldXY(float3 posFromEye)
+{
+  return posFromEye.xy;
+}
+
+half4 CryMT_FoamBubbles(float2 uvWorld, float t)
+{
+  return 0;
+}
+
 half CryMT_SandBackStreaks(float3 posFromEye, half wetSmooth, half wetFade, float depth, half swashVel)
 {
   return 0;
 }
 
-half CryMT_ObjWetFactor(float3 posFromEye, float3 worldNormal)
+half2 CryMT_ObjWetFactor(float3 posFromEye, float3 worldNormal)
 {
   return 0;
 }
@@ -1621,6 +1702,62 @@ half CryMT_WaterSunVis(float4 screenProj, half3 sunDir)
 
 )";
 
+// Local 256x772 river/WaterVolume wetting helper for Illum.cfx & Terrain.cfx (keeps Water.cfx at 15/16 samplers)
+const char* const kRiverWetDecl = R"(#ifndef CRYMT_RIVER_WET_DECL
+#define CRYMT_RIVER_WET_DECL
+struct CryMT_RiverWet
+{
+  half edge;
+  float localRelZ;
+  float bankSDF;
+  float riverEta;
+  float wetMask;
+  float2 riverFlow;
+};
+#if D3D10
+sampler2D CryMT_RiverFluidSampler = sampler_state
+{
+  Texture = Textures/CryMT/vfogp.dds;
+  MinFilter = LINEAR;
+  MagFilter = LINEAR;
+  MipFilter = POINT;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
+CryMT_RiverWet CryMT_RiverWetInfo(float3 posFromEye)
+{
+  CryMT_RiverWet O = (CryMT_RiverWet)0;
+  float4 meta0 = tex2Dlod(CryMT_RiverFluidSampler, float4(2.0 / 512.0, 1.0, 0, 0));
+  if (abs(meta0.w - 4245.0) >= 0.5)
+    return O;
+  float4 meta7 = tex2Dlod(CryMT_RiverFluidSampler, float4(30.0 / 512.0, 1.0, 0, 0));
+  float2 uv = (posFromEye.xy - meta0.xy - meta7.xy) * meta0.z;
+  if (any(uv <= 0.004) || any(uv >= 0.996))
+    return O;
+  float4 wet = tex2Dlod(CryMT_RiverFluidSampler, float4(uv.x, (uv.y * 255.0 + 514.5) / 772.0, 0, 0));
+  if (wet.x <= -500.0 || wet.y <= -2.8)
+    return O;
+  float4 top = tex2Dlod(CryMT_RiverFluidSampler, float4(uv.x, (uv.y * 255.0 + 0.5) / 772.0, 0, 0));
+  float4 bot = tex2Dlod(CryMT_RiverFluidSampler, float4(uv.x, (uv.y * 255.0 + 257.5) / 772.0, 0, 0));
+  O.edge = smoothstep(0.98, 0.84, length((uv - 0.5) * 2.0));
+  O.localRelZ = wet.x;
+  O.bankSDF = wet.y;
+  O.riverEta = top.w;
+  O.wetMask = wet.w;
+  O.riverFlow = bot.xy;
+  return O;
+}
+#else
+CryMT_RiverWet CryMT_RiverWetInfo(float3 posFromEye)
+{
+  return (CryMT_RiverWet)0;
+}
+#endif
+#endif
+
+)";
+
 // Rivers, streams & lakes (WaterVols.cfx, WaterSurface.cfx): spline flow vector & bed slope, 2-phase flow advection,
 // rock/bank deflection & bow wave / leeward foam streaks, Beer-Lambert depth absorption + shallow SSS, 3D porous shaded foam,
 // and local 256x256 (marker 4245) or ocean (marker 4244) interactive ripples/splashes via CryMT_RiverFluidSampler.
@@ -1739,8 +1876,8 @@ half CryMT_RiverFluidSample(float3 relPos, out half2 outN, out half2 outVel, out
     return 0;
   float d = length((uv - 0.5) * 2.0);
   half edge = isRiver ? zFade : (smoothstep(0.96, 0.55, d) * zFade);
-  float vTop = isRiver ? ((uv.y * 255.0 + 0.5) / 515.0) : ((uv.y * 511.0 + 0.5) / 2053.0);
-  float vBot = isRiver ? ((uv.y * 255.0 + 257.5) / 515.0) : ((uv.y * 511.0 + 513.5) / 2053.0);
+  float vTop = isRiver ? ((uv.y * 255.0 + 0.5) / 772.0) : ((uv.y * 511.0 + 0.5) / 2053.0);
+  float vBot = isRiver ? ((uv.y * 255.0 + 257.5) / 772.0) : ((uv.y * 511.0 + 513.5) / 2053.0);
   half4 top = tex2Dlod(CryMT_RiverFluidSampler, float4(uv.x, vTop, 0, 0));
   half4 bot = tex2Dlod(CryMT_RiverFluidSampler, float4(uv.x, vBot, 0, 0));
   outN = top.xy * edge;
@@ -1926,6 +2063,47 @@ CryMT_RiverInfo CryMT_RiverAnalyze(float3 relPos, float4 riverTC, float4 projTC,
   return R;
 }
 
+void CryMT_RiverBubbleCell(float2 p, float t, float seedScale, out half outEdge, out half outCenterHole, out half2 outNorm)
+{
+  float2 i = floor(p - 0.5);
+  float2 f = p - i;
+  float minD = 8.0;
+  float2 minV = 0;
+  float bestLife = 0;
+  [unroll] for (int oy = 0; oy <= 1; oy++)
+  {
+    [unroll] for (int ox = 0; ox <= 1; ox++)
+    {
+      float2 off = float2((float)ox, (float)oy);
+      float2 cid = i + off;
+      float2 h2 = frac(sin(float2(dot(cid, float2(127.1, 311.7)), dot(cid, float2(269.5, 183.3)))) * 43758.5453);
+      float lifePh = frac(t * 0.35 + h2.x * 6.283 + h2.y * 3.17);
+      float lifeFade = sin(lifePh * 3.14159);
+      float2 diff = f - (off + lerp(0.18, 0.82, h2));
+      float d = length(diff);
+      if (d < minD && lifeFade > 0.08)
+      {
+        minD = d;
+        minV = diff;
+        bestLife = lifeFade;
+      }
+    }
+  }
+  float rad = 0.34 * seedScale;
+  outEdge = smoothstep(rad * 0.42, rad * 0.85, minD) * smoothstep(rad * 1.15, rad * 0.85, minD) * bestLife;
+  outCenterHole = smoothstep(rad * 0.78, rad * 0.15, minD) * bestLife;
+  outNorm = (minD > 1e-4) ? (minV / max(minD, 0.05) * bestLife) : half2(0, 0);
+}
+
+half4 CryMT_RiverFoamBubbles(float2 uvWorld, float t)
+{
+  half e0 = 0, h0 = 0, e1 = 0, h1 = 0;
+  half2 n0 = 0, n1 = 0;
+  CryMT_RiverBubbleCell(uvWorld * 22.0, t, 1.0, e0, h0, n0);
+  CryMT_RiverBubbleCell(uvWorld * 52.0 + float2(7.3, 4.1), t * 1.35, 0.92, e1, h1, n1);
+  return half4(saturate(e0 * 0.85 + e1 * 0.95), saturate(h0 * 0.85 + h1 * 0.45), clamp(n0 * 0.65 + n1 * 0.55, -1.0, 1.0));
+}
+
 CryMT_RiverFoamData CryMT_RiverFoamTexGloss(sampler2D glossSamp, float2 worldXY, float2 effFlow, float tSec, float flowSpd, float2 simVel, half simCurl, float dist, half streakMix, half allowFlow, float3 sunDir)
 {
   CryMT_RiverFoamData O = (CryMT_RiverFoamData)0;
@@ -1934,36 +2112,45 @@ CryMT_RiverFoamData CryMT_RiverFoamTexGloss(sampler2D glossSamp, float2 worldXY,
   float simLen = length(simVel);
   half simW = saturate(simLen * 1.4);
   float2 advVec = lerp(effFlow * (spdEff * 0.92 * flowMix), simVel * 0.85 + effFlow * (spdEff * 0.35 * flowMix), simW) + float2(simCurl, -simCurl) * 0.06;
-  float cycle = frac(tSec * (0.28 + spdEff * 0.16 + simLen * 0.08));
-  float cycleB = frac(cycle + 0.5);
-  half wB = abs(cycle * 2.0 - 1.0);
-  float2 wA = worldXY - advVec * (cycle - 0.5);
-  float2 wB2 = worldXY - advVec * (cycleB - 0.5);
-  float2 rMedA = float2(wA.x * 0.7986 - wA.y * 0.6018, wA.x * 0.6018 + wA.y * 0.7986) * 0.95;
-  float2 rMedB = float2(wB2.x * 0.7986 - wB2.y * 0.6018, wB2.x * 0.6018 + wB2.y * 0.7986) * 0.95 + float2(0.37, 0.61);
-  float2 rFineA = float2(wA.x * 0.6018 + wA.y * 0.7986, -wA.x * 0.7986 + wA.y * 0.6018) * 1.95;
-  float2 rFineB = float2(wB2.x * 0.6018 + wB2.y * 0.7986, -wB2.x * 0.7986 + wB2.y * 0.6018) * 1.95 + float2(0.53, 0.19);
-  float2 rBubA = float2(-wA.x * 0.7986 - wA.y * 0.6018, wA.x * 0.6018 - wA.y * 0.7986) * 3.40;
-  float2 rBubB = float2(-wB2.x * 0.7986 - wB2.y * 0.6018, wB2.x * 0.6018 - wB2.y * 0.7986) * 3.40 + float2(0.71, 0.29);
-  half fLarge = saturate(lerp(tex2D(glossSamp, wA * 0.42).r, tex2D(glossSamp, wB2 * 0.42 + float2(0.37, 0.61)).r, wB));
+  float phaseJit = CryMT_RiverNoise(worldXY * 0.13) * 0.50 + CryMT_RiverNoise(worldXY * 0.31) * 0.22;
+  float cycM0 = frac(tSec * (0.16 + spdEff * 0.08 + simLen * 0.05) + phaseJit);
+  float cycM1 = frac(cycM0 + 0.5);
+  half wM = abs(cycM0 * 2.0 - 1.0);
+  float cycF0 = frac(tSec * (0.38 + spdEff * 0.14 + simLen * 0.08) + phaseJit * 1.37);
+  float cycF1 = frac(cycF0 + 0.5);
+  half wF = abs(cycF0 * 2.0 - 1.0);
   float2 fDir = (flowMix > 0.05 && allowFlow > 0.5) ? effFlow : ((simLen > 0.06) ? (simVel / simLen) : float2(1.0, 0.0));
-  float2 curlSwirl = float2(-fDir.y, fDir.x) * clamp(simCurl, -2.5, 2.5);
-  float2 warp = float2(fLarge - 0.5, 0.5 - fLarge) * 0.085 + curlSwirl * ((fLarge - 0.5) * 0.032);
-  half fMed = lerp(tex2D(glossSamp, rMedA + warp).r, tex2D(glossSamp, rMedB + warp).r, wB);
-  half fStr = lerp(tex2D(glossSamp, rMedA + warp - fDir * 0.18).r, tex2D(glossSamp, rMedB + warp - fDir * 0.18).r, wB);
+  float2 curlSwirl = float2(-fDir.y, fDir.x) * clamp(simCurl, -3.0, 3.0);
+  float2 velMacro = advVec * 1.85;
+  float2 wMA = worldXY - velMacro * (cycM0 - 0.5) + curlSwirl * (0.16 * (cycM0 - 0.5));
+  float2 wMB = worldXY - velMacro * (cycM1 - 0.5) + curlSwirl * (0.16 * (cycM1 - 0.5));
+  float2 wFA = worldXY - advVec * (cycF0 - 0.5);
+  float2 wFB = worldXY - advVec * (cycF1 - 0.5);
+  float2 rMedA  = float2( wMA.x * 0.7986 - wMA.y * 0.6018,  wMA.x * 0.6018 + wMA.y * 0.7986) * 0.73;
+  float2 rMedB  = float2( wMB.x * 0.7986 - wMB.y * 0.6018,  wMB.x * 0.6018 + wMB.y * 0.7986) * 0.73 + float2(0.37, 0.61);
+  float2 rFineA = float2(-wFA.x * 0.3907 - wFA.y * 0.9205,  wFA.x * 0.9205 - wFA.y * 0.3907) * 1.43;
+  float2 rFineB = float2(-wFB.x * 0.3907 - wFB.y * 0.9205,  wFB.x * 0.9205 - wFB.y * 0.3907) * 1.43 + float2(0.53, 0.19);
+  float2 rBubA  = float2( wFA.x * 0.3907 + wFA.y * 0.9205, -wFA.x * 0.9205 + wFA.y * 0.3907) * 2.81;
+  float2 rBubB  = float2( wFB.x * 0.3907 + wFB.y * 0.9205, -wFB.x * 0.9205 + wFB.y * 0.3907) * 2.81 + float2(0.71, 0.29);
+  half fLarge = saturate(lerp(tex2D(glossSamp, wMA * 0.42).r, tex2D(glossSamp, wMB * 0.42 + float2(0.37, 0.61)).r, wM));
+  float2 warp = float2(fLarge - 0.5, 0.5 - fLarge) * 0.085 + curlSwirl * ((fLarge - 0.5) * 0.036);
+  half fMed = lerp(tex2D(glossSamp, rMedA + warp).r, tex2D(glossSamp, rMedB + warp).r, wM);
+  half fStr = lerp(tex2D(glossSamp, rMedA + warp - fDir * 0.18).r, tex2D(glossSamp, rMedB + warp - fDir * 0.18).r, wM);
   fMed = lerp(fMed, (fMed * 0.55 + fStr * 0.45), streakMix * max(flowMix, simW));
   float2 warp2 = warp + float2(-(fMed - 0.5), fMed - 0.5) * 0.048 + curlSwirl * ((fMed - 0.5) * 0.025);
   half nearDetail = smoothstep(26.0, 3.5, dist);
-  half fFine = lerp(0.5, lerp(tex2D(glossSamp, rFineA + warp2 * 1.4).r, tex2D(glossSamp, rFineB + warp2 * 1.4).r, wB), nearDetail);
-  half fBubble = lerp(0.5, lerp(tex2D(glossSamp, rBubA + warp2 * 1.8).r, tex2D(glossSamp, rBubB + warp2 * 1.8).r, wB), nearDetail);
+  half fFine = lerp(0.5, lerp(tex2D(glossSamp, rFineA + warp2 * 1.4).r, tex2D(glossSamp, rFineB + warp2 * 1.4).r, wF), nearDetail);
+  half fBubble = lerp(0.5, lerp(tex2D(glossSamp, rBubA + warp2 * 1.8).r, tex2D(glossSamp, rBubB + warp2 * 1.8).r, wF), nearDetail);
   float2 sunOff = sunDir.xy * 0.015;
-  half fFineSun = lerp(0.5, lerp(tex2D(glossSamp, rFineA + warp2 * 1.4 + sunOff).r, tex2D(glossSamp, rFineB + warp2 * 1.4 + sunOff).r, wB), nearDetail);
-  half crymtVein = pow(saturate(1.0 - abs(fMed * 2.0 - 1.0)), 2.8) * smoothstep(0.22, 0.74, fLarge) * nearDetail;
-  half crymtFineWeb = pow(saturate(1.0 - abs(fFine * 2.0 - 1.0)), 2.8) * smoothstep(0.24, 0.72, fMed) * nearDetail;
-  O.web = saturate(fLarge * 0.30 + fMed * 0.28 + fFine * 0.18 + fBubble * 0.16 + crymtVein * 0.28 + crymtFineWeb * 0.18);
-  O.coreBubbles = saturate(fLarge * 0.20 + fMed * 0.26 + fFine * 0.26 + fBubble * 0.22 + crymtVein * 0.22 + crymtFineWeb * 0.14);
+  half fFineSun = lerp(0.5, lerp(tex2D(glossSamp, rFineA + warp2 * 1.4 + sunOff).r, tex2D(glossSamp, rFineB + warp2 * 1.4 + sunOff).r, wF), nearDetail);
+  half macroEnv = smoothstep(0.18, 0.78, fLarge);
+  half crymtVein = pow(saturate(1.0 - abs(fMed * 2.0 - 1.0)), 3.0) * macroEnv * nearDetail;
+  half crymtFineWeb = pow(saturate(1.0 - abs(fFine * 2.0 - 1.0)), 3.2) * smoothstep(0.22, 0.74, fMed) * nearDetail;
+  half netCut = saturate(fMed * 0.45 + fFine * 0.35 + fBubble * 0.20 + crymtVein * 0.42 + crymtFineWeb * 0.34);
+  O.web = saturate(macroEnv * lerp(0.55, 1.15, netCut) * 0.75 + crymtVein * 0.35 + crymtFineWeb * 0.25);
+  O.coreBubbles = saturate(smoothstep(0.14, 0.74, fLarge) * 0.42 + fMed * 0.24 + fFine * 0.20 + fBubble * 0.18 + crymtVein * 0.28 + crymtFineWeb * 0.20);
   O.fLarge = fLarge;
-  O.trailPores = lerp(1.0, smoothstep(0.28, 0.68, fFine * 0.40 + fBubble * 0.60 + crymtFineWeb * 0.18), nearDetail * 0.82);
+  O.trailPores = lerp(1.0, smoothstep(0.28, 0.68, fFine * 0.40 + fBubble * 0.60 + crymtFineWeb * 0.18), nearDetail * 0.84);
   O.corePores = lerp(1.0, smoothstep(0.28, 0.68, fFine * 0.50 + fBubble * 0.50 + crymtVein * 0.18), nearDetail * 0.80);
   O.sunDelta = fFine - fFineSun;
   return O;
@@ -1977,36 +2164,45 @@ CryMT_RiverFoamData CryMT_RiverFoamTexProc(float2 worldXY, float2 effFlow, float
   float simLen = length(simVel);
   half simW = saturate(simLen * 1.4);
   float2 advVec = lerp(effFlow * (spdEff * 0.92 * flowMix), simVel * 0.85 + effFlow * (spdEff * 0.35 * flowMix), simW) + float2(simCurl, -simCurl) * 0.06;
-  float cycle = frac(tSec * (0.28 + spdEff * 0.16 + simLen * 0.08));
-  float cycleB = frac(cycle + 0.5);
-  half wB = abs(cycle * 2.0 - 1.0);
-  float2 wA = worldXY - advVec * (cycle - 0.5);
-  float2 wB2 = worldXY - advVec * (cycleB - 0.5);
-  float2 rMedA = float2(wA.x * 0.7986 - wA.y * 0.6018, wA.x * 0.6018 + wA.y * 0.7986) * 1.45;
-  float2 rMedB = float2(wB2.x * 0.7986 - wB2.y * 0.6018, wB2.x * 0.6018 + wB2.y * 0.7986) * 1.45 + float2(0.73, 1.19);
-  float2 rFineA = float2(wA.x * 0.6018 + wA.y * 0.7986, -wA.x * 0.7986 + wA.y * 0.6018) * 2.85;
-  float2 rFineB = float2(wB2.x * 0.6018 + wB2.y * 0.7986, -wB2.x * 0.7986 + wB2.y * 0.6018) * 2.85 + float2(1.13, 0.47);
-  float2 rBubA = float2(-wA.x * 0.7986 - wA.y * 0.6018, wA.x * 0.6018 - wA.y * 0.7986) * 5.20;
-  float2 rBubB = float2(-wB2.x * 0.7986 - wB2.y * 0.6018, wB2.x * 0.6018 - wB2.y * 0.7986) * 5.20 + float2(1.71, 0.89);
-  half fLarge = saturate(lerp(CryMT_RiverNoise(wA * 0.72), CryMT_RiverNoise(wB2 * 0.72 + float2(0.71, 1.13)), wB));
+  float phaseJit = CryMT_RiverNoise(worldXY * 0.13) * 0.50 + CryMT_RiverNoise(worldXY * 0.31) * 0.22;
+  float cycM0 = frac(tSec * (0.16 + spdEff * 0.08 + simLen * 0.05) + phaseJit);
+  float cycM1 = frac(cycM0 + 0.5);
+  half wM = abs(cycM0 * 2.0 - 1.0);
+  float cycF0 = frac(tSec * (0.38 + spdEff * 0.14 + simLen * 0.08) + phaseJit * 1.37);
+  float cycF1 = frac(cycF0 + 0.5);
+  half wF = abs(cycF0 * 2.0 - 1.0);
   float2 fDir = (flowMix > 0.05 && allowFlow > 0.5) ? effFlow : ((simLen > 0.06) ? (simVel / simLen) : float2(1.0, 0.0));
-  float2 curlSwirl = float2(-fDir.y, fDir.x) * clamp(simCurl, -2.5, 2.5);
-  float2 warp = float2(fLarge - 0.5, 0.5 - fLarge) * 0.20 + curlSwirl * ((fLarge - 0.5) * 0.065);
-  half fMed = lerp(CryMT_RiverNoise(rMedA + warp), CryMT_RiverNoise(rMedB + warp), wB);
-  half fStr = lerp(CryMT_RiverNoise(rMedA + warp - fDir * 0.25), CryMT_RiverNoise(rMedB + warp - fDir * 0.25), wB);
+  float2 curlSwirl = float2(-fDir.y, fDir.x) * clamp(simCurl, -3.0, 3.0);
+  float2 velMacro = advVec * 1.85;
+  float2 wMA = worldXY - velMacro * (cycM0 - 0.5) + curlSwirl * (0.16 * (cycM0 - 0.5));
+  float2 wMB = worldXY - velMacro * (cycM1 - 0.5) + curlSwirl * (0.16 * (cycM1 - 0.5));
+  float2 wFA = worldXY - advVec * (cycF0 - 0.5);
+  float2 wFB = worldXY - advVec * (cycF1 - 0.5);
+  float2 rMedA  = float2( wMA.x * 0.7986 - wMA.y * 0.6018,  wMA.x * 0.6018 + wMA.y * 0.7986) * 1.24;
+  float2 rMedB  = float2( wMB.x * 0.7986 - wMB.y * 0.6018,  wMB.x * 0.6018 + wMB.y * 0.7986) * 1.24 + float2(0.73, 1.19);
+  float2 rFineA = float2(-wFA.x * 0.3907 - wFA.y * 0.9205,  wFA.x * 0.9205 - wFA.y * 0.3907) * 2.45;
+  float2 rFineB = float2(-wFB.x * 0.3907 - wFB.y * 0.9205,  wFB.x * 0.9205 - wFB.y * 0.3907) * 2.45 + float2(1.13, 0.47);
+  float2 rBubA  = float2( wFA.x * 0.3907 + wFA.y * 0.9205, -wFA.x * 0.9205 + wFA.y * 0.3907) * 4.82;
+  float2 rBubB  = float2( wFB.x * 0.3907 + wFB.y * 0.9205, -wFB.x * 0.9205 + wFB.y * 0.3907) * 4.82 + float2(1.71, 0.89);
+  half fLarge = saturate(lerp(CryMT_RiverNoise(wMA * 0.72), CryMT_RiverNoise(wMB * 0.72 + float2(0.71, 1.13)), wM));
+  float2 warp = float2(fLarge - 0.5, 0.5 - fLarge) * 0.20 + curlSwirl * ((fLarge - 0.5) * 0.068);
+  half fMed = lerp(CryMT_RiverNoise(rMedA + warp), CryMT_RiverNoise(rMedB + warp), wM);
+  half fStr = lerp(CryMT_RiverNoise(rMedA + warp - fDir * 0.25), CryMT_RiverNoise(rMedB + warp - fDir * 0.25), wM);
   fMed = lerp(fMed, (fMed * 0.55 + fStr * 0.45), streakMix * max(flowMix, simW));
   float2 warp2 = warp + float2(-(fMed - 0.5), fMed - 0.5) * 0.11 + curlSwirl * ((fMed - 0.5) * 0.055);
   half nearDetail = smoothstep(26.0, 3.5, dist);
-  half fFine = lerp(0.5, lerp(CryMT_RiverNoise(rFineA + warp2 * 1.4), CryMT_RiverNoise(rFineB + warp2 * 1.4), wB), nearDetail);
-  half fBubble = lerp(0.5, lerp(CryMT_RiverNoise(rBubA + warp2 * 1.8), CryMT_RiverNoise(rBubB + warp2 * 1.8), wB), nearDetail);
+  half fFine = lerp(0.5, lerp(CryMT_RiverNoise(rFineA + warp2 * 1.4), CryMT_RiverNoise(rFineB + warp2 * 1.4), wF), nearDetail);
+  half fBubble = lerp(0.5, lerp(CryMT_RiverNoise(rBubA + warp2 * 1.8), CryMT_RiverNoise(rBubB + warp2 * 1.8), wF), nearDetail);
   float2 sunOff = sunDir.xy * 0.045;
-  half fFineSun = lerp(0.5, lerp(CryMT_RiverNoise(rFineA + warp2 * 1.4 + sunOff), CryMT_RiverNoise(rFineB + warp2 * 1.4 + sunOff), wB), nearDetail);
-  half crymtVein = pow(saturate(1.0 - abs(fMed * 2.0 - 1.0)), 2.8) * smoothstep(0.22, 0.74, fLarge) * nearDetail;
-  half crymtFineWeb = pow(saturate(1.0 - abs(fFine * 2.0 - 1.0)), 2.8) * smoothstep(0.24, 0.72, fMed) * nearDetail;
-  O.web = saturate(fLarge * 0.30 + fMed * 0.28 + fFine * 0.18 + fBubble * 0.16 + crymtVein * 0.28 + crymtFineWeb * 0.18);
-  O.coreBubbles = saturate(fLarge * 0.20 + fMed * 0.26 + fFine * 0.26 + fBubble * 0.22 + crymtVein * 0.22 + crymtFineWeb * 0.14);
+  half fFineSun = lerp(0.5, lerp(CryMT_RiverNoise(rFineA + warp2 * 1.4 + sunOff), CryMT_RiverNoise(rFineB + warp2 * 1.4 + sunOff), wF), nearDetail);
+  half macroEnv = smoothstep(0.18, 0.78, fLarge);
+  half crymtVein = pow(saturate(1.0 - abs(fMed * 2.0 - 1.0)), 3.0) * macroEnv * nearDetail;
+  half crymtFineWeb = pow(saturate(1.0 - abs(fFine * 2.0 - 1.0)), 3.2) * smoothstep(0.22, 0.74, fMed) * nearDetail;
+  half netCut = saturate(fMed * 0.45 + fFine * 0.35 + fBubble * 0.20 + crymtVein * 0.42 + crymtFineWeb * 0.34);
+  O.web = saturate(macroEnv * lerp(0.55, 1.15, netCut) * 0.75 + crymtVein * 0.35 + crymtFineWeb * 0.25);
+  O.coreBubbles = saturate(smoothstep(0.14, 0.74, fLarge) * 0.42 + fMed * 0.24 + fFine * 0.20 + fBubble * 0.18 + crymtVein * 0.28 + crymtFineWeb * 0.20);
   O.fLarge = fLarge;
-  O.trailPores = lerp(1.0, smoothstep(0.28, 0.68, fFine * 0.40 + fBubble * 0.60 + crymtFineWeb * 0.18), nearDetail * 0.82);
+  O.trailPores = lerp(1.0, smoothstep(0.28, 0.68, fFine * 0.40 + fBubble * 0.60 + crymtFineWeb * 0.18), nearDetail * 0.84);
   O.corePores = lerp(1.0, smoothstep(0.28, 0.68, fFine * 0.50 + fBubble * 0.50 + crymtVein * 0.18), nearDetail * 0.80);
   O.sunDelta = fFine - fFineSun;
   return O;
@@ -2077,6 +2273,17 @@ void CryMT_RiverOpticsAndFoam(CryMT_RiverInfo R, float2 splineUV, float2 worldXY
   half3 foamLit = (max(skyCol, half3(0.18, 0.20, 0.24)) * (0.68 + 0.18 * NdotL) + foamSun * shMul * foamBump * NdotL * 0.88) * foamEdgeAO;
   half foamLuma = dot(foamLit, half3(0.299, 0.587, 0.114));
   foamLit = lerp(foamLuma.xxx * half3(0.96, 0.98, 1.02), foamLit, 0.48);
+
+  half nearBubble = smoothstep(10.0, 1.5, dist);
+  if (nearBubble > 0.01 && foamMask > 0.03)
+  {
+    half4 rBub = CryMT_RiverFoamBubbles(worldXY, tSec) * nearBubble;
+    foamAlpha *= (1.0 - rBub.y * 0.32 * saturate(trailMask * (1.0 - coreMask)));
+    half3 rBubN = normalize(half3(foamNormal.xy + rBub.zw * 0.75, max(foamNormal.z, 0.45)));
+    half rBubAmb = saturate(0.55 + 0.45 * dot(rBubN, normalize(half3(0.2, 0.2, 1.0))));
+    half rBubSun = pow(saturate(dot(normalize(-normalize(R.relPos) + sunDir), rBubN)), 64.0) * saturate(sunDir.z * 2.5);
+    foamLit += (max(skyCol, half3(0.18, 0.20, 0.24)) * (0.42 * rBubAmb) + foamSun * shMul * rBubSun * 0.85) * rBub.x;
+  }
 
   // Subtle non-tiled bottom caustics in sunlit clear shallows (37-deg rotated second layer + clamped HDR sun)
   if (rStyle > 0.5 && depthEff > 0.06 && depthEff < 2.20)
@@ -2159,6 +2366,11 @@ CryMT_RiverInfo CryMT_RiverAnalyze(float3 relPos, float4 riverTC, float4 projTC,
   R.flowDirWS = float3(1, 0, 0);
   R.effFlowDir = float2(1, 0);
   return R;
+}
+
+half4 CryMT_RiverFoamBubbles(float2 uvWorld, float t)
+{
+  return 0;
 }
 
 CryMT_RiverFoamData CryMT_RiverFoamTexGloss(sampler2D glossSamp, float2 worldXY, float2 effFlow, float tSec, float flowSpd, float2 simVel, half simCurl, float dist, half streakMix, half allowFlow, float3 sunDir)
@@ -4167,16 +4379,30 @@ std::wstring InstallGi()
                             "      float crymtSweW = crymtWin * crymtSimFade * crymtInSim;\n"
                             "      float crymtSweEta = clamp(crymtF.w, -0.35, 0.60) * crymtSweW;\n"
                             "      float crymtWaveEta = crymtWv.disp.z * crymtWin + crymtSw.breakerZ * (crymtWin * crymtSimFade) + crymtSweEta;\n"
-                            "      float terrRelZ = -crymtAuxVS.z;\n"
-                            "      float runupMaxZ = max(crymtWaveEta, 0.0) * 1.18;\n"
-                            "      float flatBeachGate = smoothstep(0.42, 0.14, terrRelZ) * smoothstep(-4.2, -1.8, crymtAuxVS.w) * crymtSweW;\n"
-                            "      float filmCover = smoothstep(runupMaxZ + 0.02, runupMaxZ - 0.09, terrRelZ) * smoothstep(0.015, 0.07, runupMaxZ);\n"
-                            "      float filmZ = terrRelZ + 0.012 + 0.028 * filmCover;\n"
+                            "      float terrDepth = crymtAuxVS.z;\n"
+                            "      float terrRelZ = -terrDepth;\n"
+                            "      float depthAmpScale = lerp(0.42, 1.0, smoothstep(0.05, 0.65, terrDepth));\n"
+                            "      if (crymtWaveEta > 0.0)\n"
+                            "        crymtWaveEta *= depthAmpScale;\n"
+                            "      if (terrDepth > 0.015)\n"
+                            "      {\n"
+                            "        float floorZ = terrRelZ + 0.018 * smoothstep(0.015, 0.08, terrDepth);\n"
+                            "        float dF = floorZ - crymtWaveEta;\n"
+                            "        float kF = 0.06;\n"
+                            "        float hF = saturate(0.5 + 0.5 * dF / kF);\n"
+                            "        crymtWaveEta = lerp(crymtWaveEta, floorZ, hF) + kF * hF * (1.0 - hF);\n"
+                            "      }\n"
+                            "      float avgSlope = abs(terrRelZ) / max(abs(crymtAuxVS.w), 0.65);\n"
+                            "      float flatSlopeW = smoothstep(0.16, 0.05, avgSlope);\n"
+                            "      float runupMaxZ = max(crymtWaveEta, 0.0) * 1.25;\n"
+                            "      float flatBeachGate = flatSlopeW * smoothstep(0.48, 0.14, terrRelZ) * smoothstep(-8.5, -2.5, crymtAuxVS.w) * crymtSweW;\n"
+                            "      float filmCover = smoothstep(runupMaxZ + 0.02, runupMaxZ - 0.09, terrRelZ) * smoothstep(0.012, 0.07, runupMaxZ);\n"
+                            "      float filmZ = terrRelZ + 0.036 + 0.026 * filmCover;\n"
                             "      float targetEta = crymtWaveEta;\n"
                             "      if (flatBeachGate > 0.005 && filmCover > 0.005)\n"
                             "      {\n"
                             "        float dZ = filmZ - crymtWaveEta;\n"
-                            "        float kSm = 0.05;\n"
+                            "        float kSm = 0.08;\n"
                             "        float hSm = saturate(0.5 + 0.5 * dZ / kSm);\n"
                             "        float smaxZ = lerp(crymtWaveEta, filmZ, hSm) + kSm * hSm * (1.0 - hSm);\n"
                             "        targetEta = lerp(crymtWaveEta, smaxZ, flatBeachGate * filmCover);\n"
@@ -4282,10 +4508,15 @@ std::wstring InstallGi()
                             "  }\n"
                             "  float2 crymtFUV0 = IN.baseTC.xy - vFinalNormal.xy * 0.1;\n"
                             "  float2 crymtRotBase = IN.baseTC.wz + vFinalNormal.xy * 0.35;\n"
-                            "  float2 crymtFUV1 = float2(crymtRotBase.x * 0.7986 - crymtRotBase.y * 0.6018, crymtRotBase.x * 0.6018 + crymtRotBase.y * 0.7986) * 1.85;\n"
-                            "  float2 crymtMUV0 = float2(crymtRotBase.x * 0.6018 + crymtRotBase.y * 0.7986, -crymtRotBase.x * 0.7986 + crymtRotBase.y * 0.6018) * 3.60;\n"
-                            "  float2 crymtBUV0 = float2(-crymtRotBase.x * 0.7986 - crymtRotBase.y * 0.6018, crymtRotBase.x * 0.6018 - crymtRotBase.y * 0.7986) * 6.20;\n"
+                            "  float2 crymtFUV1 = float2( crymtRotBase.x * 0.7986 - crymtRotBase.y * 0.6018,  crymtRotBase.x * 0.6018 + crymtRotBase.y * 0.7986) * 1.73;\n"
+                            "  float2 crymtMUV0 = float2(-crymtRotBase.x * 0.3907 - crymtRotBase.y * 0.9205,  crymtRotBase.x * 0.9205 - crymtRotBase.y * 0.3907) * 3.41;\n"
+                            "  float2 crymtBUV0 = float2( crymtRotBase.x * 0.3907 + crymtRotBase.y * 0.9205, -crymtRotBase.x * 0.9205 + crymtRotBase.y * 0.3907) * 6.70;\n"
                             "  float2 crymtSunOff = g_PS_SunLightDir.xy * 0.015;\n"
+                            "#if D3D10 && !%WAVE_DECAL\n"
+                            "  float2 crymtWPfoam = IN.crymtWavePos.xy;\n"
+                            "#else\n"
+                            "  float2 crymtWPfoam = CryMT_WaterWorldXY(-IN.viewVec.xyz);\n"
+                            "#endif\n"
                             "  half fLarge = saturate(tex2D(foamSamplerSec, crymtFUV0).x);\n"
                             "  float2 crymtWarp = float2(fLarge - 0.5, 0.5 - fLarge) * 0.065;\n"
                             "  half fMed = tex2D(foamSampler, crymtFUV1 + crymtWarp).x;\n"
@@ -4293,41 +4524,54 @@ std::wstring InstallGi()
                             "  half fFine = tex2D(foamSampler, crymtMUV0 + crymtWarp2 * 1.4).x;\n"
                             "  half fBubble = tex2D(foamSampler, crymtBUV0 + crymtWarp2 * 1.8).x;\n"
                             "  half fFineSun = tex2D(foamSampler, crymtMUV0 + crymtWarp2 * 1.4 + crymtSunOff).x;\n"
-                            "  if (crymtFluidDbg > 0.5 && crymtFluidDbg < 2.5 && dot(crymtEffFlow, crymtEffFlow) > 0.0004)\n"
+                            "  if (crymtFluidDbg > 0.5 && crymtFluidDbg < 2.5 && (dot(crymtEffFlow, crymtEffFlow) > 0.0004 || crymtFluid.z > 0.02))\n"
                             "  {\n"
-                            "    float2 crymtVelTC = -crymtEffFlow * 0.42;\n"
+                            "    float crymtPhJit = CryMT_SandNoise(crymtWPfoam * 0.13) * 0.50 + CryMT_SandNoise(crymtWPfoam * 0.31) * 0.22;\n"
+                            "    half crymtDumT2 = 0;\n"
+                            "    half2 crymtFlX = CryMT_WaterFluidFlow(-IN.viewVec.xyz + float3(0.45, 0.0, 0.0), crymtDumT2).xy;\n"
+                            "    half2 crymtFlY = CryMT_WaterFluidFlow(-IN.viewVec.xyz + float3(0.0, 0.45, 0.0), crymtDumT2).xy;\n"
+                            "    half crymtOcCurl = clamp(((crymtFlX.y - crymtFlow.y) - (crymtFlY.x - crymtFlow.x)) / 0.45, -3.5, 3.5);\n"
+                            "    float2 crymtVelMacro = -clamp(crymtEffFlow, -3.0, 3.0) * 1.05;\n"
                             "    float2 crymtFlowPerp = float2(-crymtEffFlow.y, crymtEffFlow.x);\n"
-                            "    float2 crymtVelMed = float2(crymtVelTC.x * 0.7986 - crymtVelTC.y * 0.6018, crymtVelTC.x * 0.6018 + crymtVelTC.y * 0.7986) * 1.85;\n"
-                            "    float2 crymtVelFine = float2(crymtVelTC.x * 0.6018 + crymtVelTC.y * 0.7986, -crymtVelTC.x * 0.7986 + crymtVelTC.y * 0.6018) * 3.60;\n"
-                            "    float2 crymtVelBubble = float2(-crymtVelTC.x * 0.7986 - crymtVelTC.y * 0.6018, crymtVelTC.x * 0.6018 - crymtVelTC.y * 0.7986) * 6.20;\n"
-                            "    half p0 = frac(crymtFlowTime * 0.35);\n"
-                            "    half p1 = frac(p0 + 0.5);\n"
-                            "    half pw = abs(p0 * 2.0 - 1.0);\n"
-                            "    half la = saturate(tex2D(foamSamplerSec, crymtFUV0 + crymtVelTC * (p0 - 0.5)).x);\n"
-                            "    half lb = saturate(tex2D(foamSamplerSec, crymtFUV0 + crymtVelTC * (p1 - 0.5)).x);\n"
-                            "    fLarge = lerp(la, lb, pw);\n"
-                            "    crymtWarp = clamp(float2(fLarge - 0.5, 0.5 - fLarge) * 0.075 + crymtFlowPerp * ((fLarge - 0.5) * (0.028 + crymtAux.x * 0.032)), -0.095, 0.095);\n"
-                            "    half fa = tex2D(foamSampler, crymtFUV1 + crymtWarp + crymtVelMed * (p0 - 0.5)).x;\n"
-                            "    half fb = tex2D(foamSampler, crymtFUV1 + crymtWarp + crymtVelMed * (p1 - 0.5)).x;\n"
-                            "    fMed = lerp(fa, fb, pw);\n"
-                            "    crymtWarp2 = clamp(crymtWarp + float2(-(fMed - 0.5), fMed - 0.5) * (0.042 + crymtAux.x * 0.025), -0.11, 0.11);\n"
-                            "    half ma = tex2D(foamSampler, crymtMUV0 + crymtWarp2 * 1.4 + crymtVelFine * (p0 - 0.5)).x;\n"
-                            "    half mb = tex2D(foamSampler, crymtMUV0 + crymtWarp2 * 1.4 + crymtVelFine * (p1 - 0.5)).x;\n"
-                            "    fFine = lerp(ma, mb, pw);\n"
-                            "    half ba = tex2D(foamSampler, crymtBUV0 + crymtWarp2 * 1.8 + crymtVelBubble * (p0 - 0.5)).x;\n"
-                            "    half bb = tex2D(foamSampler, crymtBUV0 + crymtWarp2 * 1.8 + crymtVelBubble * (p1 - 0.5)).x;\n"
-                            "    fBubble = lerp(ba, bb, pw);\n"
-                            "    half msa = tex2D(foamSampler, crymtMUV0 + crymtWarp2 * 1.4 + crymtSunOff + crymtVelFine * (p0 - 0.5)).x;\n"
-                            "    half msb = tex2D(foamSampler, crymtMUV0 + crymtWarp2 * 1.4 + crymtSunOff + crymtVelFine * (p1 - 0.5)).x;\n"
-                            "    fFineSun = lerp(msa, msb, pw);\n"
+                            "    float2 crymtVelMicro = -clamp(crymtEffFlow, -2.5, 2.5) * 0.42;\n"
+                            "    float2 crymtVelMed   = float2( crymtVelMacro.x * 0.7986 - crymtVelMacro.y * 0.6018,  crymtVelMacro.x * 0.6018 + crymtVelMacro.y * 0.7986) * 1.73;\n"
+                            "    float2 crymtVelFine  = float2(-crymtVelMicro.x * 0.3907 - crymtVelMicro.y * 0.9205,  crymtVelMicro.x * 0.9205 - crymtVelMicro.y * 0.3907) * 3.41;\n"
+                            "    float2 crymtVelBub   = float2( crymtVelMicro.x * 0.3907 + crymtVelMicro.y * 0.9205, -crymtVelMicro.x * 0.9205 + crymtVelMicro.y * 0.3907) * 6.70;\n"
+                            "    half pm0 = frac(crymtFlowTime * 0.16 + crymtPhJit);\n"
+                            "    half pm1 = frac(pm0 + 0.5);\n"
+                            "    half pmw = abs(pm0 * 2.0 - 1.0);\n"
+                            "    half pf0 = frac(crymtFlowTime * 0.38 + crymtPhJit * 1.37);\n"
+                            "    half pf1 = frac(pf0 + 0.5);\n"
+                            "    half pfw = abs(pf0 * 2.0 - 1.0);\n"
+                            "    float2 crymtCurlM0 = crymtFlowPerp * (crymtOcCurl * 0.055 * (pm0 - 0.5));\n"
+                            "    float2 crymtCurlM1 = crymtFlowPerp * (crymtOcCurl * 0.055 * (pm1 - 0.5));\n"
+                            "    half la = saturate(tex2D(foamSamplerSec, crymtFUV0 + crymtVelMacro * (pm0 - 0.5) + crymtCurlM0).x);\n"
+                            "    half lb = saturate(tex2D(foamSamplerSec, crymtFUV0 + crymtVelMacro * (pm1 - 0.5) + crymtCurlM1).x);\n"
+                            "    fLarge = lerp(la, lb, pmw);\n"
+                            "    crymtWarp = clamp(float2(fLarge - 0.5, 0.5 - fLarge) * 0.085 + crymtFlowPerp * ((fLarge - 0.5) * (0.032 + abs(crymtOcCurl) * 0.025 + crymtAux.x * 0.032)), -0.11, 0.11);\n"
+                            "    half fa = tex2D(foamSampler, crymtFUV1 + crymtWarp + crymtVelMed * (pm0 - 0.5) + crymtCurlM0 * 1.4).x;\n"
+                            "    half fb = tex2D(foamSampler, crymtFUV1 + crymtWarp + crymtVelMed * (pm1 - 0.5) + crymtCurlM1 * 1.4).x;\n"
+                            "    fMed = lerp(fa, fb, pmw);\n"
+                            "    crymtWarp2 = clamp(crymtWarp + float2(-(fMed - 0.5), fMed - 0.5) * (0.045 + crymtAux.x * 0.028) + crymtFlowPerp * (crymtOcCurl * 0.018 * (fMed - 0.5)), -0.12, 0.12);\n"
+                            "    half ma = tex2D(foamSampler, crymtMUV0 + crymtWarp2 * 1.4 + crymtVelFine * (pf0 - 0.5)).x;\n"
+                            "    half mb = tex2D(foamSampler, crymtMUV0 + crymtWarp2 * 1.4 + crymtVelFine * (pf1 - 0.5)).x;\n"
+                            "    fFine = lerp(ma, mb, pfw);\n"
+                            "    half ba = tex2D(foamSampler, crymtBUV0 + crymtWarp2 * 1.8 + crymtVelBub * (pf0 - 0.5)).x;\n"
+                            "    half bb = tex2D(foamSampler, crymtBUV0 + crymtWarp2 * 1.8 + crymtVelBub * (pf1 - 0.5)).x;\n"
+                            "    fBubble = lerp(ba, bb, pfw);\n"
+                            "    half msa = tex2D(foamSampler, crymtMUV0 + crymtWarp2 * 1.4 + crymtSunOff + crymtVelFine * (pf0 - 0.5)).x;\n"
+                            "    half msb = tex2D(foamSampler, crymtMUV0 + crymtWarp2 * 1.4 + crymtSunOff + crymtVelFine * (pf1 - 0.5)).x;\n"
+                            "    fFineSun = lerp(msa, msb, pfw);\n"
                             "  }\n"
                             "  half fFoam = saturate(fLarge * 0.65 + fMed * 0.55);\n"
                             "  half crymtNearDetail = smoothstep(22.0, 3.0, IN.screenProj.w);\n"
-                            "  half crymtVein = pow(saturate(1.0 - abs(fMed * 2.0 - 1.0)), 2.8) * smoothstep(0.22, 0.74, fLarge) * crymtNearDetail;\n"
-                            "  half crymtFineWeb = pow(saturate(1.0 - abs(fFine * 2.0 - 1.0)), 2.8) * smoothstep(0.24, 0.72, fMed) * crymtNearDetail;\n"
-                            "  half crymtCellWeb = saturate(fLarge * 0.30 + fMed * 0.28 + fFine * 0.18 + fBubble * 0.16 + crymtVein * 0.28 + crymtFineWeb * 0.22);\n"
+                            "  half crymtMacroEnv = smoothstep(0.18, 0.78, fLarge);\n"
+                            "  half crymtVein = pow(saturate(1.0 - abs(fMed * 2.0 - 1.0)), 3.0) * crymtMacroEnv * crymtNearDetail;\n"
+                            "  half crymtFineWeb = pow(saturate(1.0 - abs(fFine * 2.0 - 1.0)), 3.2) * smoothstep(0.22, 0.74, fMed) * crymtNearDetail;\n"
+                            "  half crymtNetCut = saturate(fMed * 0.45 + fFine * 0.35 + fBubble * 0.20 + crymtVein * 0.42 + crymtFineWeb * 0.34);\n"
+                            "  half crymtCellWeb = saturate(crymtMacroEnv * lerp(0.55, 1.15, crymtNetCut) * 0.75 + crymtVein * 0.35 + crymtFineWeb * 0.25);\n"
                             "  half crymtWeb = crymtCellWeb;\n"
-                            "  half crymtCoreBubbles = saturate(fLarge * 0.20 + fMed * 0.26 + fFine * 0.26 + fBubble * 0.22 + crymtVein * 0.22 + crymtFineWeb * 0.16);\n") &&
+                            "  half crymtCoreBubbles = saturate(smoothstep(0.14, 0.74, fLarge) * 0.42 + fMed * 0.24 + fFine * 0.20 + fBubble * 0.18 + crymtVein * 0.28 + crymtFineWeb * 0.20);\n") &&
                     Replace(water, "  half4 reflectColor = tex2D(envMapSamplerRefl, reflNewst);\n\n//  OUT.Color = reflectColor;",
                             "  half4 reflectColor = tex2D(envMapSamplerRefl, reflNewst);\n"
                             "  half crymtThinFlat = lerp(0.35, 1.0, smoothstep(0.01, 0.18, depth));\n"
@@ -4439,11 +4683,11 @@ std::wstring InstallGi()
                             "        half bp0 = frac(crymtFlowTime * 0.65);\n"
                             "        half bp1 = frac(bp0 + 0.5);\n"
                             "        half bpw = abs(bp0 * 2.0 - 1.0);\n"
-                            "        float bSlide = max(max(-dot(crymtEffFlow, crymtShoreDirPS), -crymtSwPS.swashVel * 0.65), 0.45) * 0.95;\n"
+                            "        float bSlide = max(max(-dot(crymtEffFlow, crymtShoreDirPS), -crymtSwPS.swashVel * 0.65), 0.45) * 0.85;\n"
                             "        float2 crymtTexJit = float2(fLarge - 0.5, fMed - 0.5) * 0.25;\n"
                             "        half stW0 = CryMT_EvalSandStreakPhase(crymtWXY - crymtStFlow * (bp0 * bSlide) + crymtTexJit, crymtBackDir, crymtBackPerp);\n"
                             "        half stW1 = CryMT_EvalSandStreakPhase(crymtWXY - crymtStFlow * (bp1 * bSlide) + float2(3.1, 1.7) + crymtTexJit, crymtBackDir, crymtBackPerp);\n"
-                            "        crymtBackStreak = saturate(lerp(stW0, stW1, bpw));\n"
+                            "        crymtBackStreak = saturate(lerp(stW0, stW1, bpw)) * smoothstep(0.04, 0.25, crymtTrail);\n"
                             "      }\n"
                             "    }\n"
                             "#endif\n"
@@ -4501,6 +4745,17 @@ std::wstring InstallGi()
                             "      crymtStockFoamW = 0.18 * (1.0 - IN.crymtShore.z);\n"
                             "#endif\n"
                             "    final += (g_PS_SkyColor.xyz + g_PS_SunColor.xyz * lerp(1.0, crymtWsVis, crymtWsStr)) * cFoamFinal * crymtStockFoamW; // CryMT\n"
+                            "    half crymtNearBubble = smoothstep(10.0, 1.5, IN.screenProj.w);\n"
+                            "    if (crymtNearBubble > 0.01 && crymtFoamCover > 0.03)\n"
+                            "    {\n"
+                            "      half4 crymtBub = CryMT_FoamBubbles(crymtWPfoam, crymtFlowTime) * crymtNearBubble;\n"
+                            "      half crymtBubThinMask = saturate(crymtTrailMask * (1.0 - crymtCoreMask) * (1.0 - crymtRollerFoam));\n"
+                            "      crymtFoamCover *= (1.0 - crymtBub.y * 0.32 * crymtBubThinMask);\n"
+                            "      half3 crymtBubN = normalize(half3(crymtFoamN.xy + crymtBub.zw * 0.75, crymtFoamN.z));\n"
+                            "      half crymtBubAmb = saturate(0.55 + 0.45 * dot(crymtBubN, normalize(half3(0.2, 0.2, 1.0))));\n"
+                            "      half crymtBubSun = pow(saturate(dot(normalize(viewVec + g_PS_SunLightDir.xyz), crymtBubN)), 64.0) * saturate(g_PS_SunLightDir.z * 2.5);\n"
+                            "      crymtFoamLit += (g_PS_SkyColor.xyz * (0.42 * crymtBubAmb) + min(g_PS_SunColor.xyz, half3(3.0, 3.0, 3.0)) * lerp(1.0, crymtWsVis, crymtWsStr) * crymtBubSun * 0.85) * crymtBub.x;\n"
+                            "    }\n"
                             "    final.xyz *= (1.0 - crymtDenseFoam * smoothstep(0.85, 0.08, depth) * 0.18);\n"
                             "    final.xyz = lerp(final.xyz, crymtFoamLit, crymtFoamCover * 0.88); // CryMT 3D-lit lacy foam & roller crests\n") &&
                     Replace(water, "  final.xyz += vSunGlow.xyz * fShadowOccl * SunMultiplier; \n",
@@ -4604,7 +4859,7 @@ std::wstring InstallGi()
                             "  }\n") &&
                     // Wet glossy receding sand band along shoreline in Terrain.cfx (TerrainPS & TerrainLayerPS).
                     Replace(terrain, "sampler2D baseMapSampler = sampler_state\n",
-                            std::string(kWaterFluidDecl) + kWetEnvDecl + "sampler2D baseMapSampler = sampler_state\n") &&
+                            std::string(kRiverWetDecl) + kWaterFluidDecl + kWetEnvDecl + "sampler2D baseMapSampler = sampler_state\n") &&
                     Replace(terrain, "  float4 vNormal    : TEXCOORDN; // w contain baked shadows fading\n",
                             "  float4 vNormal    : TEXCOORDN; // w contain baked shadows fading\n"
                             "  float3 crymtRelPos : TEXCOORDN; // CryMT world pos minus eye\n") &&
@@ -4628,10 +4883,28 @@ std::wstring InstallGi()
                             "  half crymtSlopeB = smoothstep(0.62, 0.88, pPass.IN.vNormal.z);\n"
                             "  half crymtUnderFadeB = smoothstep(2.60, 0.25, crymtDepthB) * lerp(1.0, 0.68, smoothstep(0.0, 0.35, crymtDepthB));\n"
                             "  half crymtSimDarkB = smoothstep(0.04, 0.52, crymtWetAuxB.y);\n"
-                            "  half crymtWetDarkB = saturate(lerp(crymtSwB.wetDark, crymtSimDarkB, crymtWetFadeB)) * crymtDistFadeB * crymtUnderFadeB * crymtSlopeB;\n"
+                            "  half crymtLumB = dot(pPass.cDiffuseMap.rgb, half3(0.3, 0.59, 0.11));\n"
+                            "  half crymtNVarB = length(pPass.vNormal.xy - pPass.IN.vNormal.xy);\n"
+                            "  half crymtMicroHB = saturate(crymtLumB * 1.15 - crymtNVarB * 0.35 + 0.12);\n"
+                            "  half crymtPoreShiftB = lerp(0.18, -0.10, crymtMicroHB);\n"
+                            "  half crymtOcDarkB = saturate(lerp(crymtSwB.wetDark, crymtSimDarkB, crymtWetFadeB) + crymtPoreShiftB * 0.18) * crymtDistFadeB * crymtUnderFadeB * crymtSlopeB;\n"
+                            "  half crymtRivDarkB = 0;\n"
+                            "#if D3D10\n"
+                            "  CryMT_RiverWet crymtRwB = CryMT_RiverWetInfo(pPass.IN.vView.xyz);\n"
+                            "  if (crymtRwB.edge > 0.005)\n"
+                            "  {\n"
+                            "    float crymtRivSurfB = crymtRwB.localRelZ + clamp(crymtRwB.riverEta, -0.20, 0.35);\n"
+                            "    float crymtHAboveRB = pPass.IN.vView.z - crymtRivSurfB;\n"
+                            "    float crymtNEdgeRB = (CryMT_WaterWetNoise(pPass.IN.vView.xyz * 0.45) - 0.5) * 0.08;\n"
+                            "    float crymtMaxRHB = lerp(0.16, 0.38, saturate(crymtRwB.wetMask + length(crymtRwB.riverFlow) * 0.25)) + crymtNEdgeRB + crymtPoreShiftB * 0.05;\n"
+                            "    half crymtChanRB = smoothstep(-2.8, -0.35, crymtRwB.bankSDF) * crymtRwB.edge;\n"
+                            "    crymtRivDarkB = smoothstep(crymtMaxRHB, crymtMaxRHB - 0.16, crymtHAboveRB) * smoothstep(-1.4, -0.02, crymtHAboveRB) * crymtChanRB * crymtSlopeB;\n"
+                            "  }\n"
+                            "#endif\n"
+                            "  half crymtWetDarkB = max(crymtOcDarkB, crymtRivDarkB);\n"
                             "  half3 crymtWetColB = pow(max(pPass.cDiffuseMap.xyz, half3(1e-4, 1e-4, 1e-4)), 1.42) * half3(0.80, 0.74, 0.66);\n"
                             "  pPass.cDiffuseMap.xyz = lerp(pPass.cDiffuseMap.xyz, crymtWetColB, crymtWetDarkB);\n"
-                            "  pPass.vNormal = normalize(lerp(pPass.vNormal, pPass.IN.vNormal.xyz, crymtWetDarkB * 0.94));\n") &&
+                            "  pPass.vNormal = normalize(lerp(pPass.vNormal, pPass.IN.vNormal.xyz, crymtWetDarkB * 0.18));\n") &&
                     Replace(terrain, "void frag_custom_end(inout fragPass pPass, inout half3 cFinal)\n{\n#if !%_RT_AMBIENT  \n  cFinal *= pPass.fAlpha;\n#endif\n}\n",
                             "void frag_custom_end(inout fragPass pPass, inout half3 cFinal)\n"
                             "{\n"
@@ -4648,10 +4921,27 @@ std::wstring InstallGi()
                             "  half crymtDistFadeE = smoothstep(240.0, 120.0, crymtDistE) * crymtWetActE;\n"
                             "  half crymtSlopeE = smoothstep(0.62, 0.88, pPass.IN.vNormal.z);\n"
                             "  half crymtSimSheenE = smoothstep(0.50, 0.96, crymtWetAuxE.y);\n"
-                            "  half crymtWetSheenE = saturate(lerp(crymtSwE.wetSheen, crymtSimSheenE, crymtWetFadeE)) * crymtDistFadeE * crymtSlopeE * smoothstep(0.20, -0.08, crymtDepthE);\n"
+                            "  half crymtOcSheenE = saturate(lerp(crymtSwE.wetSheen, crymtSimSheenE, crymtWetFadeE)) * crymtDistFadeE * crymtSlopeE * smoothstep(0.20, -0.08, crymtDepthE);\n"
+                            "  half crymtRivSheenE = 0;\n"
+                            "#if D3D10\n"
+                            "  CryMT_RiverWet crymtRwE = CryMT_RiverWetInfo(pPass.IN.vView.xyz);\n"
+                            "  if (crymtRwE.edge > 0.005)\n"
+                            "  {\n"
+                            "    float crymtRivSurfE = crymtRwE.localRelZ + clamp(crymtRwE.riverEta, -0.20, 0.35);\n"
+                            "    float crymtHAboveRE = pPass.IN.vView.z - crymtRivSurfE;\n"
+                            "    float crymtNEdgeRE = (CryMT_WaterWetNoise(pPass.IN.vView.xyz * 0.45) - 0.5) * 0.08;\n"
+                            "    half crymtChanRE = smoothstep(-2.8, -0.35, crymtRwE.bankSDF) * crymtRwE.edge;\n"
+                            "    crymtRivSheenE = smoothstep(0.11 + crymtNEdgeRE * 0.5, -0.02, crymtHAboveRE) * smoothstep(-0.45, 0.0, crymtHAboveRE) * crymtChanRE * crymtSlopeE;\n"
+                            "  }\n"
+                            "#endif\n"
+                            "  half crymtWetSheenE = max(crymtOcSheenE, crymtRivSheenE);\n"
                             "  if (crymtWetSheenE > 0.005)\n"
                             "  {\n"
-                            "    half3 crymtWetNE = normalize(lerp(pPass.vNormal, pPass.IN.vNormal.xyz, crymtWetSheenE * 0.96));\n"
+                            "    half crymtLumE = dot(pPass.cDiffuseMap.rgb, half3(0.3, 0.59, 0.11));\n"
+                            "    half crymtNVarE = length(pPass.vNormal.xy - pPass.IN.vNormal.xy);\n"
+                            "    half crymtMicroHE = saturate(crymtLumE * 1.15 - crymtNVarE * 0.35 + 0.12);\n"
+                            "    half crymtDaySheenE = smoothstep(0.12, 0.55, dot(g_PS_SunColor.xyz + g_PS_SkyColor.xyz, half3(0.299, 0.587, 0.114)));\n"
+                            "    half3 crymtWetNE = normalize(lerp(pPass.vNormal, pPass.IN.vNormal.xyz, crymtWetSheenE * lerp(0.68, 0.24, crymtMicroHE)));\n"
                             "    half crymtWNdotV = saturate(dot(pPass.vView, crymtWetNE));\n"
                             "    half crymtWFres = 0.03 + 0.97 * pow(1.0 - crymtWNdotV, 4.5);\n"
                             "    half3 crymtWR = reflect(-pPass.vView, crymtWetNE);\n"
@@ -4661,15 +4951,17 @@ std::wstring InstallGi()
                             "    half3 crymtWH = normalize(pPass.vView + g_PS_SunLightDir.xyz);\n"
                             "    half crymtWNdotH = saturate(dot(crymtWetNE, crymtWH));\n"
                             "    half3 crymtWSun = min(g_PS_SunColor.xyz, half3(3.0, 3.0, 3.0)) * (1.0 - pPass.cShadowOcclMap.x) * saturate(g_PS_SunLightDir.z * 4.0);\n"
-                            "    half crymtWSpec = pow(crymtWNdotH, 48.0) * 0.14 + pow(crymtWNdotH, 180.0) * 0.95;\n"
-                            "    half crymtReflW = saturate(crymtWFres * 1.15) * crymtWetSheenE * 0.45;\n"
+                            "    half crymtWSpec = pow(crymtWNdotH, 48.0) * 0.05 + pow(crymtWNdotH, 190.0) * 0.92 * (1.0 - 0.45 * crymtMicroHE);\n"
+                            "    half crymtReflW = saturate(crymtWFres * 1.15) * crymtWetSheenE * lerp(0.12, 0.45, crymtDaySheenE);\n"
                             "    cFinal = lerp(cFinal, crymtWEnv * crymtWVis, crymtReflW) + crymtWSun * crymtWSpec * crymtWetSheenE;\n"
-                            "    half crymtSandStrE = CryMT_SandBackStreaks(pPass.IN.vView.xyz, crymtWetAuxE.y, crymtWetFadeE, crymtDepthE, crymtSwE.swashVel);\n"
-                            "    if (crymtSandStrE > 0.004)\n"
+                            "    if (crymtOcSheenE > 0.005 && crymtDaySheenE > 0.05)\n"
                             "    {\n"
-                            "      half crymtDayStrE = smoothstep(0.08, 0.55, dot(g_PS_SunColor.xyz + g_PS_SkyColor.xyz, half3(0.299, 0.587, 0.114)));\n"
-                            "      half3 crymtStrLitE = (min(g_PS_SkyColor.xyz, half3(1.0, 1.0, 1.0)) * lerp(0.20, 0.60, crymtDayStrE) + crymtWSun * 0.42) * crymtWVis;\n"
-                            "      cFinal = lerp(cFinal, crymtStrLitE, saturate(crymtSandStrE * lerp(0.20, 0.46, crymtDayStrE)));\n"
+                            "      half crymtSandStrE = CryMT_SandBackStreaks(pPass.IN.vView.xyz, crymtWetAuxE.y, crymtWetFadeE, crymtDepthE, crymtSwE.swashVel);\n"
+                            "      if (crymtSandStrE > 0.004)\n"
+                            "      {\n"
+                            "        half3 crymtStrLitE = (min(g_PS_SkyColor.xyz, half3(1.0, 1.0, 1.0)) * lerp(0.20, 0.60, crymtDaySheenE) + crymtWSun * 0.42) * crymtWVis;\n"
+                            "        cFinal = lerp(cFinal, crymtStrLitE, saturate(crymtSandStrE * lerp(0.08, 0.44, crymtDaySheenE) * crymtDaySheenE));\n"
+                            "      }\n"
                             "    }\n"
                             "  }\n"
                             "#else\n"
@@ -4690,17 +4982,40 @@ std::wstring InstallGi()
                             "  half crymtSlopeT = smoothstep(0.62, 0.88, terrainNormal.z);\n"
                             "  half crymtUnderFadeT = smoothstep(2.60, 0.25, crymtDepthT) * lerp(1.0, 0.68, smoothstep(0.0, 0.35, crymtDepthT));\n"
                             "  half crymtSimDarkT = smoothstep(0.04, 0.52, crymtWetAuxT.y);\n"
-                            "  half crymtWetDarkT = saturate(lerp(crymtSwT.wetDark, crymtSimDarkT, crymtWetFadeT)) * crymtDistFadeT * crymtUnderFadeT * crymtSlopeT;\n"
+                            "  half crymtLumT = dot(baseColor.xyz, half3(0.3, 0.59, 0.11));\n"
+                            "  half crymtNVarT = length(terrainNormal.xy - IN.vNormal.xy);\n"
+                            "  half crymtMicroHT = saturate(crymtLumT * 1.15 - crymtNVarT * 0.35 + 0.12);\n"
+                            "  half crymtPoreShiftT = lerp(0.18, -0.10, crymtMicroHT);\n"
+                            "  half crymtOcDarkT = saturate(lerp(crymtSwT.wetDark, crymtSimDarkT, crymtWetFadeT) + crymtPoreShiftT * 0.18) * crymtDistFadeT * crymtUnderFadeT * crymtSlopeT;\n"
+                            "  half crymtRivDarkT = 0;\n"
+                            "  half crymtRivSheenT = 0;\n"
+                            "#if D3D10\n"
+                            "  CryMT_RiverWet crymtRwT = CryMT_RiverWetInfo(IN.crymtRelPos);\n"
+                            "  if (crymtRwT.edge > 0.005)\n"
+                            "  {\n"
+                            "    float crymtRivSurfT = crymtRwT.localRelZ + clamp(crymtRwT.riverEta, -0.20, 0.35);\n"
+                            "    float crymtHAboveRT = IN.crymtRelPos.z - crymtRivSurfT;\n"
+                            "    float crymtNEdgeRT = (CryMT_WaterWetNoise(IN.crymtRelPos * 0.45) - 0.5) * 0.08;\n"
+                            "    float crymtMaxRHT = lerp(0.16, 0.38, saturate(crymtRwT.wetMask + length(crymtRwT.riverFlow) * 0.25)) + crymtNEdgeRT + crymtPoreShiftT * 0.05;\n"
+                            "    half crymtChanRT = smoothstep(-2.8, -0.35, crymtRwT.bankSDF) * crymtRwT.edge;\n"
+                            "    crymtRivDarkT = smoothstep(crymtMaxRHT, crymtMaxRHT - 0.16, crymtHAboveRT) * smoothstep(-1.4, -0.02, crymtHAboveRT) * crymtChanRT * crymtSlopeT;\n"
+                            "    crymtRivSheenT = smoothstep(0.11 + crymtNEdgeRT * 0.5, -0.02, crymtHAboveRT) * smoothstep(-0.45, 0.0, crymtHAboveRT) * crymtChanRT * crymtSlopeT;\n"
+                            "  }\n"
+                            "#endif\n"
+                            "  half crymtWetDarkT = max(crymtOcDarkT, crymtRivDarkT);\n"
                             "  half3 crymtWetColT = pow(max(baseColor.xyz, half3(1e-4, 1e-4, 1e-4)), 1.42) * half3(0.80, 0.74, 0.66);\n"
                             "  baseColor.xyz = lerp(baseColor.xyz, crymtWetColT, crymtWetDarkT);\n"
+                            "  terrainNormal = normalize(lerp(terrainNormal, IN.vNormal.xyz, crymtWetDarkT * 0.18));\n"
                             "  half crymtSimSheenT = smoothstep(0.50, 0.96, crymtWetAuxT.y);\n"
-                            "  half crymtWetSheenT = saturate(lerp(crymtSwT.wetSheen, crymtSimSheenT, crymtWetFadeT)) * crymtDistFadeT * crymtSlopeT * smoothstep(0.20, -0.08, crymtDepthT);\n"
+                            "  half crymtOcSheenT = saturate(lerp(crymtSwT.wetSheen, crymtSimSheenT, crymtWetFadeT)) * crymtDistFadeT * crymtSlopeT * smoothstep(0.20, -0.08, crymtDepthT);\n"
+                            "  half crymtWetSheenT = max(crymtOcSheenT, crymtRivSheenT);\n"
                             "  half3 vColor = \n\t\tbaseColor.xyz * (\n") &&
                     Replace(terrain, "  ComputeGlobalFogPS(vColor.xyz, IN.vNormal.w);\n",
                             "  if (crymtWetSheenT > 0.005)\n"
                             "  {\n"
+                            "    half crymtDaySheenT = smoothstep(0.12, 0.55, dot(g_PS_SunColor.xyz + g_PS_SkyColor.xyz, half3(0.299, 0.587, 0.114)));\n"
                             "    half3 crymtWTView = normalize(-IN.crymtRelPos);\n"
-                            "    half3 crymtWetNT = normalize(lerp(terrainNormal, IN.vNormal.xyz, crymtWetSheenT * 0.96));\n"
+                            "    half3 crymtWetNT = normalize(lerp(terrainNormal, IN.vNormal.xyz, crymtWetSheenT * lerp(0.68, 0.24, crymtMicroHT)));\n"
                             "    half crymtWTFres = 0.03 + 0.97 * pow(1.0 - saturate(dot(crymtWTView, crymtWetNT)), 4.5);\n"
                             "    half3 crymtWTR = reflect(-crymtWTView, crymtWetNT);\n"
                             "    crymtWTR = normalize(half3(crymtWTR.xy, max(crymtWTR.z, 0.02)));\n"
@@ -4709,15 +5024,17 @@ std::wstring InstallGi()
                             "    half3 crymtWTH = normalize(crymtWTView + g_PS_SunLightDir.xyz);\n"
                             "    half crymtWTNdotH = saturate(dot(crymtWetNT, crymtWTH));\n"
                             "    half3 crymtWTSun = min(g_PS_SunColor.xyz, half3(3.0, 3.0, 3.0)) * (1.0 - shadowOccl.x) * saturate(g_PS_SunLightDir.z * 4.0);\n"
-                            "    half crymtWTSpec = pow(crymtWTNdotH, 48.0) * 0.14 + pow(crymtWTNdotH, 180.0) * 0.95;\n"
-                            "    half crymtReflWT = saturate(crymtWTFres * 1.15) * crymtWetSheenT * 0.45;\n"
+                            "    half crymtWTSpec = pow(crymtWTNdotH, 48.0) * 0.05 + pow(crymtWTNdotH, 190.0) * 0.92 * (1.0 - 0.45 * crymtMicroHT);\n"
+                            "    half crymtReflWT = saturate(crymtWTFres * 1.15) * crymtWetSheenT * lerp(0.12, 0.45, crymtDaySheenT);\n"
                             "    vColor = lerp(vColor, crymtWTEnv * crymtWTVis, crymtReflWT) + crymtWTSun * crymtWTSpec * crymtWetSheenT;\n"
-                            "    half crymtSandStrT = CryMT_SandBackStreaks(IN.crymtRelPos, crymtWetAuxT.y, crymtWetFadeT, crymtDepthT, crymtSwT.swashVel);\n"
-                            "    if (crymtSandStrT > 0.004)\n"
+                            "    if (crymtOcSheenT > 0.005 && crymtDaySheenT > 0.05)\n"
                             "    {\n"
-                            "      half crymtDayStrT = smoothstep(0.08, 0.55, dot(g_PS_SunColor.xyz + g_PS_SkyColor.xyz, half3(0.299, 0.587, 0.114)));\n"
-                            "      half3 crymtStrLitT = (min(g_PS_SkyColor.xyz, half3(1.0, 1.0, 1.0)) * lerp(0.20, 0.60, crymtDayStrT) + crymtWTSun * 0.42) * crymtWTVis;\n"
-                            "      vColor = lerp(vColor, crymtStrLitT, saturate(crymtSandStrT * lerp(0.20, 0.46, crymtDayStrT)));\n"
+                            "      half crymtSandStrT = CryMT_SandBackStreaks(IN.crymtRelPos, crymtWetAuxT.y, crymtWetFadeT, crymtDepthT, crymtSwT.swashVel);\n"
+                            "      if (crymtSandStrT > 0.004)\n"
+                            "      {\n"
+                            "        half3 crymtStrLitT = (min(g_PS_SkyColor.xyz, half3(1.0, 1.0, 1.0)) * lerp(0.20, 0.60, crymtDaySheenT) + crymtWTSun * 0.42) * crymtWTVis;\n"
+                            "        vColor = lerp(vColor, crymtStrLitT, saturate(crymtSandStrT * lerp(0.08, 0.44, crymtDaySheenT) * crymtDaySheenT));\n"
+                            "      }\n"
                             "    }\n"
                             "  }\n"
                             "  ComputeGlobalFogPS(vColor.xyz, IN.vNormal.w);\n") &&
@@ -5328,35 +5645,38 @@ std::wstring InstallGi()
                             "  fInShadow = (1-fInShadow) * saturate(fFadeF); //TODO: remove saturate\n  #if !%_RT_VARIANCE_SM\n    fInShadow = max(fInShadow, CryMT_ContactShadow(IN.WS_ViewVect, SceneDepth, IN.ScreenTC.xy, IN.WPos.xy)); // CryMT: contact shadows\n  #endif\n") &&
                     // Shoreline/river dynamic object wetting in Illum.cfx (0..0.60m wave band, rocks & pilings; +1.2m pier deck stays dry).
                     Replace(shadeLib, "  half3 cEnvironment;    // environment map\n",
-                            "  half3 cEnvironment;    // environment map\n  half crymtWet;         // CryMT: shoreline object wetting\n") &&
+                            "  half3 cEnvironment;    // environment map\n  half2 crymtWet;        // CryMT: shoreline/river object wetting (dark, gloss)\n") &&
                     Replace(illum, "sampler2D diffuseMapSampler_Decal\n",
-                            std::string("#if !%DECAL && !%CHARACTER_DECAL\n") + kWaterFluidDecl + "#endif\nsampler2D diffuseMapSampler_Decal\n") &&
+                            std::string("#if !%DECAL && !%CHARACTER_DECAL\n") + kRiverWetDecl + kWaterFluidDecl + "#endif\nsampler2D diffuseMapSampler_Decal\n") &&
                     Replace(illum, "  pPass.fAlpha = fAlpha;\n}\n",
                             "#if D3D10 && !%DECAL && !%CHARACTER_DECAL\n"
                             "  pPass.crymtWet = CryMT_ObjWetFactor(pPass.IN.vView.xyz, pPass.vNormal.xyz);\n"
-                            "  if (pPass.crymtWet > 0.005)\n"
+                            "  half crymtWetMax = max(pPass.crymtWet.x, pPass.crymtWet.y);\n"
+                            "  if (crymtWetMax > 0.005)\n"
                             "  {\n"
                             "    half crymtGlossLuma = dot(pPass.cGlossMap.rgb, half3(0.33, 0.34, 0.33));\n"
                             "    half crymtPorosity = saturate(1.15 - crymtGlossLuma * 0.75) * saturate(1.0 - pPass.fSpecPow / 85.0);\n"
-                            "    half3 crymtWetDiff = pow(max(pPass.cDiffuseMap.rgb, half3(1e-4, 1e-4, 1e-4)), 1.0 + 0.45 * pPass.crymtWet * crymtPorosity);\n"
-                            "    pPass.cDiffuseMap.rgb = lerp(pPass.cDiffuseMap.rgb, crymtWetDiff * lerp(1.0, 0.56, crymtPorosity), pPass.crymtWet * 0.90);\n"
-                            "    pPass.fSpecPow = lerp(pPass.fSpecPow, max(pPass.fSpecPow, 48.0), pPass.crymtWet * 0.82);\n"
-                            "    pPass.cGlossMap.rgb = lerp(pPass.cGlossMap.rgb, max(pPass.cGlossMap.rgb, half3(0.36, 0.36, 0.36)), pPass.crymtWet * 0.65);\n"
+                            "    half crymtDarkW = pPass.crymtWet.x;\n"
+                            "    half crymtGlossW = pPass.crymtWet.y;\n"
+                            "    half3 crymtWetDiff = pow(max(pPass.cDiffuseMap.rgb, half3(1e-4, 1e-4, 1e-4)), 1.0 + 0.45 * crymtDarkW * crymtPorosity);\n"
+                            "    pPass.cDiffuseMap.rgb = lerp(pPass.cDiffuseMap.rgb, crymtWetDiff * lerp(1.0, 0.56, crymtPorosity), crymtDarkW * 0.90);\n"
+                            "    pPass.fSpecPow = lerp(pPass.fSpecPow, max(pPass.fSpecPow, 58.0), crymtGlossW * 0.85);\n"
+                            "    pPass.cGlossMap.rgb = lerp(pPass.cGlossMap.rgb, max(pPass.cGlossMap.rgb, half3(0.38, 0.38, 0.38)), crymtGlossW * 0.70);\n"
                             "    half crymtWFr = 0.04 + 0.96 * pow(1.0 - saturate(pPass.fNdotE), 4.5);\n"
-                            "    pPass.cEnvironment.rgb *= lerp(1.0, 1.0 + crymtWFr * 1.85, pPass.crymtWet);\n"
+                            "    pPass.cEnvironment.rgb *= lerp(1.0, 1.0 + crymtWFr * 2.05, crymtGlossW);\n"
                             "  }\n"
                             "#endif\n"
                             "  pPass.fAlpha = fAlpha;\n}\n") &&
                     Replace(illum, "void frag_custom_end( inout fragPass pPass, inout half3 cFinal )\n{\n      \n}\n",
                             "void frag_custom_end( inout fragPass pPass, inout half3 cFinal )\n{\n"
                             "#if D3D10 && !%DECAL && !%CHARACTER_DECAL && %_RT_AMBIENT\n"
-                            "  if (pPass.crymtWet > 0.005)\n"
+                            "  if (pPass.crymtWet.y > 0.005)\n"
                             "  {\n"
                             "    half crymtWNdotV = saturate(dot(pPass.vView, pPass.vNormal));\n"
                             "    half crymtWFres = 0.03 + 0.97 * pow(1.0 - crymtWNdotV, 4.5);\n"
                             "    half crymtWUp = saturate(pPass.vNormal.z * 0.5 + 0.55);\n"
                             "    half3 crymtWSky = min(g_PS_SkyColor.xyz, half3(1.1, 1.1, 1.1)) * (0.38 + 0.62 * (1.0 - pPass.cShadowOcclMap.x));\n"
-                            "    cFinal += crymtWSky * (crymtWFres * pPass.crymtWet * crymtWUp * 0.28);\n"
+                            "    cFinal += crymtWSky * (crymtWFres * pPass.crymtWet.y * crymtWUp * 0.28);\n"
                             "  }\n"
                             "#endif\n"
                             "}\n");

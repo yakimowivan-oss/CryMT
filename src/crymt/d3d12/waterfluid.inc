@@ -1338,7 +1338,7 @@
             !allocTex(m_riverObsSdf, m_riverObsSdfSrv, &m_riverObsSdfUav, 128, 128, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
             !allocTex(m_riverField, m_riverFieldSrv, nullptr, 64, 64, DXGI_FORMAT_R32G32B32A32_FLOAT,
                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
-            !allocTex(m_riverFluidOut, m_riverFluidOutSrv, &m_riverFluidOutUav, 256, 515))
+            !allocTex(m_riverFluidOut, m_riverFluidOutSrv, &m_riverFluidOutUav, 256, 772))
         {
             ReleaseRiverJfaAndResources();
             return;
@@ -1957,6 +1957,10 @@
         Require(&m_riverFluid[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(&m_riverVel[velCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(&m_riverPress[pCur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (m_riverFieldReady)
+            Require(&m_riverField, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (m_riverObsSdfValid)
+            Require(&m_riverObsSdf, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(&m_riverFluidOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         FlushBarriers();
         m_list->SetPipelineState(m_riverBuildPso);
@@ -2002,7 +2006,7 @@
             return 0;
         if (m_ps && m_ps->waterVolInto)
             return 0x80;
-        if (m_ps && m_ps->riverFluidSlot >= 0)
+        if (m_ps && m_ps->riverFluidSlot >= 0 && m_ps->waterFluidSlot < 0)
             return 0x40;
         return 0;
     }

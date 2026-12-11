@@ -1007,12 +1007,12 @@ void riverFoamStep(uint3 id : SV_DispatchThreadID)
   float edgeDist = min(min((float)id.x, 255.0 - (float)id.x), min((float)id.y, 255.0 - (float)id.y));
   float sponge = saturate(edgeDist / 16.0);
   foamCore  = saturate(foamCore  * exp(-dt * 1.35)) * lerp(0.80, 1.0, sponge);
-  foamTrail = saturate(foamTrail * exp(-dt * 0.28)) * lerp(0.80, 1.0, sponge);
+  foamTrail = saturate(foamTrail * exp(-dt * 0.22)) * lerp(0.80, 1.0, sponge);
   nextOut[id.xy]    = float4(H, foamTrail, objObs, fC.a);
   nextVelOut[id.xy] = float4(prC.r, prC.g, foamCore, 0.0);
 }
 
-// Step 6 (once per rendered frame): pack 256x515 RGBA16F output + metadata
+// Step 6 (once per rendered frame): pack 256x772 RGBA16F output (flow/waves + bot/core + wet/SDF + metadata)
 [numthreads(8, 8, 1)]
 void riverBuild(uint3 id : SV_DispatchThreadID)
 {
@@ -1065,14 +1065,86 @@ void riverBuild(uint3 id : SV_DispatchThreadID)
   if (id.y == 255)
     nextOut[int2(id.x, 513)] = outBot;
 
+  float2 pRelXY = float2(grid.x + ((float)id.x + 0.5) * grid.z,
+                         grid.y + ((float)id.y + 0.5) * grid.z);
+  float4 sdf = (envMeta.z > 0.5)
+                   ? riverObsSdfTex.SampleLevel(linearClamp, (float2(id.xy) + 0.5) / 256.0, 0)
+                   : float4(16.0, 0.0, 0.0, 16.0);
+  float obsSDF = sdf.x;
+  float bankDist = sdf.w;
+  float localRiverRelZ = -2000.0;
+  float signedBankSDF = -16.0;
+  if (riverFieldMeta.w > 0.5)
+  {
+    float2 fUv = (pRelXY - riverFieldMeta.xy) * riverFieldMeta.z;
+    if (all(fUv > 0.004) && all(fUv < 0.996))
+    {
+      int2 ci = clamp((int2)round(fUv * 64.0 - 0.5), int2(0, 0), int2(63, 63));
+      float4 cc = LoadRiverFieldCell(ci);
+      if (cc.w > 0.5)
+      {
+        localRiverRelZ = (cc.z - envMeta.w) + grid.w;
+        signedBankSDF = bankDist;
+      }
+      else
+      {
+        signedBankSDF = -bankDist;
+        if (bankDist <= 5.0)
+        {
+          float sumZ = 0.0, sumW = 0.0;
+          [unroll] for (int oy = -2; oy <= 2; oy++)
+          {
+            [unroll] for (int ox = -2; ox <= 2; ox++)
+            {
+              if (ox == 0 && oy == 0)
+                continue;
+              float4 nbr = LoadRiverFieldCell(ci + int2(ox, oy));
+              if (nbr.w > 0.5)
+              {
+                float w = 1.0 / (float)(ox * ox + oy * oy);
+                sumZ += nbr.z * w;
+                sumW += w;
+              }
+            }
+          }
+          if (sumW <= 1e-4)
+          {
+            [unroll] for (int oy2 = -2; oy2 <= 2; oy2++)
+            {
+              [unroll] for (int ox2 = -2; ox2 <= 2; ox2++)
+              {
+                if (ox2 == 0 && oy2 == 0)
+                  continue;
+                float4 nbr2 = LoadRiverFieldCell(ci + int2(ox2, oy2) * 2);
+                if (nbr2.w > 0.5)
+                {
+                  float w2 = 1.0 / (float)(ox2 * ox2 + oy2 * oy2);
+                  sumZ += nbr2.z * w2;
+                  sumW += w2;
+                }
+              }
+            }
+          }
+          if (sumW > 1e-4)
+            localRiverRelZ = (sumZ / sumW - envMeta.w) + grid.w;
+        }
+      }
+    }
+  }
+  float riverWetMask = saturate(length(u + vC.ba) * 0.25 + foamCore * 0.85 + smoothstep(2.0, 0.2, obsSDF) * 0.35 + smoothstep(1.8, -0.5, signedBankSDF) * 0.25) * edgeFade;
+  float4 outWet = float4(localRiverRelZ, signedBankSDF, obsSDF, riverWetMask);
+  nextOut[int2(id.x, id.y + 514)] = outWet;
+  if (id.y == 255)
+    nextOut[int2(id.x, 770)] = outWet;
+
   if (id.y == 0 && id.x < 4)
   {
     float2 gridInt = floor(grid.xy);
-    nextOut[int2(id.x, 514)] = float4(gridInt.x, gridInt.y, 1.0 / (256.0 * grid.z), style.w);
+    nextOut[int2(id.x, 771)] = float4(gridInt.x, gridInt.y, 1.0 / (256.0 * grid.z), style.w);
   }
   else if (id.y == 0 && id.x >= 4 && id.x < 8)
   {
-    nextOut[int2(id.x, 514)] = float4(jitter.z, jitter.w, 0.0, 0.0);
+    nextOut[int2(id.x, 771)] = float4(jitter.z, jitter.w, 0.0, 0.0);
   }
   else if (id.y == 0 && id.x >= 8 && id.x < 12)
   {
@@ -1080,22 +1152,22 @@ void riverBuild(uint3 id : SV_DispatchThreadID)
     float sHi = floor(s / 1024.0) * 1024.0;
     float sLo = floor(s - sHi);
     float sFr = s - sHi - sLo;
-    nextOut[int2(id.x, 514)] = float4(sHi, sLo, sFr, 0.0);
+    nextOut[int2(id.x, 771)] = float4(sHi, sLo, sFr, 0.0);
   }
   else if (id.y == 0 && id.x >= 12 && id.x < 18)
   {
     float2 gridFrac = grid.xy - floor(grid.xy);
-    nextOut[int2(id.x, 514)] = float4(gridFrac.x, gridFrac.y, grid.w, extra.z);
+    nextOut[int2(id.x, 771)] = float4(gridFrac.x, gridFrac.y, grid.w, extra.z);
   }
   else if (id.y == 0 && id.x >= 18 && id.x < 20)
   {
     float2 eyeHi = floor(jitter.zw / 1024.0) * 1024.0;
     float2 eyeLo = floor(jitter.zw - eyeHi);
-    nextOut[int2(id.x, 514)] = float4(eyeHi.x, eyeHi.y, eyeLo.x, eyeLo.y);
+    nextOut[int2(id.x, 771)] = float4(eyeHi.x, eyeHi.y, eyeLo.x, eyeLo.y);
   }
   else if (id.y == 0 && id.x >= 20 && id.x < 24)
   {
-    nextOut[int2(id.x, 514)] = float4(weather.x, weather.y, weather.z, 0.0);
+    nextOut[int2(id.x, 771)] = float4(weather.x, weather.y, weather.z, 0.0);
   }
 }
 )CRYMT";
