@@ -350,14 +350,17 @@ float3 LoadSixToward(int level, float3 X, float3 dir)
            w2.z * LoadSixFace(level, dir.z > 0 ? 5 : 4, c);
 }
 
-// Continuous spherical cascade weight (1 inside .. 0 across ~33% outer band), with axial EdgeCells safety clamp near buffer edges.
+// Continuous L4 superellipse cascade weight (1 inside .. 0 across outer band), with axial EdgeCells safety clamp near buffer edges.
 float VoxCascadeWeight(int level, float3 X, float radius)
 {
     const float3 eye = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
     const float scale = (float)(1 << level);
-    const float rOuter = max(15.2 * scale - radius, 10.0 * scale);
-    const float rInner = 11.2 * scale;
-    const float wRad = 1.0 - smoothstep(rInner, rOuter, length(X - eye));
+    const float3 ad = abs(X - eye);
+    const float3 ad2 = ad * ad;
+    const float dSuper = sqrt(sqrt(dot(ad2, ad2))); // L4 norm: 1.0*R on axes, +19% on diagonals, smooth corners, NaN-safe at 0
+    const float rOuter = max(15.2 * scale - radius, 10.5 * scale);
+    const float rInner = min(12.0 * scale, rOuter - 0.5 * scale);
+    const float wRad = 1.0 - smoothstep(rInner, rOuter, dSuper);
     const float wBox = saturate(EdgeCells(level, X, radius) / 3.0);
     return min(wRad, wBox);
 }
@@ -427,10 +430,16 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
         if (cascFix && edge < 1.0)
             cellSize = lerp(vs * exp2(level + 1 + mip1), cellSize, edge);
 
+        float mipOcc = cascFix ? clamp(lod - level, 0, 4) : mip;
+        float mipOcc1 = cascFix ? clamp(lod - level - 1, 0, 4) : mip1;
+        float cellSizeOcc = vs * exp2(level + mipOcc);
+        if (cascFix && edge < 1.0)
+            cellSizeOcc = lerp(vs * exp2(level + 1 + mipOcc1), cellSizeOcc, edge);
+
         const float h = dot(X - Ps, Ns);
         float above = plane ? saturate((h - diameter * 0.5) / (diameter * 0.5)) : 1.0;
-        const float selfNorm = (cascFix && surface) ? (1.0 - saturate((h - 0.10 * cellSize) / (0.55 * cellSize))) : 0.0;
-        const float selfTan = (cascFix && surface) ? (1.0 - saturate((h - 0.10 * cellSize) / (0.75 * cellSize))) : 0.0;
+        const float selfNorm = (cascFix && surface) ? (1.0 - saturate((h - 0.10 * cellSizeOcc) / (0.55 * cellSizeOcc))) : 0.0;
+        const float selfTan = (cascFix && surface) ? (1.0 - saturate((h - 0.10 * cellSizeOcc) / (0.75 * cellSizeOcc))) : 0.0;
         const float lightClear = (cascFix && surface) ? saturate(h / max(0.5 * cellSize, 1e-4)) : 1.0;
         const float footprint = visAreas[kProbeOptions].z > 0.5 ? max(diameter, cellSize) : diameter;
         const float3 axes = (!cascFix && surface) ? lerp(1.0, saturate(2.0 * h / footprint - 1.0), Ns * Ns) : 1.0;
@@ -456,7 +465,21 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
                 const float tanLeak = 0.55 * exp2(1.0 - max(effMip, 1.0));
                 const float slabFloor = tanLeak * nOp * selfTan;
                 const float3 dTan = saturate((dOp - slabFloor) / max(1.0 - slabFloor, 0.25));
-                va = dot(dir * dir, lerp(dTan, dOp * (1.0 - selfNorm), n2));
+                const float vaDir = dot(dir * dir, lerp(dTan, dOp * (1.0 - selfNorm), n2));
+                const float wMip0 = (level > 0) ? (1.0 - saturate(mipOcc)) : 0.0;
+                const float wMip0Next = (edge < 1.0) ? (1.0 - saturate(mipOcc1)) : 0.0;
+                if (wMip0 > 1e-4 || wMip0Next > 1e-4)
+                {
+                    const float a0Cur = (wMip0 > 1e-4) ? SampleGrid(level, X, 0).a * (1.0 - selfNorm) : vaDir;
+                    const float a0Next = (wMip0Next > 1e-4) ? SampleGrid(level + 1, X, 0).a * (1.0 - selfNorm) : vaDir;
+                    const float vaCur = lerp(vaDir, a0Cur, wMip0);
+                    const float vaNext = lerp(vaDir, a0Next, wMip0Next);
+                    va = (edge < 1.0) ? lerp(vaNext, vaCur, edge) : vaCur;
+                }
+                else
+                {
+                    va = vaDir;
+                }
             }
             else
                 va = dot(dir * dir * axes, dOp);
@@ -485,7 +508,7 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
         }
 
         const float baseStep = diameter * 0.6;
-        const float step = cascFix ? max(diameter, cellSize) * 0.6 : baseStep;
+        const float step = cascFix ? max(diameter, cellSizeOcc) * 0.6 : baseStep;
         if (cascFix && step > baseStep * 1.01 && va > 1e-4)
         {
             const float stepRatio = min(step / max(baseStep, 1e-4), 4.0);
@@ -1413,7 +1436,7 @@ void trace(uint3 id : SV_DispatchThreadID)
                     const float cSeed = (c == 0) ? noise : (noise + (c - 1) * 0.25);
                     const float4 cone = ConeTrace(O, dir, 0.577, start, coneReach, false, true, Pw, Nw, cSeed, occOnly, effOccFar);
                     const float sky = skyOcc ? (area >= 0 ? max(saturate(0.5 + dir.z), 0.35) : saturate(0.5 + dir.z))
-                                             : ((cascFix && area < 0) ? lerp(1.0, 0.65, saturate(-dir.z)) : 1.0);
+                                             : ((cascFix && area < 0) ? lerp(1.0, 0.85, saturate(-dir.z)) : 1.0);
                     farLight += cone.rgb * wCone;
                     farOcc += cone.a * wCone * sky;
                     occWeight += wCone * sky;
@@ -1496,10 +1519,7 @@ void trace(uint3 id : SV_DispatchThreadID)
             // The grid's outer edge: the voxel part fades over the outer level's last 16 cells (32 m), else it ended in a
             // sharp line where the pixels left the grid (the user, village beach 2026-11-13: a hard edge that did not move
             // with the GI's distance).
-            const float3 eyePos = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
-            const float outer = cascFix
-                ? min(1.0 - smoothstep(88.0, 118.0, length(Pw - eyePos)), saturate(EdgeCells(3, Pw, 0) / 8.0))
-                : saturate(EdgeCells(3, Pw, 0) / 16.0);
+            const float outer = saturate(EdgeCells(3, Pw, 0) / 16.0);
             farLight *= outer;
             farOcc *= outer;
             result = float4(farLight, Strengthen(saturate(farOcc * voxParams2.x), roof)) * fade;

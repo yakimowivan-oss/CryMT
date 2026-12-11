@@ -332,10 +332,18 @@ void update(uint3 id : SV_DispatchThreadID)
                     }
                 }
                 float frontTol = tolerance;
-                if (cascFix && !track && dot(surfN, surfN) > 0)
+                float backfill = 2.0 * voxelSize;
+                if (cascFix && !track)
                 {
-                    float3 nW = float3(dot(surfN, toWorldX.xyz), dot(surfN, toWorldY.xyz), dot(surfN, toWorldZ.xyz));
-                    frontTol = min(dot(abs(nW), 0.5) + 0.08, 0.87) * voxelSize;
+                    float steep = 0.5;
+                    if (dot(surfN, surfN) > 0)
+                    {
+                        float3 nW = float3(dot(surfN, toWorldX.xyz), dot(surfN, toWorldY.xyz), dot(surfN, toWorldZ.xyz));
+                        steep = 1.0 - saturate((abs(nW.z) - 0.55) / 0.35);
+                        const float flatTol = min(dot(abs(nW), 0.5) + 0.08, 0.87) * voxelSize;
+                        frontTol = lerp(flatTol, tolerance, steep);
+                    }
+                    backfill = lerp(0.5, 1.85, steep) * voxelSize;
                 }
                 if (side < -frontTol)
                 {
@@ -386,7 +394,7 @@ void update(uint3 id : SV_DispatchThreadID)
                         onScreenColour = true;
                     }
                 }
-                else if (side < tolerance + ((cascFix && !track) ? (0.5 * voxelSize) : (2.0 * voxelSize)) && !foliage && !geomOnly && foliageTex.SampleLevel(pointClamp, uv, 0) < 0.5)
+                else if (side < tolerance + backfill && !foliage && !geomOnly && foliageTex.SampleLevel(pointClamp, uv, 0) < 0.5)
                 {
                     // Just behind a solid visible surface: the inside of the ground, a wall, a rock, filled with the
                     // surface's colour. The screen gave a surface one layer of cells, in steps along a slope with
