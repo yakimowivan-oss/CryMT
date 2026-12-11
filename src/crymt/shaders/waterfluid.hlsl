@@ -365,8 +365,10 @@ void initStep(uint3 id : SV_DispatchThreadID)
           if (pLen > 0.01)
           {
             float pushImp = min(wakeAmt * 2.4, 3.2) * hHull * hullScale;
-            qX += pushDir.x * pushImp;
-            qY += pushDir.y * pushImp;
+            float2 tang = float2(-pushDir.y, pushDir.x);
+            float swirlSide = (dObs >= 0.0) ? 1.0 : -1.0;
+            qX += pushDir.x * pushImp + tang.x * (pushImp * 0.35 * swirlSide);
+            qY += pushDir.y * pushImp + tang.y * (pushImp * 0.35 * swirlSide);
           }
           H = clamp(H + clamp(dObs * 0.04 * dynMask * hullScale, -0.04, 0.05), 0.0, 5.5);
           foamCore = saturate(foamCore + min(wakeAmt * 0.45, 0.55) * hullScale);
@@ -447,6 +449,20 @@ void initStep(uint3 id : SV_DispatchThreadID)
         qY += pImpulse.y * hFoot;
         if (speed > 0.15)
         {
+          if (speed > 0.25)
+          {
+            float2 moveDir = player.xy / speed;
+            float2 tang = float2(-moveDir.y, moveDir.x);
+            float side = dot(pFromPlayer, tang);
+            float sideSign = (side >= 0.0) ? 1.0 : -1.0;
+            float2 rV = pFromPlayer - tang * (sideSign * 0.55 * wakeRad);
+            float rVLen = length(rV);
+            float gV = exp(-dot(rV, rV) / max(0.18 * wakeRad * wakeRad, 0.16));
+            float2 swirlDir = float2(-rV.y, rV.x) * (sideSign / max(rVLen, 0.25 * wakeRad));
+            float swirlImp = spdCap * gV * pw * dt * lerp(2.0, 3.6, vehFactor) * tpSuppress * hFoot;
+            qX += swirlDir.x * swirlImp;
+            qY += swirlDir.y * swirlImp;
+          }
           float foamMul = lerp(1.0, 1.65, vehFactor);
           foamCore = saturate(foamCore + g * clamp(speed * 0.25, 0.0, 1.2) * pw * dt * lerp(1.15, 2.2, vehFactor) * foamMul * tpSuppress);
           foamTrail = saturate(foamTrail + g * clamp(speed * 0.18, 0.0, 0.95) * pw * dt * lerp(0.95, 1.8, vehFactor) * foamMul * tpSuppress);
@@ -481,6 +497,15 @@ void initStep(uint3 id : SV_DispatchThreadID)
           float spImp = splashes[k].z * sg * lerp(2.4, 5.2, bigSplash) * min(H, 1.4);
           qX += spDir.x * spImp;
           qY += spDir.y * spImp;
+          float spAng = frac(sin(dot(splashes[k].xy, float2(12.9898, 78.233)) + (float)k * 17.3) * 43758.5453) * 6.283185;
+          float2 spTang = float2(cos(spAng), sin(spAng));
+          float spSide = (dot(sd, spTang) >= 0.0) ? 1.0 : -1.0;
+          float2 rVS = sd - spTang * (spSide * 0.55 * sr);
+          float rVSLen = length(rVS);
+          float gVS = exp(-dot(rVS, rVS) / max(0.22 * sr * sr, 0.10));
+          float2 swirlS = float2(-rVS.y, rVS.x) * (spSide / max(rVSLen, 0.25 * sr));
+          qX += swirlS.x * (spImp * 0.45 * gVS);
+          qY += swirlS.y * (spImp * 0.45 * gVS);
           float hKick = sg * lerp(0.24 + 0.16 * (0.5 + 0.5 * ringWave), 0.32 * ringWave, bigSplash) * splashes[k].z * smallScale;
           H = clamp(H + hKick, 0.0, 5.5);
           float ringFoam = lerp(sg, smoothstep(0.15, 0.55, normR) * smoothstep(1.45, 0.70, normR), bigSplash * 0.75);
@@ -870,7 +895,7 @@ void nsStep(uint3 id : SV_DispatchThreadID)
     if (etaLen > 1e-4)
     {
       eta /= etaLen;
-      float2 vortF = float2(eta.y * wC, -eta.x * wC) * (extra.w * 8.5 * dx * dt);
+      float2 vortF = float2(eta.y * wC, -eta.x * wC) * (extra.w * 11.5 * dx * dt);
       u += clamp(vortF, -2.8, 2.8);
     }
   }
@@ -880,6 +905,47 @@ void nsStep(uint3 id : SV_DispatchThreadID)
   float uSweLen = length(uSwe);
   if (extra.y < 0.5 && uSweLen > 0.03)
     u = lerp(u, uSwe, clamp(dt * 4.5 * smoothstep(0.05, 0.40, uSweLen), 0.0, 0.45));
+
+  // Direct vortex dipole injection into 2D NS velocity so BFECC foam visibly curls behind steps/boats/splashes
+  if (extra.y < 0.5 && objObs <= 0.55 && H > 0.02)
+  {
+    float speedP = length(player.xy);
+    if (player.z > 0.01 && speedP > 0.25)
+    {
+      float vehFactorNS = smoothstep(5.5, 11.0, speedP);
+      float wakeRadNS = lerp(1.30, 3.20, vehFactorNS);
+      float2 pFromPlayerNS = (actorPosRel.z > 0.5) ? (pRelXY - actorPosRel.xy) : pRelXY;
+      if (length(pFromPlayerNS) < wakeRadNS * 1.25)
+      {
+        float2 moveDir = player.xy / speedP;
+        float2 tang = float2(-moveDir.y, moveDir.x);
+        float sideSign = (dot(pFromPlayerNS, tang) >= 0.0) ? 1.0 : -1.0;
+        float2 rV = pFromPlayerNS - tang * (sideSign * 0.55 * wakeRadNS);
+        float rVLen = length(rV);
+        float gV = exp(-dot(rV, rV) / max(0.18 * wakeRadNS * wakeRadNS, 0.16));
+        float2 swirlDir = float2(-rV.y, rV.x) * (sideSign / max(rVLen, 0.25 * wakeRadNS));
+        u += swirlDir * (min(speedP, 14.0) * gV * player.z * dt * lerp(2.4, 4.0, vehFactorNS));
+      }
+    }
+    int scNS = (int)oceanAnim.w;
+    for (int ks = 0; ks < scNS; ks++)
+    {
+      float2 sdNS = pRelXY - splashes[ks].xy;
+      float srNS = max(splashes[ks].w, 0.25);
+      if (dot(sdNS, sdNS) < srNS * srNS * 2.50)
+      {
+        float bigSplashNS = smoothstep(0.9, 2.2, srNS);
+        float spAng = frac(sin(dot(splashes[ks].xy, float2(12.9898, 78.233)) + (float)ks * 17.3) * 43758.5453) * 6.283185;
+        float2 spTang = float2(cos(spAng), sin(spAng));
+        float spSide = (dot(sdNS, spTang) >= 0.0) ? 1.0 : -1.0;
+        float2 rVS = sdNS - spTang * (spSide * 0.55 * srNS);
+        float rVSLen = length(rVS);
+        float gVS = exp(-dot(rVS, rVS) / max(0.22 * srNS * srNS, 0.10));
+        float2 swirlS = float2(-rVS.y, rVS.x) * (spSide / max(rVSLen, 0.25 * srNS));
+        u += swirlS * (splashes[ks].z * gVS * lerp(1.6, 3.2, bigSplashNS) * dt * 18.0);
+      }
+    }
+  }
 
   // Surf-zone wave momentum injection + gravitational backwash + curl-noise turbulence (0 when WavesSize=0 or Surf=0)
   float4 surf = float4(0.0, 0.0, 0.0, 0.0);
@@ -909,7 +975,7 @@ void nsStep(uint3 id : SV_DispatchThreadID)
     }
     float turbAmp = (abs(surf.x) * 0.65 + surf.y * 1.8 + surf.z * 2.0) * saturate(extra.z);
     if (turbAmp > 1e-3)
-      u += CurlNoise2D(pRelXY + jitter.zw, sim.w) * (turbAmp * dt * 1.35);
+      u += CurlNoise2D(pRelXY + jitter.zw, sim.w) * (turbAmp * dt * 1.65);
   }
 
   // Free-slip flow deflection + leeward vortex shedding around rocks/piers using obsSDF gradient
@@ -1593,10 +1659,6 @@ void build(uint3 id : SV_DispatchThreadID)
   float distNorm = length((float2(id.xy) - 255.5) / 255.5);
   float edgeFade = smoothstep(0.96, 0.55, distNorm);
 
-  float topW = etaSmooth * edgeFade;
-  if (style.z >= 2.5)
-    topW = style.z < 3.5 ? fC.a : (style.z < 4.5 ? etaSmooth : crispTrail * style.y);
-
   float wC  = eC.g;
   float wL  = LoadClampedExtra(c + int2(-2,  0)).g;
   float wR  = LoadClampedExtra(c + int2( 2,  0)).g;
@@ -1630,6 +1692,11 @@ void build(uint3 id : SV_DispatchThreadID)
       shoreN = (dot(snSum, snSum) > 1e-4) ? normalize(snSum) : sdf.ba;
     }
   }
+
+  float shoreEtaFade = smoothstep(-0.15, 0.55, shoreDist);
+  float topW = etaSmooth * shoreEtaFade * edgeFade;
+  if (style.z >= 2.5)
+    topW = style.z < 3.5 ? fC.a : (style.z < 4.5 ? etaSmooth : crispTrail * style.y);
 
   float2 u = ((H > 0.008 || abs(shoreDist) < 3.5) && fC.a <= 0.55) ? (flowNS.xy * 0.72 + uSwe * 0.28) : float2(0.0, 0.0);
 

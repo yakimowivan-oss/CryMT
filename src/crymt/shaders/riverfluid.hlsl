@@ -504,8 +504,8 @@ void riverInit(uint3 id : SV_DispatchThreadID)
           qX += pushDir.x * pushImp;
           qY += pushDir.y * pushImp;
           float2 tang = float2(-pushDir.y, pushDir.x);
-          uVX += (pushDir.x * 0.65 + tang.x * 0.45 * sign(dObs + 1e-4)) * pushImp * 0.65;
-          uVY += (pushDir.y * 0.65 + tang.y * 0.45 * sign(dObs + 1e-4)) * pushImp * 0.65;
+          uVX += (pushDir.x * 0.65 + tang.x * 0.60 * sign(dObs + 1e-4)) * pushImp * 0.65;
+          uVY += (pushDir.y * 0.65 + tang.y * 0.60 * sign(dObs + 1e-4)) * pushImp * 0.65;
         }
         H = clamp(H + clamp(dObs * 0.04 * dynMask, -0.04, 0.05), 0.15, 2.6);
         foamCore = saturate(foamCore + min(wakeAmt * 0.42, 0.52));
@@ -541,7 +541,24 @@ void riverInit(uint3 id : SV_DispatchThreadID)
         uVX += pImpulse.x * 0.65;
         uVY += pImpulse.y * 0.65;
         if (speed > 0.15)
+        {
+          if (speed > 0.25)
+          {
+            float2 moveDir = player.xy / speed;
+            float2 tang = float2(-moveDir.y, moveDir.x);
+            float sideSign = (dot(pFromPlayer, tang) >= 0.0) ? 1.0 : -1.0;
+            float2 rV = pFromPlayer - tang * (sideSign * 0.55 * wakeRad);
+            float rVLen = length(rV);
+            float gV = exp(-dot(rV, rV) / max(0.18 * wakeRad * wakeRad, 0.16));
+            float2 swirlDir = float2(-rV.y, rV.x) * (sideSign / max(rVLen, 0.25 * wakeRad));
+            float swirlImp = spdCap * gV * player.z * dt * lerp(2.6, 4.2, vehFactor);
+            uVX += swirlDir.x * swirlImp;
+            uVY += swirlDir.y * swirlImp;
+            qX += swirlDir.x * (swirlImp * 0.22);
+            qY += swirlDir.y * (swirlImp * 0.22);
+          }
           foamCore = saturate(foamCore + g * clamp(speed * 0.25, 0.0, 1.2) * player.z * dt * lerp(1.25, 2.2, vehFactor));
+        }
         else
         {
           float idleRip = sin(sim.w * 3.2) * 0.065 * g * player.z * dt;
@@ -572,6 +589,17 @@ void riverInit(uint3 id : SV_DispatchThreadID)
           float spImp = splashes[k].z * sg * lerp(3.8, 6.2, bigSplash);
           qX += spDir.x * spImp;
           qY += spDir.y * spImp;
+          float spAng = frac(sin(dot(splashes[k].xy, float2(12.9898, 78.233)) + (float)k * 17.3) * 43758.5453) * 6.283185;
+          float2 spTang = float2(cos(spAng), sin(spAng));
+          float spSide = (dot(sd, spTang) >= 0.0) ? 1.0 : -1.0;
+          float2 rVS = sd - spTang * (spSide * 0.55 * sr);
+          float rVSLen = length(rVS);
+          float gVS = exp(-dot(rVS, rVS) / max(0.22 * sr * sr, 0.10));
+          float2 swirlS = float2(-rVS.y, rVS.x) * (spSide / max(rVSLen, 0.25 * sr));
+          uVX += swirlS.x * (spImp * 0.45 * gVS);
+          uVY += swirlS.y * (spImp * 0.45 * gVS);
+          qX += swirlS.x * (spImp * 0.25 * gVS);
+          qY += swirlS.y * (spImp * 0.25 * gVS);
           float hKick = sg * lerp(0.36 + 0.24 * (0.5 + 0.5 * ringWave), 0.42 * ringWave, bigSplash) * splashes[k].z * smallScale;
           H = clamp(H + hKick, 0.15, 2.8);
           float ringFoam = lerp(sg, smoothstep(0.15, 0.55, normR) * smoothstep(1.45, 0.70, normR), bigSplash * 0.75);
@@ -962,24 +990,24 @@ void riverFoamStep(uint3 id : SV_DispatchThreadID)
         H = clamp(H + lift * dt * 6.0, 0.15, 2.8);
       }
 
-      float bowSpawn = (obsSDF < 1.35 && obsWind > 0.15 && bankSDF > 0.45)
-                           ? smoothstep(1.35, 0.25, obsSDF) * smoothstep(0.15, 0.80, obsWind) * saturate(flowSpd * 0.65)
+      float bowSpawn = (obsSDF < 1.60 && obsWind > 0.10 && bankSDF > 0.40)
+                           ? smoothstep(1.60, 0.25, obsSDF) * smoothstep(0.10, 0.78, obsWind) * saturate(flowSpd * 0.72)
                            : 0.0;
       float riffleFoam = saturate((length(surfGrad) - 0.055) * 6.0) * saturate(flowSpd * 0.45);
-      foamCore = saturate(foamCore + (bowSpawn * 0.90 + riffleFoam * 0.25) * dt * 1.15);
+      foamCore = saturate(foamCore + (bowSpawn * 1.30 + riffleFoam * 0.25) * dt * 1.15);
 
       float curlV = abs((vR.a - vL.a - vU.b + vD.b) / (2.0 * dx));
-      float wakeShear = (obsSDF < 2.4 && bankSDF > 0.45)
-                            ? smoothstep(2.4, 0.35, obsSDF) * saturate((curlV - 0.85) * 0.55) * saturate(flowSpd * 0.65)
+      float wakeShear = (obsSDF < 2.60 && bankSDF > 0.40)
+                            ? smoothstep(2.60, 0.35, obsSDF) * saturate((curlV - 0.65) * 0.65) * saturate(flowSpd * 0.70)
                             : 0.0;
-      foamTrail = saturate(foamTrail + foamCore * dt * 0.34 + wakeShear * dt * 0.70);
+      foamTrail = saturate(foamTrail + foamCore * dt * 0.38 + wakeShear * dt * 0.95);
     }
   }
 
   float edgeDist = min(min((float)id.x, 255.0 - (float)id.x), min((float)id.y, 255.0 - (float)id.y));
   float sponge = saturate(edgeDist / 16.0);
   foamCore  = saturate(foamCore  * exp(-dt * 1.35)) * lerp(0.80, 1.0, sponge);
-  foamTrail = saturate(foamTrail * exp(-dt * 0.30)) * lerp(0.80, 1.0, sponge);
+  foamTrail = saturate(foamTrail * exp(-dt * 0.28)) * lerp(0.80, 1.0, sponge);
   nextOut[id.xy]    = float4(H, foamTrail, objObs, fC.a);
   nextVelOut[id.xy] = float4(prC.r, prC.g, foamCore, 0.0);
 }
