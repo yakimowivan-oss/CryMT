@@ -300,7 +300,7 @@
             td.Width = w;
             td.Height = h;
             td.MipLevels = td.ArraySize = 1;
-            td.Format = DXGI_FORMAT_R8_UNORM;
+            td.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
             td.SampleDesc.Count = 1;
             td.Usage = D3D10_USAGE_DEFAULT;
             td.BindFlags = D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE;

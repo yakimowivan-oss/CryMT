@@ -670,6 +670,8 @@ void RunTestCommands()
                 g_giControl.voxCascFix = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "ginormbilat") == 0) // Normal-aware bilateral GI filter & upsample 1 / off 0
                 g_giControl.giNormBilat = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "giznorm") == 0) // Z-prepass world normals in GI/GTAO (v3) 1 / off 0
+                g_giControl.giZNorm = v != 0 ? 1 : 0, keepGi = true;
             else
                 known = false;
             if (activateGi)

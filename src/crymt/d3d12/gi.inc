@@ -408,7 +408,7 @@
             const int b0 = static_cast<int>(aoTables);
             for (int i = 0; i < 3; i++)
                 g.dev->CreateShaderResourceView(depth->res, &sd, at(b0 + i));
-            if (m_foliageSrv && m_foliageW == m_giFullW && m_foliageH == m_giFullH)
+            if (m_foliageSrv && m_foliageFrame == m_frame && m_foliageW == m_giFullW && m_foliageH == m_giFullH)
                 g.dev->CreateShaderResourceView(m_foliageSrv->info->res, nullptr, at(b0 + 1));
             else
                 NullSrv(at(b0 + 1));
@@ -439,7 +439,7 @@
             const int b2 = b0 + 12;
             g.dev->CreateShaderResourceView(depth->res, &sd, at(b2));
             g.dev->CreateShaderResourceView(m_aoHist[aoCur], nullptr, at(b2 + 1));
-            if (m_foliageSrv && m_foliageW == m_giFullW && m_foliageH == m_giFullH)
+            if (m_foliageSrv && m_foliageFrame == m_frame && m_foliageW == m_giFullW && m_foliageH == m_giFullH)
                 g.dev->CreateShaderResourceView(m_foliageSrv->info->res, nullptr, at(b2 + 2)); // the foliage mask
             else
                 NullSrv(at(b2 + 2));
@@ -517,7 +517,8 @@
                                     (g_giControl.probeInit != 0 ? (1u << 26) : 0u) |
                                     (g_giControl.probeHiRes0.load() != 0 ? (1u << 27) : 0u) |
                                     (g_giControl.voxCascFix.load() != 0 ? (1u << 28) : 0u) |
-                                    (g_giControl.giNormBilat.load() != 0 ? (1u << 29) : 0u);
+                                    (g_giControl.giNormBilat.load() != 0 ? (1u << 29) : 0u) |
+                                    (g_giControl.giZNorm.load() != 0 ? (1u << 30) : 0u);
         float c[kGiConstants] = {static_cast<float>(m_giFullW), static_cast<float>(m_giFullH), static_cast<float>(m_giW), static_cast<float>(m_giH),
                                  1.0f / m_giProj[0], 1.0f / m_giProj[5], m_giProj[10], m_giProj[14],
                                  0.0f, m_bendScale, (m_giBendOk && g_giControl.giBend != 0) ? 1.0f : 0.0f, m_giReset ? 0.0f : s.temporal,
