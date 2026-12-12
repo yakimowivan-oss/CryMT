@@ -672,6 +672,8 @@ void RunTestCommands()
                 g_giControl.giNormBilat = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "giznorm") == 0) // Z-prepass world normals in GI/GTAO (v3) 1 / off 0
                 g_giControl.giZNorm = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "voxterrain") == 0) // CTerrain 256x256 heightmap injection into voxels (v3) 1 / off 0
+                g_giControl.voxTerrain = v != 0 ? 1 : 0, keepGi = true;
             else
                 known = false;
             if (activateGi)

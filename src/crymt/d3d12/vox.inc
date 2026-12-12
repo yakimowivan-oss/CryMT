@@ -153,7 +153,7 @@
         g.dev->CreateUnorderedAccessView(mip < 0 || level < 0 ? nullptr : m_voxL1[level], nullptr, &ud, at);
     }
 
-    // The voxel passes' b2 (voxFlags): bit 0 L1, bit 1 six dirs, bit 2 relight, bit 3 darker, bit 4 geom normals, bit 5 hiRes0 depth, bit 6 cascFix.
+    // The voxel passes' b2 (voxFlags): bit 0 L1, bit 1 six dirs, bit 2 relight, bit 3 darker, bit 4 geom normals, bit 5 hiRes0 depth, bit 6 cascFix, bit 7 voxTerrain.
     uint32_t VoxFlags() const
     {
         const bool six = Gi().dirLight == 2 && m_voxSixReady;
@@ -161,7 +161,8 @@
         const bool gn = g_giControl.voxNormals.load() != 0;
         const bool hi0 = g_giControl.probeHiRes0.load() != 0;
         const bool cf = g_giControl.voxCascFix.load() != 0;
-        return (l1 ? 1u : 0u) | (six ? 2u : 0u) | (gn ? 16u : 0u) | (hi0 ? 32u : 0u) | (cf ? 64u : 0u);
+        const bool vt = g_giControl.voxTerrain.load() != 0;
+        return (l1 ? 1u : 0u) | (six ? 2u : 0u) | (gn ? 16u : 0u) | (hi0 ? 32u : 0u) | (cf ? 64u : 0u) | (vt ? 128u : 0u);
     }
 
     void VoxNormUav(D3D12_CPU_DESCRIPTOR_HANDLE at, int level)
@@ -272,6 +273,76 @@
             NullSrv3d(at(i), DXGI_FORMAT_R11G11B10_FLOAT);
         NullSrv(at(17), DXGI_FORMAT_R16G16B16A16_FLOAT);
         NullSrv(at(18), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        NullSrv(at(19), DXGI_FORMAT_R32_FLOAT);
+        D3D12_SHADER_RESOURCE_VIEW_DESC bd{};
+        bd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        bd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        bd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        bd.Buffer.NumElements = 1;
+        g.dev->CreateShaderResourceView(nullptr, &bd, at(20));
+    }
+
+    void EnsureAndUploadGiTerrain()
+    {
+        if (!m_giTerrain.res)
+        {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = 256;
+            d.Height = 256;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R32_FLOAT;
+            d.SampleDesc.Count = 1;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_giTerrain.res))))
+            {
+                m_giTerrain.res = nullptr;
+                m_giTerrainReady = false;
+                return;
+            }
+            m_giTerrain.dim = D3D10_RESOURCE_DIMENSION_TEXTURE2D;
+            m_giTerrain.width = 256;
+            m_giTerrain.height = 256;
+            m_giTerrain.depthOrArray = 1;
+            m_giTerrain.format = DXGI_FORMAT_R32_FLOAT;
+            m_giTerrain.samples = 1;
+            m_giTerrain.mips = 1;
+            m_giTerrain.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        }
+        static float terrCpu[256 * 256];
+        bool terrChanged = false;
+        float terrOrig[2] = {};
+        if (!CryMTGetGiTerrain(m_giTerrainSerial, terrOrig, terrCpu, terrChanged))
+        {
+            m_giTerrainReady = false;
+            return;
+        }
+        m_giTerrainOrigin[0] = terrOrig[0];
+        m_giTerrainOrigin[1] = terrOrig[1];
+        if (terrChanged || !m_giTerrainReady)
+        {
+            const UploadAlloc up = FrameUpload(256 * 256 * sizeof(float), 512);
+            if (up.cpu)
+            {
+                memcpy(up.cpu, terrCpu, sizeof(terrCpu));
+                Require(&m_giTerrain, D3D12_RESOURCE_STATE_COPY_DEST);
+                FlushBarriers();
+                D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+                dst.pResource = m_giTerrain.res;
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                src.pResource = up.res;
+                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src.PlacedFootprint.Offset = up.offset;
+                src.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_FLOAT, 256, 256, 1, 1024};
+                m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                Require(&m_giTerrain, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                m_giTerrainReady = true;
+                m_giTerrainUploads++;
+            }
+        }
     }
 
     // The constants both voxel passes share: the camera (worldToView, toWorld), projection, grid.
@@ -1633,6 +1704,22 @@
         const int curVoxNormals = g_giControl.voxNormals.load();
         const int curProbeHiRes0 = g_giControl.probeHiRes0.load();
         const int curVoxCascFix = g_giControl.voxCascFix.load();
+        const int curVoxTerrain = g_giControl.voxTerrain.load();
+        if (m_prevVoxTerrain >= 0 && curVoxTerrain != m_prevVoxTerrain)
+        {
+            for (auto& level : m_voxPrevGrid)
+                for (int& pv : level)
+                    pv = -(1 << 28);
+            m_voxRelightMask = 0xFu;
+            m_probeWakeFrames = 16;
+        }
+        const bool prevTerrReady = m_giTerrainReady;
+        if (curVoxTerrain != 0)
+        {
+            EnsureAndUploadGiTerrain();
+            if (m_giTerrainReady && !prevTerrReady)
+                m_voxRelightMask = 0xFu;
+        }
         if ((m_prevVoxSky >= 0 && curVoxSky != m_prevVoxSky) || (m_prevVoxSun >= 0 && curVoxSun != m_prevVoxSun) ||
             (m_prevVoxBounce >= 0 && curVoxBounce != m_prevVoxBounce) ||
             (m_prevVoxNormals >= 0 && curVoxNormals != m_prevVoxNormals) ||
@@ -1648,6 +1735,7 @@
         m_prevVoxNormals = curVoxNormals;
         m_prevProbeHiRes0 = curProbeHiRes0;
         m_prevVoxCascFix = curVoxCascFix;
+        m_prevVoxTerrain = curVoxTerrain;
         if (g_giControl.todVox != 0)
         {
             const float curLit = m_giSun[3] > 0 ? 1.0f : 0.0f;
@@ -1738,8 +1826,19 @@
         const uint32_t lampCount = (geometry && Gi().lampLight > 0) ? std::min<uint32_t>(m_giLampCount, static_cast<uint32_t>(g_giControl.giLamps.load())) : 0;
         constexpr uint32_t kColour = kGiLamps * 4, kDir = kGiLamps * 8, kCount = kGiLamps * 12;
         constexpr uint32_t kSunCas = kCount + 4, kSunInfo = kSunCas + 64, kSunBias = kSunInfo + 4, kSunFar = kSunBias + 4;
-        constexpr uint32_t kCoarseGrid = kSunFar + 4, kExtraFlags = kCoarseGrid + 16, kB1Floats = kExtraFlags + 4;
+        constexpr uint32_t kCoarseGrid = kSunFar + 4, kExtraFlags = kCoarseGrid + 16, kTerrParams = kExtraFlags + 4,
+                           kVoxSunDir = kTerrParams + 4, kVoxSunCol = kVoxSunDir + 4, kVoxSkyCol = kVoxSunCol + 4, kB1Floats = kVoxSkyCol + 4;
         constexpr uint32_t kB1Stride = ((kB1Floats * 4) + 255u) & ~255u;
+        constexpr UINT kVoxVisFloat4s = 1 + 16 * 10;
+        const UploadAlloc voxVisUp = FrameUpload(kVoxVisFloat4s * 16, 256);
+        if (voxVisUp.cpu)
+        {
+            auto* vf = reinterpret_cast<float*>(voxVisUp.cpu);
+            memset(vf, 0, kVoxVisFloat4s * 16);
+            vf[0] = static_cast<float>(m_giVisAreaCount);
+            for (uint32_t k = 0; k < m_giVisAreaCount; k++)
+                memcpy(vf + 4 + k * 40, m_giVisAreas[k], sizeof(m_giVisAreas[k]));
+        }
         D3D12_GPU_VIRTUAL_ADDRESS b1Base = 0;
         {
             const UploadAlloc up = FrameUpload(kVoxLevels * kB1Stride, 256);
@@ -1777,6 +1876,26 @@
                 const bool useProbeBounce = (curVoxBounce > 0 && probeSrv && probeDepthSrv);
                 f0[kSunInfo] = static_cast<float>(picked);
                 f0[kSunInfo + 2] = useProbeBounce ? std::min(curVoxBounce, 50) / 100.0f : 0.0f;
+                f0[kTerrParams + 0] = m_giTerrainOrigin[0];
+                f0[kTerrParams + 1] = m_giTerrainOrigin[1];
+                f0[kTerrParams + 2] = 2.0f;
+                f0[kTerrParams + 3] = (curVoxTerrain != 0 && m_giTerrainReady) ? 1.0f : 0.0f;
+                const float lit = m_giSun[3] > 0 ? 1.0f : 0.0f;
+                const bool useSky = curVoxSky != 0 && m_giSkyValid;
+                const float skyScale = Gi().skyFill / 0.15f;
+                const float skyR = useSky ? m_giSkyColor[0] * skyScale : m_giSun[4] * lit * Gi().skyFill;
+                const float skyG = useSky ? m_giSkyColor[1] * skyScale : m_giSun[5] * lit * Gi().skyFill;
+                const float skyB = useSky ? m_giSkyColor[2] * skyScale : m_giSun[6] * lit * Gi().skyFill;
+                f0[kVoxSunDir + 0] = m_giSun[0];
+                f0[kVoxSunDir + 1] = m_giSun[1];
+                f0[kVoxSunDir + 2] = m_giSun[2];
+                f0[kVoxSunDir + 3] = lit;
+                f0[kVoxSunCol + 0] = m_giSun[4] * lit * Gi().sunAlbedo;
+                f0[kVoxSunCol + 1] = m_giSun[5] * lit * Gi().sunAlbedo;
+                f0[kVoxSunCol + 2] = m_giSun[6] * lit * Gi().sunAlbedo;
+                f0[kVoxSkyCol + 0] = skyR * Gi().sunAlbedo;
+                f0[kVoxSkyCol + 1] = skyG * Gi().sunAlbedo;
+                f0[kVoxSkyCol + 2] = skyB * Gi().sunAlbedo;
                 for (int l = 0; l < kVoxLevels; l++)
                 {
                     if (l > 0)
@@ -1923,6 +2042,25 @@
                         pd.Texture2D.MipLevels = 1;
                         g.dev->CreateShaderResourceView(probeSrv, &pd, at(b + 17));
                         g.dev->CreateShaderResourceView(probeDepthSrv, &pd, at(b + 18));
+                    }
+                    if (curVoxTerrain != 0 && m_giTerrainReady && m_giTerrain.res)
+                    {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC td{};
+                        td.Format = DXGI_FORMAT_R32_FLOAT;
+                        td.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        td.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        td.Texture2D.MipLevels = 1;
+                        g.dev->CreateShaderResourceView(m_giTerrain.res, &td, at(b + 19));
+                    }
+                    if (voxVisUp.cpu)
+                    {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC bd{};
+                        bd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                        bd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                        bd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        bd.Buffer.FirstElement = voxVisUp.offset / 16;
+                        bd.Buffer.NumElements = kVoxVisFloat4s;
+                        g.dev->CreateShaderResourceView(voxVisUp.res, &bd, at(b + 20));
                     }
                 }
                 VoxUav(at(b + kVoxUavBase + 0), t == 0 ? 0 : static_cast<int>(t) - 1, l);

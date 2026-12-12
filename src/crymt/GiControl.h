@@ -261,6 +261,7 @@ struct GiControl
     std::atomic<int> voxCascFix{1};    // Adaptive cone start/step/self-occ per cascade + L3 L2-projection & thin backfill 1 / old 0
     std::atomic<int> giNormBilat{1};   // Normal-aware bilateral weights in GI filter() & upsample() (off on foliage) 1 / 0
     std::atomic<int> giZNorm{0};       // Z-prepass world normals in GI/GTAO (gi-v3 Stage 1) 1 / 0
+    std::atomic<int> voxTerrain{0};    // CTerrain 256x256 heightmap injection into voxels L0-L3 (gi-v3 Stage 2) 1 / 0
 };
 extern GiControl g_giControl;
 

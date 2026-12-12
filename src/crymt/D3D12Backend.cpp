@@ -61,6 +61,7 @@ int CryMTCBufferVegMode();                      // CryMT.cpp: e_cbuffer vegetati
 int CryMTCBufferVegBase();
 bool CryMTIsEditor();                           // CryMT.cpp: an editor hosts the engine (Editor.exe, CRYMT_EDITOR=1)
 bool CryMTGetWaterTerrain(uint32_t& inOutSerial, int outOrigin[2], float* out128x128, bool& outChanged);
+bool CryMTGetGiTerrain(uint32_t& inOutSerial, float outOriginWorld[2], float* out256x256, bool& outChanged);
 bool CryMTGetRiverField(uint32_t& inOutSerial, int outOrigin[2], float* out64x64x4, bool& outChanged);
 void CryMTGetRiverFieldStats(int& wetCells, int& physCells, int& slopeCells, float& avgSlopeSpd);
 GiControl g_giControl;
@@ -442,7 +443,7 @@ constexpr int kVoxLevels = 4;  // cells of voxelSize (0.25 m), 2, 4 and 8 times 
 // VisAreas, the roof, the probes' atlases (t41 light and states, t42 distances).
 constexpr UINT kGiVoxTable = 9 * kVoxLevels + 6; // ... t41, t42 the probes' atlases, t43 the foliage mask, t44 the bent vegetation's move
 constexpr UINT kProbeCascades = 5; // GI v2's probe cascades (kGiShader's kProbeCascades: 0.5 .. 8 m apart)
-constexpr UINT kVoxUavBase = 19; // descriptors per table: t0..t18 (19 SRVs), then u0..u22 (23 UAVs)
+constexpr UINT kVoxUavBase = 21; // descriptors per table: t0..t20 (21 SRVs), then u0..u22 (23 UAVs)
 constexpr UINT kVoxTable = kVoxUavBase + 23; // u6/u7 L1, u8..u19 six dirs, u20..u22 geom normals + accumulators
 const char* const kVoxShader =
 #include "shaders/vox.hlsl"
@@ -1578,7 +1579,12 @@ private:
     float m_giSun[8] = {};                        // the last scene's sun (DlssSceneInfo::sun): towards it, valid, colour
     float m_giSkyColor[3] = {};                   // g_PS_SkyColor read from scene shader constants for voxel sky lighting
     bool m_giSkyValid = false;
-    int m_prevVoxSky = -1, m_prevVoxSun = -1, m_prevVoxBounce = -1, m_prevVoxNormals = -1, m_prevProbeHiRes0 = -1, m_prevVoxCascFix = -1; // live switch tracking for auto voxel relight
+    int m_prevVoxSky = -1, m_prevVoxSun = -1, m_prevVoxBounce = -1, m_prevVoxNormals = -1, m_prevProbeHiRes0 = -1, m_prevVoxCascFix = -1, m_prevVoxTerrain = -1; // live switch tracking for auto voxel relight
+    TextureCore m_giTerrain{};
+    bool m_giTerrainReady = false;
+    float m_giTerrainOrigin[2] = {};
+    uint32_t m_giTerrainSerial = ~0u;
+    uint64_t m_giTerrainUploads = 0;
     float m_giLamps[kGiLamps][12] = {};                  // and its lamps (DlssSceneInfo::lamps)
     uint32_t m_giLampCount = 0;
     float m_giVisAreas[16][40] = {};              // and the VisAreas near the camera (DlssSceneInfo::visAreas)
@@ -1832,6 +1838,14 @@ public:
         }
         m_riverObsSdfValid = false;
         m_riverObsSdfAge = 0;
+        if (m_giTerrain.res)
+        {
+            m_giTerrain.res->Release();
+            m_giTerrain.res = nullptr;
+            m_giTerrain.state = D3D12_RESOURCE_STATE_COMMON;
+        }
+        m_giTerrainReady = false;
+        m_giTerrainSerial = ~0u;
     }
     bool HasRiverStats() const { return m_riverFluidRuns != 0 || m_riverFluidDraws != 0; }
     uint32_t WaterShadowCascadesUsed() const { return m_waterShadowCascadesUsed; }

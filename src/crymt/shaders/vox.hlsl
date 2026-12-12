@@ -21,6 +21,8 @@ Texture3D<float4> coarseL1 : register(t10);    // update: level l+1 light direct
 Texture3D<float3> coarseSix[6] : register(t11); // update: level l+1 six directions
 Texture2D<float4> voxProbeTex : register(t17); // light: DDGI probe atlas for optional 2nd bounce
 Texture2D<float4> voxProbeDepthTex : register(t18);
+Texture2D<float> giTerrainTex : register(t19);     // update: 256x256 CTerrain heightmap window (2.0 m/texel)
+Buffer<float4> voxVisAreas : register(t20);        // update: active VisAreas around camera (tunnel/indoor exclusion)
 RWTexture3D<float4> voxels : register(u0);
 RWTexture2D<float4> viewOut : register(u1);
 RWTexture3D<uint> occupancy : register(u1); // update: the voxelized geometry's frame stamps (levels 0-2)
@@ -46,6 +48,10 @@ cbuffer VoxLamps : register(b1) // light: the lamps (DlssSceneInfo::lamps), worl
     float4 sunCascadeFar;  // per-cascade 1 / lightFar
     float4 coarseGrid[4];  // xyz: prevGridMin of level k, w: 1 if SRV ready & k > l
     int4 voxExtraFlags;    // x: level l, y: coarseSix ready, z: voxSun on, w: voxInherit on
+    float4 terrParams;     // xy: origin world (m), z: step (2.0 m), w: 1 if heightmap valid
+    float4 voxSunDir;      // xyz: towards sun, w: lit (1 day / 0 night)
+    float4 voxSunCol;      // rgb: sunColor * sunAlbedo
+    float4 voxSkyCol;      // rgb: skyColor * sunAlbedo
 };
 SamplerState pointClamp : register(s0);
 SamplerState linearClamp : register(s1);
@@ -127,6 +133,40 @@ static const float kWeaponDepth = 0.1;
 static const float kColourTrust = 48; // metres: screen colour taken at full weight up to here (update)
 bool Finite3(float3 v) { return all((asuint(v) & 0x7f800000) != 0x7f800000); }
 int3 Wrap(int3 cell) { int n = (int)gridMin.w; return (cell % n + n) % n; }
+
+bool VoxInVisArea(float3 P, float pad)
+{
+    const int count = (int)voxVisAreas[0].x;
+    [loop] for (int k = 0; k < count; k++)
+    {
+        const int b = 1 + k * 10;
+        const float4 box = voxVisAreas[b];
+        const float4 zr = voxVisAreas[b + 1];
+        if (any(P.xy < box.xy - pad) || any(P.xy > box.zw + pad) || P.z < zr.x - pad || P.z > zr.y + pad)
+            continue;
+        const int n = (int)zr.z;
+        bool odd = false;
+        float edge = 1e9;
+        [loop] for (int i = 0; i < n; i++)
+        {
+            const int j = i + 1 == n ? 0 : i + 1;
+            const float4 pa = voxVisAreas[b + 2 + i / 2];
+            const float4 pc = voxVisAreas[b + 2 + j / 2];
+            const float2 a = (i & 1) ? pa.zw : pa.xy;
+            const float2 c = (j & 1) ? pc.zw : pc.xy;
+            if ((a.y > P.y) != (c.y > P.y) && P.x < a.x + (P.y - a.y) * (c.x - a.x) / (c.y - a.y))
+                odd = !odd;
+            const float2 e = c - a;
+            const float2 w = P.xy - a;
+            const float t = saturate(dot(w, e) / max(dot(e, e), 1e-6));
+            const float2 d = w - e * t;
+            edge = min(edge, dot(d, d));
+        }
+        if (odd || edge <= pad * pad)
+            return true;
+    }
+    return false;
+}
 
 // The visible surface at a pixel in the view space of worldToView (x, y, -distance); far plane: very far.
 float3 SurfaceAt(float2 uv)
@@ -248,6 +288,9 @@ void update(uint3 id : SV_DispatchThreadID)
     }
     bool track = prevGridMin.w > 0; // the geometry's levels keep which cells the screen coloured
     const bool cascFix = (voxFlags & 64u) != 0;
+    const bool voxTerrOn = (voxFlags & 128u) != 0 && terrParams.w > 0.5;
+    const float prevA = v.a;
+    bool seenEmptyOnScreen = false;
     uint accPos = 0, accNeg = 0;
     if (track && entered)
     {
@@ -343,10 +386,11 @@ void update(uint3 id : SV_DispatchThreadID)
                         const float flatTol = min(dot(abs(nW), 0.5) + 0.08, 0.87) * voxelSize;
                         frontTol = lerp(flatTol, tolerance, steep);
                     }
-                    backfill = lerp(0.5, 1.85, steep) * voxelSize;
+                    backfill = (voxTerrOn ? lerp(0.15, 1.50, steep) : lerp(0.5, 1.85, steep)) * voxelSize;
                 }
                 if (side < -frontTol)
                 {
+                    seenEmptyOnScreen = true;
                     // Seen through: halved, unless the voxelized geometry says something is there (thin things - a
                     // fence, a pole, branches - the screen sees past: halved here, set again by the next voxelization,
                     // they came and went as the camera moved). Stamps of things that went are cleared below.
@@ -481,17 +525,64 @@ void update(uint3 id : SV_DispatchThreadID)
             [unroll] for (int f2 = 0; f2 < 6; f2++)
                 SixStore(f2, id, SixLoad(f2, id) * 0.15);
     }
+    bool injectTerr = false;
+    float3 terrN = float3(0, 0, 1);
+    float terrZ = -1e9;
+    if (voxTerrOn && !seenEmptyOnScreen && !foliage)
+    {
+        const float2 tUv = (centre.xy - terrParams.xy) / (256.0 * terrParams.z);
+        if (all(tUv > (1.0 / 256.0)) && all(tUv < (255.0 / 256.0)))
+        {
+            terrZ = giTerrainTex.SampleLevel(linearClamp, tUv, 0);
+            if (terrZ > -1e5)
+            {
+                const float dt = 1.0 / 256.0;
+                float zL = giTerrainTex.SampleLevel(linearClamp, tUv - float2(dt, 0), 0);
+                float zR = giTerrainTex.SampleLevel(linearClamp, tUv + float2(dt, 0), 0);
+                float zD = giTerrainTex.SampleLevel(linearClamp, tUv - float2(0, dt), 0);
+                float zU = giTerrainTex.SampleLevel(linearClamp, tUv + float2(0, dt), 0);
+                zL = zL > -1e5 ? zL : terrZ;
+                zR = zR > -1e5 ? zR : terrZ;
+                zD = zD > -1e5 ? zD : terrZ;
+                zU = zU > -1e5 ? zU : terrZ;
+                const float dhdx = (zR - zL) / (2.0 * terrParams.z);
+                const float dhdy = (zU - zD) / (2.0 * terrParams.z);
+                terrN = normalize(float3(-dhdx, -dhdy, 1.0));
+                const float slopePad = voxelSize * min(length(float2(dhdx, dhdy)), 2.5) * 0.5;
+                const bool inShell = (centre.z <= terrZ + 0.10 * voxelSize) && (centre.z >= terrZ - (2.0 * voxelSize + slopePad));
+                if (inShell && (!track || (seen[id] >> 1) == 0) && !VoxInVisArea(centre, max(0.3, 0.5 * voxelSize)))
+                    injectTerr = true;
+            }
+        }
+    }
     if (geomOnly)
         v.a = stamped ? (foliage ? lerp(v.a, stampA, 0.3) : stampA) : v.a * 0.5; // no stamp: gone within a few updates
     else if (stamped)
         v.a = foliage ? lerp(v.a, stampA, 0.3) : max(v.a, stampA);
+    if (injectTerr)
+    {
+        v.a = max(v.a, 1.0);
+        if (!track && !onScreenColour && (entered || prevA < 0.05 || (voxFlags & 4u) != 0))
+        {
+            const bool surfaceCell = centre.z >= terrZ - 0.85 * voxelSize;
+            const float sunVis = (surfaceCell && voxSunDir.w > 0.5) ? saturate(dot(terrN, voxSunDir.xyz)) * 0.60 : 0.0;
+            const float skyVis = surfaceCell ? saturate(0.5 + 0.5 * terrN.z) * 0.75 : 0.15;
+            const float3 baseCol = clamp((voxSunCol.rgb * sunVis + voxSkyCol.rgb * skyVis) * 0.75, 0, 4);
+            v.rgb = (voxFlags & 3u) ? (0.5 * baseCol) : baseCol;
+            if (voxFlags & 1u)
+                l1Grid[id] = float4(terrN, 0);
+            if (voxFlags & 2u)
+                [unroll] for (int ft = 0; ft < 6; ft++)
+                    SixStore(ft, id, baseCol * saturate(dot(kSixAxis[ft], terrN)));
+        }
+    }
     voxels[id] = v;
     if (track)
     {
         const uint curStampByte = (uint)abs(mode) & 255u;
         const bool hasPos = (accPos & 0xFFFFFFu) != 0 && (accPos >> 24) == curStampByte;
         const bool hasNeg = (accNeg & 0xFFFFFFu) != 0 && (accNeg >> 24) == curStampByte;
-        float4 gn = (entered || occupancy[id] == 0) ? 0 : voxNorm[id];
+        float4 gn = (entered || (occupancy[id] == 0 && !injectTerr)) ? 0 : voxNorm[id];
         if (foliage || v.a < 0.05)
         {
             gn = 0;
@@ -536,6 +627,10 @@ void update(uint3 id : SV_DispatchThreadID)
                         gn = float4(blended / len, 1.0);
                 }
             }
+        }
+        else if (injectTerr && !stamped)
+        {
+            gn = float4(terrN, 1.0);
         }
         voxNorm[id] = gn;
     }

@@ -190,6 +190,86 @@ void UpdateWaterTerrain(void* eng, const void* terrain, float oceanLevel, float 
     ReleaseSRWLockExclusive(&g_waterTerrainLock);
 }
 
+// GI v3 Stage 2: sliding 256x256 terrain heightmap window (2.0 m step, 512x512 m around camera) for voxels L0..L3.
+SRWLOCK g_giTerrainLock = SRWLOCK_INIT;
+constexpr int kGiTerrainN = 256;
+constexpr float kGiTerrainStep = 2.0f;
+float g_giTerrainZ[kGiTerrainN * kGiTerrainN]{};
+int g_giTerrainOrigin[2] = {0, 0};
+uint32_t g_giTerrainSerial = 0;
+bool g_giTerrainValid = false;
+const void* g_giTerrainPtr = nullptr;
+
+void UpdateGiTerrain(void* eng, const void* terrain, float camX, float camY)
+{
+    if (!eng || !terrain)
+    {
+        if (g_giTerrainValid)
+        {
+            AcquireSRWLockExclusive(&g_giTerrainLock);
+            g_giTerrainValid = false;
+            g_giTerrainPtr = nullptr;
+            ReleaseSRWLockExclusive(&g_giTerrainLock);
+        }
+        return;
+    }
+    if (g_giControl.voxTerrain.load(std::memory_order_relaxed) == 0)
+        return;
+    if (!std::isfinite(camX) || !std::isfinite(camY))
+        return;
+
+    void* const* vt = *reinterpret_cast<void* const* const*>(eng);
+    if (!vt)
+        return;
+    auto getElev = reinterpret_cast<float(__fastcall*)(const void*, float, float, bool)>(vt[60]);
+    auto getSize = reinterpret_cast<int(__fastcall*)(const void*)>(vt[64]);
+    if (!getElev || !getSize)
+        return;
+    const int tSize = getSize(eng);
+    if (tSize <= 0 || tSize > 65536)
+        return;
+
+    const int ox = static_cast<int>(std::floor(camX / kGiTerrainStep)) - (kGiTerrainN / 2);
+    const int oy = static_cast<int>(std::floor(camY / kGiTerrainStep)) - (kGiTerrainN / 2);
+    const int dx = ox - g_giTerrainOrigin[0];
+    const int dy = oy - g_giTerrainOrigin[1];
+    const bool full = !g_giTerrainValid || terrain != g_giTerrainPtr || std::abs(dx) >= 32 || std::abs(dy) >= 32;
+    if (!full && dx == 0 && dy == 0)
+        return;
+
+    auto sampleZ = [&](int cx, int cy) -> float {
+        const float fx = (static_cast<float>(cx) + 0.5f) * kGiTerrainStep;
+        const float fy = (static_cast<float>(cy) + 0.5f) * kGiTerrainStep;
+        if (fx < 0.0f || fy < 0.0f || fx >= static_cast<float>(tSize) || fy >= static_cast<float>(tSize))
+            return -1e9f;
+        const float z = getElev(eng, fx, fy, false);
+        return std::isfinite(z) ? z : -1e9f;
+    };
+
+    static float localBuf[kGiTerrainN * kGiTerrainN];
+    for (int y = 0; y < kGiTerrainN; y++)
+    {
+        for (int x = 0; x < kGiTerrainN; x++)
+        {
+            const int sx = x + dx;
+            const int sy = y + dy;
+            if (!full && sx >= 0 && sx < kGiTerrainN && sy >= 0 && sy < kGiTerrainN)
+                localBuf[y * kGiTerrainN + x] = g_giTerrainZ[sy * kGiTerrainN + sx];
+            else
+                localBuf[y * kGiTerrainN + x] = sampleZ(ox + x, oy + y);
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_giTerrainLock);
+    memcpy(g_giTerrainZ, localBuf, sizeof(localBuf));
+    g_giTerrainOrigin[0] = ox;
+    g_giTerrainOrigin[1] = oy;
+    g_giTerrainPtr = terrain;
+    g_giTerrainValid = true;
+    g_giTerrainSerial++;
+    ReleaseSRWLockExclusive(&g_giTerrainLock);
+}
+
 // Local 64x64 (64x64 m, 1.0 m/cell) river elevation + physical flow cache populated amortized from GetWaterLevel + CheckAreas.
 constexpr int kRiverFieldN = 64;
 SRWLOCK g_riverFieldLock = SRWLOCK_INIT;
@@ -928,6 +1008,7 @@ void UpdateMainWaterSnapshot(uintptr_t renderer)
         UpdateRiverField(nullptr, snap.oceanLevel, camX, camY, camZ, false);
     }
     UpdateWaterTerrain(eng, terrain, snap.oceanLevel, camX, camY);
+    UpdateGiTerrain(eng, terrain, camX, camY);
     snap.valid = true;
     AcquireSRWLockExclusive(&g_mainWaterSnapLock);
     g_mainWaterSnap = snap;
@@ -1603,6 +1684,31 @@ bool CryMTGetWaterTerrain(uint32_t& inOutSerial, int outOrigin[2], float* out128
         outChanged = false;
     }
     ReleaseSRWLockShared(&g_waterTerrainLock);
+    return true;
+}
+
+bool CryMTGetGiTerrain(uint32_t& inOutSerial, float outOriginWorld[2], float* out256x256, bool& outChanged)
+{
+    AcquireSRWLockShared(&g_giTerrainLock);
+    if (!g_giTerrainValid)
+    {
+        ReleaseSRWLockShared(&g_giTerrainLock);
+        outChanged = false;
+        return false;
+    }
+    outOriginWorld[0] = static_cast<float>(g_giTerrainOrigin[0]) * kGiTerrainStep;
+    outOriginWorld[1] = static_cast<float>(g_giTerrainOrigin[1]) * kGiTerrainStep;
+    if (inOutSerial != g_giTerrainSerial)
+    {
+        memcpy(out256x256, g_giTerrainZ, sizeof(g_giTerrainZ));
+        inOutSerial = g_giTerrainSerial;
+        outChanged = true;
+    }
+    else
+    {
+        outChanged = false;
+    }
+    ReleaseSRWLockShared(&g_giTerrainLock);
     return true;
 }
 
