@@ -190,9 +190,12 @@ float3 WorldToViewNorm(float3 Nw)
 
 float3 FaceNormalWorld(float3 Nw, float3 toEye, bool twoSided)
 {
-    const float nd = dot(Nw, toEye);
-    if (nd < (twoSided ? 0.0 : -0.15))
-        return -Nw;
+    float nd = dot(Nw, toEye);
+    if (nd < 0.0)
+    {
+        Nw = -Nw;
+        nd = -nd;
+    }
     if (nd < 0.02)
         return normalize(Nw + toEye * (0.02 - nd));
     return Nw;
@@ -201,12 +204,31 @@ float3 FaceNormalWorld(float3 Nw, float3 toEye, bool twoSided)
 float3 FaceNormalView(float3 N, float3 P, bool twoSided)
 {
     const float3 toEye = normalize(-P);
-    const float nd = dot(N, toEye);
-    if (nd < (twoSided ? 0.0 : -0.15))
-        return -N;
+    float nd = dot(N, toEye);
+    if (nd < 0.0)
+    {
+        N = -N;
+        nd = -nd;
+    }
     if (nd < 0.02)
         return normalize(N + toEye * (0.02 - nd));
     return N;
+}
+
+float3 GuardZNorm(float3 Nz, float3 Ndepth, bool hasDepth)
+{
+    if (hasDepth)
+    {
+        float d = dot(Nz, Ndepth);
+        if (d < 0.0)
+        {
+            Nz = -Nz;
+            d = -d;
+        }
+        if (d < 0.20)
+            return Ndepth;
+    }
+    return Nz;
 }
 
 // The scene colour can hold NaN or infinity, and min/max turn those into the clamp value (white dots); once in the
@@ -1380,6 +1402,7 @@ void trace(uint3 id : SV_DispatchThreadID)
             const bool leafTrace = ((options & (1u << 25)) != 0) && folZ.r > 0.8;
             const bool useZNorm = ((uint)options & (1u << 30)) != 0;
             const float3 toEye = normalize(float3(toWorldX.w, toWorldY.w, toWorldZ.w) - Pw);
+            const float3 NwDepth = Nw;
             if (leafTrace)
             {
                 Nw = normalize(float3(0, 0, 0.8) + toEye * 0.2);
@@ -1387,7 +1410,8 @@ void trace(uint3 id : SV_DispatchThreadID)
             }
             else if (useZNorm && folZ.a > 0.5)
             {
-                Nw = FaceNormalWorld(OctDecode(folZ.gb * 2.0 - 1.0), toEye, folZ.r > 0.5);
+                const float3 Nz = GuardZNorm(OctDecode(folZ.gb * 2.0 - 1.0), NwDepth, true);
+                Nw = FaceNormalWorld(Nz, toEye, folZ.r > 0.5);
             }
             float3 T = normalize(cross(abs(Nw.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0), Nw));
             float3 B = cross(Nw, T);
@@ -1599,36 +1623,39 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
         float3 N = 0;
         if (pc.x < 1e8)
         {
-            bool gotZNorm = false;
+            float3 Ndepth = 0;
+            bool hasDepth = false;
+            const float3 pr = g_filtPos[p.y][p.x + 1], pl = g_filtPos[p.y][p.x - 1];
+            const float3 pd = g_filtPos[p.y + 1][p.x], pu = g_filtPos[p.y - 1][p.x];
+            const bool okR = pr.x < 1e8, okL = pl.x < 1e8, okD = pd.x < 1e8, okU = pu.x < 1e8;
+            if ((okR || okL) && (okD || okU))
+            {
+                const float3 dx = (okR && okL) ? (abs(pr.z - pc.z) < abs(pc.z - pl.z) ? pr - pc : pc - pl) : (okR ? pr - pc : pc - pl);
+                const float3 dy = (okD && okU) ? (abs(pd.z - pc.z) < abs(pc.z - pu.z) ? pd - pc : pc - pu) : (okD ? pd - pc : pc - pu);
+                const float3 cr = cross(dx, dy);
+                const float len2 = dot(cr, cr);
+                if (len2 > 1e-12)
+                {
+                    Ndepth = cr * rsqrt(len2);
+                    if (dot(Ndepth, pc) > 0)
+                        Ndepth = -Ndepth;
+                    hasDepth = true;
+                }
+            }
             if (useZNorm)
             {
                 const int2 gp = clamp(gBase + p, 0, int2(giSize) - 1);
                 const float4 folZ = giFoliageTex.Load(int3(clamp(int2(GiDepthUv(gp) * fullSize), 0, int2(fullSize) - 1), 0));
                 if (folZ.a > 0.5)
                 {
-                    N = FaceNormalView(WorldToViewNorm(OctDecode(folZ.gb * 2.0 - 1.0)), pc, folZ.r > 0.5);
-                    gotZNorm = true;
+                    const float3 Nz = GuardZNorm(WorldToViewNorm(OctDecode(folZ.gb * 2.0 - 1.0)), Ndepth, hasDepth);
+                    N = FaceNormalView(Nz, pc, folZ.r > 0.5);
                 }
+                else
+                    N = Ndepth;
             }
-            if (!gotZNorm)
-            {
-                const float3 pr = g_filtPos[p.y][p.x + 1], pl = g_filtPos[p.y][p.x - 1];
-                const float3 pd = g_filtPos[p.y + 1][p.x], pu = g_filtPos[p.y - 1][p.x];
-                const bool okR = pr.x < 1e8, okL = pl.x < 1e8, okD = pd.x < 1e8, okU = pu.x < 1e8;
-                if ((okR || okL) && (okD || okU))
-                {
-                    const float3 dx = (okR && okL) ? (abs(pr.z - pc.z) < abs(pc.z - pl.z) ? pr - pc : pc - pl) : (okR ? pr - pc : pc - pl);
-                    const float3 dy = (okD && okU) ? (abs(pd.z - pc.z) < abs(pc.z - pu.z) ? pd - pc : pc - pu) : (okD ? pd - pc : pc - pu);
-                    const float3 cr = cross(dx, dy);
-                    const float len2 = dot(cr, cr);
-                    if (len2 > 1e-12)
-                    {
-                        N = cr * rsqrt(len2);
-                        if (dot(N, pc) > 0)
-                            N = -N;
-                    }
-                }
-            }
+            else
+                N = Ndepth;
         }
         g_filtNormZ[ny][nx] = float4(N, pc.z);
     }
@@ -1800,13 +1827,18 @@ float3 UpNormalAt(int2 lp)
 
 float3 UpNormalForPx(int2 fpx, int2 lp, float3 P, bool useZNorm)
 {
+    const float3 Ndepth = UpNormalAt(lp);
     if (useZNorm)
     {
         const float4 folZ = giFoliageTex.Load(int3(clamp(fpx, 0, int2(fullSize) - 1), 0));
         if (folZ.a > 0.5)
-            return FaceNormalView(WorldToViewNorm(OctDecode(folZ.gb * 2.0 - 1.0)), P, folZ.r > 0.5);
+        {
+            const bool hasDepth = dot(Ndepth, Ndepth) > 0.5;
+            const float3 Nz = GuardZNorm(WorldToViewNorm(OctDecode(folZ.gb * 2.0 - 1.0)), Ndepth, hasDepth);
+            return FaceNormalView(Nz, P, folZ.r > 0.5);
+        }
     }
-    return UpNormalAt(lp);
+    return Ndepth;
 }
 
 [numthreads(8, 8, 1)]
@@ -2097,23 +2129,23 @@ void gtao(uint3 id : SV_DispatchThreadID)
     int2 lim = int2(fullSize) - 1;
     const bool useZNorm = ((uint)options & (1u << 30)) != 0;
     const float4 folZ = srcTex.Load(int3(px, 0));
-    float3 N = 0;
+    float3 pr = ViewPosAt((min(px + int2(1, 0), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(1, 0), lim), 0)));
+    float3 pl = ViewPosAt((max(px - int2(1, 0), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(1, 0), 0), 0)));
+    float3 pd = ViewPosAt((min(px + int2(0, 1), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(0, 1), lim), 0)));
+    float3 pu = ViewPosAt((max(px - int2(0, 1), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(0, 1), 0), 0)));
+    float3 dx = abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl;
+    float3 dy = abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu;
+    float3 cr = cross(dx, dy);
+    float crLen2 = dot(cr, cr);
+    bool hasDepth = crLen2 > 1e-12;
+    float3 Ndepth = hasDepth ? cr * rsqrt(crLen2) : float3(0, 0, -1);
+    if (hasDepth && dot(Ndepth, P) > 0)
+        Ndepth = -Ndepth;
+    float3 N = Ndepth;
     if (useZNorm && folZ.a > 0.5)
     {
-        N = FaceNormalView(WorldToViewNorm(OctDecode(folZ.gb * 2.0 - 1.0)), P, folZ.r > 0.5);
-    }
-    else
-    {
-        // The normal from the full-size depth a pixel apart (the smaller difference each way).
-        float3 pr = ViewPosAt((min(px + int2(1, 0), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(1, 0), lim), 0)));
-        float3 pl = ViewPosAt((max(px - int2(1, 0), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(1, 0), 0), 0)));
-        float3 pd = ViewPosAt((min(px + int2(0, 1), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(0, 1), lim), 0)));
-        float3 pu = ViewPosAt((max(px - int2(0, 1), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(0, 1), 0), 0)));
-        float3 dx = abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl;
-        float3 dy = abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu;
-        N = normalize(cross(dx, dy));
-        if (dot(N, P) > 0)
-            N = -N;
+        const float3 Nz = GuardZNorm(WorldToViewNorm(OctDecode(folZ.gb * 2.0 - 1.0)), Ndepth, hasDepth);
+        N = FaceNormalView(Nz, P, folZ.r > 0.5);
     }
     // The radius grows with the distance as the engine's SSAO's does (1 + z / 8 m: from some metres on a constant part of the
     // screen; recesses of far mountains): motionParams.z per metre, 0 not.
