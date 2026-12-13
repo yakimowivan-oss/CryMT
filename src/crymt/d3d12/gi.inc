@@ -401,17 +401,13 @@
             g.dev->CreateUnorderedAccessView(probeDepthCur ? probeDepthCur : m_giRaw, nullptr, nullptr, at(bp + 4));
             g.dev->CreateUnorderedAccessView(m_giDist[prev], nullptr, nullptr, at(bp + 5));
         }
-        // GTAO: (depth, foliage mask, -, -, raw out, -), (depth, raw, previous history, current history out, -, -),
-        // (depth, current history, -, full-size GI, -, -).
+        // GTAO: (depth, m_giColor, shadowMask, raw out, -, -), (depth, raw, previous AO history, current AO history out, current SSDO out, prev SSDO),
+        // (depth, current AO history, current SSDO history, full-size GI, -, -).
         const int aoCur = m_aoCur ^ 1, aoPrev = m_aoCur;
         {
             const int b0 = static_cast<int>(aoTables);
-            for (int i = 0; i < 3; i++)
-                g.dev->CreateShaderResourceView(depth->res, &sd, at(b0 + i));
-            if (m_foliageSrv && m_foliageFrame == m_frame && m_foliageW == m_giFullW && m_foliageH == m_giFullH)
-                g.dev->CreateShaderResourceView(m_foliageSrv->info->res, nullptr, at(b0 + 1));
-            else
-                NullSrv(at(b0 + 1));
+            g.dev->CreateShaderResourceView(depth->res, &sd, at(b0));
+            g.dev->CreateShaderResourceView(m_giColor, nullptr, at(b0 + 1));
             const auto* mask = m_shadowMaskRtv ? static_cast<const TextureCore*>(m_shadowMaskRtv->info) : nullptr;
             // Without the sun in it this frame (a room: a lamp's red, or no mask at all while a flickering lamp is off) it reads
             // as all in the sun's shadow.
@@ -434,15 +430,13 @@
             g.dev->CreateShaderResourceView(depth->res, &sd, at(b1));
             g.dev->CreateShaderResourceView(m_aoRaw, nullptr, at(b1 + 1));
             g.dev->CreateShaderResourceView(m_aoHist[aoPrev], nullptr, at(b1 + 2));
-            for (int i = 3; i < 6; i++)
-                g.dev->CreateUnorderedAccessView(m_aoHist[aoCur], nullptr, nullptr, at(b1 + i));
+            g.dev->CreateUnorderedAccessView(m_aoHist[aoCur], nullptr, nullptr, at(b1 + 3));
+            g.dev->CreateUnorderedAccessView(m_ssdoHist[aoCur], nullptr, nullptr, at(b1 + 4));
+            g.dev->CreateUnorderedAccessView(m_ssdoHist[aoPrev], nullptr, nullptr, at(b1 + 5));
             const int b2 = b0 + 12;
             g.dev->CreateShaderResourceView(depth->res, &sd, at(b2));
             g.dev->CreateShaderResourceView(m_aoHist[aoCur], nullptr, at(b2 + 1));
-            if (m_foliageSrv && m_foliageFrame == m_frame && m_foliageW == m_giFullW && m_foliageH == m_giFullH)
-                g.dev->CreateShaderResourceView(m_foliageSrv->info->res, nullptr, at(b2 + 2)); // the foliage mask
-            else
-                NullSrv(at(b2 + 2));
+            g.dev->CreateShaderResourceView(m_ssdoHist[aoCur], nullptr, at(b2 + 2));
             for (int i = 3; i < 6; i++)
                 g.dev->CreateUnorderedAccessView(m_giFull, nullptr, nullptr, at(b2 + i));
             // The particles' occlusion volume: (depth, -, -, atlas out, -, -).
@@ -518,7 +512,8 @@
                                     (g_giControl.probeHiRes0.load() != 0 ? (1u << 27) : 0u) |
                                     (g_giControl.voxCascFix.load() != 0 ? (1u << 28) : 0u) |
                                     (g_giControl.giNormBilat.load() != 0 ? (1u << 29) : 0u) |
-                                    (g_giControl.giZNorm.load() != 0 ? (1u << 30) : 0u);
+                                    (g_giControl.giZNorm.load() != 0 ? (1u << 30) : 0u) |
+                                    (g_giControl.ssdoBounce.load() != 0 ? (1u << 31) : 0u);
         float c[kGiConstants] = {static_cast<float>(m_giFullW), static_cast<float>(m_giFullH), static_cast<float>(m_giW), static_cast<float>(m_giH),
                                  1.0f / m_giProj[0], 1.0f / m_giProj[5], m_giProj[10], m_giProj[14],
                                  0.0f, m_bendScale, (m_giBendOk && g_giControl.giBend != 0) ? 1.0f : 0.0f, m_giReset ? 0.0f : s.temporal,
@@ -685,7 +680,7 @@
             m_list->SetPipelineState(m_giPsoUpsample);
             m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + 12 * g.srvInc});
             m_list->Dispatch((m_giFullW + 7) / 8, (m_giFullH + 7) / 8, 1);
-            if (s.replaceSsao && s.gtao > 0 && m_aoPso && m_aoBlurPso && m_aoApplyPso && m_aoRaw && m_aoHist[0] && m_aoHist[1])
+            if (s.replaceSsao && s.gtao > 0 && m_aoPso && m_aoBlurPso && m_aoApplyPso && m_aoRaw && m_aoHist[0] && m_aoHist[1] && m_ssdoHist[0] && m_ssdoHist[1])
             {
                 // GTAO: half-size occlusion; its blur blended with the previous frame's (the history, reprojected);
                 // then the factor on the full-size GI just written.
@@ -703,10 +698,16 @@
                     pre.push_back(Transition(m_aoHist[aoCur], m_aoHistState[aoCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 if (m_aoHistState[aoPrev] != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
                     pre.push_back(Transition(m_aoHist[aoPrev], m_aoHistState[aoPrev], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                if (m_ssdoHistState[aoCur] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                    pre.push_back(Transition(m_ssdoHist[aoCur], m_ssdoHistState[aoCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                if (m_ssdoHistState[aoPrev] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                    pre.push_back(Transition(m_ssdoHist[aoPrev], m_ssdoHistState[aoPrev], D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 if (!pre.empty())
                     m_list->ResourceBarrier(static_cast<UINT>(pre.size()), pre.data());
                 m_aoHistState[aoCur] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 m_aoHistState[aoPrev] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                m_ssdoHistState[aoCur] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                m_ssdoHistState[aoPrev] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 m_list->SetPipelineState(m_aoPso);
                 m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + aoTables * g.srvInc});
                 // motionParams.z for this pass: the radius' growth per metre (CRYMT_GI_GTAOFAR)
@@ -739,11 +740,15 @@
                                              m_giBendOk ? 1.0f : 0.0f};
                 m_list->SetComputeRoot32BitConstants(0, 4, blurParams, 32); // x: the history by the distances around, y: its clamp
                 m_list->Dispatch((aoW + 7) / 8, (aoH + 7) / 8, 1);
-                D3D12_RESOURCE_BARRIER apply[2] = {Transition(m_aoHist[aoCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), {}};
-                apply[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                apply[1].UAV.pResource = m_giFull;
-                m_list->ResourceBarrier(2, apply);
+                D3D12_RESOURCE_BARRIER apply[3] = {
+                    Transition(m_aoHist[aoCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    Transition(m_ssdoHist[aoCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    {}};
+                apply[2].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                apply[2].UAV.pResource = m_giFull;
+                m_list->ResourceBarrier(3, apply);
                 m_aoHistState[aoCur] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                m_ssdoHistState[aoCur] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 m_list->SetComputeRoot32BitConstants(0, 1, &c[33], 33); // the strength again
                 m_list->SetPipelineState(m_aoApplyPso);
                 m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + (aoTables + 12) * g.srvInc});

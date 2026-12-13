@@ -43,7 +43,7 @@ cbuffer VoxLamps : register(b1) // light: the lamps (DlssSceneInfo::lamps), worl
     float4 lampDir[24];    // a projector's direction
     float4 lampCount;
     row_major float4x4 sunCascade[4];
-    float4 sunCascadeInfo; // x: cascade count, z: 2nd bounce factor from probes (0..0.5)
+    float4 sunCascadeInfo; // x: cascade count, z: 2nd bounce factor from probes (0..0.5), w: 2nd bounce factor from coarse voxels (voxFlags & 256)
     float4 sunCascadeBias; // per-cascade shadow depth bias
     float4 sunCascadeFar;  // per-cascade 1 / lightFar
     float4 coarseGrid[4];  // xyz: prevGridMin of level k, w: 1 if SRV ready & k > l
@@ -734,6 +734,56 @@ float3 VoxProbeIrradiance(float3 P, float3 N)
     return 0;
 }
 
+float4 SampleCoarseMip(int kUp, float3 X, float mip)
+{
+    const float vsUp = voxelSize * 2.0;
+    const float n = gridMin.w;
+    const float3 gUp = coarseGrid[kUp].xyz;
+    if (any(X <= (gUp + 2.0) * vsUp) || any(X >= (gUp + n - 2.0) * vsUp))
+        return 0;
+    const float3 uvw = X / (vsUp * n);
+    return kUp == 1 ? coarseVox[0].SampleLevel(linearWrap, uvw, mip) :
+           kUp == 2 ? coarseVox[1].SampleLevel(linearWrap, uvw, mip) :
+                      coarseVox[2].SampleLevel(linearWrap, uvw, mip);
+}
+
+float3 VoxCoarseBounce(float3 P, float3 N)
+{
+    const int kUp = voxExtraFlags.x + 1;
+    if (kUp > 3 || coarseGrid[kUp].w < 0.5)
+        return 0;
+    const float3 up = abs(N.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
+    const float3 T = normalize(cross(up, N));
+    const float3 B = cross(N, T);
+    const float3 dirs[5] = {
+        N,
+        normalize(N * 0.65 + T * 0.76),
+        normalize(N * 0.65 - T * 0.76),
+        normalize(N * 0.65 + B * 0.76),
+        normalize(N * 0.65 - B * 0.76)
+    };
+    const float w[5] = {1.0, 0.65, 0.65, 0.65, 0.65};
+    const float3 O = P + N * (1.8 * voxelSize);
+    float3 acc = 0;
+    [unroll] for (int i = 0; i < 5; i++)
+    {
+        const float3 d = dirs[i];
+        const float4 s1 = SampleCoarseMip(kUp, O + d * (2.5 * voxelSize), 1.0);
+        const float4 s2 = SampleCoarseMip(kUp, O + d * (5.5 * voxelSize), 2.0);
+        const float3 c = s1.rgb + (1.0 - saturate(s1.a)) * s2.rgb;
+        if (all((asuint(c) & 0x7f800000u) != 0x7f800000u))
+            acc += clamp(c, 0.0, 3.0) * w[i];
+    }
+    return min(acc / 3.6, 2.0);
+}
+
+float3 VoxelSecondBounce(float3 P, float3 N)
+{
+    if ((voxFlags & 256u) != 0)
+        return sunCascadeInfo.w > 0.001 ? VoxCoarseBounce(P, N) * sunCascadeInfo.w : 0;
+    return sunCascadeInfo.z > 0.001 ? min(VoxProbeIrradiance(P, N), 2.5) * sunCascadeInfo.z : 0;
+}
+
 float VoxelSunCover(int3 cell, int3 g, int n, float3 L, float3 startBiasCells, float3 worldBias, int sunSteps)
 {
     float cover = 0;
@@ -881,7 +931,7 @@ void light(uint3 id : SV_DispatchThreadID)
             const float cover = facing > 0 ? VoxelSunCover(cell, g, n, L, startBias, (Ng * 0.95 + L * 0.65) * voxelSize, sunSteps) : 1.0;
             const float roof = Ng.z > -0.5 ? VoxelRoofCover(cell, g, n, startBias) : 1.0;
             const float3 sky = worldToPrevClip[3].rgb * surface * saturate(0.5 + 0.5 * Ng.z) * (1 - roof);
-            const float3 secondBounce = sunCascadeInfo.z > 0.001 ? min(VoxProbeIrradiance((cell + 0.5) * voxelSize, Ng), 2.5) * sunCascadeInfo.z : 0;
+            const float3 secondBounce = VoxelSecondBounce((cell + 0.5) * voxelSize, Ng);
             const float3 col = albedoSun * facing * (1 - cover) + sky + surface * (LampLight(cell, Ng, false, g, n, startBias) + secondBounce);
             v.rgb = lerp(v.rgb, (voxFlags & 3) ? 0.5 * col : col, lightBlend);
             if (voxFlags & 1)
@@ -907,7 +957,7 @@ void light(uint3 id : SV_DispatchThreadID)
                 const float covS = facS > 0 ? VoxelSunCover(cell, g, n, L, sb, (nS * 0.95 + L * 0.65) * voxelSize, sunSteps) : 1.0;
                 const float roofS = nS.z > -0.5 ? VoxelRoofCover(cell, g, n, sb) : 1.0;
                 const float3 skyS = worldToPrevClip[3].rgb * surface * saturate(0.5 + 0.5 * nS.z) * (1 - roofS);
-                const float3 bncS = sunCascadeInfo.z > 0.001 ? min(VoxProbeIrradiance((cell + 0.5) * voxelSize, nS), 2.5) * sunCascadeInfo.z : 0;
+                const float3 bncS = VoxelSecondBounce((cell + 0.5) * voxelSize, nS);
                 cols[s] = albedoSun * facS * (1 - covS) + skyS + surface * (LampLight(cell, nS, false, g, n, sb) + bncS);
             }
             const float3 meanCol = 0.5 * (cols[0] + cols[1]);
@@ -938,7 +988,7 @@ void light(uint3 id : SV_DispatchThreadID)
     float cover = facing > 0 ? VoxelSunCover(cell, g, n, L, L * 0.4, (flat ? L * 1.15 : N * 0.75 + L * 0.85) * voxelSize, sunSteps) : 0;
     float roof = VoxelRoofCover(cell, g, n, float3(0, 0, 0.4));
     const float3 sunPart = albedoSun * facing * (1 - cover);
-    const float3 secondBounce = sunCascadeInfo.z > 0.001 ? min(VoxProbeIrradiance((cell + 0.5) * voxelSize, flat ? float3(0, 0, 1) : N), 2.5) * sunCascadeInfo.z : 0;
+    const float3 secondBounce = VoxelSecondBounce((cell + 0.5) * voxelSize, flat ? float3(0, 0, 1) : N);
     const float3 rest = sky * (1 - roof) + surface * (LampLight(cell, N, flat, g, n, 0) + secondBounce);
     if (voxFlags & 3)
     {

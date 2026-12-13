@@ -674,6 +674,10 @@ void RunTestCommands()
                 g_giControl.giZNorm = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "voxterrain") == 0) // CTerrain 256x256 heightmap injection into voxels (v3) 1 / off 0
                 g_giControl.voxTerrain = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "voxbounce2") == 0) // coarse-voxel 2nd bounce in vox.hlsl::light() (v3) 1 / off 0
+                g_giControl.voxBounce2 = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "ssdobounce") == 0) // short-range SSDO colour-bounce in GTAO (v3) 1 / off 0
+                g_giControl.ssdoBounce = v != 0 ? 1 : 0, keepGi = true;
             else
                 known = false;
             if (activateGi)

@@ -1579,7 +1579,7 @@ private:
     float m_giSun[8] = {};                        // the last scene's sun (DlssSceneInfo::sun): towards it, valid, colour
     float m_giSkyColor[3] = {};                   // g_PS_SkyColor read from scene shader constants for voxel sky lighting
     bool m_giSkyValid = false;
-    int m_prevVoxSky = -1, m_prevVoxSun = -1, m_prevVoxBounce = -1, m_prevVoxNormals = -1, m_prevProbeHiRes0 = -1, m_prevVoxCascFix = -1, m_prevVoxTerrain = -1; // live switch tracking for auto voxel relight
+    int m_prevVoxSky = -1, m_prevVoxSun = -1, m_prevVoxBounce = -1, m_prevVoxNormals = -1, m_prevProbeHiRes0 = -1, m_prevVoxCascFix = -1, m_prevVoxTerrain = -1, m_prevVoxBounce2 = -1; // live switch tracking for auto voxel relight
     TextureCore m_giTerrain{};
     bool m_giTerrainReady = false;
     float m_giTerrainOrigin[2] = {};
@@ -1750,6 +1750,8 @@ private:
     ID3D12Resource* m_aoBlur = nullptr; // (unused since the history)
     ID3D12Resource* m_aoHist[2] = {};   // half-size occlusion accumulated (R16G16F: occlusion, distance), ping-pong
     D3D12_RESOURCE_STATES m_aoHistState[2] = {D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    ID3D12Resource* m_ssdoHist[2] = {}; // half/full-size SSDO colour bounce accumulated (RGBA16F), ping-pong
+    D3D12_RESOURCE_STATES m_ssdoHistState[2] = {D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
     int m_aoCur = 0;
     ID3D12Resource* m_dlssIn = nullptr; // CRYMT_DLSS_CLAMP: the sanitized colour (unordered access between frames)
     ID3D12Resource* m_dlssExposure = nullptr; // 1x1 R32F, unordered access between frames

@@ -262,6 +262,8 @@ struct GiControl
     std::atomic<int> giNormBilat{1};   // Normal-aware bilateral weights in GI filter() & upsample() (off on foliage) 1 / 0
     std::atomic<int> giZNorm{0};       // Z-prepass world normals in GI/GTAO (gi-v3 Stage 1) 1 / 0
     std::atomic<int> voxTerrain{0};    // CTerrain 256x256 heightmap injection into voxels L0-L3 (gi-v3 Stage 2) 1 / 0
+    std::atomic<int> voxBounce2{0};    // coarse-voxel 2nd bounce in vox.hlsl::light() (gi-v3 Stage 3) 1 / 0
+    std::atomic<int> ssdoBounce{0};    // short-range SSDO colour-bounce in GTAO (gi-v3 Stage 3) 1 / 0
 };
 extern GiControl g_giControl;
 
