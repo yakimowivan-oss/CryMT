@@ -153,7 +153,7 @@
         g.dev->CreateUnorderedAccessView(mip < 0 || level < 0 ? nullptr : m_voxL1[level], nullptr, &ud, at);
     }
 
-    // The voxel passes' b2 (voxFlags): bit 0 L1, bit 1 six dirs, bit 2 relight, bit 3 darker, bit 4 geom normals, bit 5 hiRes0 depth, bit 6 cascFix, bit 7 voxTerrain, bit 8 voxBounce2.
+    // The voxel passes' b2 (voxFlags): bit 0 L1, bit 1 six dirs, bit 2 relight, bit 3 darker, bit 4 geom normals, bit 5 hiRes0 depth, bit 6 cascFix, bit 7 voxTerrain.
     uint32_t VoxFlags() const
     {
         const bool six = Gi().dirLight == 2 && m_voxSixReady;
@@ -162,8 +162,7 @@
         const bool hi0 = g_giControl.probeHiRes0.load() != 0;
         const bool cf = g_giControl.voxCascFix.load() != 0;
         const bool vt = g_giControl.voxTerrain.load() != 0;
-        const bool vb2 = g_giControl.voxBounce2.load() != 0;
-        return (l1 ? 1u : 0u) | (six ? 2u : 0u) | (gn ? 16u : 0u) | (hi0 ? 32u : 0u) | (cf ? 64u : 0u) | (vt ? 128u : 0u) | (vb2 ? 256u : 0u);
+        return (l1 ? 1u : 0u) | (six ? 2u : 0u) | (gn ? 16u : 0u) | (hi0 ? 32u : 0u) | (cf ? 64u : 0u) | (vt ? 128u : 0u);
     }
 
     void VoxNormUav(D3D12_CPU_DESCRIPTOR_HANDLE at, int level)
@@ -1706,7 +1705,7 @@
         const int curProbeHiRes0 = g_giControl.probeHiRes0.load();
         const int curVoxCascFix = g_giControl.voxCascFix.load();
         const int curVoxTerrain = g_giControl.voxTerrain.load();
-        const int curVoxBounce2 = g_giControl.voxBounce2.load();
+        const int curVoxProbes = Gi().probes;
         if (m_prevVoxTerrain >= 0 && curVoxTerrain != m_prevVoxTerrain)
         {
             for (auto& level : m_voxPrevGrid)
@@ -1727,7 +1726,7 @@
             (m_prevVoxNormals >= 0 && curVoxNormals != m_prevVoxNormals) ||
             (m_prevProbeHiRes0 >= 0 && curProbeHiRes0 != m_prevProbeHiRes0) ||
             (m_prevVoxCascFix >= 0 && curVoxCascFix != m_prevVoxCascFix) ||
-            (m_prevVoxBounce2 >= 0 && curVoxBounce2 != m_prevVoxBounce2))
+            (m_prevVoxProbes >= 0 && curVoxProbes != m_prevVoxProbes))
         {
             m_voxRelightMask = 0xFu;
             m_probeWakeFrames = 16;
@@ -1739,7 +1738,7 @@
         m_prevProbeHiRes0 = curProbeHiRes0;
         m_prevVoxCascFix = curVoxCascFix;
         m_prevVoxTerrain = curVoxTerrain;
-        m_prevVoxBounce2 = curVoxBounce2;
+        m_prevVoxProbes = curVoxProbes;
         if (g_giControl.todVox != 0)
         {
             const float curLit = m_giSun[3] > 0 ? 1.0f : 0.0f;
@@ -1878,9 +1877,10 @@
                     f0[kSunFar + c] = static_cast<float>(1.0 / sm.lightFar);
                 }
                 const bool useProbeBounce = (curVoxBounce > 0 && probeSrv && probeDepthSrv);
+                const bool useCoarseBounce = (curVoxBounce > 0 && !useProbeBounce);
                 f0[kSunInfo] = static_cast<float>(picked);
                 f0[kSunInfo + 2] = useProbeBounce ? std::min(curVoxBounce, 50) / 100.0f : 0.0f;
-                f0[kSunInfo + 3] = (curVoxBounce2 != 0) ? 0.32f : 0.0f;
+                f0[kSunInfo + 3] = useCoarseBounce ? std::min(curVoxBounce, 35) / 100.0f : 0.0f;
                 f0[kTerrParams + 0] = m_giTerrainOrigin[0];
                 f0[kTerrParams + 1] = m_giTerrainOrigin[1];
                 f0[kTerrParams + 2] = 2.0f;

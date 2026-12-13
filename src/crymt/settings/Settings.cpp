@@ -107,10 +107,13 @@ const char* const kPbrLiteAA = R"(
 // the water (the shader's own scene map, a parameter) at the hit, the cube where it misses. Ported to SM4 for inverted
 // depth and mirror rays. Rivers and lakes (WaterVols.cfx WaterSurfacePS) take the same reflection in place of their
 // planar one, their static cube or none (the user, 2026-11-13).
-// Motion vectors for wind-bent vegetation (2026-11-13) and world normals in COLOR1.gba (gi-v3 Stage 1):
-// Own names (CryMT_ZPassVS3 / CryMT_ZPassPS3, struct vert2fragZ_cry): the shared shader cache keeps Common_ZPassVS/PS
-// by name (Methagen.cfx uses those) and vert2fragZ stays as it was, while forcing recompilation past older caches.
-const char* const kZPassVelocity = R"(// CryMT motion vectors for wind-bent vegetation + packed world-space normals in Foliage.gba.
+// Motion vectors for wind-bent vegetation (2026-11-13): the z-prepass's vertex shader also places each vertex as it was
+// bent 1/60 s before (ModificatorVT's bending is a function of the time and the instance's wind, which itself changes
+// slowly), both with this frame's camera; the pixel shader writes the screen move (before minus now, screen fractions per
+// 1/60 s) into a third target CryMT's back end binds next to the foliage mask; RunMotion scales it to the frame's time.
+// Own names (CryMT_ZPassVS / CryMT_ZPassPS, struct vert2fragZ_cry): the shared shader cache keeps Common_ZPassVS/PS
+// by name (Methagen.cfx uses those) and vert2fragZ stays as it was.
+const char* const kZPassVelocity = R"(// CryMT motion vectors for wind-bent vegetation (see the back end's RunMotion).
 struct vert2fragZ_cry
 {
   float4 HPosition : POSITION;
@@ -126,7 +129,6 @@ struct vert2fragZ_cry
   float3 viewTS   : TEXCOORD2;
 #endif
 #if D3D10
-  float4 CryWorldN : TEXCOORD5;
  #if !%TEMP_TERRAIN
   // The same where nothing is bent: the pixel shader is built without the vertex modifier flags (MDV), so it cannot
   // tell; with them inside its #if the move was never written (2026-11-13, the first try).
@@ -136,72 +138,22 @@ struct vert2fragZ_cry
 #endif
 };
 
-#if D3D10
-float2 CryMT_OctEncode(float3 n)
+vert2fragZ_cry CryMT_ZPassVS(app2vertZGeneral IN)
 {
-  float len2 = dot(n, n);
-  n = len2 > 1e-8 ? n * rsqrt(len2) : float3(0, 0, 1);
-  n /= (abs(n.x) + abs(n.y) + abs(n.z));
-  float2 p = n.xy;
-  if (n.z < 0)
-    p = (1.0 - abs(p.yx)) * (p.xy >= 0 ? 1.0 : -1.0);
-  return p * 0.5 + 0.5;
-}
-#endif
-
-vert2fragZ_cry CryMT_ZPassVS3(app2vertZGeneral IN)
-{
+  vert2fragZ base = Common_ZPassVS(IN);
   vert2fragZ_cry OUT = (vert2fragZ_cry)0;
-  streamPos vertPassPos = (streamPos)0;
-  streamPos_FromZ(IN, vertPassPos);
-#if %TEMP_TERRAIN
-  OUT.HPosition = Pos_VS_Terrain(0.001f, g_VS_ViewProjZeroMatr, vertPassPos);
-#else
-  OUT.HPosition = Pos_VS_General(g_VS_ViewProjZeroMatr, vertPassPos);
-#endif
-#if %_RT_FSAA || %PARALLAX_OCCLUSION_MAPPING
-  OUT.ZInfo.yzw = mul(vertPassPos.InstMatrix, vertPassPos.Position).xyz;
- #if !%_RT_OBJ_IDENTITY
-  OUT.ZInfo.yzw += g_VS_WorldViewPos.xyz;
- #endif
-#endif
-#if %PARALLAX_OCCLUSION_MAPPING && !%TEMP_TERRAIN
-  float3 worldTangentS = mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[0]);
-  float3 worldTangentT = mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[1]);
-  float3 worldTangentN = mul((const float3x3)vertPassPos.InstMatrix, vertPassPos.ObjToTangentSpace[2]);
-  OUT.viewTS = mul(float3x3(worldTangentS, worldTangentT, worldTangentN), OUT.ZInfo.yzw - g_VS_WorldViewPos.xyz);
-#endif
+  OUT.HPosition = base.HPosition;
+  OUT.ZInfo = base.ZInfo;
 #if (%_RT_ALPHATEST || %_RT_DISSOLVE || %PARALLAX_OCCLUSION_MAPPING) && !%TEMP_TERRAIN
-  float4 baseTC = IN.baseTC;
- #if !%PARALLAX_OCCLUSION_MAPPING
-  _TCModify(baseTC, OUT.baseTC, vertPassPos.Position, vertPassPos.ObjToTangentSpace[2], TS_DIFFUSE);
- #else
-  _TCModify(baseTC, OUT.baseTC, vertPassPos.Position, vertPassPos.ObjToTangentSpace[2], TS_BUMP);
- #endif
- #if %_RT_INSTANCING_ATTR && (%_RT_ALPHATEST || %_RT_DISSOLVE)
-  AlphaTest = IN.InstAlphaTest;
- #endif
-  OUT.baseTC.w = AlphaTest.w;
+  OUT.baseTC = base.baseTC;
 #endif
-  OUT.ZInfo.x = OUT.HPosition.w * g_VS_NearFarClipDist.w;
-#if %_RT_NEAREST
-  OUT.ZInfo.x *= g_VS_NearFarClipDist.z;
+#if %PARALLAX_OCCLUSION_MAPPING
+  OUT.viewTS = base.viewTS;
 #endif
 #if D3D10
- #if %TEMP_TERRAIN
-  float3 cryWn = IN.Normal.xyz * 2.0 - 1.0;
- #else
-  float3x3 cryM = (float3x3)vertPassPos.InstMatrix;
-  float3 cryWs = mul(cryM, vertPassPos.ObjToTangentSpace[0]);
-  float3 cryWt = mul(cryM, vertPassPos.ObjToTangentSpace[1]);
-  float3 cryWn = cross(cryWs, cryWt) * IN.Tangent.w;
-  if (dot(cryWn, cryWn) <= 1e-8)
-    cryWn = mul(cryM, vertPassPos.ObjToTangentSpace[2]);
- #endif
-  OUT.CryWorldN = float4(dot(cryWn, cryWn) > 1e-8 ? normalize(cryWn) : float3(0, 0, 1), 1.0);
  #if !%TEMP_TERRAIN
-  OUT.CryNow = OUT.HPosition;
-  OUT.CryBefore = OUT.HPosition;
+  OUT.CryNow = base.HPosition;
+  OUT.CryBefore = base.HPosition;
   #if %_VT_TYPE || %_VT_TYPE_MODIF
   streamPos cryPos = (streamPos)0;
   streamPos_FromZ(IN, cryPos);
@@ -218,11 +170,7 @@ vert2fragZ_cry CryMT_ZPassVS3(app2vertZGeneral IN)
   return OUT;
 }
 
-#if D3D10
-pixout_cryzpass CryMT_ZPassPS3(vert2fragZ_cry IN, float vFace : VFACE)
-#else
-pixout_cryzpass CryMT_ZPassPS3(vert2fragZ_cry IN)
-#endif
+pixout_cryzpass CryMT_ZPassPS(vert2fragZ_cry IN)
 {
   vert2fragZ base = (vert2fragZ)0;
   base.HPosition = IN.HPosition;
@@ -235,10 +183,6 @@ pixout_cryzpass CryMT_ZPassPS3(vert2fragZ_cry IN)
 #endif
   pixout_cryzpass OUT = CryMT_ZPassCore(base);
 #if D3D10
-  float3 cryN = IN.CryWorldN.xyz;
-  if (vFace < 0)
-    cryN = -cryN;
-  OUT.Foliage.gba = float3(CryMT_OctEncode(cryN), IN.CryWorldN.w);
  #if !%TEMP_TERRAIN
   OUT.Velocity = float4((IN.CryBefore.xy / IN.CryBefore.w - IN.CryNow.xy / IN.CryNow.w) * float2(0.5, -0.5), 0, 0);
  #endif
@@ -4151,10 +4095,10 @@ const char* const kRiverReflection = R"(  // CryMT: the water's reflection (the 
 const char* const kSkinZPass = R"(
 // CryMT: skin's z-prepass marks it in the foliage mask (0.3): the screen-space shadows leave it (see BendSss.h).
 #if D3D10
-pixout_cryzpass CryMT_SkinZPassPS3(vert2fragZ_cry IN, float vFace : VFACE)
+pixout_cryzpass CryMT_SkinZPassPS(vert2fragZ_cry IN)
 {
-  pixout_cryzpass OUT = CryMT_ZPassPS3(IN, vFace);
-  OUT.Foliage.r = 0.3;
+  pixout_cryzpass OUT = CryMT_ZPassPS(IN);
+  OUT.Foliage = 0.3;
   return OUT;
 }
 #endif
@@ -4163,11 +4107,11 @@ technique CryMT_SkinZPass
 {
   pass p0
   {
-    VertexShader = compile vs_Auto CryMT_ZPassVS3() ZVS;
+    VertexShader = compile vs_Auto CryMT_ZPassVS() ZVS;
 #if D3D10
-    PixelShader = compile ps_Auto CryMT_SkinZPassPS3() ZPS;
+    PixelShader = compile ps_Auto CryMT_SkinZPassPS() ZPS;
 #else
-    PixelShader = compile ps_Auto CryMT_ZPassPS3() ZPS;
+    PixelShader = compile ps_Auto CryMT_ZPassPS() ZPS;
 #endif
     ZEnable = true;
     ZWriteEnable = true;
@@ -5491,15 +5435,15 @@ std::wstring InstallGi()
                     Replace(zpass, "pixout Common_ZPassPS(vert2fragZ IN)\n{\n\tpixout OUT = (pixout)0;\n",
                             "// CryMT: the z-prepass also marks alpha-tested surfaces (leaves, grass, nets) in a second target that CryMT's back\n// end binds (without it the output goes nowhere): contact shadows and GTAO leave them out as occluders.\n#if D3D10\nstruct pixout_cryzpass\n{\n  float4 Color : COLOR0;\n  float4 Foliage : COLOR1;\n  float4 Velocity : COLOR2; // CryMT: wind-bent vegetation's screen move (CryMT_ZPassPS below)\n};\n#else\nstruct pixout_cryzpass\n{\n  float4 Color : COLOR0;\n};\n#endif\n\npixout_cryzpass CryMT_ZPassCore(vert2fragZ IN)\n{\n\tpixout_cryzpass OUT = (pixout_cryzpass)0;\n") &&
                     Replace(zpass, "\t\t#if %_RT_ALPHATEST\n\t\t\tfloat baseColor = tex2D(diffuseMapSampler, IN.baseTC.xy).w;\n",
-                            "\t\t#if %_RT_ALPHATEST\n\t\t\tfloat baseColor = tex2D(diffuseMapSampler, IN.baseTC.xy).w;\n#if D3D10\n  #if %GRASS\n\t\t\tOUT.Foliage.r = 0.6; // CryMT: grass (keeps the engine's SSAO, see fragLib)\n  #else\n\t\t\tOUT.Foliage.r = 1; // CryMT\n  #endif\n#endif\n") &&
+                            "\t\t#if %_RT_ALPHATEST\n\t\t\tfloat baseColor = tex2D(diffuseMapSampler, IN.baseTC.xy).w;\n#if D3D10\n  #if %GRASS\n\t\t\tOUT.Foliage = 0.6; // CryMT: grass (keeps the engine's SSAO, see fragLib)\n  #else\n\t\t\tOUT.Foliage = 1; // CryMT\n  #endif\n#endif\n") &&
                     Replace(zpass, "//////////////////////////////// technique ////////////////\n\ntechnique ZPass",
-                            "// The engine's own z-prepass pixel shader (Methagen.cfx names it): CryMT_ZPassPS3 without the foliage mask. The ZPass\n// technique below uses CryMT_ZPassPS3: the precompiled shared cache (ShaderCache.pak) holds Common_ZPassPS by name\n// and kept the unpatched one.\npixout Common_ZPassPS(vert2fragZ IN)\n{\n  pixout OUT;\n  OUT.Color = CryMT_ZPassCore(IN).Color;\n  return OUT;\n}\n\n" + std::string(kZPassVelocity) + "//////////////////////////////// technique ////////////////\n\ntechnique ZPass") &&
+                            "// The engine's own z-prepass pixel shader (Methagen.cfx names it): CryMT_ZPassPS without the foliage mask. The ZPass\n// technique below uses CryMT_ZPassPS: the precompiled shared cache (ShaderCache.pak) holds Common_ZPassPS by name\n// and kept the unpatched one.\npixout Common_ZPassPS(vert2fragZ IN)\n{\n  pixout OUT;\n  OUT.Color = CryMT_ZPassCore(IN).Color;\n  return OUT;\n}\n\n" + std::string(kZPassVelocity) + "//////////////////////////////// technique ////////////////\n\ntechnique ZPass") &&
                     Replace(zpass, "compile ps_3_0 Common_ZPassPS() ZPS;",
-                            "compile ps_3_0 CryMT_ZPassPS3() ZPS;") &&
+                            "compile ps_3_0 CryMT_ZPassPS() ZPS;") &&
                     Replace(zpass, "compile ps_Auto Common_ZPassPS() ZPS;",
-                            "compile ps_Auto CryMT_ZPassPS3() ZPS;") &&
-                    Replace(zpass, "compile vs_3_0 Common_ZPassVS() ZVS;", "compile vs_3_0 CryMT_ZPassVS3() ZVS;") &&
-                    Replace(zpass, "compile vs_Auto Common_ZPassVS() ZVS;", "compile vs_Auto CryMT_ZPassVS3() ZVS;") &&
+                            "compile ps_Auto CryMT_ZPassPS() ZPS;") &&
+                    Replace(zpass, "compile vs_3_0 Common_ZPassVS() ZVS;", "compile vs_3_0 CryMT_ZPassVS() ZVS;") &&
+                    Replace(zpass, "compile vs_Auto Common_ZPassVS() ZVS;", "compile vs_Auto CryMT_ZPassVS() ZVS;") &&
                     // DLSS's bias mask from water and particles (kWaterMask, kWaterVolsMask, kParticleMask).
                     Replace(water, "pixout WaterPS(v2fWater IN)\n", "pixout CryMT_WaterCore(v2fWater IN)\n") &&
                     Replace(water, "//////////////////////////////// technique ////////////////\n\ntechnique Water\n",

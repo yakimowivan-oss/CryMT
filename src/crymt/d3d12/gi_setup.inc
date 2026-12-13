@@ -16,12 +16,9 @@
         DeferRelease(m_aoBlur);
         DeferRelease(m_aoHist[0]);
         DeferRelease(m_aoHist[1]);
-        DeferRelease(m_ssdoHist[0]);
-        DeferRelease(m_ssdoHist[1]);
         m_giColor = m_giHist[0] = m_giHist[1] = m_giRaw = m_giDist[0] = m_giDist[1] = m_giFull = m_aoRaw = m_aoBlur = nullptr;
-        m_aoHist[0] = m_aoHist[1] = m_ssdoHist[0] = m_ssdoHist[1] = nullptr;
+        m_aoHist[0] = m_aoHist[1] = nullptr;
         m_aoHistState[0] = m_aoHistState[1] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        m_ssdoHistState[0] = m_ssdoHistState[1] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         m_giCpu = {};
         m_giColorHasUav = false;
         const bool colorUav = format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R16G16B16A16_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -44,9 +41,9 @@
             hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSrvState, nullptr, __uuidof(ID3D12Resource),
                                                 reinterpret_cast<void**>(&m_giFull));
         {
-            // The GTAO passes' occlusion (+ SSDO colour bounce in yzw), raw and blurred (full size; the half-size mode uses their top-left part).
+            // The GTAO passes' occlusion, raw and blurred (full size; the half-size mode uses their top-left part).
             D3D12_RESOURCE_DESC ad = d;
-            ad.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            ad.Format = DXGI_FORMAT_R16_FLOAT;
             for (ID3D12Resource** r : {&m_aoRaw})
                 if (SUCCEEDED(hr))
                     hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &ad, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource),
@@ -69,11 +66,6 @@
             }
             ad.Format = DXGI_FORMAT_R16G16_FLOAT;
             for (ID3D12Resource** r : {&m_aoHist[0], &m_aoHist[1]})
-                if (SUCCEEDED(hr))
-                    hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &ad, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource),
-                                                        reinterpret_cast<void**>(r));
-            ad.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            for (ID3D12Resource** r : {&m_ssdoHist[0], &m_ssdoHist[1]})
                 if (SUCCEEDED(hr))
                     hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &ad, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource),
                                                         reinterpret_cast<void**>(r));

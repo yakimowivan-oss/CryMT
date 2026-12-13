@@ -104,9 +104,7 @@
                                            // and the direction it goes out stronger (L1: a thin wall lit outside stays dark
                                            // inside; the voxels page; default 2026-11-14..25), 2 six directions (+-X, +-Y,
                                            // +-Z, ~220 MB more; default since 2026-11-25, the user: +0.9 ms GPU at QHD)
-        int probes = 0;                    // CRYMT_GI_PROBES=1: GI v2, irradiance probes traced through the voxels in place
-                                           // of the cones near the camera (kGiShader "probes", ProbeLight); 2: the probes'
-                                           // light with the cones' occlusion
+        int probes = 2;                    // CRYMT_GI_PROBES=0: cones only; 2: DDGI probes' bounce with the cones' occlusion (0..155 m)
         bool probeVisibility = true;       // CRYMT_GI_PROBEVIS=0: no visibility test (measures the light it keeps out)
         float probeStrength = 1.5f;        // CRYMT_GI_PROBESTRENGTH: their bounce light's factor (the cones' is voxelStrength
                                            // 1.5: coarse mips lose light; the probes' thin rays see the cells' full light).
@@ -283,7 +281,7 @@
             v.probeFast = !(GetEnvironmentVariableW(L"CRYMT_GI_PROBEFAST", text, 32) && wcscmp(text, L"0") == 0);
             v.skyOcclusion = GetEnvironmentVariableW(L"CRYMT_GI_SKYOCC", text, 32) && wcscmp(text, L"0") != 0;
             v.cellAxes = GetEnvironmentVariableW(L"CRYMT_GI_CELLAXES", text, 32) && wcscmp(text, L"0") != 0;
-            v.farProbes = !(GetEnvironmentVariableW(L"CRYMT_GI_FARPROBES", text, 32) && wcscmp(text, L"0") == 0);
+            v.farProbes = GetEnvironmentVariableW(L"CRYMT_GI_FARPROBES", text, 32) && wcscmp(text, L"0") != 0;
             v.pomOld = GetEnvironmentVariableW(L"CRYMT_POM_OLD", text, 32) && wcscmp(text, L"0") != 0;
             v.pbrLite = !(GetEnvironmentVariableW(L"CRYMT_PBRLITE", text, 32) && wcscmp(text, L"0") == 0);
             v.pbrEnv = !(GetEnvironmentVariableW(L"CRYMT_PBR_ENV", text, 32) && wcscmp(text, L"0") == 0);
@@ -310,7 +308,7 @@
             if (GetEnvironmentVariableW(L"CRYMT_GI_DIRLIGHT", text, 32))
                 v.dirLight = std::min(std::max(_wtoi(text), 0), 2);
             if (GetEnvironmentVariableW(L"CRYMT_GI_PROBES", text, 32))
-                v.probes = std::min(std::max(_wtoi(text), 0), 2);
+                v.probes = _wtoi(text) > 0 ? 2 : 0;
             read(L"CRYMT_GI_PROBESTRENGTH", v.probeStrength);
             v.probeVisibility = !(GetEnvironmentVariableW(L"CRYMT_GI_PROBEVIS", text, 32) && wcscmp(text, L"0") == 0);
             v.replaceSsao = !(GetEnvironmentVariableW(L"CRYMT_GI_SSAO", text, 32) && wcscmp(text, L"0") != 0);
@@ -512,7 +510,7 @@
         g.sssWeaponThickness = g_giControl.sssWeapon >= 0 && g_giControl.sssWeapon < 5 ? kSssWeaponThick[g_giControl.sssWeapon] : b.sssWeaponThickness;
         g.terrainAoNear = g_giControl.giNear >= 0 && g_giControl.giNear < 4 ? static_cast<float>(kGiNears[g_giControl.giNear]) : b.terrainAoNear;
         g.dirLight = g_giControl.dirLight >= 0 ? std::min(g_giControl.dirLight.load(), 2) : b.dirLight;
-        g.probes = g_giControl.probes >= 0 ? std::min(g_giControl.probes.load(), 2) : b.probes;
+        g.probes = g_giControl.probes >= 0 ? (g_giControl.probes.load() > 0 ? 2 : 0) : b.probes;
         g.probeFast = g_giControl.probeFast >= 0 ? g_giControl.probeFast != 0 : b.probeFast;
         g.farProbes = g_giControl.farProbes >= 0 ? g_giControl.farProbes != 0 : b.farProbes;
         g.skyOcclusion = g_giControl.skyOcc >= 0 ? g_giControl.skyOcc != 0 : b.skyOcclusion;

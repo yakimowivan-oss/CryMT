@@ -43,7 +43,7 @@ cbuffer VoxLamps : register(b1) // light: the lamps (DlssSceneInfo::lamps), worl
     float4 lampDir[24];    // a projector's direction
     float4 lampCount;
     row_major float4x4 sunCascade[4];
-    float4 sunCascadeInfo; // x: cascade count, z: 2nd bounce factor from probes (0..0.5), w: 2nd bounce factor from coarse voxels (voxFlags & 256)
+    float4 sunCascadeInfo; // x: cascade count, z: 2nd bounce factor from probes (0..0.5), w: 2nd bounce fallback from coarse voxels (cones mode)
     float4 sunCascadeBias; // per-cascade shadow depth bias
     float4 sunCascadeFar;  // per-cascade 1 / lightFar
     float4 coarseGrid[4];  // xyz: prevGridMin of level k, w: 1 if SRV ready & k > l
@@ -752,6 +752,9 @@ float3 VoxCoarseBounce(float3 P, float3 N)
     const int kUp = voxExtraFlags.x + 1;
     if (kUp > 3 || coarseGrid[kUp].w < 0.5)
         return 0;
+    const bool cellInVis = VoxInVisArea(P, 0.25);
+    const int3 g = (int3)gridMin.xyz;
+    const int nGrid = (int)gridMin.w;
     const float3 up = abs(N.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0);
     const float3 T = normalize(cross(up, N));
     const float3 B = cross(N, T);
@@ -763,13 +766,21 @@ float3 VoxCoarseBounce(float3 P, float3 N)
         normalize(N * 0.65 - B * 0.76)
     };
     const float w[5] = {1.0, 0.65, 0.65, 0.65, 0.65};
-    const float3 O = P + N * (1.8 * voxelSize);
+    const float3 O = P + N * (1.25 * voxelSize);
     float3 acc = 0;
     [unroll] for (int i = 0; i < 5; i++)
     {
         const float3 d = dirs[i];
-        const float4 s1 = SampleCoarseMip(kUp, O + d * (2.5 * voxelSize), 1.0);
-        const float4 s2 = SampleCoarseMip(kUp, O + d * (5.5 * voxelSize), 2.0);
+        const int3 cNear = (int3)floor((P + d * voxelSize) / voxelSize);
+        if (all(cNear >= g) && all(cNear < g + nGrid) && voxels[Wrap(cNear)].a > 0.85)
+            continue;
+        const float3 X1 = O + d * (2.5 * voxelSize);
+        const float3 X2 = O + d * (5.5 * voxelSize);
+        if (VoxInVisArea(X1, 0.25) != cellInVis)
+            continue;
+        const float4 s1 = SampleCoarseMip(kUp, X1, 1.0);
+        const bool ok2 = (VoxInVisArea(X2, 0.25) == cellInVis);
+        const float4 s2 = ok2 ? SampleCoarseMip(kUp, X2, 2.0) : 0;
         const float3 c = s1.rgb + (1.0 - saturate(s1.a)) * s2.rgb;
         if (all((asuint(c) & 0x7f800000u) != 0x7f800000u))
             acc += clamp(c, 0.0, 3.0) * w[i];
@@ -779,9 +790,11 @@ float3 VoxCoarseBounce(float3 P, float3 N)
 
 float3 VoxelSecondBounce(float3 P, float3 N)
 {
-    if ((voxFlags & 256u) != 0)
-        return sunCascadeInfo.w > 0.001 ? VoxCoarseBounce(P, N) * sunCascadeInfo.w : 0;
-    return sunCascadeInfo.z > 0.001 ? min(VoxProbeIrradiance(P, N), 2.5) * sunCascadeInfo.z : 0;
+    if (sunCascadeInfo.z > 0.001)
+        return min(VoxProbeIrradiance(P, N), 2.5) * sunCascadeInfo.z;
+    if (sunCascadeInfo.w > 0.001)
+        return VoxCoarseBounce(P, N) * sunCascadeInfo.w;
+    return 0;
 }
 
 float VoxelSunCover(int3 cell, int3 g, int n, float3 L, float3 startBiasCells, float3 worldBias, int sunSteps)

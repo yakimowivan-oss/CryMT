@@ -94,17 +94,6 @@
                 best = i;
         return best;
     }
-    template <int Bit> static int BakedGet()
-    {
-        const int v = g_giControl.bakedOff;
-        return ((v < 0 ? GiBase().bakedOff : v) & Bit) ? 1 : 0;
-    }
-    template <int Bit> static int BakedDef() { return (GiBase().bakedOff & Bit) ? 1 : 0; }
-    template <int Bit> static void BakedSet(int on)
-    {
-        const int v = g_giControl.bakedOff, cur = v < 0 ? GiBase().bakedOff : v;
-        g_giControl.bakedOff = on ? cur | Bit : cur & ~Bit;
-    }
     static const std::vector<PanelItem>& PanelItems()
     {
         static const char* const fullOpacity[] = {"КАК В ИГРЕ (БЛЕДНЕЮТ)|AS THE GAME (PALE)", "ИСПРАВЛЕНО|FIXED"};
@@ -123,22 +112,18 @@
         static const int leafBoosts[5] = {70, 85, 100, 115, 130};
         static const char* const grassOcc[] = {"ВЫКЛ|OFF", "25%", "50%", "75%", "100%"};
         static const int grassOccs[5] = {0, 25, 50, 75, 100};
-        static const char* const aoPreset[] = {"НОВЫЙ (ПО УМОЛЧАНИЮ)|NEW (DEFAULT)", "КАК В 1a94729|AS IN 1a94729"};
         static const int leafScatters[4] = {0, 30, 60, 80};
         static const char* const gtaoAcc[] = {"ВЫКЛ|OFF", "0.5", "0.7", "0.9"};
         static const char* const contact[] = {"ВЫКЛ|OFF", "СТАРЫЕ, 12 ШАГОВ|OLD, 12 STEPS", "SSS (BEND)"};
         static const char* const sssReach[] = {"100 М|100 M", "200 М|200 M", "500 М|500 M", "1000 М|1000 M", "2000 М|2000 M", "4000 М|4000 M"};
         static const char* const sssWeapon[] = {"КАК МИР|AS THE WORLD", "+2%", "+5%", "+10%", "+20%"}; // a second window, the darker
         static const char* const outdoor[] = {"50%", "70%", "100%", "150%", "200%"};
-        static const char* const baked[] = {"ДВИЖОК|ENGINE", "GI"};
         static const char* const view[] = {"ВЫКЛ|OFF", "КАРКАС|WIRE", "СПЛОШНОЙ|SOLID"};
         static const char* const probeViewNames[] = {"ВЫКЛ|OFF", "КАСКАД 0 (0.5 М)|CASCADE 0 (0.5 M)", "КАСКАД 1 (1 М)|CASCADE 1 (1 M)",
                                                      "КАСКАД 2 (2 М)|CASCADE 2 (2 M)", "КАСКАД 3 (4 М)|CASCADE 3 (4 M)", "КАСКАД 4 (8 М)|CASCADE 4 (8 M)",
                                                      "ДИСТАНЦИИ (К0)|DISTANCES (C0)"};
         static const char* const geometry[] = {"ВЫКЛ|OFF", "ВКЛ|ON", "ВКЛ + ЛИСТВА|ON + FOLIAGE"};
-        static const char* const opacity[] = {"ЭКРАН И ГЕОМЕТРИЯ|SCREEN+GEOMETRY", "ГЕОМЕТРИЯ|GEOMETRY"};
-        static const char* const cellLight[] = {"ОДИН ЦВЕТ|ONE COLOUR", "ЦВЕТ + НАПРАВЛЕНИЕ|COLOUR + DIRECTION",
-                                                "6 НАПРАВЛЕНИЙ|6 DIRECTIONS"};
+        static const char* const cellLight[] = {"ОДИН ЦВЕТ|ONE COLOUR", "6 НАПРАВЛЕНИЙ|6 DIRECTIONS"};
         static const char* const pct5[] = {"0%", "25%", "50%", "75%", "100%"};
         static const char* const suitEnv[] = {"x4", "x8", "x16", "x32"};
         static const char* const waterFarSky[] = {"С ЭКРАНА|SCREEN", "КУБКАРТА|CUBE MAP"};
@@ -172,7 +157,7 @@
         static const char* const cubeRoomDist[] = {"10% (КАК В ИГРЕ)|10% (GAME'S)", "20%", "30%", "50%", "100%"};
         static const char* const giNear[] = {"30 М (ДО 75)|30 M (TO 75)", "40 М (ДО 100)|40 M (TO 100)", "50 М (ДО 125)|50 M (TO 125)",
                                              "62 М (ДО 155)|62 M (TO 155)"};
-        static const char* const giMethod[] = {"КОНУСЫ|CONES", "ПРОБЫ (GI v2)|PROBES (GI v2)", "СВЕТ ПРОБ, ТЕНЬ КОНУСОВ|PROBE LIGHT, CONE SHADE"};
+        static const char* const giMethod[] = {"СТАНДАРТ (КОНУСЫ)|STANDARD (CONES)", "МАКСИМУМ (ПРОБЫ + КОНУСЫ)|MAXIMUM (PROBES + CONES)"};
         static const char* const cubePicture[] = {"Num4/6: СНЯТЬ|Num4/6: TAKE", "Num4/6: СНЯТЬ|Num4/6: TAKE"};
         static const char* const cubeRate[] = {"АВТО|AUTO", "КАЖДЫЙ КАДР|EVERY FRAME", "РАЗ В 2 КАДРА|EVERY 2ND FRAME", "РАЗ В 3 КАДРА|EVERY 3RD FRAME",
                                                "РАЗ В 4 КАДРА|EVERY 4TH FRAME", "РАЗ В 6 КАДРОВ|EVERY 6TH FRAME", "РАЗ В 8 КАДРОВ|EVERY 8TH FRAME"};
@@ -234,16 +219,6 @@
             {1, "Сила GTAO вдали|GTAO far away, strength", 0, 3, 1, false, farStr, 0, nullptr,
              [] { const int v = GtaoFarStrength(); return v <= 55 ? 0 : v <= 67 ? 1 : v <= 87 ? 2 : 3; },
              [] { const int v = Gi().gtaoFarStrength; return v <= 55 ? 0 : v <= 67 ? 1 : v <= 87 ? 2 : 3; }, [](int v) { g_giControl.gtaoFarStrength = farStrs[v]; }, true, nullptr},
-            // The vegetation's AO as a whole: the defaults or as 1a94729 had it (GiControl.h ApplyAoPreset; the user, 2026-11-26).
-            {1, "Набор AO растительности|Vegetation's AO set", 0, 1, 1, true, aoPreset, 0, nullptr,
-             [] {
-                 const int scatter = g_giControl.foliageScatter.load();
-                 return LeafAo() == 0 && LeafShade() == 20 && LeafFar() == 35 && GrassOcclusion() == 100 && GtaoFarStrength() == 100 && scatter == 60 &&
-                                GtaoFarFrom() == 0 && LeafCrown() == 0 && LeafBoost() == 100
-                            ? 1
-                            : 0;
-             },
-             [] { return 0; }, [](int v) { ApplyAoPreset(v); }, true, nullptr},
             // Leaves' AO (CRYMT_GI_LEAFAO; the user, 2026-11-26: GTAO flat in leaves against the SSAO).
             {1, "Затенение растительности|Vegetation's occlusion", 0, 3, 1, true, leafAo, 0, nullptr, [] { return LeafAo(); },
              [] { return Gi().leafAo; }, [](int v) { g_giControl.leafAo = v; }, true, nullptr},
@@ -251,22 +226,6 @@
             {1, "Тени на руках, оружии, лицах|Shadows on hands, weapon, faces", 0, 1, 1, true, nearShadows, 0, nullptr,
              [] { return SssOldNear() ? 1 : 0; }, [] { return Gi().sssOldNear ? 1 : 0; }, [](int v) { g_giControl.sssOldNear = v ? 3 : 0; }, true,
              nullptr},
-            // Tree crowns' GI and GTAO across their leaves (GiSettings::leafLoose; the user, 2026-11-26: crowns boiled walking).
-            {1, "Листва: GI по кроне|Leaves: GI across crowns", 0, 1, 1, true, onOff, 0, nullptr, [] { return GiLeafLoose() > 0 ? 1 : 0; },
-             [] { return Gi().leafLoose > 0 ? 1 : 0; },
-             [](int v) {
-                 g_giControl.giLeafLoose = v ? 6 : 0;
-                 g_giControl.giLeafTemporal = v ? 90 : 0;
-                 g_giControl.gtaoLeafLoose = v ? 8 : 0;
-             },
-             true, nullptr},
-            {1, "Листва: стаб. GI на ветру|Leaves: stable GI in wind", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { return (g_giControl.giBend != 0 && g_giControl.giLeafNorm != 0) ? 1 : 0; }, [] { return 1; },
-             [](int v) {
-                 g_giControl.giBend = v;
-                 g_giControl.giLeafNorm = v;
-             },
-             true, nullptr},
             // Leaves' occlusion as the engine's SSAO gives it, dark toward the trunk (CRYMT_GI_LEAFCROWN; the user, 2026-11-26:
             // GTAO shaded the crowns evenly, speckled), and its strength (CRYMT_GI_LEAFBOOST).
             {1, "Объём крон (как SSAO)|Crown depth (as the SSAO)", 0, 4, 1, false, crown, 0, nullptr,
@@ -312,36 +271,10 @@
             {0, "GI в полную силу до|GI at full strength up to", 0, 3, 1, false, giNear, 0, nullptr,
              [] { const int v = g_giControl.giNear; return v >= 0 ? v : GiNearIndex(GiBase().terrainAoNear); },
              [] { return GiNearIndex(GiBase().terrainAoNear); }, [](int v) { g_giControl.giNear = v; }, true, nullptr},
-            // GI v2 (CRYMT_GI_PROBES): probes traced through the voxels near the camera in place of the cones.
-            {0, "Метод GI|GI method", 0, 2, 1, true, giMethod, 0, nullptr,
-             [] { const int v = g_giControl.probes; return v < 0 ? GiBase().probes : std::min(v, 2); },
-             [] { return GiBase().probes; }, [](int v) { g_giControl.probes = v; }, true, nullptr},
-            {0, "Пробы: анти-протечки и каскады|Probes: anti-leak & cascades", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { return g_giControl.probeLeak != 0 ? 1 : 0; }, [] { return 1; },
-             [](int v) {
-                 g_giControl.probeLeak = v;
-                 g_giControl.probeInit = v;
-                 g_giControl.voxInherit = v;
-             },
-             true, nullptr},
-            {0, "Пробы: глубина 14x14 вблизи|Probes: 14x14 near depth", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { return g_giControl.probeHiRes0 != 0 ? 1 : 0; }, [] { return 1; },
-             [](int v) { g_giControl.probeHiRes0 = v ? 1 : 0; }, true, nullptr},
-            {0, "Нормали из Z-prepass (v3)|Z-prepass normals (v3)", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { return g_giControl.giZNorm != 0 ? 1 : 0; }, [] { return 0; },
-             [](int v) { g_giControl.giZNorm = v ? 1 : 0; }, true, nullptr},
-            {0, "Террейн из карты высот (v3)|Terrain heightmap voxels (v3)", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { return g_giControl.voxTerrain != 0 ? 1 : 0; }, [] { return 0; },
-             [](int v) { g_giControl.voxTerrain = v ? 1 : 0; }, true, nullptr},
-            {0, "2-й отскок вокселей (v3)|Coarse-voxel 2nd bounce (v3)", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { return g_giControl.voxBounce2 != 0 ? 1 : 0; }, [] { return 0; },
-             [](int v) { g_giControl.voxBounce2 = v ? 1 : 0; }, true, nullptr},
-            {0, "Ближний SSDO отскок (v3)|Near SSDO colour bounce (v3)", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { return g_giControl.ssdoBounce != 0 ? 1 : 0; }, [] { return 0; },
-             [](int v) { g_giControl.ssdoBounce = v ? 1 : 0; }, true, nullptr},
-            {0, "Окклюзия только от неба|Sky-only occlusion", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { const int v = g_giControl.skyOcc; return v < 0 ? (GiBase().skyOcclusion ? 1 : 0) : (v ? 1 : 0); },
-             [] { return GiBase().skyOcclusion ? 1 : 0; }, [](int v) { g_giControl.skyOcc = v; }, true, nullptr},
+            // GI v2 (CRYMT_GI_PROBES): 0 = cones only (Standard), 2 = probes bounce + cones shade 0..155 m (Maximum).
+            {0, "Метод GI|GI method", 0, 1, 1, true, giMethod, 0, nullptr,
+             [] { const int v = g_giControl.probes < 0 ? GiBase().probes : g_giControl.probes.load(); return v == 0 ? 0 : 1; },
+             [] { return GiBase().probes == 0 ? 0 : 1; }, [](int v) { g_giControl.probes = v ? 2 : 0; }, true, nullptr},
             {0, "GI на дыме и пыли|GI on smoke and dust", 0, 1, 1, true, onOff, 0, nullptr,
              [] { const int v = g_giControl.particles; return v < 0 ? (GiBase().particlesGi ? 1 : 0) : v; },
              [] { return GiBase().particlesGi ? 1 : 0; }, [](int v) { g_giControl.particles = v; }, true, nullptr},
@@ -457,14 +390,6 @@
              },
              [] { return PanelNearest(ssmsRadValues, 3, static_cast<int>(GiBase().ssmsRadius * 100.0f + 0.5f)); },
              [](int v) { g_giControl.ssmsRadius = ssmsRadValues[v]; }, true, nullptr},
-            {1, "Запечённый AO: объекты|Baked AO: objects (RAM)", 0, 1, 1, true, baked, 0, nullptr, BakedGet<2>, BakedDef<2>,
-             BakedSet<2>, true, nullptr},
-            {1, "Запечённый AO: небо|Baked AO: objects' sky", 0, 1, 1, true, baked, 0, nullptr, BakedGet<4>, BakedDef<4>,
-             BakedSet<4>, true, nullptr},
-            {1, "Запечённый AO: деревья|Baked AO: under trees", 0, 1, 1, true, baked, 0, nullptr, BakedGet<8>, BakedDef<8>,
-             BakedSet<8>, true, nullptr},
-            {1, "Запечённый AO: террейн|Baked AO: terrain", 0, 1, 1, true, baked, 0, nullptr, BakedGet<16>, BakedDef<16>,
-             BakedSet<16>, true, nullptr},
             // Voxels
             {2, "Вид вокселей|Voxel view", 0, 2, 1, true, view, 0, nullptr, [] { return g_giControl.view.load(); }, [] { return 0; },
              [](int v) { g_giControl.view = v; }, true, nullptr},
@@ -477,28 +402,11 @@
              },
              [] { return GiBase().geometry ? (GiBase().geometryFoliage ? 2 : 1) : 0; }, [](int v) { g_giControl.geometry = v; }, true,
              nullptr},
-            {2, "Непрозрачность из|Opacity from", 0, 1, 1, true, opacity, 0, nullptr,
-             [] { const int v = g_giControl.voxOpacity; return v < 0 ? (GiBase().opacityGeometry ? 1 : 0) : v; },
-             [] { return GiBase().opacityGeometry ? 1 : 0; }, [](int v) { g_giControl.voxOpacity = v; }, true, nullptr},
-            // The cells' light (CRYMT_GI_DIRLIGHT): one colour for all directions, or a colour and the direction it goes
-            // out stronger (a wall lit outside stays dark inside).
-            {2, "Свет ячейки|Cell light", 0, 2, 1, true, cellLight, 0, nullptr,
-             [] { const int v = g_giControl.dirLight; return v < 0 ? GiBase().dirLight : std::min(v, 2); },
-             [] { return GiBase().dirLight; }, [](int v) { g_giControl.dirLight = v; }, true, nullptr},
-            {2, "Тени солнца (каскады)|Sun shadows (cascades)", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { return g_giControl.voxSun != 0 ? 1 : 0; }, [] { return 1; },
-             [](int v) { g_giControl.voxSun = v; }, true, nullptr},
-            {2, "Геометрические нормали|Geometric normals", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { return g_giControl.voxNormals != 0 ? 1 : 0; }, [] { return 1; },
-             [](int v) { g_giControl.voxNormals = v ? 1 : 0; }, true, nullptr},
-            {2, "Плавные каскады (без пятен)|Smooth cascades (no blotches)", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { return (g_giControl.voxCascFix != 0 && g_giControl.giNormBilat != 0) ? 1 : 0; }, [] { return 1; },
-             [](int v) {
-                 g_giControl.voxCascFix = v ? 1 : 0;
-                 g_giControl.giNormBilat = v ? 1 : 0;
-             },
-             true, nullptr},
-            {2, "2-й отскок от проб|2nd bounce from probes", 0, 3, 1, false, voxBounceNames, 0, nullptr,
+            // The cells' light (CRYMT_GI_DIRLIGHT): one colour for all directions or 6 directions.
+            {2, "Свет ячейки|Cell light", 0, 1, 1, true, cellLight, 0, nullptr,
+             [] { const int v = g_giControl.dirLight < 0 ? GiBase().dirLight : g_giControl.dirLight.load(); return v == 0 ? 0 : 1; },
+             [] { return GiBase().dirLight == 0 ? 0 : 1; }, [](int v) { g_giControl.dirLight = v ? 2 : 0; }, true, nullptr},
+            {2, "2-й отскок GI|GI 2nd bounce", 0, 3, 1, false, voxBounceNames, 0, nullptr,
              [] {
                  const int v = g_giControl.voxBounce >= 0 ? g_giControl.voxBounce.load() : GiBase().voxBounce;
                  return std::min(std::max((v + 7) / 15, 0), 3);

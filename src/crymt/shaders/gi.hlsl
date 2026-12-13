@@ -65,10 +65,9 @@ Texture3D<float3> sixTex[24] : register(t17);
 // through t1.
 Texture2D<float4> probeTex : register(t41);
 Texture2D<float4> probeDepthTex : register(t42);
-Texture2D<float4> giFoliageTex : register(t43); // the z-prepass's foliage mask (.r: 1 leaves, 0.6 grass, 0.3 skin) + oct world normal (.gb) + valid (.a)
+Texture2D<float> giFoliageTex : register(t43); // the z-prepass's foliage mask (1 leaves, 0.6 grass; null: none): the crowns' filter
 Texture2D<float2> giBendTex : register(t44);   // the bent vegetation's screen move (before minus now per 1/60 s; null: none), GTAO's history
 RWTexture2D<float4> probeDepthOut : register(u1);
-RWTexture2D<float4> ssdoPrev : register(u2);
 // The cones' light matched to the probes' past the probe grid (the user, 2026-11-14: near the probes lit, the cones
 // beyond were darker, a band in the picture). In the second table after the textures (u3). [0..2] / [3..5]: the sums of
 // the probes' and the cones' light (luminance x 4096) and a count over sampled pixels where both are traced (the probe
@@ -181,71 +180,6 @@ float3 OctDecode(float2 o)
     if (n.z < 0)
         n.xy = (1 - abs(n.yx)) * float2(n.x >= 0 ? 1.0 : -1.0, n.y >= 0 ? 1.0 : -1.0);
     return normalize(n);
-}
-
-float3 WorldToViewNorm(float3 Nw)
-{
-    float3 Ne = Nw.x * toWorldX.xyz + Nw.y * toWorldY.xyz + Nw.z * toWorldZ.xyz;
-    return normalize(float3(Ne.x, Ne.y, -Ne.z));
-}
-
-float3 FaceNormalWorld(float3 Nw, float3 toEye, bool twoSided)
-{
-    float nd = dot(Nw, toEye);
-    if (nd < 0.0)
-    {
-        Nw = -Nw;
-        nd = -nd;
-    }
-    if (nd < 0.02)
-        return normalize(Nw + toEye * (0.02 - nd));
-    return Nw;
-}
-
-float3 FaceNormalView(float3 N, float3 P, bool twoSided)
-{
-    const float3 toEye = normalize(-P);
-    float nd = dot(N, toEye);
-    if (nd < 0.0)
-    {
-        N = -N;
-        nd = -nd;
-    }
-    if (nd < 0.02)
-        return normalize(N + toEye * (0.02 - nd));
-    return N;
-}
-
-float3 GuardZNorm(float3 Nz, float3 Ndepth, bool hasDepth)
-{
-    if (hasDepth)
-    {
-        float d = dot(Nz, Ndepth);
-        if (d < 0.0)
-        {
-            Nz = -Nz;
-            d = -d;
-        }
-        if (d < 0.20)
-            return Ndepth;
-    }
-    return Nz;
-}
-
-float3 GuardZNormGtao(float3 Nz, float3 Ndepth, bool hasDepth)
-{
-    if (hasDepth)
-    {
-        float d = dot(Nz, Ndepth);
-        if (d < 0.0)
-        {
-            Nz = -Nz;
-            d = -d;
-        }
-        float blend = smoothstep(0.80, 0.95, d);
-        return normalize(lerp(Ndepth, Nz, blend));
-    }
-    return Nz;
 }
 
 // The scene colour can hold NaN or infinity, and min/max turn those into the clamp value (white dots); once in the
@@ -1415,20 +1349,12 @@ void trace(uint3 id : SV_DispatchThreadID)
             float3 Pw = float3(dot(float4(Pe, 1), toWorldX), dot(float4(Pe, 1), toWorldY), dot(float4(Pe, 1), toWorldZ));
             float3 Nw = normalize(float3(dot(Ne, toWorldX.xyz), dot(Ne, toWorldY.xyz), dot(Ne, toWorldZ.xyz)));
             const int2 fpx = clamp(int2(uv * fullSize), 0, int2(fullSize) - 1);
-            const float4 folZ = giFoliageTex.Load(int3(fpx, 0));
-            const bool leafTrace = ((options & (1u << 25)) != 0) && folZ.r > 0.8;
-            const bool useZNorm = ((uint)options & (1u << 30)) != 0;
+            const bool leafTrace = ((options & (1u << 25)) != 0) && giFoliageTex.Load(int3(fpx, 0)) > 0.8;
             const float3 toEye = normalize(float3(toWorldX.w, toWorldY.w, toWorldZ.w) - Pw);
-            const float3 NwDepth = Nw;
             if (leafTrace)
             {
                 Nw = normalize(float3(0, 0, 0.8) + toEye * 0.2);
                 thin = false;
-            }
-            else if (useZNorm && folZ.a > 0.5)
-            {
-                const float3 Nz = GuardZNorm(OctDecode(folZ.gb * 2.0 - 1.0), NwDepth, true);
-                Nw = FaceNormalWorld(Nz, toEye, folZ.r > 0.5);
             }
             float3 T = normalize(cross(abs(Nw.z) < 0.9 ? float3(0, 0, 1) : float3(1, 0, 0), Nw));
             float3 B = cross(Nw, T);
@@ -1630,7 +1556,6 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
         g_filtPos[ly][lx] = vp;
     }
     GroupMemoryBarrierWithGroupSync();
-    const bool useZNorm = ((uint)options & (1u << 30)) != 0;
     [loop] for (uint nIdx = gi; nIdx < 144; nIdx += 64)
     {
         const int ny = (int)(nIdx / 12);
@@ -1640,8 +1565,6 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
         float3 N = 0;
         if (pc.x < 1e8)
         {
-            float3 Ndepth = 0;
-            bool hasDepth = false;
             const float3 pr = g_filtPos[p.y][p.x + 1], pl = g_filtPos[p.y][p.x - 1];
             const float3 pd = g_filtPos[p.y + 1][p.x], pu = g_filtPos[p.y - 1][p.x];
             const bool okR = pr.x < 1e8, okL = pl.x < 1e8, okD = pd.x < 1e8, okU = pu.x < 1e8;
@@ -1653,26 +1576,11 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
                 const float len2 = dot(cr, cr);
                 if (len2 > 1e-12)
                 {
-                    Ndepth = cr * rsqrt(len2);
-                    if (dot(Ndepth, pc) > 0)
-                        Ndepth = -Ndepth;
-                    hasDepth = true;
+                    N = cr * rsqrt(len2);
+                    if (dot(N, pc) > 0)
+                        N = -N;
                 }
             }
-            if (useZNorm)
-            {
-                const int2 gp = clamp(gBase + p, 0, int2(giSize) - 1);
-                const float4 folZ = giFoliageTex.Load(int3(clamp(int2(GiDepthUv(gp) * fullSize), 0, int2(fullSize) - 1), 0));
-                if (folZ.a > 0.5)
-                {
-                    const float3 Nz = GuardZNorm(WorldToViewNorm(OctDecode(folZ.gb * 2.0 - 1.0)), Ndepth, hasDepth);
-                    N = FaceNormalView(Nz, pc, folZ.r > 0.5);
-                }
-                else
-                    N = Ndepth;
-            }
-            else
-                N = Ndepth;
         }
         g_filtNormZ[ny][nx] = float4(N, pc.z);
     }
@@ -1695,7 +1603,7 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
     float zmin = zc, zmax = zc;
     float4 own = srcTex.SampleLevel(pointClamp, uv, 0);
     const uint leafLoose = ((uint)visAreas[kProbeOptions].x >> 15) & 15;
-    const float maskValC = giFoliageTex.Load(int3(clamp(int2(GiDepthUv(id.xy) * fullSize), 0, int2(fullSize) - 1), 0)).r;
+    const float maskValC = giFoliageTex.Load(int3(clamp(int2(GiDepthUv(id.xy) * fullSize), 0, int2(fullSize) - 1), 0));
     const bool leafC = leafLoose != 0 && maskValC > 0.8;
     const bool anyLeafC = maskValC > 0.5;
     const bool normBilat = ((uint)options & (1u << 29)) != 0;
@@ -1713,7 +1621,7 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
                 zmax = max(zmax, zs);
             }
             float tz = 0.03 * zc + 0.05;
-            const float maskValS = giFoliageTex.Load(int3(clamp(int2(GiDepthUv(int2(id.xy) + int2(x, y)) * fullSize), 0, int2(fullSize) - 1), 0)).r;
+            const float maskValS = giFoliageTex.Load(int3(clamp(int2(GiDepthUv(int2(id.xy) + int2(x, y)) * fullSize), 0, int2(fullSize) - 1), 0));
             if (leafC && maskValS > 0.8)
                 tz *= leafLoose;
             float w = exp(-abs(zs - zc) / tz) * spatial;
@@ -1806,7 +1714,7 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
     float4 result = current;
     // Leaves' own history weight (visAreas[kProbeOptions].x >> 5, percent; CRYMT_GI_LEAFTEMPORAL), the foliage mask at this texel.
     const uint leafTemporal = ((uint)visAreas[kProbeOptions].x >> 5) & 127;
-    if (history > 0 && leafTemporal > 0 && giFoliageTex.Load(int3(GiDepthUv(id.xy) * fullSize, 0)).r > 0.8)
+    if (history > 0 && leafTemporal > 0 && giFoliageTex.Load(int3(GiDepthUv(id.xy) * fullSize, 0)) > 0.8)
         history = leafTemporal * 0.01;
     if (history > 0 && Finite(previous))
         result = lerp(current, clamp(previous, current - 1.5 * sigma - 0.01, current + 1.5 * sigma + 0.01), history);
@@ -1842,22 +1750,6 @@ float3 UpNormalAt(int2 lp)
     return dot(N, pc) > 0 ? -N : N;
 }
 
-float3 UpNormalForPx(int2 fpx, int2 lp, float3 P, bool useZNorm)
-{
-    const float3 Ndepth = UpNormalAt(lp);
-    if (useZNorm)
-    {
-        const float4 folZ = giFoliageTex.Load(int3(clamp(fpx, 0, int2(fullSize) - 1), 0));
-        if (folZ.a > 0.5)
-        {
-            const bool hasDepth = dot(Ndepth, Ndepth) > 0.5;
-            const float3 Nz = GuardZNorm(WorldToViewNorm(OctDecode(folZ.gb * 2.0 - 1.0)), Ndepth, hasDepth);
-            return FaceNormalView(Nz, P, folZ.r > 0.5);
-        }
-    }
-    return Ndepth;
-}
-
 [numthreads(8, 8, 1)]
 void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
@@ -1874,7 +1766,6 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
     const int f = GiScale();
     const int2 gTile0 = (int2(gid.xy) * 8) / max(f, 1) - 1;
     const bool normBilat = ((uint)options & (1u << 29)) != 0;
-    const bool useZNorm = ((uint)options & (1u << 30)) != 0;
     if (normBilat && f > 1)
     {
         if (gi < 36u)
@@ -1884,9 +1775,9 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
             const int2 gPx = min(gCoord * f, int2(fullSize) - 1);
             const int2 gLp = gPx - uBase;
             float4 gn = 0;
-            if (all(gLp >= 1) && all(gLp <= 14) && g_upPos[gLp.y][gLp.x].z > 0 && giFoliageTex.Load(int3(gPx, 0)).r <= 0.5)
+            if (giFoliageTex.Load(int3(gPx, 0)) <= 0.5)
             {
-                const float3 Ns = UpNormalForPx(gPx, gLp, g_upPos[gLp.y][gLp.x], useZNorm);
+                const float3 Ns = UpNormalAt(gLp);
                 if (dot(Ns, Ns) > 0.5)
                     gn = float4(Ns, 1.0);
             }
@@ -1922,10 +1813,8 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
     float tolerance = 0.03 * z + 0.05;
     int2 g0 = int2(id.xy) / f;
     int2 r = int2(id.xy) - g0 * f;
-    const bool anyLeafC = normBilat && giFoliageTex.Load(int3(id.xy, 0)).r > 0.5;
-    const int2 cLp = int2(id.xy) - uBase;
-    const float3 cPos = (all(cLp >= 0) && all(cLp <= 15) && g_upPos[cLp.y][cLp.x].z > 0) ? g_upPos[cLp.y][cLp.x] : ViewPosAt((id.xy + 0.5) / fullSize, d);
-    const float3 Nc = (normBilat && !anyLeafC) ? UpNormalForPx(int2(id.xy), cLp, cPos, useZNorm) : 0;
+    const bool anyLeafC = normBilat && giFoliageTex.Load(int3(id.xy, 0)) > 0.5;
+    const float3 Nc = (normBilat && !anyLeafC) ? UpNormalAt(int2(id.xy) - uBase) : 0;
     const bool hasNc = normBilat && !anyLeafC && dot(Nc, Nc) > 0.5;
     float4 sum = 0;
     float weights = 0, nearest = 1e30;
@@ -1953,10 +1842,9 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
                 }
                 else
                 {
-                    const int2 gLp = g - uBase;
-                    if (all(gLp >= 1) && all(gLp <= 14) && g_upPos[gLp.y][gLp.x].z > 0 && giFoliageTex.Load(int3(g, 0)).r <= 0.5)
+                    if (giFoliageTex.Load(int3(g, 0)) <= 0.5)
                     {
-                        const float3 Ns = UpNormalForPx(g, gLp, g_upPos[gLp.y][gLp.x], useZNorm);
+                        const float3 Ns = UpNormalAt(g - uBase);
                         if (dot(Ns, Ns) > 0.5)
                             gn = float4(Ns, 1.0);
                     }
@@ -2139,32 +2027,20 @@ void gtao(uint3 id : SV_DispatchThreadID)
     float d0 = depthTex.Load(int3(px, 0));
     if (d0 < kWeaponDepth || d0 >= 0.99999)
     {
-        outTex[id.xy] = float4(0, 0, 0, 0);
+        distOut[id.xy] = 0;
         return;
     }
     float3 P = ViewPosAt(uv, d0);
     int2 lim = int2(fullSize) - 1;
-    const bool useZNorm = ((uint)options & (1u << 30)) != 0;
-    const bool useSsdo = ((uint)options & 0x80000000u) != 0u;
-    const float4 folZ = giFoliageTex.Load(int3(px, 0));
     float3 pr = ViewPosAt((min(px + int2(1, 0), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(1, 0), lim), 0)));
     float3 pl = ViewPosAt((max(px - int2(1, 0), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(1, 0), 0), 0)));
     float3 pd = ViewPosAt((min(px + int2(0, 1), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(0, 1), lim), 0)));
     float3 pu = ViewPosAt((max(px - int2(0, 1), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(0, 1), 0), 0)));
     float3 dx = abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl;
     float3 dy = abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu;
-    float3 cr = cross(dx, dy);
-    float crLen2 = dot(cr, cr);
-    bool hasDepth = crLen2 > 1e-12;
-    float3 Ndepth = hasDepth ? cr * rsqrt(crLen2) : float3(0, 0, -1);
-    if (hasDepth && dot(Ndepth, P) > 0)
-        Ndepth = -Ndepth;
-    float3 N = Ndepth;
-    if (useZNorm && folZ.a > 0.5)
-    {
-        const float3 Nz = GuardZNormGtao(WorldToViewNorm(OctDecode(folZ.gb * 2.0 - 1.0)), Ndepth, hasDepth);
-        N = FaceNormalView(Nz, P, folZ.r > 0.5);
-    }
+    float3 N = normalize(cross(dx, dy));
+    if (dot(N, P) > 0)
+        N = -N;
     // The radius grows with the distance as the engine's SSAO's does (1 + z / 8 m: from some metres on a constant part of the
     // screen; recesses of far mountains): motionParams.z per metre, 0 not.
     float gR = (motionParams.x > 0 ? motionParams.x : radius) * (1 + P.z * motionParams.z);
@@ -2172,7 +2048,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
     float radiusPx = length(gRUv * fullSize);
     if (radiusPx < 2)
     {
-        outTex[id.xy] = float4(0, 0, 0, 0);
+        distOut[id.xy] = 0;
         return;
     }
     // A fixed pattern (the 4x4 blur averages it away), the same every frame: turns that moved per frame for DLAA to
@@ -2189,9 +2065,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
     // motionParams.y for this pass (below): >> 21, the grass blades as occluders in quarters (they let light through).
     const float grassOpacity = (float)((asuint(motionParams.y) >> 21) & 7u) * 0.25;
     const int slices = 2, gsteps = 6;
-    const bool ssdoEligible = useSsdo && folZ.r <= 0.5 && P.z < 35.0;
     float vis = 0;
-    float3 ssdoSum = 0;
     [unroll] for (int k = 0; k < slices; k++)
     {
         float a = (k + rot) * (3.14159265 / slices);
@@ -2220,39 +2094,17 @@ void gtao(uint3 id : SV_DispatchThreadID)
                 if (sd < kWeaponDepth)
                     continue;
                 // Foliage occludes nothing (options 2^22), or grass in part (grassOpacity: a dark band at its foot whole, none flat).
-                float m = giFoliageTex.Load(int3(spx, 0)).x;
+                float m = srcTex.Load(int3(spx, 0)).x;
                 if (((uint)options & 4194304) ? m > 0.5 : (m > 0.5 && m < 0.8 && grassOpacity <= 0))
                     continue;
                 float3 dv = ViewPosAt((spx + 0.5) / fullSize, sd) - P;
                 float dist = length(dv);
-                if (useZNorm && hasDepth && dot(dv, Ndepth) <= 0.015 * dist)
-                    continue;
                 float wgt = saturate(dist * falloffMul + falloffAdd) * (m > 0.5 && m < 0.8 ? grassOpacity : 1);
                 float shc = lerp(side == 0 ? low0 : low1, dot(dv / max(dist, 1e-5), Vv), wgt);
-                float prevHc = (side == 0) ? hc0 : hc1;
                 if (side == 0)
                     hc0 = max(hc0, shc);
                 else
                     hc1 = max(hc1, shc);
-                if (ssdoEligible && shc > prevHc && dist > 0.12 && dist < 2.0)
-                {
-                    float3 sP = P + dv;
-                    float4 spClip = mul(float4(sP.xy, -sP.z, 1), reproj);
-                    float2 spUv = float2(spClip.x, -spClip.y) / max(spClip.w, 1e-5) * 0.5 + 0.5;
-                    if (spClip.w > 0 && all(spUv >= 0) && all(spUv <= 1))
-                    {
-                        float3 sc = srcTex.SampleLevel(linearClamp, spUv, 0).rgb;
-                        if (all((asuint(sc) & 0x7f800000u) != 0x7f800000u))
-                        {
-                            sc = clamp(sc, 0.0, 2.5);
-                            float dh = shc - prevHc;
-                            float ndl = saturate(dot(dv / max(dist, 1e-5), N));
-                            float nearW = smoothstep(2.0, 0.8, dist) * smoothstep(0.08, 0.20, dist);
-                            float occlM = (m > 0.5) ? 0.25 : 1.0;
-                            ssdoSum += sc * (dh * ndl * nearW * wgt * occlM);
-                        }
-                    }
-                }
             }
         }
         float h0 = -acos(clamp(hc1, -1, 1)), h1 = acos(clamp(hc0, -1, 1));
@@ -2269,7 +2121,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
     // the depth out of tree crowns at 20-30 m, the user 2026-11-26; grass and the rest as they were: grass darker else).
     const uint leafBits = asuint(motionParams.y);
     const float leafShade = (leafBits & 127) / 100.0, leafFar = ((leafBits >> 7) & 127) / 100.0;
-    const float foliage = folZ.r; // 1 leaves, 0.6 grass, 0.3 skin
+    const float foliage = srcTex.Load(int3(px, 0)).x; // 1 leaves, 0.6 grass, 0.3 skin
     const bool leafPx = foliage > 0.5;
     // (>> 14 & 127: the grass's quarters sit above at 2^21; read with them, 9929ff4 to 2026-11-26, the leaves' far weakenings
     // started at 286 m with the grass at 50 % - never -, and grass at 0 lightened the far crowns: the user saw it.)
@@ -2289,7 +2141,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
             const float ca = ci * 2.3999632 + rot * 6.2831853;
             const int2 spx = clamp(int2((uv + float2(cos(ca), sin(ca)) * sqrt((ci + 0.5) / 12) * cRUv) * fullSize), 0, lim);
             const float sd = depthTex.Load(int3(spx, 0));
-            if (sd < kWeaponDepth || giFoliageTex.Load(int3(spx, 0)).x < 0.8)
+            if (sd < kWeaponDepth || srcTex.Load(int3(spx, 0)).x < 0.8)
                 continue;
             const float dz = P.z - depthParams.y / (sd + depthParams.x); // > 0: leaves nearer there
             covered += saturate(dz / (0.15 * cR)) * saturate(2 - dz / (2 * cR));
@@ -2309,9 +2161,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
         occlusion = saturate(occlusion * ((bits >> 11) & 255) / 100.0);
     if (((uint)options & 8388608) && leafPx)
         occlusion *= lerp(1, leafShade, saturate(historyTex.Load(int3(px, 0)).x));
-    float camFade = 1.0 - smoothstep(20.0, 35.0, P.z);
-    float3 ssdoBounce = ssdoEligible ? (ssdoSum / slices) * camFade : 0;
-    outTex[id.xy] = float4(occlusion, ssdoBounce);
+    distOut[id.xy] = occlusion;
 }
 
 // The 4x4 blur (the pattern's size), depth-aware, then blended with the previous frame's (t2, reprojected with the
@@ -2327,23 +2177,19 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
     int2 lim = int2(fullSize) - 1;
     int2 pc = min(int2(id.xy) * aoS, lim);
     float dc = depthTex.Load(int3(pc, 0));
-    const bool useSsdo = ((uint)options & 0x80000000u) != 0u;
     if (dc < kWeaponDepth || dc >= 0.99999)
     {
         outTex[id.xy] = float4(0, 0, 0, 0);
-        if (useSsdo)
-            probeDepthOut[id.xy] = 0;
         return;
     }
     float zc = ZAt(pc);
     float sum = 0, sum2 = 0, weights = 0;
-    float3 sSum = 0, sSum2 = 0;
     float zmin = zc, zmax = zc; // the 3x3 around: the distances a jittered frame shows here (a leaf's edge, its background)
     // Tree crowns (the foliage mask, t43; visAreas[kProbeOptions].x >> 19: CRYMT_GI_GTAOLEAFLOOSE): among leaves the distances'
     // tolerance x aoLoose for the blur and the history, as the GI filter's (a texel's depth sample is a leaf in front or the
     // crown's inside behind it by turns under the jitter).
     const uint aoLoose = ((uint)visAreas[kProbeOptions].x >> 19) & 15;
-    const bool leafC = aoLoose != 0 && giFoliageTex.Load(int3(pc, 0)).r > 0.8;
+    const bool leafC = aoLoose != 0 && giFoliageTex.Load(int3(pc, 0)) > 0.8;
     [unroll] for (int y = -2; y <= 1; y++)
         [unroll] for (int x = -2; x <= 1; x++)
         {
@@ -2359,26 +2205,17 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
                 zmax = max(zmax, zp);
             }
             float tz = 0.02 * zc + 0.05;
-            if (leafC && giFoliageTex.Load(int3(p, 0)).r > 0.8)
+            if (leafC && giFoliageTex.Load(int3(p, 0)) > 0.8)
                 tz *= aoLoose;
             float w = exp(-abs(zp - zc) / tz);
-            float4 rawV = srcTex.Load(int3(t, 0));
-            float v = rawV.x;
+            float v = srcTex.Load(int3(t, 0)).x;
             sum += v * w;
             sum2 += v * v * w;
-            if (useSsdo)
-            {
-                sSum += rawV.yzw * w;
-                sSum2 += rawV.yzw * rawV.yzw * w;
-            }
             weights += w;
         }
     float current = weights > 0 ? sum / weights : 0;
     float sigma = weights > 0 ? sqrt(max(sum2 / weights - current * current, 0)) : 0;
     float result = current;
-    float3 sCur = useSsdo && weights > 0 ? sSum / weights : 0;
-    float3 sSig = useSsdo && weights > 0 ? sqrt(max(sSum2 / weights - sCur * sCur, 0)) : 0;
-    float3 sRes = sCur;
     if (temporal > 0 && AoHistory())
     {
         float3 V = ViewPosAt((pc + 0.5) / fullSize, dc);
@@ -2399,7 +2236,6 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
             const int2 t0 = int2(floor(tp));
             const float2 fr = tp - t0;
             float hsum = 0, hw = 0;
-            float3 sHsum = 0;
             [unroll] for (int j = 0; j < 4; j++)
             {
                 const int2 o = int2(j & 1, j >> 1);
@@ -2412,8 +2248,6 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
                 const bool same = abs(h.y - prevClip.w) < tol || (motionParams.x > 0.5 && h.y > zmin - tol && h.y < zmax + tol);
                 const float bw = (o.x ? fr.x : 1 - fr.x) * (o.y ? fr.y : 1 - fr.y) * (same ? 1.0 : 0.0);
                 hsum += h.x * bw;
-                if (useSsdo)
-                    sHsum += ssdoPrev[t].rgb * bw;
                 hw += bw;
             }
             // the weight: visAreas[kProbeOptions].w (CRYMT_GI_GTAOHISTORY / the AO page's "Накопление GTAO"; was 0.9)
@@ -2421,19 +2255,10 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
             // the clamp: this frame's spread x motionParams.y (1.5 until 2026-11-26)
             const float spread = motionParams.y * sigma + 0.03;
             if (hw > 0.05)
-            {
                 result = lerp(current, clamp(hsum / hw, current - spread, current + spread), w * saturate(hw * 2));
-                if (useSsdo)
-                {
-                    const float3 sSpread = motionParams.y * sSig + 0.015;
-                    sRes = lerp(sCur, clamp(sHsum / hw, sCur - sSpread, sCur + sSpread), w * saturate(hw * 2));
-                }
-            }
         }
     }
     outTex[id.xy] = float4(result, zc, 0, 0);
-    if (useSsdo)
-        probeDepthOut[id.xy] = float4(sRes, 0);
 }
 
 // On the full-size GI (u0, read and written): the occlusion of the half-size texels around the pixel (bilinear times
@@ -2454,8 +2279,6 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
     int2 t0 = int2(floor(tc));
     float2 f = tc - t0;
     float sum = 0, weights = 0;
-    float3 sSum = 0;
-    const bool useSsdo = ((uint)options & 0x80000000u) != 0u;
     [unroll] for (int j = 0; j < 4; j++)
     {
         int2 o = int2(j & 1, j >> 1);
@@ -2463,8 +2286,6 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
         float bil = (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y);
         float w = bil * (exp(-abs(ZAt(min(t * 2, lim)) - z) / (0.02 * z + 0.05)) + 1e-3);
         sum += srcTex.Load(int3(t, 0)).x * w;
-        if (useSsdo)
-            sSum += historyTex.Load(int3(t, 0)).rgb * w;
         weights += w;
     }
     float ao = saturate((AoScale() == 1 ? srcTex.Load(int3(id.xy, 0)).x : sum / max(weights, 1e-5)) * motionParams.y);
@@ -2477,7 +2298,7 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
     // bright, the user). motionParams.z for this pass: the leaves' factor + 4 x floor(the grass's x 100).
     // + 4096 x floor(the leaves' bounce factor x 100): the leaves' bounce light apart from their occlusion
     // (CRYMT_GI_FOLIAGEBOUNCE; the user, 2026-11-14: bounce +50% overall, -50% on the leaves).
-    float mask = giFoliageTex.Load(int3(id.xy, 0)).x;
+    float mask = historyTex.Load(int3(id.xy, 0)).x;
     if (mask > 0.5)
     {
         float b100 = floor(motionParams.z / 4096);
@@ -2496,13 +2317,7 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
         if (mask >= 0.8)
             share = 1 - (1 - share) / (1 - motionParams.x * share);
     }
-    float3 ssdo = 0;
-    if (useSsdo && mask <= 0.5)
-    {
-        ssdo = AoScale() == 1 ? historyTex.Load(int3(id.xy, 0)).rgb : sSum / max(weights, 1e-5);
-        ssdo = all((asuint(ssdo) & 0x7f800000u) != 0x7f800000u) ? clamp(ssdo, 0.0, 2.0) : 0;
-    }
-    outTex[id.xy] = float4(g.rgb * (1 - ao) + ssdo * (0.40 * (1.0 - 0.5 * ao)), 1 - (1 - share) * (1 - ao) + 2 * flags);
+    outTex[id.xy] = float4(g.rgb * (1 - ao), 1 - (1 - share) * (1 - ao) + 2 * flags);
 }
 
 // The sun's visibility from a point (the particles' volumes): a ray towards it through the finest level that holds each

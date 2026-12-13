@@ -178,7 +178,6 @@
         D3D12_RESOURCE_DESC rd = res->GetDesc();
         const bool rg = rd.Format == DXGI_FORMAT_R16G16_FLOAT;
         const bool r8 = rd.Format == DXGI_FORMAT_R8_UNORM;
-        const bool r10a2 = rd.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
         const bool rgba8 = rd.Format == DXGI_FORMAT_R8G8B8A8_UNORM || rd.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS;
         const bool r16f = rd.Format == DXGI_FORMAT_R16_FLOAT;
         const bool r32f = rd.Format == DXGI_FORMAT_R32_FLOAT;
@@ -187,7 +186,7 @@
             kind = 9; // one half per texel, raw (the DLSS bias mask)
         if (r32f && !raw)
             kind = 10; // one float per texel, raw (the GI's distances)
-        if (rd.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && rd.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS && !rg && !r8 && !r10a2 && !rgba8 && !r16f &&
+        if (rd.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && rd.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS && !rg && !r8 && !rgba8 && !r16f &&
             !r32f)
         {
             Log("capture: %s format %d not dumped", name, static_cast<int>(rd.Format));
@@ -195,8 +194,6 @@
         }
         if (rg && !raw)
             kind = 3; // motion vectors
-        if (r10a2 && kind != 6 && !raw)
-            kind = 12; // packed foliage mask (.r) + oct world normal (.gb) + valid (.a)
         if ((r8 || rgba8) && kind != 6 && !raw)
             kind = r8 ? 4 : 5; // one channel (the screen-space shadows; the shadow mask's red: the sun)
         PendingDump d{nullptr, {}, name, kind};
@@ -296,41 +293,6 @@
                 if (f)
                     fclose(f);
                 Log("capture: %s mean %.4f, over 0.5 %.2f%% (%ux%u)", d.name.c_str(), sum / 255.0 / (double(w) * h), 100.0 * over / (double(w) * h), w, h);
-                d.rb->Unmap(0, nullptr);
-                p = nullptr;
-            }
-            else if (d.kind == 12 && SUCCEEDED(d.rb->Map(0, nullptr, &p)) && p)
-            {
-                // R10G10B10A2_UNORM: extract R foliage mask into <name>.pgm and report znorm coverage (A >= 2).
-                const UINT w = d.fp.Footprint.Width, h = d.fp.Footprint.Height;
-                char path[MAX_PATH];
-                snprintf(path, sizeof(path), "%s%s_%s.pgm", CryMTCapture("").c_str(), m_dumpTag.c_str(), d.name.c_str());
-                FILE* f = nullptr;
-                fopen_s(&f, path, "wb");
-                if (f)
-                    fprintf(f, "P5\n%u %u\n255\n", w, h);
-                std::vector<uint8_t> row(w);
-                double sum = 0;
-                uint64_t over = 0, hasNorm = 0;
-                for (UINT y = 0; y < h; y++)
-                {
-                    const uint32_t* src = reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(p) + static_cast<size_t>(y) * d.fp.Footprint.RowPitch);
-                    for (UINT x = 0; x < w; x++)
-                    {
-                        const uint32_t v = src[x];
-                        const uint32_t r10 = v & 1023u;
-                        row[x] = static_cast<uint8_t>((r10 * 255u + 511u) / 1023u);
-                        sum += r10 / 1023.0;
-                        over += r10 > 511u;
-                        hasNorm += (v >> 30) >= 2u;
-                    }
-                    if (f)
-                        fwrite(row.data(), 1, w, f);
-                }
-                if (f)
-                    fclose(f);
-                Log("capture: %s mean %.4f, over 0.5 %.2f%%, znorm %.2f%% (%ux%u)", d.name.c_str(), sum / (double(w) * h), 100.0 * over / (double(w) * h),
-                    100.0 * hasNorm / (double(w) * h), w, h);
                 d.rb->Unmap(0, nullptr);
                 p = nullptr;
             }
