@@ -877,6 +877,18 @@
         lines.push_back({Wide(ru ? "Num7/9 вкладка  Num8/2 строка  Num4/6 значение" : "Num7/9 tab  Num8/2 row  Num4/6 value"), L"", dim,
                          dim, false});
         lines.push_back({Wide(ru ? "Num5 сброс  Num+/- время  Num/ скрыть" : "Num5 default  Num+/- time  Num/ hide"), L"", dim, dim, false});
+        {
+            const float tod = g_giControl.timeOfDay;
+            char todBuf[48];
+            if (tod >= 0.0f)
+            {
+                const int mins = static_cast<int>(tod * 60.0f + 0.5f) % (24 * 60);
+                snprintf(todBuf, sizeof(todBuf), ru ? "Время суток: %02d:%02d" : "Time of day: %02d:%02d", mins / 60, mins % 60);
+            }
+            else
+                snprintf(todBuf, sizeof(todBuf), ru ? "Время суток: ?" : "Time of day: ?");
+            lines.push_back({Wide(todBuf), L"", title, title, false});
+        }
         std::wstring text;
         for (const Line& l : lines)
             text += l.left + L"|" + l.right + (l.rc == changed ? L"*" : L"") + (l.bar ? L"#" : L"") + L"\n";
