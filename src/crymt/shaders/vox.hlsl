@@ -747,7 +747,24 @@ float4 SampleCoarseMip(int kUp, float3 X, float mip)
                       coarseVox[2].SampleLevel(linearWrap, uvw, mip);
 }
 
-float3 VoxCoarseBounce(float3 P, float3 N)
+float3 SampleCoarseSixMip(int kUp, float3 X, float mip, float3 toward)
+{
+    if (kUp != voxExtraFlags.x + 1)
+        return SampleCoarseMip(kUp, X, mip).rgb;
+    const float vsUp = voxelSize * 2.0;
+    const float n = gridMin.w;
+    const float3 gUp = coarseGrid[kUp].xyz;
+    if (any(X <= (gUp + 2.0) * vsUp) || any(X >= (gUp + n - 2.0) * vsUp))
+        return 0;
+    const float3 uvw = X / (vsUp * n);
+    const float3 t2 = toward * toward;
+    const float3 sx = toward.x >= 0 ? coarseSix[0].SampleLevel(linearWrap, uvw, mip) : coarseSix[1].SampleLevel(linearWrap, uvw, mip);
+    const float3 sy = toward.y >= 0 ? coarseSix[2].SampleLevel(linearWrap, uvw, mip) : coarseSix[3].SampleLevel(linearWrap, uvw, mip);
+    const float3 sz = toward.z >= 0 ? coarseSix[4].SampleLevel(linearWrap, uvw, mip) : coarseSix[5].SampleLevel(linearWrap, uvw, mip);
+    return sx * t2.x + sy * t2.y + sz * t2.z;
+}
+
+float3 VoxCoarseBounce(float3 P, float3 N, float roof)
 {
     const int kUp = voxExtraFlags.x + 1;
     if (kUp > 3 || coarseGrid[kUp].w < 0.5)
@@ -768,32 +785,50 @@ float3 VoxCoarseBounce(float3 P, float3 N)
     const float w[5] = {1.0, 0.65, 0.65, 0.65, 0.65};
     const float3 O = P + N * (1.25 * voxelSize);
     float3 acc = 0;
-    [unroll] for (int i = 0; i < 5; i++)
+    [loop] for (int i = 0; i < 5; i++)
     {
         const float3 d = dirs[i];
-        const int3 cNear = (int3)floor((P + d * voxelSize) / voxelSize);
-        if (all(cNear >= g) && all(cNear < g + nGrid) && voxels[Wrap(cNear)].a > 0.85)
+        bool nearBlocked = false;
+        const int maxNear = (roof > 0.5 && d.z > 0.55) ? 3 : 2;
+        [loop] for (int ns = 1; ns <= maxNear; ns++)
+        {
+            const int3 cNear = (int3)floor((P + d * (ns * voxelSize)) / voxelSize);
+            if (all(cNear >= g) && all(cNear < g + nGrid) && voxels[Wrap(cNear)].a > 0.80)
+            {
+                nearBlocked = true;
+                break;
+            }
+        }
+        if (nearBlocked)
             continue;
-        const float3 X1 = O + d * (2.5 * voxelSize);
-        const float3 X2 = O + d * (5.5 * voxelSize);
-        if (VoxInVisArea(X1, 0.25) != cellInVis)
-            continue;
-        const float4 s1 = SampleCoarseMip(kUp, X1, 1.0);
-        const bool ok2 = (VoxInVisArea(X2, 0.25) == cellInVis);
-        const float4 s2 = ok2 ? SampleCoarseMip(kUp, X2, 2.0) : 0;
-        const float3 c = s1.rgb + (1.0 - saturate(s1.a)) * s2.rgb;
+        float3 c = 0;
+        float trans = 1.0;
+        [loop] for (int j = 0; j < 2; j++)
+        {
+            if (j == 1 && (trans < 0.05 || (roof > 0.5 && d.z > 0.45)))
+                break;
+            const float distV = (j == 0) ? 2.5 : 5.5;
+            const float mipJ = (j == 0) ? 1.0 : 2.0;
+            const float3 X = O + d * (distV * voxelSize);
+            if (VoxInVisArea(X, 0.25) != cellInVis)
+                break;
+            const float4 sj = SampleCoarseMip(kUp, X, mipJ);
+            const float3 rgbj = (voxExtraFlags.y != 0) ? SampleCoarseSixMip(kUp, X, mipJ, -d) : sj.rgb;
+            c += trans * rgbj;
+            trans *= (1.0 - saturate(sj.a));
+        }
         if (all((asuint(c) & 0x7f800000u) != 0x7f800000u))
             acc += clamp(c, 0.0, 3.0) * w[i];
     }
     return min(acc / 3.6, 2.0);
 }
 
-float3 VoxelSecondBounce(float3 P, float3 N)
+float3 VoxelSecondBounce(float3 P, float3 N, float roof)
 {
     if (sunCascadeInfo.z > 0.001)
         return min(VoxProbeIrradiance(P, N), 2.5) * sunCascadeInfo.z;
     if (sunCascadeInfo.w > 0.001)
-        return VoxCoarseBounce(P, N) * sunCascadeInfo.w;
+        return VoxCoarseBounce(P, N, roof) * sunCascadeInfo.w;
     return 0;
 }
 
@@ -944,7 +979,7 @@ void light(uint3 id : SV_DispatchThreadID)
             const float cover = facing > 0 ? VoxelSunCover(cell, g, n, L, startBias, (Ng * 0.95 + L * 0.65) * voxelSize, sunSteps) : 1.0;
             const float roof = Ng.z > -0.5 ? VoxelRoofCover(cell, g, n, startBias) : 1.0;
             const float3 sky = worldToPrevClip[3].rgb * surface * saturate(0.5 + 0.5 * Ng.z) * (1 - roof);
-            const float3 secondBounce = VoxelSecondBounce((cell + 0.5) * voxelSize, Ng);
+            const float3 secondBounce = VoxelSecondBounce((cell + 0.5) * voxelSize, Ng, roof);
             const float3 col = albedoSun * facing * (1 - cover) + sky + surface * (LampLight(cell, Ng, false, g, n, startBias) + secondBounce);
             v.rgb = lerp(v.rgb, (voxFlags & 3) ? 0.5 * col : col, lightBlend);
             if (voxFlags & 1)
@@ -962,7 +997,7 @@ void light(uint3 id : SV_DispatchThreadID)
         {
             // Thin 1-voxel two-sided plate: illuminate +Ng and -Ng sides independently without leaking across.
             float3 cols[2];
-            [unroll] for (int s = 0; s < 2; s++)
+            [loop] for (int s = 0; s < 2; s++)
             {
                 const float3 nS = s == 0 ? Ng : -Ng;
                 const float3 sb = nS * 0.7;
@@ -970,7 +1005,7 @@ void light(uint3 id : SV_DispatchThreadID)
                 const float covS = facS > 0 ? VoxelSunCover(cell, g, n, L, sb, (nS * 0.95 + L * 0.65) * voxelSize, sunSteps) : 1.0;
                 const float roofS = nS.z > -0.5 ? VoxelRoofCover(cell, g, n, sb) : 1.0;
                 const float3 skyS = worldToPrevClip[3].rgb * surface * saturate(0.5 + 0.5 * nS.z) * (1 - roofS);
-                const float3 bncS = VoxelSecondBounce((cell + 0.5) * voxelSize, nS);
+                const float3 bncS = VoxelSecondBounce((cell + 0.5) * voxelSize, nS, roofS);
                 cols[s] = albedoSun * facS * (1 - covS) + skyS + surface * (LampLight(cell, nS, false, g, n, sb) + bncS);
             }
             const float3 meanCol = 0.5 * (cols[0] + cols[1]);
@@ -1001,7 +1036,7 @@ void light(uint3 id : SV_DispatchThreadID)
     float cover = facing > 0 ? VoxelSunCover(cell, g, n, L, L * 0.4, (flat ? L * 1.15 : N * 0.75 + L * 0.85) * voxelSize, sunSteps) : 0;
     float roof = VoxelRoofCover(cell, g, n, float3(0, 0, 0.4));
     const float3 sunPart = albedoSun * facing * (1 - cover);
-    const float3 secondBounce = VoxelSecondBounce((cell + 0.5) * voxelSize, flat ? float3(0, 0, 1) : N);
+    const float3 secondBounce = VoxelSecondBounce((cell + 0.5) * voxelSize, flat ? float3(0, 0, 1) : N, roof);
     const float3 rest = sky * (1 - roof) + surface * (LampLight(cell, N, flat, g, n, 0) + secondBounce);
     if (voxFlags & 3)
     {

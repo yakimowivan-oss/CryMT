@@ -451,11 +451,18 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
         if (cascFix && edge < 1.0)
             cellSizeOcc = lerp(vs * exp2(level + 1 + mipOcc1), cellSizeOcc, edge);
 
+        const float mipLight = cascFix ? clamp(lod - level - 0.85, 1.0, 4.0) : mip;
+        const float mipLight1 = cascFix ? clamp(lod - level - 1.85, 1.0, 4.0) : mip1;
+        float cellSizeLight = vs * exp2(level + mipLight);
+        if (cascFix && edge < 1.0)
+            cellSizeLight = lerp(vs * exp2(level + 1 + mipLight1), cellSizeLight, edge);
+
         const float h = dot(X - Ps, Ns);
         float above = plane ? saturate((h - diameter * 0.5) / (diameter * 0.5)) : 1.0;
-        const float selfNorm = (cascFix && surface) ? (1.0 - saturate((h - 0.10 * cellSizeOcc) / (0.55 * cellSizeOcc))) : 0.0;
-        const float selfTan = (cascFix && surface) ? (1.0 - saturate((h - 0.10 * cellSizeOcc) / (0.75 * cellSizeOcc))) : 0.0;
-        const float lightClear = (cascFix && surface) ? saturate(h / max(0.5 * cellSize, 1e-4)) : 1.0;
+        const float coarseSelf = saturate((cellSizeOcc - 0.52) / 0.65);
+        const float selfNorm = (cascFix && surface) ? (1.0 - saturate((h - 0.10 * cellSizeOcc) / (0.55 * cellSizeOcc))) * coarseSelf : 0.0;
+        const float selfTan = (cascFix && surface) ? (1.0 - saturate((h - 0.10 * cellSizeOcc) / (0.75 * cellSizeOcc))) * coarseSelf : 0.0;
+        const float lightClear = (cascFix && surface) ? saturate((h - 0.35 * cellSizeLight) / max(0.65 * cellSizeLight, 1e-4)) : 1.0;
         const float footprint = visAreas[kProbeOptions].z > 0.5 ? max(diameter, cellSize) : diameter;
         const float3 axes = (!cascFix && surface) ? lerp(1.0, saturate(2.0 * h / footprint - 1.0), Ns * Ns) : 1.0;
 
@@ -508,17 +515,26 @@ float4 ConeTrace(float3 O, float3 dir, float halfTan, float start, float reach, 
         {
             if (visAreas[0].z > 1.5)
             {
-                float3 c6 = SixToward(level, X, mip, dir);
+                float3 c6 = SixToward(level, X, mipLight, dir);
                 if (edge < 1.0)
-                    c6 = lerp(SixToward(level + 1, X, mip1, dir), c6, edge);
+                    c6 = lerp(SixToward(level + 1, X, mipLight1, dir), c6, edge);
                 v.rgb = c6;
             }
             else if (visAreas[0].z > 0.5)
             {
-                float3 gl = SampleL1(level, X, mip);
+                float3 gl = SampleL1(level, X, mipLight);
                 if (edge < 1.0)
-                    gl = lerp(SampleL1(level + 1, X, mip1), gl, edge);
+                    gl = lerp(SampleL1(level + 1, X, mipLight1), gl, edge);
+                v.rgb = SampleGrid(level, X, mipLight).rgb;
+                if (edge < 1.0)
+                    v.rgb = lerp(SampleGrid(level + 1, X, mipLight1).rgb, v.rgb, edge);
                 v.rgb *= max(1 - dot(gl, dir), 0);
+            }
+            else if (cascFix)
+            {
+                v.rgb = SampleGrid(level, X, mipLight).rgb;
+                if (edge < 1.0)
+                    v.rgb = lerp(SampleGrid(level + 1, X, mipLight1).rgb, v.rgb, edge);
             }
         }
 
@@ -925,6 +941,13 @@ float4 RayTrace(float3 O, float3 dir, float reach, float jitter, out float hit)
         }
         // Past this level's grid or its distance: on in the next level from here (its loop ends at once when blocked).
     }
+    const float maxL = max(light.r, max(light.g, light.b));
+    if (maxL > 1.5)
+    {
+        const float excess = maxL - 1.5;
+        const float comp = 1.5 + (excess * 2.0) / (excess + 2.0);
+        light *= comp / maxL;
+    }
     return float4(light, occ);
 }
 
@@ -1079,8 +1102,8 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
     const float sigma = sqrt(varPrev);
     const float dev = clamp(meanL - oldFast, -3 * sigma, 3 * sigma);
     const float var = valid ? lerp(varPrev, dev * dev, 0.1) : noise * noise;
-    const float fastL = valid ? lerp(oldFast, meanL, 0.4) : meanL;
-    const bool drift = fast && valid && abs(fastL - oldL) > 2.5 * sigma + 0.05 * max(fastL, oldL) + 0.002;
+    const float fastL = valid ? lerp(oldFast, meanL, 0.3) : meanL;
+    const bool drift = fast && valid && abs(fastL - oldL) > 4.0 * sigma + 0.12 * max(fastL, oldL) + 0.005;
     float4 inherited = 0;
     float inheritW = 0;
     if (!valid && initFix && c < kProbeCascades - 1 && temporal > 0)
@@ -1106,16 +1129,13 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
             inheritW += wu;
         }
     }
-    const float hyst = reloc ? 0.35 : (drift || wake) ? 0.6 : 0.95;
+    const float hyst = wake ? 0.70 : reloc ? 0.86 : (drift || hot > 0.5) ? 0.80 : 0.95;
     float4 light = valid ? lerp(fresh, old, hyst) : (inheritW > 1e-3 ? lerp(fresh, inherited / inheritW, 0.80) : fresh);
     if (drift)
-    {
-        light.rgb *= clamp(fastL / max(dot(light.rgb, kLumP), 1e-4), 0.25, 4);
         InterlockedOr(g_probeHot, 1u);
-    }
     outTex[texel] = light;
     const float msmeFast = (!valid && inheritW > 1e-3) ? dot(light.rgb, kLumP) : fastL;
-    const float2 updM8 = (valid && any(oldM > 1e-4)) ? lerp(freshM, oldM, reloc ? 0.35 : 0.95) : freshM;
+    const float2 updM8 = (valid && any(oldM > 1e-4)) ? lerp(freshM, oldM, reloc ? 0.86 : 0.95) : freshM;
     probeDepthOut[dt] = float4(updM8, msmeFast, var);
     if (hiRes0)
     {
@@ -1142,7 +1162,7 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
             }
             const float2 freshM14 = mw24 > 1e-4 ? m24 / mw24 : (mw6 > 1e-4 ? m6 / mw6 : oldM14);
             const bool valid14 = valid && any(oldM14 > 1e-4);
-            probeDepthOut[p14] = float4(valid14 ? lerp(freshM14, oldM14, reloc ? 0.35 : 0.95) : freshM14, 0, 0);
+            probeDepthOut[p14] = float4(valid14 ? lerp(freshM14, oldM14, reloc ? 0.86 : 0.95) : freshM14, 0, 0);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -1152,15 +1172,18 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
         // meet the ground's underside within 16 m while those going down nearly all meet nothing (the grid is empty below
         // the ground's fill). Under a roof the floor stops the rays going down.
         float closeShare = 0, frontMin = 1e9, upRays = 0, upClosed = 0, upMin = 1e9, downRays = 0, downOpen = 0;
-        float3 frontDir = 0;
+        float3 pushSum = 0;
+        float pushWeight = 0;
         [loop] for (int k = 0; k < 64; k++)
         {
             const float d = g_probeDir[k].w, dz = g_probeDir[k].z;
             closeShare += d < 0.35 * sp ? 1 : 0;
-            if (d < frontMin)
+            frontMin = min(frontMin, d);
+            if (d < 0.35 * sp)
             {
-                frontMin = d;
-                frontDir = g_probeDir[k].xyz;
+                const float pw = 0.35 * sp - d;
+                pushSum -= g_probeDir[k].xyz * pw;
+                pushWeight += pw;
             }
             if (dz > 0.3)
             {
@@ -1181,24 +1204,30 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
         // Kept slowly (0.9): a probe by a wall whose share of 64 rays wavered went on and off.
         const float inside = underground ? 1 : saturate(closeShare / 48);
         outTex[st] = float4(ProbeKey(wc), 1 + (valid ? lerp(inside, state.w - 1, 0.9) : inside));
-        // Relocation (DDGI's, by our classification): under the ground up through it (to the surface if it is within
-        // reach), else away from a surface nearer than 0.3 of the spacing; within 0.45 of the spacing of the centre.
+        // Relocation (DDGI's, by our classification): weighted sum of close rays with damping + freeze once settled.
+        const bool settled = valid && !underground && !reloc && hot < -3.5;
         float3 moved = offset;
         if (underground)
-            moved.z += upMin + 0.25 * sp;
-        else if (frontMin < 0.3 * sp)
-            moved -= frontDir * (leakFix ? min(0.3 * sp - frontMin, 0.25 * sp) : (0.3 * sp - frontMin));
+            moved.z += min(upMin + 0.25 * sp, 0.45 * sp);
+        else if (!settled && pushWeight > 1e-4)
+        {
+            const float3 avgPush = pushSum / pushWeight;
+            const float maxPen = 0.35 * sp - frontMin;
+            const float3 stepVec = avgPush * min(maxPen, 0.25 * sp) * 0.25;
+            if (!valid || length(stepVec) >= 0.015 * sp)
+                moved += stepVec;
+        }
         const float3 clampedMoved = clamp(moved, -0.45 * sp, 0.45 * sp);
-        const bool bigShift = leakFix && valid && length(clampedMoved - offset) > 0.05 * sp;
+        const bool bigShift = leakFix && valid && (underground || !settled) && length(clampedMoved - offset) > 0.08 * sp;
         float nextW = !fast ? 0 : g_probeHot != 0 ? 12 : max(hot - 1, -8);
         if (!valid && initFix && fast)
-            nextW = max(nextW, 4);
+            nextW = max(nextW, 6);
         if (bigShift)
             nextW = 102.0;
         else if (reloc && offsetHot.w > 101.5)
             nextW = 101.0;
         else if (reloc)
-            nextW = fast ? 12.0 : 0.0;
+            nextW = 0.0;
         outTex[ot] = float4(clampedMoved, nextW);
     }
 }
@@ -1213,7 +1242,9 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
     const float sp = CascadeSpacing(c);
     const int3 origin = ProbeOrigin(c);
     const float3 V = normalize(float3(toWorldX.w, toWorldY.w, toWorldZ.w) - P);
-    const float3 Pb = P + ((omniLeaf ? float3(0, 0, 0.25) : N * 0.2) + V * 0.8) * (0.3 * sp);
+    const float3 biasRaw = omniLeaf ? (float3(0, 0, 0.5) + V * 0.5) : (N * 0.7 + V * 0.3);
+    const float3 biasDir = dot(biasRaw, biasRaw) > 1e-6 ? normalize(biasRaw) : N;
+    const float3 Pb = P + biasDir * (0.22 * sp);
     const float3 g = Pb / sp - 0.5 - origin;
     const float3 room = min(g, (kProbeN - 1) - g);
     const bool leakFix = (options & (1u << 24)) != 0;
@@ -1271,10 +1302,35 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
             w *= max(chebyshev * chebyshev * chebyshev, leakFix ? 0.001 : 0.05);
         if (leakFix && (probeRoom >= 0 ? !InVisArea(probeRoom, probePos) : VisAreaAt(probePos) >= 0))
             w *= 0.002;
+        const float triW = tri.x * tri.y * tri.z;
+        if (!omniLeaf && c <= 2 && leakFix && w * triW > 0.005)
+        {
+            const float3 segA = P + N * 0.18;
+            const float3 seg = probePos - segA;
+            const float segLen = length(seg);
+            if (segLen > 0.35)
+            {
+                const float t0 = max(0.22, 0.18 / segLen);
+                float maxA = 0.0;
+                [loop] for (int si = 0; si < 4; si++)
+                {
+                    const float ts = lerp(t0, 0.88, (float)si / 3.0);
+                    const float3 Q = segA + seg * ts;
+                    float qa = 0.0;
+                    if (InGrid(0, Q, 0))
+                        qa = SampleGrid(0, Q, 0).a;
+                    else if (InGrid(1, Q, 0))
+                        qa = SampleGrid(1, Q, 0).a;
+                    maxA = max(maxA, qa);
+                }
+                const float occSeg = smoothstep(0.20, 0.65, maxA);
+                w *= lerp(1.0, 0.005, occSeg);
+            }
+        }
         // Tiny weights crushed (DDGI): a sliver of a probe's weight no longer lifts a dark corner.
         if (w < 0.2)
             w *= w * w / 0.04;
-        w *= tri.x * tri.y * tri.z;
+        w *= triW;
         if (omniLeaf)
         {
             const float4 pUp = probeTex.SampleLevel(linearClamp, (ProbeTile(slot, c) + 1 + octUp * 6) / kProbeAtlas, 0);

@@ -204,7 +204,7 @@ struct GiControl
     std::atomic<int> particleOut{-1}; // their darkening outdoors, percent of the indoor one (50 70 100 150 200)
     std::atomic<int> bakedOff{-1}; // the engine's baked occlusion the GI replaces (bits 2 the objects' RAM, 4 their sky
                                    // amount, 8 TerrainAO, 16 the terrain's vertex AO)
-    std::atomic<float> occlusionScale{1.0f}, bounceScale{1.0f};
+    std::atomic<float> occlusionScale{1.0f}, bounceScale{2.0f};
     std::atomic<float> timeOfDay{-1.0f}; // the time of day as main last read it (hours), -1 unknown
     std::atomic<float> startTime{11.5f}; // the time tab's default (CRYMT_GI_STARTTIME, else 11:30)
     // The panel: its tab (GI, voxels, reflections, engine, time) and the selected row on each; NumLock off (the numpad
