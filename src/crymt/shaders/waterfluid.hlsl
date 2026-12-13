@@ -763,7 +763,7 @@ float4 EvalSurfStateCS(float2 worldXY, float shoreDist, float obsSdf, float obsW
                    saturate(0.5 + 0.5 * sin(t * (0.197 * spdS) + 2.4 - pktSpace2 * 1.3));
   float ninthWave = pow(surgeRaw, 2.2);
 
-  float ampShoal = lerp(0.20, 0.28, smoothstep(15.0, 4.5, shoreDist)) * lerp(0.45, 1.0, smoothstep(-1.5, 3.5, shoreDist));
+  float ampShoal = lerp(0.24, 0.34, smoothstep(15.0, 4.0, shoreDist)) * lerp(0.62, 1.0, smoothstep(-1.5, 3.0, shoreDist));
   float ampRunup = smoothstep(-6.5, 0.6, shoreDist);
   float echelonEnv = ampShoal * ampRunup * smoothstep(20.5, 11.5, shoreDist);
   float skew = lerp(0.14, 0.26, smoothstep(14.0, 2.5, shoreDist)) * smoothstep(-3.0, 0.4, shoreDist);
