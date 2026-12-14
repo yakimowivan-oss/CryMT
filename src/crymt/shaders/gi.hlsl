@@ -1265,8 +1265,9 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 // out). The point is moved off the surface towards the normal and the camera (DDGI's bias: a surface's own distance
 // otherwise fails the visibility). inside: how far P lies in the probe grid (0 at its edge, 1 from two probes in), for
 // the blend with the cones.
-float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out float inside)
+float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out float inside, out bool stopCascade)
 {
+    stopCascade = false;
     const float sp = CascadeSpacing(c);
     const int3 origin = ProbeOrigin(c);
     const float3 V = normalize(float3(toWorldX.w, toWorldY.w, toWorldZ.w) - P);
@@ -1305,6 +1306,7 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
     const float geomInside = inside;
     float4 sum = 0, sumFallback = 0;
     float weights = 0, weightsFallback = 0;
+    bool anyBlocked = false;
     [loop] for (int i = 0; i < 8; i++)
     {
         const int3 off = int3(i & 1, (i >> 1) & 1, i >> 2);
@@ -1336,14 +1338,14 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
         if (!omniLeaf && c <= 2 && leakFix && w * triW > 1e-4)
         {
             const float ndp = dot(probePos - P, N);
-            const bool behind = ndp < -0.02;
-            const float3 segA = P + N * (behind ? 0.14 : 0.28);
+            const bool behind = ndp < 0.02;
+            const float3 segA = P + N * (behind ? 0.12 : 0.18);
             const int3 selfCell0 = (int3)floor(P / voxParams.x);
             const float3 seg = probePos - segA;
             const float segLen = length(seg);
             if (segLen > 0.08)
             {
-                const int steps = clamp((int)ceil(segLen / (behind ? 0.18 : 0.20)), 2, 6);
+                const int steps = behind ? clamp((int)ceil(segLen / 0.12), 3, 7) : clamp((int)ceil(segLen / 0.20), 2, 6);
                 float maxA = 0.0;
                 [loop] for (int si = 1; si <= steps; si++)
                 {
@@ -1388,6 +1390,7 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
             pSample = probeTex.SampleLevel(linearClamp, (ProbeTile(slot, c) + 1 + oct * 6) / kProbeAtlas, 0);
         if (blockedSeg)
         {
+            anyBlocked = true;
             sumFallback += pSample * w;
             weightsFallback += w;
         }
@@ -1399,12 +1402,13 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
     }
     if (c <= 2 && leakFix)
     {
-        if (weights > 1e-4)
+        stopCascade = (geomInside > 0.5 && anyBlocked && weights < 0.015);
+        if (weights > 1e-6)
         {
-            inside *= smoothstep(0.0, 0.008, weights);
+            inside = geomInside * smoothstep(0.0, 0.015, weights);
             return sum / weights;
         }
-        inside = (geomInside > 0.5 && weightsFallback > 1e-7) ? -1.0 : 0.0;
+        inside = 0;
         return 0;
     }
     const float totW = weights + weightsFallback;
@@ -1524,12 +1528,13 @@ void trace(uint3 id : SV_DispatchThreadID)
                 [loop] for (int pc = 0; pc < kProbeCascades && rest > 0; pc++)
                 {
                     float inC = 0;
-                    const float4 pl = ProbeLight(Pw, Nw, pc, probeRoom, leafTrace, inC);
-                    if (inC < 0.0)
-                        break;
+                    bool stopC = false;
+                    const float4 pl = ProbeLight(Pw, Nw, pc, probeRoom, leafTrace, inC, stopC);
                     probe += pl * inC * rest;
                     probeIn += inC * rest;
                     rest *= 1 - inC;
+                    if (stopC)
+                        break;
                 }
                 probe = probeIn > 0 ? probe / probeIn : 0;
             }
@@ -2092,7 +2097,7 @@ void motion(uint3 id : SV_DispatchThreadID)
         bool exact = o.w > 0.75;
         float2 obj = exact ? o.xy : o.xy / max(radius, 1e-3);
         float dist = o.z * motionParams.x;
-        if ((exact || (o.w > 0.25 && radius > 1e-3)) && (weapon || abs(dist - V.z) < 0.03 * V.z + 0.05) && all(abs(obj) < 0.25) && all(obj == obj))
+        if ((exact || (o.w > 0.25 && radius > 1e-3)) && (weapon || abs(dist - V.z) < 0.04 * V.z + 0.08) && all(abs(obj) < 0.45) && all(obj == obj))
         {
             mv = obj;
             object = true;
