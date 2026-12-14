@@ -277,7 +277,7 @@
                 {
                     const int halfN = (a == 2) ? 8 : 16;
                     const float center = (static_cast<float>(m_probeOrigin[c][a] + halfN) + 0.5f) * sp;
-                    if (fabsf(probeEye[a] - center) > 0.70f * sp)
+                    if (fabsf(probeEye[a] - center) > 0.56f * sp)
                         m_probeOrigin[c][a] = static_cast<int>(floorf(probeEye[a] / sp)) - halfN;
                 }
             }

@@ -883,7 +883,7 @@ float3 ProbeRayDir(uint i, float f)
 // point (level 0 up to 6 m in half cells, 1 to 12 m, 2 to 24 m, then 3, a cell a step), the cells' light as the cones
 // take it (L1 / six directions); rgb light, a occlusion faded with distance as the cones' (occRange); hit where it was
 // half blocked (reach if never).
-float4 RayTrace(float3 O, float3 dir, float reach, float jitter, int cascade, out float hit)
+float4 RayTrace(float3 O, float3 dir, float reach, float jitter, out float hit)
 {
     const float vs = voxParams.x;
     float3 light = 0;
@@ -899,8 +899,7 @@ float4 RayTrace(float3 O, float3 dir, float reach, float jitter, int cascade, ou
     const bool cascFix = ((uint)options & (1u << 28)) != 0;
     [unroll] for (int level = 0; level < 4; level++)
     {
-        const float l0End = cascade == 0 ? 4.5 : (cascade == 1 ? 4.0 : 3.0);
-        const float tEnd = min(level == 0 ? l0End : level == 1 ? 8 : level == 2 ? 20 : reach, reach);
+        const float tEnd = min(level == 0 ? 3 : level == 1 ? 8 : level == 2 ? 20 : reach, reach);
         const float cell = vs * (1 << level);
         if (cascFix && level > 0)
             t = max(t, cell * (0.70 + 0.35 * jitter));
@@ -1009,7 +1008,7 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
     if (due)
     {
         dir = ProbeRayDir(gi, FramePhase() + c * 0.5);
-        ray = RayTrace(ProbePos(wc, c) + offset, dir, voxParams.z, frac(gi * 0.618034 + FramePhase() * 0.381966), c, hit);
+        ray = RayTrace(ProbePos(wc, c) + offset, dir, voxParams.z, frac(gi * 0.618034 + FramePhase() * 0.381966), hit);
     }
     // The distance kept up to 16 m (the classification below asks whether the ray met anything at all); the
     // visibility's moments clamp it at ProbeMaxDistance. Backface hits by the cells' L1 direction were tried and
@@ -1113,7 +1112,8 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
     if (!valid && initFix && c < kProbeCascades - 1 && temporal > 0)
     {
         const float3 P0 = ProbePos(wc, c);
-        const int rP0 = VisAreaAtPad(P0, 0.0);
+        const bool hasVis = visAreas[0].x > 0.5;
+        const int rP0 = hasVis ? VisAreaAtPad(P0, 0.0) : -1;
         const int cUp = c + 1;
         const float spUp = CascadeSpacing(cUp);
         const int3 origUp = ProbeOrigin(cUp);
@@ -1129,28 +1129,8 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
             if (stU.w < 1 || any(stU.xyz != ProbeKey(wcU)))
                 continue;
             const float3 PU = ProbePos(wcU, cUp) + historyTex.Load(int3(ProbeOffsetTexel(slotU, cUp), 0)).xyz;
-            if (leakFix && (rP0 >= 0 ? !InVisArea(rP0, PU) : VisAreaAtPad(PU, 0.0) >= 0))
+            if (leakFix && hasVis && (rP0 >= 0 ? !InVisArea(rP0, PU) : VisAreaAtPad(PU, 0.0) >= 0))
                 continue;
-            if (leakFix && c <= 1)
-            {
-                bool hitWall = false;
-                [loop] for (int si = 1; si <= 3; si++)
-                {
-                    const float3 Q = lerp(P0, PU, si * 0.25);
-                    float qa = 0.0;
-                    if (InGrid(0, Q, 0))
-                        qa = LoadGrid(0, Q).a;
-                    else if (InGrid(1, Q, 0))
-                        qa = LoadGrid(1, Q).a;
-                    if (qa > 0.80)
-                    {
-                        hitWall = true;
-                        break;
-                    }
-                }
-                if (hitWall)
-                    continue;
-            }
             const float3 triU = lerp(1 - fUp, fUp, (float3)offU);
             const float wu = triU.x * triU.y * triU.z;
             inherited += historyTex.Load(int3(ProbeTile(slotU, cUp) + int2(tid.xy), 0)) * wu;
@@ -1233,7 +1213,7 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
         const float inside = underground ? 1 : saturate(closeShare / 48);
         outTex[st] = float4(ProbeKey(wc), 1 + (valid ? lerp(inside, state.w - 1, 0.9) : inside));
         // Relocation (DDGI's, by our classification): weighted sum of close rays with damping + freeze once settled.
-        const bool settled = valid && !underground && !reloc && hot < -3.5;
+        const bool settled = valid && !underground && !reloc && hot < -6.5;
         float3 moved = offset;
         if (underground)
             moved.z += min(upMin + 0.25 * sp, 0.45 * sp);
@@ -1241,7 +1221,7 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
         {
             const float3 avgPush = pushSum / pushWeight;
             const float maxPen = 0.35 * sp - frontMin;
-            const float3 stepVec = avgPush * min(maxPen, 0.25 * sp) * 0.25;
+            const float3 stepVec = avgPush * min(maxPen, 0.25 * sp) * 0.50;
             if (!valid || length(stepVec) >= 0.015 * sp)
                 moved += stepVec;
         }
@@ -1265,9 +1245,8 @@ void probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 // out). The point is moved off the surface towards the normal and the camera (DDGI's bias: a surface's own distance
 // otherwise fails the visibility). inside: how far P lies in the probe grid (0 at its edge, 1 from two probes in), for
 // the blend with the cones.
-float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out float inside, out bool stopCascade)
+float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out float inside)
 {
-    stopCascade = false;
     const float sp = CascadeSpacing(c);
     const int3 origin = ProbeOrigin(c);
     const float3 V = normalize(float3(toWorldX.w, toWorldY.w, toWorldZ.w) - P);
@@ -1303,10 +1282,8 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
     const float2 oct = OctEncode(N) * 0.5 + 0.5;
     const float2 octUp = omniLeaf ? (OctEncode(normalize(float3(0, 0, 1) + V * 0.3)) * 0.5 + 0.5) : 0;
     const float2 octDn = omniLeaf ? (OctEncode(float3(0, 0, -1)) * 0.5 + 0.5) : 0;
-    const float geomInside = inside;
-    float4 sum = 0, sumFallback = 0;
-    float weights = 0, weightsFallback = 0;
-    bool anyBlocked = false;
+    float4 sum = 0;
+    float weights = 0;
     [loop] for (int i = 0; i < 8; i++)
     {
         const int3 off = int3(i & 1, (i >> 1) & 1, i >> 2);
@@ -1333,91 +1310,46 @@ float4 ProbeLight(float3 P, float3 N, int c, int probeRoom, bool omniLeaf, out f
             w *= max(chebyshev * chebyshev * chebyshev, leakFix ? 0.001 : 0.05);
         if (leakFix && visAreas[0].x > 0.5 && (probeRoom >= 0 ? !InVisArea(probeRoom, probePos) : VisAreaAtPad(probePos, 0.0) >= 0))
             w *= 0.002;
-        const float triW = tri.x * tri.y * tri.z;
-        bool blockedSeg = false;
-        if (!omniLeaf && c <= 2 && leakFix && w * triW > 1e-4)
+        if (!omniLeaf && c <= 1 && leakFix && w > 1e-4 && dot(probePos - P, N) < 0.0)
         {
-            const float ndp = dot(probePos - P, N);
-            const bool behind = ndp < 0.02;
-            const float3 segA = P + N * (behind ? 0.12 : 0.18);
-            const int3 selfCell0 = (int3)floor(P / voxParams.x);
+            const float3 segA = P + N * 0.10;
             const float3 seg = probePos - segA;
             const float segLen = length(seg);
-            if (segLen > 0.08)
+            if (segLen > 0.05)
             {
-                const int steps = behind ? clamp((int)ceil(segLen / 0.12), 3, 7) : clamp((int)ceil(segLen / 0.20), 2, 6);
-                float maxA = 0.0;
-                [loop] for (int si = 1; si <= steps; si++)
+                const int steps = clamp((int)ceil(segLen / 0.14), 3, 4);
+                [loop] for (int si = 0; si < steps; si++)
                 {
-                    const float ts = lerp(0.10, 0.90, (float)(si - 1) / max(steps - 1, 1));
+                    const float ts = lerp(0.10, 0.90, (float)si / (float)(steps - 1));
                     const float3 Q = segA + seg * ts;
-                    float qa = 0.0;
-                    if (InGrid(0, Q, 0))
+                    if (InGrid(0, Q, 0) && LoadGrid(0, Q).a > 0.80)
                     {
-                        if (behind || any((int3)floor(Q / voxParams.x) != selfCell0))
-                            qa = LoadGrid(0, Q).a;
+                        w = 0.0;
+                        break;
                     }
-                    else if (InGrid(1, Q, 0))
-                        qa = LoadGrid(1, Q).a;
-                    maxA = max(maxA, qa);
-                }
-                if (behind && maxA > 0.75)
-                {
-                    w = 0.0;
-                    blockedSeg = true;
-                }
-                else
-                {
-                    const float occSeg = smoothstep(0.45, 0.85, maxA);
-                    w *= lerp(1.0, 0.005, occSeg);
-                    if (occSeg > 0.75)
-                        blockedSeg = true;
                 }
             }
         }
-        // Mild weight taper on top of Chebyshev^3 to trim weak far-corner bleed without crushing valid probes.
-        if (w < 0.15)
-            w *= w / 0.15;
-        w *= triW;
-        float4 pSample;
+        // Tiny weights crushed (DDGI): a sliver of a probe's weight no longer lifts a dark corner.
+        if (w < 0.2)
+            w *= w * w / 0.04;
+        w *= tri.x * tri.y * tri.z;
         if (omniLeaf)
         {
             const float4 pUp = probeTex.SampleLevel(linearClamp, (ProbeTile(slot, c) + 1 + octUp * 6) / kProbeAtlas, 0);
             const float4 pDn = probeTex.SampleLevel(linearClamp, (ProbeTile(slot, c) + 1 + octDn * 6) / kProbeAtlas, 0);
-            pSample = pUp * 0.65 + pDn * 0.35;
+            sum += (pUp * 0.65 + pDn * 0.35) * w;
         }
         else
-            pSample = probeTex.SampleLevel(linearClamp, (ProbeTile(slot, c) + 1 + oct * 6) / kProbeAtlas, 0);
-        if (blockedSeg)
-        {
-            anyBlocked = true;
-            sumFallback += pSample * w;
-            weightsFallback += w;
-        }
-        else
-        {
-            sum += pSample * w;
-            weights += w;
-        }
+            sum += probeTex.SampleLevel(linearClamp, (ProbeTile(slot, c) + 1 + oct * 6) / kProbeAtlas, 0) * w;
+        weights += w;
     }
-    if (c <= 2 && leakFix)
-    {
-        stopCascade = (geomInside > 0.5 && anyBlocked && weights < 0.015);
-        if (weights > 1e-6)
-        {
-            inside = geomInside * smoothstep(0.0, 0.015, weights);
-            return sum / weights;
-        }
-        inside = 0;
-        return 0;
-    }
-    const float totW = weights + weightsFallback;
-    if (totW <= 1e-7)
+    if (weights <= 1e-7)
     {
         inside = 0;
         return 0;
     }
-    return (sum + sumFallback) / totW;
+    return sum / weights;
 }
 
 [numthreads(8, 8, 1)]
@@ -1528,13 +1460,10 @@ void trace(uint3 id : SV_DispatchThreadID)
                 [loop] for (int pc = 0; pc < kProbeCascades && rest > 0; pc++)
                 {
                     float inC = 0;
-                    bool stopC = false;
-                    const float4 pl = ProbeLight(Pw, Nw, pc, probeRoom, leafTrace, inC, stopC);
+                    const float4 pl = ProbeLight(Pw, Nw, pc, probeRoom, leafTrace, inC);
                     probe += pl * inC * rest;
                     probeIn += inC * rest;
                     rest *= 1 - inC;
-                    if (stopC)
-                        break;
                 }
                 probe = probeIn > 0 ? probe / probeIn : 0;
             }
