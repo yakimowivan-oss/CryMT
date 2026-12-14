@@ -44,6 +44,53 @@ std::wstring ArgValue(const wchar_t* name)
     return cmd.substr(start, cmd.find_first_of(L" \t\"", start) - start);
 }
 
+// -mod <Name> or -mod "<Name>" preserving folder case; fallback to CRYMT_MOD env var (e.g. Sandbox X host).
+std::wstring ModArgValue()
+{
+    const std::wstring orig = GetCommandLineW();
+    std::wstring low = orig;
+    CharLowerBuffW(low.data(), static_cast<DWORD>(low.size()));
+    size_t pos = 0;
+    while ((pos = low.find(L"-mod", pos)) != std::wstring::npos)
+    {
+        if (pos > 0 && low[pos - 1] != L' ' && low[pos - 1] != L'\t' && low[pos - 1] != L'"')
+        {
+            pos += 4;
+            continue;
+        }
+        size_t s = pos + 4;
+        if (s >= low.size() || (low[s] != L' ' && low[s] != L'\t' && low[s] != L'='))
+        {
+            pos += 4;
+            continue;
+        }
+        while (s < low.size() && (low[s] == L' ' || low[s] == L'\t' || low[s] == L'='))
+            s++;
+        if (s >= orig.size())
+            return {};
+        if (orig[s] == L'"')
+        {
+            s++;
+            const size_t end = orig.find(L'"', s);
+            return end == std::wstring::npos ? orig.substr(s) : orig.substr(s, end - s);
+        }
+        const size_t end = orig.find_first_of(L" \t\"", s);
+        return end == std::wstring::npos ? orig.substr(s) : orig.substr(s, end - s);
+    }
+    wchar_t envMod[MAX_PATH] = {};
+    if (GetEnvironmentVariableW(L"CRYMT_MOD", envMod, MAX_PATH))
+    {
+        std::wstring v = envMod;
+        while (!v.empty() && (v.front() == L' ' || v.front() == L'\t' || v.front() == L'"'))
+            v.erase(v.begin());
+        while (!v.empty() && (v.back() == L' ' || v.back() == L'\t' || v.back() == L'"'))
+            v.pop_back();
+        if (!v.empty())
+            return v;
+    }
+    return {};
+}
+
 // -crymt=<mode> on the command line, else the ini's Mode (mt when there is none), lower case.
 std::wstring ChosenMode(const std::wstring& ini)
 {
@@ -93,12 +140,28 @@ bool SameFile(const std::wstring& a, const std::wstring& b)
     return read(a, da) && read(b, db) && da == db;
 }
 
-void PlacePak(const std::wstring& root, PakWant want)
+void PlacePak(const std::wstring& root, PakWant want, const std::wstring& modName = {}, bool modSdk = false)
 {
     if (GetEnvironmentVariableW(L"CRYMT_PAK_KEEP", nullptr, 0))
         return;
     const std::wstring live = root + L"Game\\zzCryMT.pak", dir = root + L"CryMT\\paks\\", full = dir + L"zzCryMT.pak",
                        dlaa = dir + L"zzCryMT_dlaa.pak";
+    const auto syncModSdk = [&]() {
+        if (modName.empty())
+            return;
+        const std::wstring modGame = root + L"Mods\\" + modName + L"\\Game";
+        const std::wstring modLive = modGame + L"\\zzCryMT_sdk.pak";
+        const std::wstring sdkSrc = dir + L"zzCryMT_sdk.pak";
+        if (want == kPakFull && modSdk)
+        {
+            const DWORD attr = GetFileAttributesW(modGame.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) && FileExists(sdkSrc) &&
+                (!FileExists(modLive) || !SameFile(modLive, sdkSrc)))
+                CopyFileW(sdkSrc.c_str(), modLive.c_str(), FALSE);
+        }
+        else if (FileExists(modLive))
+            DeleteFileW(modLive.c_str());
+    };
     const bool hasLive = FileExists(live);
     // A whole pak in Game\ without its copy here (installed by an older CryMTSettings): it becomes the copy.
     if (hasLive && !FileExists(full) && !(FileExists(dlaa) && SameFile(live, dlaa)))
@@ -110,11 +173,13 @@ void PlacePak(const std::wstring& root, PakWant want)
     {
         if (hasLive && FileExists(full))
             DeleteFileW(live.c_str());
+        syncModSdk();
         return;
     }
     const std::wstring& source = want == kPakDlaa && FileExists(dlaa) ? dlaa : full;
     if (FileExists(source) && !(hasLive && SameFile(live, source)))
         CopyFileW(source.c_str(), live.c_str(), FALSE);
+    syncModSdk();
 }
 
 void LoadCryMT(HMODULE self)
@@ -138,11 +203,15 @@ void LoadCryMT(HMODULE self)
     const std::wstring root = bin.substr(0, bin.find_last_of(L"\\/", bin.size() - 2) + 1);
     const std::wstring dir = root + L"CryMT\\";
     const std::wstring ini = dir + L"CryMT.ini";
+    const std::wstring modName = ModArgValue();
+    const std::wstring modManifest = modName.empty() ? std::wstring() : (root + L"Mods\\" + modName + L"\\crymt_mod.ini");
+    const bool hasModManifest = !modManifest.empty() && FileExists(modManifest);
+    const bool modSdk = hasModManifest && GetPrivateProfileIntW(L"CryMTMod", L"ShaderAPI", 0, modManifest.c_str()) >= 1;
     const std::wstring mode = ChosenMode(ini);
     if (mode != L"mt" && mode != L"dx12" && mode != L"dlaa")
     {
         if (!editor && mode == L"off")
-            PlacePak(root, kPakNone); // vanilla: the game's shaders
+            PlacePak(root, kPakNone, modName, false); // vanilla: the game's shaders
         return;
     }
     SetEnvironmentVariableW(L"CRYMT_MODE", L"2");
@@ -163,14 +232,20 @@ void LoadCryMT(HMODULE self)
     // the small shader pak's jitter and motion patches. In Sandbox X too since 2026-11-25 (its viewports have had the scene
     // hand-over with the jitter, the motion vectors and the depth since 2026-11-20); not in the stock Editor.exe, where the
     // temporal modes are not tried. "CRYMT_DLSS=0" in [Env] (applied after) leaves Streamline out.
+    const bool legacyIni = GetPrivateProfileIntW(L"Launcher", L"ConfigVersion", 0, ini.c_str()) < 3;
     wchar_t aa[16] = {};
-    if (!GetEnvironmentVariableW(L"CRYMT_AA", aa, 16))
+    const bool envAaSet = GetEnvironmentVariableW(L"CRYMT_AA", aa, 16) != 0;
+    if (!envAaSet)
+    {
         GetPrivateProfileStringW(L"Env", L"CRYMT_AA", L"", aa, 16, ini.c_str());
+        if (legacyIni && _wcsicmp(aa, L"edge") == 0)
+            aa[0] = 0;
+    }
     const bool aaAuto = !aa[0] || _wcsicmp(aa, L"auto") == 0;
     const bool wantDlss = mode == L"dlaa" || (mode == L"dx12" && (aaAuto || _wcsicmp(aa, L"dlaa") == 0));
     const bool aaTemporal = wantDlss || (mode == L"dx12" && (_wcsicmp(aa, L"fsr") == 0 || _wcsicmp(aa, L"taa") == 0 ||
                                                              _wcsicmp(aa, L"smaat2x") == 0 || _wcsicmp(aa, L"t2x") == 0));
-    if (wantDlss && (!editor || hostEditor))
+    if (wantDlss && (!editor || hostEditor) && !GetEnvironmentVariableW(L"CRYMT_DLSS", nullptr, 0))
         SetEnvironmentVariableW(L"CRYMT_DLSS", L"1");
     wchar_t borderless[8] = {};
     GetPrivateProfileStringW(L"CryMT", L"Borderless", L"1", borderless, 8, ini.c_str());
@@ -187,13 +262,17 @@ void LoadCryMT(HMODULE self)
     // the user saw no difference). The launcher's option writes "e_gsm_cache=0" into [CVars] to turn it off (applied after).
     // (Its single-frame far shadow dropouts with the fill window were the shared caster lists, fixed 2026-11-21.)
     std::wstring commands = L"r_DynTexMaxSize 256;e_gsm_cache 1";
-    if (wantDlss && !editor)
+    if (aaTemporal && !editor)
         commands += L";r_UseEdgeAA 0";
     wchar_t cvars[2048] = {};
     GetPrivateProfileSectionW(L"CVars", cvars, 2048, ini.c_str());
     for (wchar_t* p = cvars; *p; p += wcslen(p) + 1)
     {
         std::wstring line = p;
+        const size_t eq = line.find(L'=');
+        if (legacyIni && eq != std::wstring::npos && _wcsicmp(line.substr(0, eq).c_str(), L"e_cbuffer") == 0 &&
+            wcscmp(line.substr(eq + 1).c_str(), L"0") == 0)
+            continue;
         for (wchar_t& ch : line)
             if (ch == L'=')
                 ch = L' ';
@@ -205,6 +284,8 @@ void LoadCryMT(HMODULE self)
     const std::wstring giArg = ArgValue(L"-crymt-gi=");
     if (!giArg.empty())
         wcsncpy_s(gi, giArg.c_str(), _TRUNCATE);
+    else if (hasModManifest && GetPrivateProfileIntW(L"CryMTMod", L"GI", 1, modManifest.c_str()) == 0)
+        wcsncpy_s(gi, L"0", _TRUNCATE);
     else
         GetPrivateProfileStringW(L"CryMT", L"GI", L"0", gi, 8, ini.c_str());
     if (mode != L"mt" && gi[0] && wcscmp(gi, L"0") != 0)
@@ -216,7 +297,7 @@ void LoadCryMT(HMODULE self)
     // Editor.exe: CryMT's launcher sets the GI pak (--gi-install / --gi-remove before the start); the small one is put here.
     const bool placePak = !editor || hostEditor || pakWant == kPakDlaa;
     if (placePak)
-        PlacePak(root, pakWant);
+        PlacePak(root, pakWant, modName, modSdk);
     // GI and DLAA need CryMT's shader pak (Game\zzCryMT.pak). The launcher removes it for a run without CryMT (the
     // editor's stock mode); a later start that does not go through the launcher (a shortcut, a .cmd, the tests) then had
     // GI on and no GI at all (2026-11-15). It is put back here (from CryMT\paks\ above, else rebuilt), before the engine
@@ -226,9 +307,10 @@ void LoadCryMT(HMODULE self)
     const std::wstring tool = FileExists(dir + L"CryMTLauncher.exe") ? (dir + L"CryMTLauncher.exe")
                             : FileExists(dir + L"CryMTSettings.exe") ? (dir + L"CryMTSettings.exe")
                                                                      : std::wstring();
-    if (pakWanted &&
+    const bool needLivePak = pakWanted && !FileExists(root + L"Game\\zzCryMT.pak");
+    const bool needSdkPak = pakWant == kPakFull && modSdk && !FileExists(root + L"CryMT\\paks\\zzCryMT_sdk.pak");
+    if ((needLivePak || needSdkPak) &&
         !(GetEnvironmentVariableW(L"CRYMT_PAK_RESTORE", restore, 8) && wcscmp(restore, L"0") == 0) &&
-        GetFileAttributesW((root + L"Game\\zzCryMT.pak").c_str()) == INVALID_FILE_ATTRIBUTES &&
         !tool.empty())
     {
         std::wstring command = L"\"" + tool + L"\" --gi-install";
@@ -244,7 +326,7 @@ void LoadCryMT(HMODULE self)
             CloseHandle(pi.hProcess);
         }
         if (placePak)
-            PlacePak(root, pakWant); // the install leaves the whole pak in Game\: DLAA takes its own
+            PlacePak(root, pakWant, modName, modSdk); // the install leaves the whole pak in Game\: DLAA takes its own
         const bool back = GetFileAttributesW((root + L"Game\\zzCryMT.pak").c_str()) != INVALID_FILE_ATTRIBUTES;
         SetEnvironmentVariableW(L"CRYMT_PAK_RESTORED", back ? L"1" : L"0");
     }
@@ -256,9 +338,15 @@ void LoadCryMT(HMODULE self)
         if (!GetEnvironmentVariableW(name, nullptr, 0))
             SetEnvironmentVariableW(name, value);
     };
-    wchar_t giQuality[16] = {}, reflections[16] = {};
+    wchar_t giQuality[16] = {}, reflections[16] = {}, langVal[16] = {};
     GetPrivateProfileStringW(L"CryMT", L"GIQuality", L"high", giQuality, 16, ini.c_str());
     GetPrivateProfileStringW(L"CryMT", L"Reflections", L"high", reflections, 16, ini.c_str());
+    GetPrivateProfileStringW(L"Launcher", L"Lang", L"", langVal, 16, ini.c_str());
+    if (_wcsicmp(langVal, L"ru") == 0 || _wcsicmp(langVal, L"en") == 0)
+    {
+        CharLowerW(langVal);
+        setIfUnset(L"CRYMT_LANG", langVal);
+    }
     setIfUnset(L"CRYMT_GI_PROBES", _wcsicmp(giQuality, L"normal") == 0 ? L"0" : L"2");
     if (_wcsicmp(reflections, L"normal") == 0)
     {
@@ -277,15 +365,57 @@ void LoadCryMT(HMODULE self)
         setIfUnset(L"CRYMT_ANISO", L"0");
         setIfUnset(L"CRYMT_MATSSR", L"0");
     }
+    const wchar_t* const kModEnvNames[] = {L"CRYMT_CONTACTSHADOWS", L"CRYMT_WATER_FLUID", L"CRYMT_TRUEPBR", L"CRYMT_SKINPBR",
+                                            L"CRYMT_VFOG_VOLUMES",   L"CRYMT_VFOG",        L"CRYMT_MATSSR",  L"CRYMT_TONEMAP"};
+    bool modEnvPreSet[8] = {};
+    for (int i = 0; i < 8; i++)
+        modEnvPreSet[i] = GetEnvironmentVariableW(kModEnvNames[i], nullptr, 0) != 0;
     wchar_t env[4096] = {};
     GetPrivateProfileSectionW(L"Env", env, 4096, ini.c_str());
     for (wchar_t* p = env; *p; p += wcslen(p) + 1)
         if (wchar_t* eq = wcschr(p, L'='))
         {
             *eq = 0;
-            SetEnvironmentVariableW(p, eq + 1);
+            const wchar_t* val = eq + 1;
+            const bool dropLegacy = legacyIni &&
+                ((_wcsicmp(p, L"CRYMT_GI_VOXELSTRENGTH") == 0 && wcscmp(val, L"4.5") == 0) ||
+                 (_wcsicmp(p, L"CRYMT_GI_TEMPORAL") == 0 && wcscmp(val, L"0.7") == 0) ||
+                 (_wcsicmp(p, L"CRYMT_AA") == 0 && _wcsicmp(val, L"edge") == 0));
+            if (!dropLegacy && !(envAaSet && _wcsicmp(p, L"CRYMT_AA") == 0))
+                SetEnvironmentVariableW(p, val);
             *eq = L'=';
         }
+    if (hasModManifest)
+    {
+        const int apiVer = GetPrivateProfileIntW(L"CryMTMod", L"ShaderAPI", 0, modManifest.c_str());
+        std::wstring offList;
+        const auto addOff = [&](const wchar_t* key) { offList += (offList.empty() ? L"" : L",") + std::wstring(key); };
+        if (GetPrivateProfileIntW(L"CryMTMod", L"GI", 1, modManifest.c_str()) == 0)
+            addOff(L"GI");
+        struct SubMap
+        {
+            const wchar_t* iniKey;
+            int envIdxA;
+            int envIdxB;
+        };
+        static const SubMap kMaps[] = {
+            {L"ContactShadows", 0, -1}, {L"WaterFluid", 1, -1}, {L"TruePBR", 2, -1}, {L"SkinPBR", 3, -1},
+            {L"VolumetricFog", 4, 5},   {L"MatSSR", 6, -1},     {L"ToneMap", 7, -1},
+        };
+        for (const auto& m : kMaps)
+        {
+            if (GetPrivateProfileIntW(L"CryMTMod", m.iniKey, 1, modManifest.c_str()) == 0)
+            {
+                addOff(m.iniKey);
+                if (!modEnvPreSet[m.envIdxA])
+                    SetEnvironmentVariableW(kModEnvNames[m.envIdxA], L"0");
+                if (m.envIdxB >= 0 && !modEnvPreSet[m.envIdxB])
+                    SetEnvironmentVariableW(kModEnvNames[m.envIdxB], L"0");
+            }
+        }
+        const std::wstring summary = modName + L":api=" + std::to_wstring(apiVer) + L":off=" + (offList.empty() ? L"none" : offList);
+        SetEnvironmentVariableW(L"CRYMT_MOD_MANIFEST", summary.c_str());
+    }
     // Crysis Wars 6729 (2026-11-18; its dedicated server sits in Bin64) takes CryMT_Wars.dll, the same source built for its
     // addresses; one install folder holds both, so a release and its updates serve either game.
     const bool wars = FileExists(bin + L"CrysisWarsDedicatedServer.exe");

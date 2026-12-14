@@ -29,12 +29,15 @@ ALL = {
     'kHizShader': (['hizInit', 'hizDown'], 'cs_5_0'),
     'kCubeShader': (['cubeDecode', 'cubeDown', 'cubePrefilter', 'cubeGiMean', 'cubeGi', 'cubeGiProbe', 'cubeData'], 'cs_5_0'),
     'kEnv2DShader': (['env2d'], 'cs_5_0'),
+    'kPbrEmisBakeShader': (['main'], 'cs_5_0'),
+    'kThumbDownscaleShader': (['main'], 'cs_5_0'),
     'kDepthAlignShader': (['AlignDepth'], 'cs_5_0'),
-    'kBendSssShader': (['main'], 'cs_5_0'),
+    'kBendSssShader': (['main', 'skinBlur'], 'cs_5_0'),
     'kMatSsrShader': (['ps'], 'ps_5_0'),  # its vs: -t vs_5_0
-    'kMatSsrShader ': (['trace', 'resolve'], 'cs_5_0'),
+    'kMatSsrShader ': (['trace', 'resolve', 'temporal'], 'cs_5_0'),
     'kSsrBlurShader': (['downFirst', 'downNext', 'copyScene'], 'cs_5_0'),
     'kSsmsShader': (['prefilter', 'down', 'up', 'composite'], 'cs_5_0'),
+    'kTaaShader': (['main', 'sharpen'], 'cs_5_0'),
 }
 
 def extract(name):

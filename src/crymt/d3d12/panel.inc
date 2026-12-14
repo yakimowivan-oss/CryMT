@@ -22,8 +22,17 @@
         void (*set)(int);
         bool mark;                         // highlighted off its default (not the time of day)
         std::string (*text)(bool ru);      // its own text, or null
+        bool debugOnly = false;            // shown only when CRYMT_PANEL_DEBUG=1
     };
-    static constexpr int kPanelTabs = 7;
+    static constexpr int kPanelTabs = 8;
+    static bool PanelDebugOn()
+    {
+        static const bool on = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_PANEL_DEBUG", v, 8) && wcscmp(v, L"0") != 0;
+        }();
+        return on;
+    }
     static std::string PanelLang(const char* s, bool ru)
     {
         const char* bar = strchr(s, '|');
@@ -40,12 +49,23 @@
     }
     static bool PanelRussian()
     {
-        static const bool ru = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
+        static const bool ru = [] {
+            wchar_t v[16] = {};
+            if (GetEnvironmentVariableW(L"CRYMT_LANG", v, 16))
+            {
+                if (_wcsicmp(v, L"ru") == 0)
+                    return true;
+                if (_wcsicmp(v, L"en") == 0)
+                    return false;
+            }
+            return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
+        }();
         return ru;
     }
     static const char* PanelTabName(int t)
     {
-        static const char* const names[kPanelTabs] = {"GI|GI", "AO|AO", "Воксели|Voxels", "Отражения|Reflections", "Движок|Engine", "Время|Time", "Вода|Water"};
+        static const char* const names[kPanelTabs] = {"GI|GI", "AO|AO", "Воксели|Voxels", "Отражения|Reflections",
+                                                      "PBR|PBR", "Вода|Water", "Движок|Engine", "Время|Time"};
         return names[t];
     }
     static bool EnvDefaultOn() { return EnvModeBase() == 1; }
@@ -99,7 +119,8 @@
         static const char* const fullOpacity[] = {"КАК В ИГРЕ (БЛЕДНЕЮТ)|AS THE GAME (PALE)", "ИСПРАВЛЕНО|FIXED"};
         static const char* const onOff[] = {"ВЫКЛ|OFF", "ВКЛ|ON"};
         static const char* const glowAaModes[] = {"ВЫКЛ|OFF", "ТЕМПОРАЛЬНЫЙ (КЛАМП)|TEMPORAL (CLAMPED)", "ПРОСТРАНСТВЕННЫЙ (БЕЗ ШЛЕЙФОВ)|SPATIAL (NO TRAILS)"};
-        static const char* const nearShadows[] = {"SSS|SSS", "СТАРЫЕ 12 ШАГОВ|OLD 12 STEPS"};
+        static const char* const nearShadows[] = {"SSS ВЕЗДЕ|SSS EVERYWHERE", "1P СТАРЫЕ, МИР SSS|1P OLD, WORLD SSS",
+                                                  "1P И ЛИЦА СТАРЫЕ|1P & FACES OLD"};
         static const char* const ao[] = {"SSAO ИГРЫ|GAME'S SSAO", "GTAO"};
         static const char* const leafAo[] = {"GTAO, СЛАБЕЕ НА ЛИСТВЕ|GTAO, WEAKER ON LEAVES", "SSAO ИГРЫ|GAME'S SSAO", "GTAO ЦЕЛИКОМ НА ЛИСТВЕ|GTAO IN FULL ON LEAVES",
                                              "ТОЛЬКО GTAO (SSAO ВЫКЛ)|GTAO ALONE (SSAO OFF)"};
@@ -199,9 +220,9 @@
             {0, "Окклюзия под укрытием|Occlusion under cover", 0, 30, 1, false, nullptr, 0.1f, "x%.1f",
              [] { return static_cast<int>(lroundf(g_giControl.occlusionScale * 10.0f)); }, [] { return 10; },
              [](int v) { g_giControl.occlusionScale = v / 10.0f; }, true, nullptr},
-            // whole steps x0 .. x4 (the user, 2026-11-26: tenths took too many presses)
-            {0, "Отражённый свет|Bounce light", 0, 40, 10, false, nullptr, 0.1f, "x%.1f",
-             [] { return static_cast<int>(lroundf(g_giControl.bounceScale * 10.0f)); }, [] { return 20; },
+            // half steps x0.0 .. x4.0 (neutral default x1.0)
+            {0, "Отражённый свет|Bounce light", 0, 40, 5, false, nullptr, 0.1f, "x%.1f",
+             [] { return static_cast<int>(lroundf(g_giControl.bounceScale * 10.0f)); }, [] { return 10; },
              [](int v) { g_giControl.bounceScale = v / 10.0f; }, true, nullptr},
             {0, "На оружии и руках|On weapon and hands", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.weapon ? 1 : 0; },
              [] { return 1; }, [](int v) { g_giControl.weapon = v != 0; }, true, nullptr},
@@ -223,8 +244,10 @@
             {1, "Затенение растительности|Vegetation's occlusion", 0, 3, 1, true, leafAo, 0, nullptr, [] { return LeafAo(); },
              [] { return Gi().leafAo; }, [](int v) { g_giControl.leafAo = v; }, true, nullptr},
             // The weapon, the hands and faces: the old 12-step contact shadows or SSS (GiSettings::sssOldNear; the user, 2026-11-26).
-            {1, "Тени на руках, оружии, лицах|Shadows on hands, weapon, faces", 0, 1, 1, true, nearShadows, 0, nullptr,
-             [] { return SssOldNear() ? 1 : 0; }, [] { return Gi().sssOldNear ? 1 : 0; }, [](int v) { g_giControl.sssOldNear = v ? 3 : 0; }, true,
+            {1, "Тени на руках, оружии, лицах|Shadows on hands, weapon, faces", 0, 2, 1, true, nearShadows, 0, nullptr,
+             [] { const int v = SssOldNear(); return v == 0 ? 0 : (v == 1 ? 1 : 2); },
+             [] { const int v = Gi().sssOldNear; return v == 0 ? 0 : (v == 1 ? 1 : 2); },
+             [](int v) { g_giControl.sssOldNear = v == 0 ? 0 : (v == 1 ? 1 : 3); }, true,
              nullptr},
             // Leaves' occlusion as the engine's SSAO gives it, dark toward the trunk (CRYMT_GI_LEAFCROWN; the user, 2026-11-26:
             // GTAO shaded the crowns evenly, speckled), and its strength (CRYMT_GI_LEAFBOOST).
@@ -420,19 +443,10 @@
              },
              [] { return PanelNearest(voxFoliageValues, 4, static_cast<int>(lroundf(GiBase().foliageOpacity * 100.0f))); },
              [](int v) { g_giControl.foliageOpacity = voxFoliageValues[v]; }, true, nullptr},
-            // Reflections
+            // Reflections (Tab 3)
             {3, "Отражения|Reflections", 0, 2, 1, true, env, 0, nullptr,
              [] { const int v = g_giControl.env; return v < 0 ? EnvModeBase() : v; }, [] { return EnvModeBase(); },
              [](int v) { g_giControl.env = v; }, true, nullptr},
-            {3, "Отражение воды|Water reflection", 0, 2, 1, true, water, 0, nullptr, [] { return WaterMode(); },
-             [] { return WaterModeBase(); },
-             [](int v) {
-                 g_giControl.waterCube = v;
-                 CryMTConsoleCommand(v ? "r_WaterReflections 0" : "r_WaterReflections 1"); // the engine's planar pass
-             },
-             true, nullptr},
-            {3, "Кубкарта воды|Water cube map", 0, 1, 1, true, waterSource, 0, nullptr, [] { return EngineCubeOn() ? 1 : 0; },
-             [] { return 1; }, [](int v) { g_giControl.waterSource = v; }, true, nullptr},
             {3, "Грань кубкарты рисуется|Cube map face drawn", 0, 6, 1, false, cubeRate, 0, nullptr,
              [] { const int v = g_giControl.envCubeRate; return EnvCubeRateIndex(v >= 0 ? v : EnvCubeRateBase()); },
              [] { return EnvCubeRateIndex(EnvCubeRateBase()); }, [](int v) { g_giControl.envCubeRate = kEnvCubeRates[v]; }, true, nullptr},
@@ -440,7 +454,7 @@
              [] { return EngineCubeCullBase(); }, [](int v) { g_giControl.envCubeCull = v; }, true, nullptr},
             {3, "Mip кубкарты (отладка)|Cube map mip (debug)", 0, 9, 1, false, cubeMip, 0, nullptr,
              [] { return std::max(g_giControl.envCubeMip.load(), -1) + 1; }, [] { return 0; }, [](int v) { g_giControl.envCubeMip = v - 1; }, true,
-             nullptr},
+             nullptr, true},
             // r_EnvCMResolution, the renderer's int at 0x382E9848 (0 64, 1 128, 2 256, 3 512): the engine makes its cube anew.
             {3, "Размер кубкарты|Cube map size", 0, 3, 1, false, cubeSize, 0, nullptr,
              [] { return std::min(std::max(*reinterpret_cast<const int*>(0x382E9848), 0), 3); }, [] { return 2; },
@@ -484,126 +498,7 @@
              [] { return EnvCubeRoomDistIndex(EnvCubeRoomDistBase()); }, [](int v) { g_giControl.envCubeRoomDist = kEnvCubeRoomDists[v]; }, true,
              nullptr},
             {3, "Снимок кубкарты (logs\\play)|Cube map picture (logs\\play)", 0, 1, 1, true, cubePicture, 0, nullptr, [] { return 0; },
-             [] { return 0; }, [](int) { g_cubeDumpWanted = true; }, false, nullptr},
-            // The water's SSR hit from the blur pyramid by its footprint (the shimmer on bumpy water).
-            {3, "Размытие SSR воды|Water SSR blur", 0, 3, 1, false, waterBlur, 0, nullptr, [] { return WaterBlurLevel(); },
-             [] { return WaterBlurBase(); }, [](int v) { g_giControl.waterBlur = v; }, true, nullptr},
-            {3, "Небо на дальней воде|Sky on far water", 0, 1, 1, true, waterFarSky, 0, nullptr, [] { return WaterFarSky(); },
-             [] { return WaterFarSkyBase(); }, [](int v) { g_giControl.waterFarSky = v; }, true, nullptr},
-            {6, "Тени солнца на воде|Sun shadows on water", 0, 2, 1, false, fogVolumes, 0, nullptr,
-             [] { const int v = g_giControl.waterShadow; return v < 0 ? std::min(std::max(GiBase().waterShadow, 0), 2) : std::min(std::max(v, 0), 2); },
-             [] { return std::min(std::max(GiBase().waterShadow, 0), 2); }, [](int v) { g_giControl.waterShadow = v; }, true, nullptr},
-            {6, "Интерактивная вода (океан и реки)|Interactive water (ocean & rivers)", 0, 5, 1, false, waterFluidModes, 0, nullptr,
-             [] { const int v = g_giControl.waterFluid; return v < 0 ? std::min(std::max(GiBase().waterFluid, 0), 5) : std::min(std::max(v, 0), 5); },
-             [] { return std::min(std::max(GiBase().waterFluid, 0), 5); }, [](int v) { g_giControl.waterFluid = v; }, true, nullptr},
-            {6, "Режим моря|Sea state", 0, 3, 1, false, waterFluidSeaNames, 0, nullptr,
-             [] { const int v = g_giControl.waterFluidSea; return v < 0 ? std::min(std::max(GiBase().waterFluidSea, 0), 3) : std::min(std::max(v, 0), 3); },
-             [] { return std::min(std::max(GiBase().waterFluidSea, 0), 3); }, [](int v) { g_giControl.waterFluidSea = v; }, true, nullptr},
-            {6, "Прибой / накат волн|Shore surf waves", 0, 3, 1, false, waterFluidSurfNames, 0, nullptr,
-             [] { const int v = g_giControl.waterFluidSurf; return v < 0 ? std::min(std::max(GiBase().waterFluidSurf, 0), 3) : std::min(std::max(v, 0), 3); },
-             [] { return std::min(std::max(GiBase().waterFluidSurf, 0), 3); }, [](int v) { g_giControl.waterFluidSurf = v; }, true, nullptr},
-            {6, "Стиль рек и озёр|Rivers & lakes style", 0, 2, 1, false, riverStyleNames, 0, nullptr,
-             [] { const int v = g_giControl.riverStyle; return v < 0 ? std::min(std::max(GiBase().riverStyle, 0), 2) : std::min(std::max(v, 0), 2); },
-             [] { return std::min(std::max(GiBase().riverStyle, 0), 2); }, [](int v) { g_giControl.riverStyle = v; }, true, nullptr},
-            {6, "Размер зоны воды|Water sim range", 0, 4, 1, false, waterFluidRangeNames, 0, nullptr,
-             [] { const int v = g_giControl.waterFluidRange; return v < 0 ? std::min(std::max(GiBase().waterFluidRange, 0), 4) : std::min(std::max(v, 0), 4); },
-             [] { return std::min(std::max(GiBase().waterFluidRange, 0), 4); }, [](int v) { g_giControl.waterFluidRange = v; }, true, nullptr},
-            {6, "Плотная сетка (448x640)|Dense ocean mesh (448x640)", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { const int v = g_giControl.waterFluidMesh; return v < 0 ? (GiBase().waterFluidMesh ? 1 : 0) : (v ? 1 : 0); },
-             [] { return GiBase().waterFluidMesh ? 1 : 0; }, [](int v) { g_giControl.waterFluidMesh = v; }, true, nullptr},
-            {6, "Сила ряби и волн|Water ripples & wave strength", 0, 3, 1, false, waterFluidStrNames, 0, nullptr,
-             [] {
-                 const int p = g_giControl.waterFluidStrength >= 0 ? g_giControl.waterFluidStrength.load()
-                                                                   : static_cast<int>(lroundf(GiBase().waterFluidStrength * 100.0f));
-                 return p >= 175 ? 3 : p >= 125 ? 2 : p >= 75 ? 1 : 0;
-             },
-             [] {
-                 const int p = static_cast<int>(lroundf(GiBase().waterFluidStrength * 100.0f));
-                 return p >= 175 ? 3 : p >= 125 ? 2 : p >= 75 ? 1 : 0;
-             },
-             [](int v) { g_giControl.waterFluidStrength = waterFluidStrValues[v]; }, true, nullptr},
-            {6, "Вихри и течение|Vorticity & swirls", 0, 4, 1, false, waterFluidFoamNames, 0, nullptr,
-             [] {
-                 const int p = g_giControl.waterFluidVort >= 0 ? g_giControl.waterFluidVort.load()
-                                                               : static_cast<int>(lroundf(GiBase().waterFluidVort * 100.0f));
-                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
-             },
-             [] {
-                 const int p = static_cast<int>(lroundf(GiBase().waterFluidVort * 100.0f));
-                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
-             },
-             [](int v) { g_giControl.waterFluidVort = waterFluidFoamValues[v]; }, true, nullptr},
-            {6, "Пена (плотность и след)|Foam density & trail", 0, 4, 1, false, waterFluidFoamNames, 0, nullptr,
-             [] {
-                 const int p = g_giControl.waterFluidFoam >= 0 ? g_giControl.waterFluidFoam.load()
-                                                               : static_cast<int>(lroundf(GiBase().waterFluidFoam * 100.0f));
-                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
-             },
-             [] {
-                 const int p = static_cast<int>(lroundf(GiBase().waterFluidFoam * 100.0f));
-                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
-             },
-             [](int v) { g_giControl.waterFluidFoam = waterFluidFoamValues[v]; }, true, nullptr},
-            {6, "Затухание волн|Wave damping", 0, 2, 1, false, waterFluidDampNames, 0, nullptr,
-             [] { const int v = g_giControl.waterFluidDamp; return v < 0 ? std::min(std::max(GiBase().waterFluidDamp, 0), 2) : std::min(std::max(v, 0), 2); },
-             [] { return std::min(std::max(GiBase().waterFluidDamp, 0), 2); }, [](int v) { g_giControl.waterFluidDamp = v; }, true, nullptr},
-            {3, "Небо в отражении воды|Sky in the water's reflection", 2, 20, 1, false, nullptr, 0.1f, "x%.1f",
-             [] { return static_cast<int>(lroundf(WaterSky() * 10.0f)); }, [] { return static_cast<int>(lroundf(WaterSkyBase() * 10.0f)); },
-             [](int v) { g_giControl.waterSky = v / 10.0f; }, true, nullptr},
-            {3, "На всех материалах|On every material", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.envAll ? 1 : 0; },
-             [] { return 1; }, [](int v) { g_giControl.envAll = v != 0; }, true, nullptr},
-            {3, "Материалы со своей картой|Materials with a map", 0, 16, 1, false, nullptr, 0.5f, "x%.1f",
-             [] { return static_cast<int>(lroundf(g_giControl.envOwnScale * 2.0f)); }, [] { return 2; },
-             [](int v) { g_giControl.envOwnScale = v / 2.0f; }, true, nullptr},
-            {3, "Все материалы|Every material", 0, 16, 1, false, nullptr, 0.5f, "x%.1f",
-             [] { return static_cast<int>(lroundf(g_giControl.envAllScale * 2.0f)); }, [] { return 2; },
-             [](int v) { g_giControl.envAllScale = v / 2.0f; }, true, nullptr},
-            // PBR-lite on the materials (fragLib's kPbrLite): all of it, the environment BRDF's strength (grazing sheen on
-            // rough surfaces), the lights' highlights in shadow, the sky's sun in the reflection in shade.
-            {3, "PBR-lite (блик, Френель, отражение)|PBR-lite (highlight, Fresnel, reflection)", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { const int v = g_giControl.pbrLite; return v < 0 ? (GiBase().pbrLite ? 1 : 0) : v; },
-             [] { return GiBase().pbrLite ? 1 : 0; }, [](int v) { g_giControl.pbrLite = v; }, true, nullptr},
-            // PBR-lite's parts for Illum's lights (2026-11-19, the PBR agreement; on by default, the user compares).
-            {3, "Сохранение энергии (диффуз)|Energy conservation (diffuse)", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { const int v = g_giControl.pbrEnergy; return v < 0 ? (GiBase().pbrEnergy ? 1 : 0) : v; },
-             [] { return GiBase().pbrEnergy ? 1 : 0; }, [](int v) { g_giControl.pbrEnergy = v; }, true, nullptr},
-            {3, "Smith G и N.L в блике|Smith G and N.L in highlight", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { const int v = g_giControl.pbrSmith; return v < 0 ? (GiBase().pbrSmith ? 1 : 0) : v; },
-             [] { return GiBase().pbrSmith ? 1 : 0; }, [](int v) { g_giControl.pbrSmith = v; }, true, nullptr},
-            {3, "Френель для каждого света|Fresnel per light", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { const int v = g_giControl.pbrLightFresnel; return v < 0 ? (GiBase().pbrLightFresnel ? 1 : 0) : v; },
-             [] { return GiBase().pbrLightFresnel ? 1 : 0; }, [](int v) { g_giControl.pbrLightFresnel = v; }, true, nullptr},
-            // The .pbr companions (Sandbox X's imports): their roughness at full precision and AO on Illum.
-            {3, "PBR из .pbr (шероховатость, AO)|PBR from .pbr (roughness, AO)", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { const int v = g_giControl.pbrFiles; return v < 0 ? (PbrFilesOn() ? 1 : 0) : v; },
-             [] {
-                 wchar_t e[8] = {};
-                 return GetEnvironmentVariableW(L"CRYMT_PBR_FILES", e, 8) && wcscmp(e, L"0") == 0 ? 0 : 1;
-             },
-             [](int v) {
-                 g_giControl.pbrFiles = v;
-                 if (v && ::CryMTIsEditor())
-                     ::CryMTConsoleCommand("crymt_pbrscan");
-             },
-             true, nullptr},
-            {3, "PBR: свечение (.pbr)|PBR: emissive (.pbr)", 0, 1, 1, true, onOff, 0, nullptr,
-             [] { return PbrEmisOn() ? 1 : 0; }, [] { return PbrFilesOn() && PbrEmisBase() ? 1 : 0; },
-             [](int v) { g_giControl.pbrEmis = v; }, true, nullptr},
-            {3, "PBR: яркость свечения (%)|PBR: emissive scale (%)", 0, 500, 25, false, nullptr, 1.0f, "%.0f%%",
-             [] { return std::min(PbrEmisScale(), 500); }, [] { return std::min(PbrEmisScaleBase(), 500); },
-             [](int v) { g_giControl.pbrEmisScale = v; }, true, nullptr},
-            {3, "Форма отражения (EnvBRDF)|Reflection shape (EnvBRDF)", 0, 4, 1, false, pct5, 0, nullptr,
-             [] {
-                 const int on = g_giControl.pbrEnv < 0 ? (GiBase().pbrEnv ? 1 : 0) : g_giControl.pbrEnv.load();
-                 const int v = g_giControl.envShape < 0 ? GiBase().envShape : g_giControl.envShape.load();
-                 return on ? std::min(std::max((v + 12) / 25, 0), 4) : 0;
-             },
-             [] { return GiBase().pbrEnv ? std::min(std::max((GiBase().envShape + 12) / 25, 0), 4) : 0; },
-             [](int v) {
-                 g_giControl.pbrEnv = v > 0 ? 1 : 0; // 0 %: the shape off (the horizon too)
-                 g_giControl.envShape = v * 25;
-             },
-             true, nullptr},
+             [] { return 0; }, [](int) { g_cubeDumpWanted = true; }, false, nullptr, true},
             // SSR on the materials (d3d12/matssr.inc): off / on / debug; its strength; the roughness it reaches to.
             {3, "SSR на материалах|SSR on materials", 0, 3, 1, true, matSsr, 0, nullptr, [] { return MatSsrMode(); },
              [] { return MatSsrBase(); }, [](int v) { g_giControl.matSsr = v; }, true, nullptr},
@@ -621,32 +516,168 @@
             {3, "Сглаживание SSR|SSR smoothing", 0, 1, 1, true, onOff, 0, nullptr, [] { return MatSsrSmooth(); }, [] { return MatSsrSmoothBase(); },
              [](int v) { g_giControl.matSsrSmooth = v; }, true, nullptr},
             {3, "Яркость SSR (мир без Б)|SSR brightness (world without B)", 0, 1, 1, true, matSsrEnc, 0, nullptr, [] { return MatSsrEnc(); }, [] { return MatSsrEncBase(); },
-             [](int v) { g_giControl.matSsrEnc = v; }, true, nullptr},
+             [](int v) { g_giControl.matSsrEnc = v; }, true, nullptr, true},
             {3, "Отражения оружия и рук|Weapon and hands reflections", 0, 3, 1, true, matSsrFirst, 0, nullptr, [] { return MatSsrFirst(); },
-             [] { return MatSsrFirstBase(); }, [](int v) { g_giControl.matSsrFirst = v; }, true, nullptr},
+             [] { return MatSsrFirstBase(); }, [](int v) { g_giControl.matSsrFirst = v; }, true, nullptr, true},
             // A and B (the user's list, 2026-11-25): both on; apart from each other, so A, B, both or none.
             {3, "А: глянец Illum в отражении|A: Illum's gloss in the reflection", 0, 1, 1, true, onOff, 0, nullptr, [] { return GlossEnv(); },
-             [] { return GlossEnvBase(); }, [](int v) { g_giControl.glossEnv = v; }, true, nullptr},
+             [] { return GlossEnvBase(); }, [](int v) { g_giControl.glossEnv = v; }, true, nullptr, true},
             {3, "Б: отражения без множителя света|B: reflections without the light factor", 0, 1, 1, true, onOff, 0, nullptr, [] { return MatSsrLightFree(); },
-             [] { return MatSsrLightFreeBase(); }, [](int v) { g_giControl.matSsrLightFree = v; }, true, nullptr},
-            {3, "Затенение кубкарты (GI AO)|Cubemap specular occlusion", 0, 2, 1, true, specOccNames, 0, nullptr,
+             [] { return MatSsrLightFreeBase(); }, [](int v) { g_giControl.matSsrLightFree = v; }, true, nullptr, true},
+            // PBR & Materials (Tab 4)
+            // PBR-lite on the materials (fragLib's kPbrLite): all of it, the environment BRDF's strength (grazing sheen on
+            // rough surfaces), the lights' highlights in shadow, the sky's sun in the reflection in shade.
+            {4, "PBR-lite (блик, Френель, отражение)|PBR-lite (highlight, Fresnel, reflection)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.pbrLite; return v < 0 ? (GiBase().pbrLite ? 1 : 0) : v; },
+             [] { return GiBase().pbrLite ? 1 : 0; }, [](int v) { g_giControl.pbrLite = v; }, true, nullptr},
+            // The .pbr companions (Sandbox X's imports): their roughness at full precision and AO on Illum.
+            {4, "PBR из .pbr (шероховатость, AO)|PBR from .pbr (roughness, AO)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.pbrFiles; return v < 0 ? (PbrFilesOn() ? 1 : 0) : v; },
+             [] {
+                 wchar_t e[8] = {};
+                 return GetEnvironmentVariableW(L"CRYMT_PBR_FILES", e, 8) && wcscmp(e, L"0") == 0 ? 0 : 1;
+             },
+             [](int v) {
+                 g_giControl.pbrFiles = v;
+                 if (v && ::CryMTIsEditor())
+                     ::CryMTConsoleCommand("crymt_pbrscan");
+             },
+             true, nullptr},
+            {4, "True PBR v2 (.pbr)|True PBR v2 (.pbr)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.truePbr; return v < 0 ? (GiBase().truePbr ? 1 : 0) : v; },
+             [] { return GiBase().truePbr ? 1 : 0; }, [](int v) { g_giControl.truePbr = v; }, true, nullptr},
+            {4, "PBR и SSS кожи|Skin PBR & SSS", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.skinPbr; return v < 0 ? (GiBase().skinPbr ? 1 : 0) : v; },
+             [] { return GiBase().skinPbr ? 1 : 0; }, [](int v) { g_giControl.skinPbr = v; }, true, nullptr},
+            {4, "PBR: свечение (.pbr)|PBR: emissive (.pbr)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return PbrEmisOn() ? 1 : 0; }, [] { return PbrFilesOn() && PbrEmisBase() ? 1 : 0; },
+             [](int v) { g_giControl.pbrEmis = v; }, true, nullptr},
+            {4, "PBR: яркость свечения (%)|PBR: emissive scale (%)", 0, 500, 25, false, nullptr, 1.0f, "%.0f%%",
+             [] { return std::min(PbrEmisScale(), 500); }, [] { return std::min(PbrEmisScaleBase(), 500); },
+             [](int v) { g_giControl.pbrEmisScale = v; }, true, nullptr},
+            // PBR-lite's parts for Illum's lights (2026-11-19, the PBR agreement; on by default, the user compares).
+            {4, "Сохранение энергии (диффуз)|Energy conservation (diffuse)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.pbrEnergy; return v < 0 ? (GiBase().pbrEnergy ? 1 : 0) : v; },
+             [] { return GiBase().pbrEnergy ? 1 : 0; }, [](int v) { g_giControl.pbrEnergy = v; }, true, nullptr},
+            {4, "Smith G и N.L в блике|Smith G and N.L in highlight", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.pbrSmith; return v < 0 ? (GiBase().pbrSmith ? 1 : 0) : v; },
+             [] { return GiBase().pbrSmith ? 1 : 0; }, [](int v) { g_giControl.pbrSmith = v; }, true, nullptr},
+            {4, "Френель для каждого света|Fresnel per light", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.pbrLightFresnel; return v < 0 ? (GiBase().pbrLightFresnel ? 1 : 0) : v; },
+             [] { return GiBase().pbrLightFresnel ? 1 : 0; }, [](int v) { g_giControl.pbrLightFresnel = v; }, true, nullptr},
+            {4, "Форма отражения (EnvBRDF)|Reflection shape (EnvBRDF)", 0, 4, 1, false, pct5, 0, nullptr,
+             [] {
+                 const int on = g_giControl.pbrEnv < 0 ? (GiBase().pbrEnv ? 1 : 0) : g_giControl.pbrEnv.load();
+                 const int v = g_giControl.envShape < 0 ? GiBase().envShape : g_giControl.envShape.load();
+                 return on ? std::min(std::max((v + 12) / 25, 0), 4) : 0;
+             },
+             [] { return GiBase().pbrEnv ? std::min(std::max((GiBase().envShape + 12) / 25, 0), 4) : 0; },
+             [](int v) {
+                 g_giControl.pbrEnv = v > 0 ? 1 : 0; // 0 %: the shape off (the horizon too)
+                 g_giControl.envShape = v * 25;
+             },
+             true, nullptr},
+            {4, "Затенение кубкарты (GI AO)|Cubemap specular occlusion", 0, 2, 1, true, specOccNames, 0, nullptr,
              [] { const int v = g_giControl.matSsrSpecOcc; return v < 0 ? 1 : std::min(v, 2); }, [] { return 1; },
              [](int v) { g_giControl.matSsrSpecOcc = v; }, true, nullptr},
             // The nanosuit's (Cloth with anisotropic specular) environment reflection, times its base.
-            {3, "Отражение нанокостюма|Nanosuit reflection", 0, 3, 1, false, suitEnv, 0, nullptr,
+            {4, "Отражение нанокостюма|Nanosuit reflection", 0, 3, 1, false, suitEnv, 0, nullptr,
              [] { const int v = g_giControl.suitEnv; return v < 0 ? GiBase().suitEnv : std::min(v, 3); },
              [] { return GiBase().suitEnv; }, [](int v) { g_giControl.suitEnv = v; }, true, nullptr},
-            {3, "Блик в тени|Highlight in shadow", 0, 1, 1, true, specShadow, 0, nullptr,
+            {4, "Блик в тени|Highlight in shadow", 0, 1, 1, true, specShadow, 0, nullptr,
              [] { const int v = g_giControl.specShadow; return v < 0 ? (GiBase().specShadow ? 1 : 0) : v; },
              [] { return GiBase().specShadow ? 1 : 0; }, [](int v) { g_giControl.specShadow = v; }, true, nullptr},
-            {3, "Солнце в отражении в тени|Sun in the reflection in shade", 0, 1, 1, true, envSun, 0, nullptr,
+            {4, "Солнце в отражении в тени|Sun in the reflection in shade", 0, 1, 1, true, envSun, 0, nullptr,
              [] { const int v = g_giControl.envSun; return v < 0 ? (GiBase().envSun ? 1 : 0) : v; },
              [] { return GiBase().envSun ? 1 : 0; }, [](int v) { g_giControl.envSun = v; }, true, nullptr},
-            // Engine
+            {4, "На всех материалах|On every material", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.envAll ? 1 : 0; },
+             [] { return 1; }, [](int v) { g_giControl.envAll = v != 0; }, true, nullptr},
+            {4, "Материалы со своей картой|Materials with a map", 0, 16, 1, false, nullptr, 0.5f, "x%.1f",
+             [] { return static_cast<int>(lroundf(g_giControl.envOwnScale * 2.0f)); }, [] { return 2; },
+             [](int v) { g_giControl.envOwnScale = v / 2.0f; }, true, nullptr},
+            {4, "Все материалы|Every material", 0, 16, 1, false, nullptr, 0.5f, "x%.1f",
+             [] { return static_cast<int>(lroundf(g_giControl.envAllScale * 2.0f)); }, [] { return 2; },
+             [](int v) { g_giControl.envAllScale = v / 2.0f; }, true, nullptr},
+            // Water (Tab 5)
+            {5, "Отражение воды|Water reflection", 0, 2, 1, true, water, 0, nullptr, [] { return WaterMode(); },
+             [] { return WaterModeBase(); },
+             [](int v) {
+                 g_giControl.waterCube = v;
+                 CryMTConsoleCommand(v ? "r_WaterReflections 0" : "r_WaterReflections 1"); // the engine's planar pass
+             },
+             true, nullptr},
+            {5, "Кубкарта воды|Water cube map", 0, 1, 1, true, waterSource, 0, nullptr, [] { return EngineCubeOn() ? 1 : 0; },
+             [] { return 1; }, [](int v) { g_giControl.waterSource = v; }, true, nullptr},
+            // The water's SSR hit from the blur pyramid by its footprint (the shimmer on bumpy water).
+            {5, "Размытие SSR воды|Water SSR blur", 0, 3, 1, false, waterBlur, 0, nullptr, [] { return WaterBlurLevel(); },
+             [] { return WaterBlurBase(); }, [](int v) { g_giControl.waterBlur = v; }, true, nullptr},
+            {5, "Небо на дальней воде|Sky on far water", 0, 1, 1, true, waterFarSky, 0, nullptr, [] { return WaterFarSky(); },
+             [] { return WaterFarSkyBase(); }, [](int v) { g_giControl.waterFarSky = v; }, true, nullptr},
+            {5, "Небо в отражении воды|Sky in the water's reflection", 2, 20, 1, false, nullptr, 0.1f, "x%.1f",
+             [] { return static_cast<int>(lroundf(WaterSky() * 10.0f)); }, [] { return static_cast<int>(lroundf(WaterSkyBase() * 10.0f)); },
+             [](int v) { g_giControl.waterSky = v / 10.0f; }, true, nullptr},
+            {5, "Тени солнца на воде|Sun shadows on water", 0, 2, 1, false, fogVolumes, 0, nullptr,
+             [] { const int v = g_giControl.waterShadow; return v < 0 ? std::min(std::max(GiBase().waterShadow, 0), 2) : std::min(std::max(v, 0), 2); },
+             [] { return std::min(std::max(GiBase().waterShadow, 0), 2); }, [](int v) { g_giControl.waterShadow = v; }, true, nullptr},
+            {5, "Интерактивная вода (океан и реки)|Interactive water (ocean & rivers)", 0, 5, 1, false, waterFluidModes, 0, nullptr,
+             [] { const int v = g_giControl.waterFluid; return v < 0 ? std::min(std::max(GiBase().waterFluid, 0), 5) : std::min(std::max(v, 0), 5); },
+             [] { return std::min(std::max(GiBase().waterFluid, 0), 5); }, [](int v) { g_giControl.waterFluid = v; }, true, nullptr},
+            {5, "Режим моря|Sea state", 0, 3, 1, false, waterFluidSeaNames, 0, nullptr,
+             [] { const int v = g_giControl.waterFluidSea; return v < 0 ? std::min(std::max(GiBase().waterFluidSea, 0), 3) : std::min(std::max(v, 0), 3); },
+             [] { return std::min(std::max(GiBase().waterFluidSea, 0), 3); }, [](int v) { g_giControl.waterFluidSea = v; }, true, nullptr},
+            {5, "Прибой / накат волн|Shore surf waves", 0, 3, 1, false, waterFluidSurfNames, 0, nullptr,
+             [] { const int v = g_giControl.waterFluidSurf; return v < 0 ? std::min(std::max(GiBase().waterFluidSurf, 0), 3) : std::min(std::max(v, 0), 3); },
+             [] { return std::min(std::max(GiBase().waterFluidSurf, 0), 3); }, [](int v) { g_giControl.waterFluidSurf = v; }, true, nullptr},
+            {5, "Стиль рек и озёр|Rivers & lakes style", 0, 2, 1, false, riverStyleNames, 0, nullptr,
+             [] { const int v = g_giControl.riverStyle; return v < 0 ? std::min(std::max(GiBase().riverStyle, 0), 2) : std::min(std::max(v, 0), 2); },
+             [] { return std::min(std::max(GiBase().riverStyle, 0), 2); }, [](int v) { g_giControl.riverStyle = v; }, true, nullptr},
+            {5, "Размер зоны воды|Water sim range", 0, 4, 1, false, waterFluidRangeNames, 0, nullptr,
+             [] { const int v = g_giControl.waterFluidRange; return v < 0 ? std::min(std::max(GiBase().waterFluidRange, 0), 4) : std::min(std::max(v, 0), 4); },
+             [] { return std::min(std::max(GiBase().waterFluidRange, 0), 4); }, [](int v) { g_giControl.waterFluidRange = v; }, true, nullptr},
+            {5, "Плотная сетка (448x640)|Dense ocean mesh (448x640)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { const int v = g_giControl.waterFluidMesh; return v < 0 ? (GiBase().waterFluidMesh ? 1 : 0) : (v ? 1 : 0); },
+             [] { return GiBase().waterFluidMesh ? 1 : 0; }, [](int v) { g_giControl.waterFluidMesh = v; }, true, nullptr},
+            {5, "Сила ряби и волн|Water ripples & wave strength", 0, 3, 1, false, waterFluidStrNames, 0, nullptr,
+             [] {
+                 const int p = g_giControl.waterFluidStrength >= 0 ? g_giControl.waterFluidStrength.load()
+                                                                   : static_cast<int>(lroundf(GiBase().waterFluidStrength * 100.0f));
+                 return p >= 175 ? 3 : p >= 125 ? 2 : p >= 75 ? 1 : 0;
+             },
+             [] {
+                 const int p = static_cast<int>(lroundf(GiBase().waterFluidStrength * 100.0f));
+                 return p >= 175 ? 3 : p >= 125 ? 2 : p >= 75 ? 1 : 0;
+             },
+             [](int v) { g_giControl.waterFluidStrength = waterFluidStrValues[v]; }, true, nullptr},
+            {5, "Вихри и течение|Vorticity & swirls", 0, 4, 1, false, waterFluidFoamNames, 0, nullptr,
+             [] {
+                 const int p = g_giControl.waterFluidVort >= 0 ? g_giControl.waterFluidVort.load()
+                                                               : static_cast<int>(lroundf(GiBase().waterFluidVort * 100.0f));
+                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
+             },
+             [] {
+                 const int p = static_cast<int>(lroundf(GiBase().waterFluidVort * 100.0f));
+                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
+             },
+             [](int v) { g_giControl.waterFluidVort = waterFluidFoamValues[v]; }, true, nullptr},
+            {5, "Пена (плотность и след)|Foam density & trail", 0, 4, 1, false, waterFluidFoamNames, 0, nullptr,
+             [] {
+                 const int p = g_giControl.waterFluidFoam >= 0 ? g_giControl.waterFluidFoam.load()
+                                                               : static_cast<int>(lroundf(GiBase().waterFluidFoam * 100.0f));
+                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
+             },
+             [] {
+                 const int p = static_cast<int>(lroundf(GiBase().waterFluidFoam * 100.0f));
+                 return p >= 175 ? 4 : p >= 125 ? 3 : p >= 75 ? 2 : p >= 25 ? 1 : 0;
+             },
+             [](int v) { g_giControl.waterFluidFoam = waterFluidFoamValues[v]; }, true, nullptr},
+            {5, "Затухание волн|Wave damping", 0, 2, 1, false, waterFluidDampNames, 0, nullptr,
+             [] { const int v = g_giControl.waterFluidDamp; return v < 0 ? std::min(std::max(GiBase().waterFluidDamp, 0), 2) : std::min(std::max(v, 0), 2); },
+             [] { return std::min(std::max(GiBase().waterFluidDamp, 0), 2); }, [](int v) { g_giControl.waterFluidDamp = v; }, true, nullptr},
+            // Engine (Tab 6)
             // The anti-aliasing mode (GiControl.h kAa*): SMAA 1x (d3d12/smaa.inc), the game's edge blur (r_UseEdgeAA), DLAA
             // where DLSS started, FSR where its DLLs load (the jitter, DLSS and FSR stop in the other modes), SMAA's debug
             // views. Live only: the next start has the default again. FSR shows the upscaler the API chose (3.1.5 / 4).
-            {4, "Сглаживание|Anti-aliasing", 0, kAaModes - 1, 1, true, aaModes, 0, nullptr, [] { return Dx12AaMode(); },
+            {6, "Сглаживание|Anti-aliasing", 0, kAaModes - 1, 1, true, aaModes, 0, nullptr, [] { return Dx12AaMode(); },
              [] { return Dx12AaDefault(); },
              [](int v) {
                  // An unavailable mode is passed over in the step's direction (wrapping round the list).
@@ -665,31 +696,31 @@
              }},
             // The temporal modes' parts off one at a time (GiControl::aaDebug), to find what the grey flicker in Sandbox X's
             // game mode comes from (2026-11-20).
-            {4, "Временной AA: отладка|Temporal AA: debug", 0, 5, 1, true, aaDebugNames, 0, nullptr, [] { return g_giControl.aaDebug.load(); },
-             [] { return 0; }, [](int v) { g_giControl.aaDebug = v; }, true, nullptr},
+            {6, "Временной AA: отладка|Temporal AA: debug", 0, 5, 1, true, aaDebugNames, 0, nullptr, [] { return g_giControl.aaDebug.load(); },
+             [] { return 0; }, [](int v) { g_giControl.aaDebug = v; }, true, nullptr, true},
             // Transparent materials (decals, glass) keep their opacity under more than 4 lights; lights lost for a few frames
             // at portals kept (LightPrepareHook).
             // The decals themselves (the engine's e_decals, through the console), to compare.
-            {4, "Декали|Decals", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.decals.load(); }, [] { return 1; },
+            {6, "Декали|Decals", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.decals.load(); }, [] { return 1; },
              [](int v) {
                  CryMTConsoleCommand(v ? "e_decals 1" : "e_decals 0");
                  g_giControl.decals = v;
              },
-             true, nullptr},
-            {4, "Декали и стекло при >4 ламп|Decals, glass under >4 lights", 0, 1, 1, true, fullOpacity, 0, nullptr, [] { return CryMTFullOpacity(); },
+             true, nullptr, true},
+            {6, "Декали и стекло при >4 ламп|Decals, glass under >4 lights", 0, 1, 1, true, fullOpacity, 0, nullptr, [] { return CryMTFullOpacity(); },
              [] { return CryMTFullOpacityBase(); }, [](int v) { g_giControl.fullOpacity = v; }, true, nullptr},
             // The glow's halos resolved over time (glow.inc) and TAA's still lines (taa.hlsl), off to compare (2026-11-25).
-            {4, "Сглаживание Glow/Emissive|Glow/Emissive AA", 0, 2, 1, true, glowAaModes, 0, nullptr, [] { return GlowAaMode(); },
+            {6, "Сглаживание Glow/Emissive|Glow/Emissive AA", 0, 2, 1, true, glowAaModes, 0, nullptr, [] { return GlowAaMode(); },
              [] { return GlowAaBase(); }, [](int v) { g_giControl.glowAa = v; }, true, nullptr},
-            {4, "TAA: тонкие линии в покое|TAA: thin still lines", 0, 1, 1, true, onOff, 0, nullptr, [] { return TaaStatic() > 0 ? 1 : 0; },
+            {6, "TAA: тонкие линии в покое|TAA: thin still lines", 0, 1, 1, true, onOff, 0, nullptr, [] { return TaaStatic() > 0 ? 1 : 0; },
              [] { return TaaStaticBase() > 0 ? 1 : 0; }, [](int v) { g_giControl.taaStatic = v ? std::max(TaaStaticBase(), 5) : 0; }, true, nullptr},
             // The last tone curve: the engine's, Khronos PBR Neutral, AgX, AgX punchy (kTonemapDecl), to compare; the
             // exposure against each one's own, matched to the engine's mid tones.
-            {4, "Тонмаппинг|Tone mapping", 0, 3, 1, true, tonemap, 0, nullptr, [] { return TonemapMode(); },
+            {6, "Тонмаппинг|Tone mapping", 0, 3, 1, true, tonemap, 0, nullptr, [] { return TonemapMode(); },
              [] { return TonemapBase(); }, [](int v) { g_giControl.tonemap = v; }, true, nullptr},
-            {4, "Кривая тонмаппинга|Tone mapping curve", 0, 1, 1, true, tonemapCurve, 0, nullptr, [] { return TonemapCurve(); },
+            {6, "Кривая тонмаппинга|Tone mapping curve", 0, 1, 1, true, tonemapCurve, 0, nullptr, [] { return TonemapCurve(); },
              [] { return TonemapCurveBase(); }, [](int v) { g_giControl.tonemapCurve = v; }, true, nullptr},
-            {4, "Экспозиция тонмаппинга|Tone mapping exposure", 0, 4, 1, false, tonemapExposure, 0, nullptr,
+            {6, "Экспозиция тонмаппинга|Tone mapping exposure", 0, 4, 1, false, tonemapExposure, 0, nullptr,
              [] {
                  const int v = TonemapExposure();
                  int best = 0;
@@ -707,30 +738,30 @@
                  return best;
              },
              [](int v) { g_giControl.tonemapExposure = tonemapExposures[v]; }, true, nullptr},
-            {4, "Кэш дальних теней|Far shadow cache", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.gsmCache > 0 ? 1 : 0; },
+            {6, "Кэш дальних теней|Far shadow cache", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.gsmCache > 0 ? 1 : 0; },
              [] { const int d = g_giControl.gsmDefault; return d < 0 ? (g_giControl.gsmCache > 0 ? 1 : 0) : d; },
              [](int v) {
                  CryMTConsoleCommand(v ? "e_gsm_cache 1" : "e_gsm_cache 0"); // through the console: the engine's own handling
                  g_giControl.gsmCache = v;
              },
              true, [](bool ru) { return std::string(g_giControl.gsmCache < 0 ? "?" : g_giControl.gsmCache ? (ru ? "ВКЛ" : "ON") : (ru ? "ВЫКЛ" : "OFF")); }},
-            {4, "Отсечение растит. (cbuffer)|Vegetation culling (cbuffer)", 0, 3, 1, true, cbufferVegNames, 0, nullptr,
-             [] { return CryMTCBufferVegMode(); }, [] { return CryMTCBufferVegBase(); }, [](int v) { g_giControl.cbufferVeg = v; }, true, nullptr},
-            {4, "DLAA в копиях кадра|DLAA into the frame's copies", 0, 1, 1, true, onOff, 0, nullptr,
+            {6, "Отсечение растит. (cbuffer)|Vegetation culling (cbuffer)", 0, 3, 1, true, cbufferVegNames, 0, nullptr,
+             [] { return CryMTCBufferVegMode(); }, [] { return CryMTCBufferVegBase(); }, [](int v) { g_giControl.cbufferVeg = v; }, true, nullptr, true},
+            {6, "DLAA в копиях кадра|DLAA into the frame's copies", 0, 1, 1, true, onOff, 0, nullptr,
              [] { return g_giControl.fixCopies ? 1 : 0; },
              [] {
                  wchar_t t[8] = {};
                  return GetEnvironmentVariableW(L"CRYMT_DLSS_FIXCOPIES", t, 8) && wcscmp(t, L"0") == 0 ? 0 : 1;
              },
              [](int v) { g_giControl.fixCopies = v; }, true, nullptr},
-            {4, "Модель DLAA|DLAA model", 0, 5, 1, true, dlssModel, 0, nullptr,
+            {6, "Модель DLAA|DLAA model", 0, 5, 1, true, dlssModel, 0, nullptr,
              [] { const int v = g_giControl.dlssPreset; return v < 0 ? dlss::PresetDefaultIndex() : v; },
              [] { return dlss::PresetDefaultIndex(); }, [](int v) { g_giControl.dlssPreset = v; }, true, nullptr},
             // A second DLSS with another model on the right half (each half its own history; DLAA's cost twice).
-            {4, "Сравнить модели (слева/справа)|Compare models (left/right)", 0, 6, 1, true, dlssCompare, 0, nullptr,
-             [] { return g_giControl.dlssCompare + 1; }, [] { return 0; }, [](int v) { g_giControl.dlssCompare = v - 1; }, true, nullptr},
-            // Time
-            {5, "Время суток|Time of day", 0, 47, 2, true, nullptr, 0, nullptr,
+            {6, "Сравнить модели (слева/справа)|Compare models (left/right)", 0, 6, 1, true, dlssCompare, 0, nullptr,
+             [] { return g_giControl.dlssCompare + 1; }, [] { return 0; }, [](int v) { g_giControl.dlssCompare = v - 1; }, true, nullptr, true},
+            // Time (Tab 7)
+            {7, "Время суток|Time of day", 0, 47, 2, true, nullptr, 0, nullptr,
              [] { const float t = g_giControl.timeOfDay; return t < 0 ? 0 : static_cast<int>(lroundf(t * 2.0f)) % 48; },
              [] { return static_cast<int>(lroundf(g_giControl.startTime * 2.0f)) % 48; },
              [](int v) { CryMTSetTimeOfDay(v * 0.5f); }, false,
@@ -743,7 +774,7 @@
                  snprintf(b, sizeof(b), "%02d:%02d", minutes / 60, minutes % 60);
                  return std::string(b);
              }},
-            {5, "Ускоренное время|Fast time", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.fastTime ? 1 : 0; },
+            {7, "Ускоренное время|Fast time", 0, 1, 1, true, onOff, 0, nullptr, [] { return g_giControl.fastTime ? 1 : 0; },
              [] { return 0; }, [](int v) { g_giControl.fastTime = v != 0; }, true, nullptr},
         };
         return items;
@@ -766,9 +797,10 @@
             c.tab = (tab + (action == kPanelTabNext ? 1 : kPanelTabs - 1)) % kPanelTabs;
             return;
         }
+        const bool dbg = PanelDebugOn();
         std::vector<const PanelItem*> rows;
         for (const PanelItem& it : PanelItems())
-            if (it.tab == tab)
+            if (it.tab == tab && (!it.debugOnly || dbg))
                 rows.push_back(&it);
         if (rows.empty())
             return;
@@ -827,12 +859,57 @@
                 t += (i == tab ? "[" : " ") + PanelLang(PanelTabName(i), ru) + (i == tab ? "]" : " ");
             lines.push_back({Wide(t), L"", title, title, false});
         }
+        const bool dbg = PanelDebugOn();
         std::vector<const PanelItem*> rows;
         for (const PanelItem& it : PanelItems())
-            if (it.tab == tab)
+            if (it.tab == tab && (!it.debugOnly || dbg))
                 rows.push_back(&it);
-        const int selected = rows.empty() ? -1 : std::min(std::max(g_giControl.rows[tab].load(), 0), static_cast<int>(rows.size()) - 1);
-        for (int i = 0; i < static_cast<int>(rows.size()); i++)
+        const int totalRows = static_cast<int>(rows.size());
+        const int selected = rows.empty() ? -1 : std::min(std::max(g_giControl.rows[tab].load(), 0), totalRows - 1);
+        std::vector<std::string> notes;
+        if (tab == 0 && !b.on)
+            notes.push_back(ru ? "GI выключен в CryMT.ini (GI=1)" : "GI is off in CryMT.ini (GI=1)");
+        if (tab == 3 || tab == 4)
+        {
+            if (!b.on)
+                notes.push_back(ru ? "нужен включённый GI" : "they need the GI on");
+            notes.push_back(ru ? "не растительность и не террейн" : "not vegetation, terrain");
+        }
+        if (tab == 5)
+            notes.push_back(ru ? "тени, JFA прибой, 2D fluid (океан, реки и озёра)" : "shadows, JFA surf, 2D fluid (ocean, rivers & lakes)");
+        if (tab == 6)
+            notes.push_back(ru ? "дальние каскады теней перерисовываются реже" : "far shadow cascades redrawn less often");
+        if (tab == 7)
+        {
+            const int start = static_cast<int>(g_giControl.startTime * 60.0f + 0.5f) % (24 * 60);
+            char buf[96];
+            snprintf(buf, sizeof(buf), ru ? "Num5 на времени: %02d:%02d" : "Num5 on the time: %02d:%02d", start / 60, start % 60);
+            notes.push_back(buf);
+        }
+        int px = static_cast<int>(screenH / 60 > 12 ? screenH / 60 : 12), lineH = px * 5 / 4, pad = px / 2;
+        const int headLines = static_cast<int>(lines.size());
+        const int tailLines = static_cast<int>(notes.size()) + 3;
+        const int maxLines = std::max(8, (static_cast<int>(screenH) * 9 / 10 - 2 * pad) / lineH);
+        const int maxRows = std::max(4, maxLines - headLines - tailLines);
+        int firstRow = 0, lastRow = totalRows;
+        if (totalRows > maxRows)
+        {
+            const int cap = std::max(1, maxRows - 2);
+            const int sel = selected >= 0 ? selected : 0;
+            firstRow = std::min(std::max(0, sel - cap / 2), std::max(0, totalRows - cap));
+            lastRow = std::min(totalRows, firstRow + cap);
+            if (firstRow == 0)
+                lastRow = std::min(totalRows, std::max(1, maxRows - 1));
+            else if (lastRow == totalRows)
+                firstRow = std::max(0, totalRows - std::max(1, maxRows - 1));
+        }
+        if (firstRow > 0)
+        {
+            char buf[64];
+            snprintf(buf, sizeof(buf), ru ? "  ... вверх ещё %d" : "  ... up %d more", firstRow);
+            lines.push_back({Wide(buf), L"", dim, dim, false});
+        }
+        for (int i = firstRow; i < lastRow; i++)
         {
             const PanelItem& it = *rows[i];
             const int v = it.get();
@@ -851,27 +928,12 @@
             lines.push_back({Wide((i == selected ? "> " : "  ") + PanelLang(it.label, ru) + (off ? " *" : "")), Wide(value),
                              i == selected ? white : RGB(200, 200, 200), off ? changed : white, i == selected});
         }
-        // Notes of the tab, then the keys.
-        std::vector<std::string> notes;
-        if (tab == 0 && !b.on)
-            notes.push_back(ru ? "GI выключен в CryMT.ini (GI=1)" : "GI is off in CryMT.ini (GI=1)");
-        if (tab == 3)
+        if (lastRow < totalRows)
         {
-            if (!b.on)
-                notes.push_back(ru ? "нужен включённый GI" : "they need the GI on");
-            notes.push_back(ru ? "не растительность и не террейн" : "not vegetation, terrain");
+            char buf[64];
+            snprintf(buf, sizeof(buf), ru ? "  ... вниз ещё %d" : "  ... down %d more", totalRows - lastRow);
+            lines.push_back({Wide(buf), L"", dim, dim, false});
         }
-        if (tab == 4)
-            notes.push_back(ru ? "дальние каскады теней перерисовываются реже" : "far shadow cascades redrawn less often");
-        if (tab == 5)
-        {
-            const int start = static_cast<int>(g_giControl.startTime * 60.0f + 0.5f) % (24 * 60);
-            char buf[96];
-            snprintf(buf, sizeof(buf), ru ? "Num5 на времени: %02d:%02d" : "Num5 on the time: %02d:%02d", start / 60, start % 60);
-            notes.push_back(buf);
-        }
-        if (tab == 6)
-            notes.push_back(ru ? "тени, JFA прибой, 2D fluid (океан, реки и озёра)" : "shadows, JFA surf, 2D fluid (ocean, rivers & lakes)");
         for (const std::string& n : notes)
             lines.push_back({Wide("  " + n), L"", dim, dim, false});
         lines.push_back({Wide(ru ? "Num7/9 вкладка  Num8/2 строка  Num4/6 значение" : "Num7/9 tab  Num8/2 row  Num4/6 value"), L"", dim,
@@ -896,7 +958,17 @@
         if (text == m_panelText && m_panelTex)
             return true;
         m_panelText = text;
-        const int px = static_cast<int>(screenH / 60 > 12 ? screenH / 60 : 12), lineH = px * 5 / 4, pad = px / 2;
+        const int maxH = static_cast<int>(screenH * 95 / 100);
+        if (maxH > 0 && static_cast<int>(lines.size()) * lineH + 2 * pad > maxH)
+        {
+            const int fitPx = std::max(10, (maxH * 4) / (5 * static_cast<int>(lines.size()) + 4));
+            if (fitPx < px)
+            {
+                px = fitPx;
+                lineH = px * 5 / 4;
+                pad = px / 2;
+            }
+        }
         HDC dc = CreateCompatibleDC(nullptr);
         HFONT font = CreateFontW(-px, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                                  FIXED_PITCH | FF_MODERN, L"Consolas");

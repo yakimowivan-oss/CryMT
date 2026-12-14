@@ -1,0 +1,24 @@
+#include "CryMT/CryMT_API.cfi"
+
+#ifndef CRYMT_ACTIVE
+#ifndef CRYMT_PVOL_DECL
+#define CRYMT_PVOL_DECL
+struct CryMT_PVol
+{
+  float share;
+  float3 tint;
+  float sun;
+  float sunWeight;
+};
+CryMT_PVol CryMT_PVolAt(float3 posFromCamera) { CryMT_PVol r = (CryMT_PVol)0; r.tint = 1; r.sun = 1; return r; }
+half3 CryMT_GIParticleAmbient(half3 ambient, CryMT_PVol vol, half opacity) { return ambient; }
+half CryMT_GIParticleSun(half engine, CryMT_PVol vol) { return engine; }
+#endif
+
+#ifdef CRYMT_NEED_VFOG
+#ifndef CRYMT_VFOG_DECL
+#define CRYMT_VFOG_DECL
+void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half4 localFogColor) {}
+#endif
+#endif
+#endif

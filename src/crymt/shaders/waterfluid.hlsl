@@ -313,6 +313,11 @@ void initStep(uint3 id : SV_DispatchThreadID)
 
   if (extra.y < 0.5)
   {
+    float2 cWp = pRelXY + jitter.zw;
+    float cN1 = Noise2D(cWp * 0.85 + float2(sim.w * 0.14, -sim.w * 0.11));
+    float cN2 = Noise2D(cWp * 1.95 + float2(-sim.w * 0.21, sim.w * 0.16));
+    float clumpy = lerp(0.08, 1.35, smoothstep(0.24, 0.78, cN1 * 0.62 + cN2 * 0.38));
+
     // Dynamic obstacle push (boats, hovercraft, tanks, LTV, APC, debris):
     // dObs is ALREADY per-tick (no * dt); inject momentum & foam into wet halo cells (objObs <= 0.55) around moving hulls
     // only after viewAge >= 2.5 ticks, actual frame-to-frame motion (eN.r < -0.5), and not marked static in m_voxOcc.
@@ -371,8 +376,9 @@ void initStep(uint3 id : SV_DispatchThreadID)
             qY += pushDir.y * pushImp + tang.y * (pushImp * 0.35 * swirlSide);
           }
           H = clamp(H + clamp(dObs * 0.04 * dynMask * hullScale, -0.04, 0.05), 0.0, 5.5);
-          foamCore = saturate(foamCore + min(wakeAmt * 0.45, 0.55) * hullScale);
-          foamTrail = saturate(foamTrail + min(wakeAmt * 0.30, 0.40) * hullScale);
+          float obsClump = lerp(0.35, 1.20, saturate(clumpy * 0.80));
+          foamCore = saturate(foamCore + min(wakeAmt * 0.45, 0.55) * hullScale * obsClump);
+          foamTrail = saturate(foamTrail + min(wakeAmt * 0.30, 0.40) * hullScale * obsClump);
         }
       }
       else if (abs(dObs) > 0.05 && dynMask > 0.1)
@@ -389,8 +395,9 @@ void initStep(uint3 id : SV_DispatchThreadID)
         }
         float hullScale = lerp(0.14, 1.0, smoothstep(0.18, 0.48, occCount / 25.0));
         // Leave residual foam trail under the hull footprint as it moves away
-        foamCore = saturate(foamCore + abs(dObs) * 0.35 * dynMask * hullScale);
-        foamTrail = saturate(foamTrail + abs(dObs) * 0.25 * dynMask * hullScale);
+        float obsClump = lerp(0.35, 1.20, saturate(clumpy * 0.80));
+        foamCore = saturate(foamCore + abs(dObs) * 0.35 * dynMask * hullScale * obsClump);
+        foamTrail = saturate(foamTrail + abs(dObs) * 0.25 * dynMask * hullScale * obsClump);
       }
     }
 
@@ -401,7 +408,7 @@ void initStep(uint3 id : SV_DispatchThreadID)
     {
       float speed = length(player.xy);
       float vehFactor = smoothstep(5.5, 11.0, speed);
-      float wakeRad = lerp(1.30, 3.20, vehFactor);
+      float wakeRad = lerp(1.30, 4.80, vehFactor);
       bool hasActorPos = (actorPosRel.z > 0.5);
       float2 pFromPlayer = hasActorPos ? (pRelXY - actorPosRel.xy) : pRelXY;
       float distP = length(pFromPlayer);
@@ -453,19 +460,57 @@ void initStep(uint3 id : SV_DispatchThreadID)
           {
             float2 moveDir = player.xy / speed;
             float2 tang = float2(-moveDir.y, moveDir.x);
+            float along = dot(pFromPlayer, moveDir);
             float side = dot(pFromPlayer, tang);
             float sideSign = (side >= 0.0) ? 1.0 : -1.0;
-            float2 rV = pFromPlayer - tang * (sideSign * 0.55 * wakeRad);
+            float2 rV = pFromPlayer - tang * (sideSign * lerp(0.38, 0.55, vehFactor) * wakeRad);
             float rVLen = length(rV);
             float gV = exp(-dot(rV, rV) / max(0.18 * wakeRad * wakeRad, 0.16));
             float2 swirlDir = float2(-rV.y, rV.x) * (sideSign / max(rVLen, 0.25 * wakeRad));
             float swirlImp = spdCap * gV * pw * dt * lerp(2.0, 3.6, vehFactor) * tpSuppress * hFoot;
             qX += swirlDir.x * swirlImp;
             qY += swirlDir.y * swirlImp;
+            if (vehFactor > 0.05)
+            {
+              // Bow Kelvin V-wedge (along in [+0.4..+3.2m], |side| < 1.8m)
+              if (along > 0.3 && along < 3.3 && abs(side) < 1.8)
+              {
+                float bowEnv = smoothstep(0.3, 1.1, along) * smoothstep(3.3, 1.9, along) * exp(-(side * side) / 0.85) * vehFactor;
+                float2 bowDir = tang * (sideSign * 0.85) + moveDir * 0.35;
+                float bowImp = spdCap * bowEnv * pw * dt * 4.8 * tpSuppress * hFoot;
+                qX += bowDir.x * bowImp;
+                qY += bowDir.y * bowImp;
+                H = clamp(H + bowEnv * clamp(speed * 0.014, 0.0, 0.14) * pw * dt * 16.0 * tpSuppress, 0.0, 5.5);
+                float bowFoamW = bowEnv * exp(-(side * side) / 0.25) * clumpy * pw * dt * 4.0 * tpSuppress;
+                foamCore = saturate(foamCore + bowFoamW * 1.15);
+                foamTrail = saturate(foamTrail + bowFoamW * 0.85);
+              }
+              // Stern propeller jet (along in [-4.2..-0.6m], |side| < 0.65m)
+              if (along < -0.5 && along > -4.3 && abs(side) < 0.65)
+              {
+                float sternEnv = smoothstep(-0.5, -1.2, along) * smoothstep(-4.3, -2.5, along) * exp(-(side * side) / 0.18) * vehFactor;
+                float sternImp = spdCap * sternEnv * pw * dt * 5.2 * tpSuppress * hFoot;
+                qX -= moveDir.x * sternImp;
+                qY -= moveDir.y * sternImp;
+                float sternFoam = sternEnv * clumpy * pw * dt * tpSuppress;
+                foamCore = saturate(foamCore + sternFoam * 2.8);
+                foamTrail = saturate(foamTrail + sternFoam * 2.4);
+              }
+              // Stern corner counter-vortices (along ~ -1.8m, side ~ +-1.0m)
+              float2 rSternV = pFromPlayer - (-moveDir * 1.8 + tang * (sideSign * 1.0));
+              float rSVLen = length(rSternV);
+              float gSV = exp(-dot(rSternV, rSternV) / 0.55) * vehFactor;
+              float2 swirlStern = float2(-rSternV.y, rSternV.x) * (sideSign / max(rSVLen, 0.35));
+              float sternVImp = spdCap * gSV * pw * dt * 4.2 * tpSuppress * hFoot;
+              qX += swirlStern.x * sternVImp;
+              qY += swirlStern.y * sternVImp;
+            }
           }
           float foamMul = lerp(1.0, 1.65, vehFactor);
-          foamCore = saturate(foamCore + g * clamp(speed * 0.25, 0.0, 1.2) * pw * dt * lerp(1.15, 2.2, vehFactor) * foamMul * tpSuppress);
-          foamTrail = saturate(foamTrail + g * clamp(speed * 0.18, 0.0, 0.95) * pw * dt * lerp(0.95, 1.8, vehFactor) * foamMul * tpSuppress);
+          float sig2Foam = lerp(0.055, 1.15, vehFactor);
+          float gFoam = exp(-(distP * distP) / sig2Foam) * clumpy * (1.0 - vehFactor * 0.85);
+          foamCore = saturate(foamCore + gFoam * clamp(speed * 0.25, 0.0, 1.2) * pw * dt * lerp(1.15, 2.2, vehFactor) * foamMul * tpSuppress);
+          foamTrail = saturate(foamTrail + gFoam * clamp(speed * 0.18, 0.0, 0.95) * pw * dt * lerp(0.95, 1.8, vehFactor) * foamMul * tpSuppress);
         }
         else
         {
@@ -508,7 +553,7 @@ void initStep(uint3 id : SV_DispatchThreadID)
           qY += swirlS.y * (spImp * 0.45 * gVS);
           float hKick = sg * lerp(0.24 + 0.16 * (0.5 + 0.5 * ringWave), 0.32 * ringWave, bigSplash) * splashes[k].z * smallScale;
           H = clamp(H + hKick, 0.0, 5.5);
-          float ringFoam = lerp(sg, smoothstep(0.15, 0.55, normR) * smoothstep(1.45, 0.70, normR), bigSplash * 0.75);
+          float ringFoam = lerp(sg, smoothstep(0.15, 0.55, normR) * smoothstep(1.45, 0.70, normR), bigSplash * 0.75) * lerp(0.25, 1.25, saturate(clumpy * 0.80));
           foamCore = saturate(foamCore + ringFoam * splashes[k].z * 0.68 * smallScale);
           foamTrail = saturate(foamTrail + ringFoam * splashes[k].z * 0.45 * smallScale);
         }
@@ -763,15 +808,15 @@ float4 EvalSurfStateCS(float2 worldXY, float shoreDist, float obsSdf, float obsW
                    saturate(0.5 + 0.5 * sin(t * (0.197 * spdS) + 2.4 - pktSpace2 * 1.3));
   float ninthWave = pow(surgeRaw, 2.2);
 
-  float ampShoal = lerp(0.24, 0.34, smoothstep(15.0, 4.0, shoreDist)) * lerp(0.62, 1.0, smoothstep(-1.5, 3.0, shoreDist));
+  float ampShoal = lerp(0.36, 0.56, smoothstep(16.0, 3.0, shoreDist)) * lerp(0.65, 1.0, smoothstep(-1.2, 2.5, shoreDist));
   float ampRunup = smoothstep(-6.5, 0.6, shoreDist);
   float echelonEnv = ampShoal * ampRunup * smoothstep(20.5, 11.5, shoreDist);
-  float skew = lerp(0.14, 0.26, smoothstep(14.0, 2.5, shoreDist)) * smoothstep(-3.0, 0.4, shoreDist);
-  float crestPow = lerp(1.55, 1.80, smoothstep(8.5, 1.5, shoreDist));
+  float skew = lerp(0.18, 0.44, smoothstep(14.0, 2.0, shoreDist)) * smoothstep(-4.5, 0.2, shoreDist);
+  float crestPow = lerp(1.85, 2.35, smoothstep(9.0, 1.8, shoreDist));
   float troughDepth = lerp(0.30, 0.10, smoothstep(6.5, 0.4, shoreDist));
 
-  // Train A (~5.8s)
-  float omegaA = 1.08 * spdS;
+  // Train A (~8.0s asymmetric shoaling/breaking roller + uprush)
+  float omegaA = 0.785 * spdS;
   float setAmpA = clamp(lerp(0.42, 1.18, pktTimeA * 0.62 + pktLocal * 0.38) + ninthWave * 0.26, 0.40, 1.40);
   float phA = sPhase * 1.00 + t * omegaA + alongA;
   float wA, cA;
@@ -783,8 +828,8 @@ float4 EvalSurfStateCS(float2 worldXY, float shoreDist, float obsSdf, float obsW
   float rollerCrestA = smoothstep(0.68, 0.96, crestA) * smoothstep(4.2, 0.6, shoreDist) * smoothstep(-2.0, 0.0, shoreDist);
   float velA = lerp(-1.55 * smoothstep(5.0, -0.5, shoreDist), 2.85, crestA) * smoothstep(-3.6, 0.2, shoreDist);
 
-  // Train B (~8.4s)
-  float omegaB = 0.745 * spdS;
+  // Train B (~11.8s)
+  float omegaB = 0.532 * spdS;
   float setAmpB = clamp(lerp(0.40, 1.12, pktTimeB * 0.60 + pktLocal * 0.40) + ninthWave * 0.24, 0.38, 1.36);
   float phB = sPhase * 0.74 + t * omegaB + alongB + 1.37;
   float wB, cB;
@@ -796,7 +841,8 @@ float4 EvalSurfStateCS(float2 worldXY, float shoreDist, float obsSdf, float obsW
   float rollerCrestB = smoothstep(0.68, 0.96, crestB) * smoothstep(4.2, 0.6, shoreDist) * smoothstep(-2.0, 0.0, shoreDist);
   float velB = lerp(-1.55 * smoothstep(5.0, -0.5, shoreDist), 2.85, crestB) * smoothstep(-3.6, 0.2, shoreDist);
 
-  // Train C (~4.1s short secondary chop/foam accent)
+  // Train C (~4.1s short secondary chop, faded near beach)
+  float trainCFade = smoothstep(1.5, 5.5, shoreDist);
   float phC = sPhase * 1.30 + t * (1.53 * spdS) + alongC + 2.71;
   float wC, cC;
   sincos(phC + skew * 0.65 * sin(phC), wC, cC);
@@ -810,11 +856,11 @@ float4 EvalSurfStateCS(float2 worldXY, float shoreDist, float obsSdf, float obsW
 
   float obsLift = obsImpact * (0.16 * swScale * (0.45 + 0.55 * max(frontSteepA, frontSteepB))) * smoothstep(8.0, 0.0, shoreDist);
   float collideLift = 0.06 * swashCollide;
-  outBreakerZ = clamp(echelonEnv * swScale * (profA * 0.68 * setAmpA + profB * 0.38 * setAmpB + profC * 0.14) * obsAtten + obsLift + collideLift, -0.22, 0.52);
+  outBreakerZ = clamp(echelonEnv * swScale * (profA * 0.68 * setAmpA + profB * 0.38 * setAmpB + profC * 0.14 * trainCFade) * obsAtten + obsLift + collideLift, -0.28, 0.78);
 
   float swashVel = clamp((velA * 0.65 * setAmpA + velB * 0.40 * setAmpB) * obsAtten * saturate(swScale), -2.6, 3.4);
   float rollerZone = smoothstep(8.0, 2.5, shoreDist) * smoothstep(-2.8, 0.2, shoreDist);
-  float breakerFront = saturate(((frontSteepA * 1.15 + rollerCrestA * 0.72) * 0.85 + (frontSteepB * 1.15 + rollerCrestB * 0.72) * 0.50 + saturate(dwDphC - 0.25) * crestC * 0.22) * rollerZone * obsAtten * lerp(0.45, 1.15, alongBreak) * saturate(swScale) + obsImpact * 0.48);
+  float breakerFront = saturate(((frontSteepA * 1.15 + rollerCrestA * 0.72) * 0.85 + (frontSteepB * 1.15 + rollerCrestB * 0.72) * 0.50 + saturate(dwDphC - 0.25) * crestC * 0.22 * trainCFade) * rollerZone * obsAtten * lerp(0.45, 1.15, alongBreak) * saturate(swScale) + obsImpact * 0.48);
   float breakerFoam = saturate(breakerFront * smoothstep(5.5, 1.0, shoreDist) * smoothstep(-0.75, 0.35, shoreDist) + swashCollide * 0.70);
   float obsSplashFoam = obsImpact * saturate(0.35 + 0.65 * max(breakerFront, saturate(abs(swashVel) * 0.45))) * smoothstep(7.5, 0.0, shoreDist) * saturate(swScale * 1.15);
   return float4(swashVel, breakerFoam, swashCollide, obsSplashFoam);
@@ -895,8 +941,8 @@ void nsStep(uint3 id : SV_DispatchThreadID)
     if (etaLen > 1e-4)
     {
       eta /= etaLen;
-      float2 vortF = float2(eta.y * wC, -eta.x * wC) * (extra.w * 11.5 * dx * dt);
-      u += clamp(vortF, -2.8, 2.8);
+      float2 vortF = float2(eta.y * wC, -eta.x * wC) * (extra.w * 13.8 * dx * dt);
+      u += clamp(vortF, -3.2, 3.2);
     }
   }
 
@@ -973,9 +1019,10 @@ void nsStep(uint3 id : SV_DispatchThreadID)
       float backwashW = smoothstep(2.5, -0.3, shoreSDF) * smoothstep(0.9, -0.2, surf.x);
       u += (-sDir) * (slopeMag * 9.5 * backwashW * dt);
     }
-    float turbAmp = (abs(surf.x) * 0.65 + surf.y * 1.8 + surf.z * 2.0) * saturate(extra.z);
+    float rockTurb = smoothstep(2.4, 0.3, obsSDF) * (0.45 + abs(surf.x) * 0.55 + surf.w * 1.4);
+    float turbAmp = (abs(surf.x) * 0.75 + surf.y * 2.15 + surf.z * 2.35 + rockTurb) * saturate(extra.z);
     if (turbAmp > 1e-3)
-      u += CurlNoise2D(pRelXY + jitter.zw, sim.w) * (turbAmp * dt * 1.65);
+      u += CurlNoise2D(pRelXY + jitter.zw, sim.w) * (turbAmp * dt * 1.95);
   }
 
   // Free-slip flow deflection + leeward vortex shedding around rocks/piers using obsSDF gradient
@@ -1000,7 +1047,7 @@ void nsStep(uint3 id : SV_DispatchThreadID)
       }
       if (obsWind < -0.1 && obsSDF < 2.40 && abs(surf.x) > 0.05)
       {
-        float shed = sin(sim.w * 1.8 + dot(pRelXY, sDir) * 1.5) * 0.95 * abs(surf.x) * dt * smoothstep(2.4, 0.4, obsSDF);
+        float shed = sin(sim.w * 1.8 + dot(pRelXY, sDir) * 1.5) * 1.15 * abs(surf.x) * dt * smoothstep(2.4, 0.4, obsSDF);
         u += tang * shed;
       }
     }
@@ -1053,7 +1100,7 @@ void nsDiv(uint3 id : SV_DispatchThreadID)
   nextOut[id.xy] = float4(clamp(pInit, -25.0, 25.0), clamp(divPre, -25.0, 25.0), 0.0, 0.0);
 }
 
-// 2D NS Pass 3 (3 Jacobi iterations): Poisson pressure solve with Neumann boundary conditions
+// 2D NS Pass 3 (8 Jacobi iterations): Poisson pressure solve with Neumann boundary conditions
 [numthreads(8, 8, 1)]
 void nsJacobi(uint3 id : SV_DispatchThreadID)
 {
@@ -1131,6 +1178,14 @@ void nsProject(uint3 id : SV_DispatchThreadID)
   float2 uR = LoadClampedFlow(p + int2( 1,  0)).xy;
   float2 uD = LoadClampedFlow(p + int2( 0, -1)).xy;
   float2 uU = LoadClampedFlow(p + int2( 0,  1)).xy;
+  float2 uNbrSum = float2(0.0, 0.0);
+  float uNbrW = 0.0;
+  if (!IsNsSolid(p + int2(-1,  0), dx)) { uNbrSum += uL; uNbrW += 1.0; }
+  if (!IsNsSolid(p + int2( 1,  0), dx)) { uNbrSum += uR; uNbrW += 1.0; }
+  if (!IsNsSolid(p + int2( 0, -1), dx)) { uNbrSum += uD; uNbrW += 1.0; }
+  if (!IsNsSolid(p + int2( 0,  1), dx)) { uNbrSum += uU; uNbrW += 1.0; }
+  if (uNbrW > 0.5)
+    u = lerp(u, uNbrSum / uNbrW, 0.018);
   float curlNS = ((uR.y - uL.y) - (uU.x - uD.x)) * (0.5 / dx);
   float divVis = clamp(lerp(flC.w, prC.g * 0.55 - sweComp * 1.4, 0.35), -4.0, 4.0);
   nextOut[id.xy] = float4(clamp(u, -5.0, 5.0), clamp(curlNS, -20.0, 20.0), divVis);
@@ -1259,9 +1314,14 @@ void foamStep(uint3 id : SV_DispatchThreadID)
   float edgeDist = min(min((float)id.x, 511.0 - (float)id.x), min((float)id.y, 511.0 - (float)id.y));
   float sponge = saturate(edgeDist / 26.0);
   float foamAvg = foamTrail;
+  float2 wpFoam = pRelXY + jitter.zw;
+  float fN1 = Noise2D(wpFoam * 0.78 + float2(sim.w * 0.12, -sim.w * 0.09));
+  float fN2 = Noise2D(wpFoam * 1.85 + float2(-sim.w * 0.19, sim.w * 0.14));
+  float spawnClump = lerp(0.06, 1.38, smoothstep(0.26, 0.78, fN1 * 0.60 + fN2 * 0.40));
   float surfBreakerZ = 0.0;
   float surfCore = 0.0;
   float surfTrail = 0.0;
+  float surfObsSplash = 0.0;
   if (extra.y < 0.5 && terrMap.w > 0.5 && extra.z > 1e-4 && shoreSDF > -4.5 && shoreSDF < 7.5)
   {
     float obsWind = 0.0;
@@ -1274,13 +1334,19 @@ void foamStep(uint3 id : SV_DispatchThreadID)
         obsWind = clamp((obsSDF - obsAhead) / 0.6, -1.0, 1.0);
       }
     }
-    float4 surf = EvalSurfStateCS(pRelXY + jitter.zw, shoreSDF, obsSDF, obsWind, surfBreakerZ);
-    surfCore = (surf.y * 0.65 + surf.z * 0.75 + surf.w * 1.05) * dt * 0.72;
-    surfTrail = (surf.y * 0.40 + surf.z * 0.52 + surf.w * 0.80) * dt * 0.52;
+    float4 surf = EvalSurfStateCS(wpFoam, shoreSDF, obsSDF, obsWind, surfBreakerZ);
+    surfCore = (surf.y * 0.65 + surf.z * 0.75 + surf.w * 1.05) * dt * 0.72 * spawnClump;
+    surfTrail = (surf.y * 0.40 + surf.z * 0.52 + surf.w * 0.80) * dt * 0.52 * spawnClump;
+    surfObsSplash = surf.w;
   }
 
   if (extra.y < 0.5 && objObs < 0.55)
   {
+    if (surfObsSplash > 0.03 && obsSDF < 1.35 && H > 0.03 && (bEff + H) < 0.48)
+    {
+      float rockHit = surfObsSplash * smoothstep(1.35, 0.25, obsSDF) * smoothstep(0.03, 0.22, H);
+      H = clamp(H + rockHit * dt * 2.1 * (0.55 + 0.45 * spawnClump), 0.0, 5.5);
+    }
     float etaC = bEff + H;
     float etaL = vL.a + fL.r;
     float etaR = vR.a + fR.r;
@@ -1297,26 +1363,28 @@ void foamStep(uint3 id : SV_DispatchThreadID)
     float frontEdge = isSwashFront * saturate((0.22 - H) * 6.5) * smoothstep(0.10, 0.42, uLen);
 
     float wetOrShore = max(smoothstep(0.01, 0.15, H), smoothstep(3.5, 0.5, abs(shoreSDF)));
-    float obsRing = smoothstep(2.0, 0.35, obsSDF) * smoothstep(0.15, 0.85, uLen) * wetOrShore;
+    float obsRing = smoothstep(0.85, 0.14, obsSDF) * saturate(smoothstep(0.28, 1.00, uLen) + surfObsSplash * 1.15) * wetOrShore;
     float convSpawn = saturate((-flowC.w - 0.65) * 0.70) * wetOrShore;
     float vortSpawn = saturate((abs(flowC.z) - 1.65) * 0.35) * smoothstep(0.15, 0.65, uLen) * wetOrShore;
+    float sweSlopeTrail = saturate((slopeEta - 0.14) * 3.4) * smoothstep(0.03, 0.20, H) * (0.45 + 0.55 * saturate(uLen * 0.75 + abs(flowC.z) * 0.25));
 
-    float spawnGain = (0.44 + 0.26 * min(extra.z, 1.35)) * dt;
-    float totalCoreSpawn = (crestBreak * 1.15 + hydJump * 0.65 + frontEdge * 1.05 + obsRing * 0.75 + convSpawn * 0.55) * spawnGain + surfCore;
-    float totalTrailSpawn = (crestBreak * 0.48 + hydJump * 0.34 + frontEdge * 0.62 + obsRing * 0.65 + convSpawn * 0.45 + vortSpawn * 0.65) * spawnGain + surfTrail;
+    float spawnGain = (0.44 + 0.26 * min(extra.z, 1.35)) * dt * spawnClump;
+    float totalCoreSpawn = (crestBreak * 1.15 + hydJump * 0.65 + frontEdge * 1.05 + obsRing * 0.95 + convSpawn * 0.55 + sweSlopeTrail * 0.22) * spawnGain + surfCore;
+    float totalTrailSpawn = (crestBreak * 0.48 + hydJump * 0.34 + frontEdge * 0.62 + obsRing * 0.80 + convSpawn * 0.45 + vortSpawn * 0.65 + sweSlopeTrail * 0.55) * spawnGain + surfTrail;
+    float coreShear = saturate(abs(flowC.z) * 0.45 + smoothstep(0.35, 0.80, fN2) * 0.55) * smoothstep(0.18, 0.65, foamCore);
     foamCore = saturate(foamCore + totalCoreSpawn);
-    foamAvg += (totalTrailSpawn + foamCore * dt * 0.24) * (1.0 - foamTrail * 0.65);
+    foamAvg += (totalTrailSpawn + coreShear * dt * 0.16) * (1.0 - foamTrail * 0.65);
   }
 
-  float deepFade = lerp(0.18, 0.34, smoothstep(4.0, 9.0, shoreSDF));
+  float deepFade = lerp(0.14, 0.30, smoothstep(4.5, 9.5, shoreSDF));
   float foamCoreNext = saturate(foamCore * exp(-dt * 0.78)) * lerp(0.84, 1.0, sponge);
-  float foamTrailNext = saturate(foamAvg * exp(-dt * deepFade)) * lerp(0.84, 1.0, sponge);
+  float trailDecay = deepFade + smoothstep(0.08, 0.015, uLen) * smoothstep(0.45, 0.08, foamAvg) * 0.32;
 
   // Physical wave-runup sand wetting + 2-phase uneven drying (fast sheen drain + slow patchy dark-sand evaporation)
   if (terrMap.w > 0.5 && extra.y < 0.5)
   {
     float2 worldXY = pRelXY + jitter.zw;
-    float sweEta = (H > 0.006 && objObs <= 0.55) ? clamp(bEff + H, -0.35, 0.60) : 0.0;
+    float sweEta = (H > 0.006 && objObs <= 0.55) ? clamp(bEff + H, -0.35, 0.70) : 0.0;
     float waveZ = surfBreakerZ + sweEta + comp * 0.025;
     bool coveredByWave = (terrDepthRaw > 0.01) || (shoreSDF < 1.8 && waveZ > (-terrDepthRaw - 0.015) && (surfBreakerZ > 0.015 || H > 0.018));
     if (coveredByWave)
@@ -1325,13 +1393,25 @@ void foamStep(uint3 id : SV_DispatchThreadID)
     }
     else
     {
+      if (wetMask > 0.72 && shoreSDF < 0.6 && dot(shoreN, shoreN) > 1e-4)
+      {
+        float drainSpd = 0.45 * smoothstep(0.72, 0.96, wetMask);
+        float2 backDrainUv = (float2(p) + normalize(shoreN) * (drainSpd * dt / dx) + 0.5) / 512.0;
+        if (all(backDrainUv > 0.004) && all(backDrainUv < 0.996))
+        {
+          float4 advD = prevState.SampleLevel(linearClamp, backDrainUv, 0);
+          if (advD.a < 0.55)
+            foamAvg = lerp(foamAvg, advD.g, 0.65);
+        }
+        trailDecay = 0.42;
+      }
       float dryNoise = Noise2D(worldXY * 1.6);
       float dryPatch = lerp(0.70, 1.45, dryNoise);
       float elevDry = 1.0 + saturate(-terrDepthRaw * 2.2) * 0.65;
-      if (wetMask > 0.82)
+      if (wetMask > 0.76)
       {
-        float drainFast = lerp(0.24, 0.36, dryNoise) * elevDry;
-        wetMask = max(wetMask - dt * drainFast, 0.82);
+        float drainFast = lerp(0.16, 0.24, dryNoise) * elevDry;
+        wetMask = max(wetMask - dt * drainFast, 0.76);
       }
       else if (wetMask > 0.52)
       {
@@ -1345,6 +1425,8 @@ void foamStep(uint3 id : SV_DispatchThreadID)
       }
     }
   }
+
+  float foamTrailNext = saturate(foamAvg * exp(-dt * trailDecay)) * lerp(0.84, 1.0, sponge);
 
   nextOut[id.xy]    = float4(H, foamTrailNext, foamCoreNext, objObs);
   nextVelOut[id.xy] = float4(eC.r, wetMask, comp, terrDepthRaw);

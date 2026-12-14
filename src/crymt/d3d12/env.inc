@@ -434,14 +434,19 @@
     // A material's own environment map replaced: the voxel cube / 2D map (mode 1), the engine's cube / the 2D map made from
     // it (mode 2; until 2026-11-15 the 2D maps kept the game's static one in this mode: the first-person weapons' Metal).
     // Every material alike (by its samplers' names), but water and glass (IsRefractiveResource) and eyes, hair, skin.
-    EnvView EnvSubstitute(int slot)
+    EnvView EnvSubstitute(int slot, bool useHdrPrefCube = false)
     {
         EnvView v;
         if (!m_ps || (slot != m_ps->envCubeSlot && slot != m_ps->env2DSlot) || m_ps->refractive || m_ps->noEnv)
             return v; // water, glass: their maps stay (the user: the river came out overbright); eyes, hair, skin too
         if (EnvTestColour() == 0xFFFFFFFFu)
         {
-            if (EnvEngineOn() && m_ldrCubeReady && slot == m_ps->envCubeSlot)
+            if (useHdrPrefCube && EnvEngineOn() && m_hdrPrefCubeReady && slot == m_ps->envCubeSlot)
+            {
+                v.info = &m_hdrPrefCube;
+                v.cpu = m_hdrPrefCubeSrv;
+            }
+            else if (EnvEngineOn() && m_ldrCubeReady && slot == m_ps->envCubeSlot)
             {
                 v.info = &m_ldrCubeOwn;
                 v.cpu = m_ldrCubeOwnSrv;

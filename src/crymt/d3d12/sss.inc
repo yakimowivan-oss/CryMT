@@ -27,22 +27,22 @@
         auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
         if (!compile || !g_serializeRoot)
             return false;
-        ID3DBlob* code[2] = {};
-        for (int i = 0; i < 2; i++)
+        ID3DBlob* code[3] = {};
+        for (int i = 0; i < 3; i++)
         {
             char samples[16];
-            snprintf(samples, sizeof(samples), "%d", want[i]);
-            const D3D_SHADER_MACRO macros[] = {{"SAMPLE_COUNT", samples}, {"FIRST_PERSON", i ? "1" : "0"}, {"SAMPLE_STEP", i ? "2" : "1"}, {nullptr, nullptr}};
+            snprintf(samples, sizeof(samples), "%d", want[i < 2 ? i : 0]);
+            const D3D_SHADER_MACRO macros[] = {{"SAMPLE_COUNT", samples}, {"FIRST_PERSON", i == 1 ? "1" : "0"}, {"SAMPLE_STEP", i == 1 ? "2" : "1"}, {nullptr, nullptr}};
+            const char* entry = i == 2 ? "skinBlur" : "main";
             ID3DBlob* errors = nullptr;
-            const HRESULT hr = compile(kBendSssShader, strlen(kBendSssShader), "CryMT_BendSss", macros, nullptr, "main", "cs_5_0", 1 << 15 /* OPTIMIZATION_LEVEL3 */, 0,
+            const HRESULT hr = compile(kBendSssShader, strlen(kBendSssShader), "CryMT_BendSss", macros, nullptr, entry, "cs_5_0", 1 << 15 /* OPTIMIZATION_LEVEL3 */, 0,
                                        &code[i], &errors);
             if (FAILED(hr))
             {
-                Log("screen-space shadows shader: %s", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
-                if (code[i])
-                    code[i]->Release();
-                if (i && code[0])
-                    code[0]->Release();
+                Log("screen-space shadows shader (%s): %s", entry, errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
+                for (int j = 0; j <= i; j++)
+                    if (code[j])
+                        code[j]->Release();
                 if (errors)
                     errors->Release();
                 return false;
@@ -51,7 +51,7 @@
                 errors->Release();
         }
         HRESULT hr = S_OK;
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3}};
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 4}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.Num32BitValues = 21; // CrySss (bend_sss.hlsl)
@@ -71,17 +71,19 @@
             blob->Release();
         if (rootErrors)
             rootErrors->Release();
-        for (int i = 0; i < 2; i++)
+        for (int i = 0; i < 3; i++)
         {
-            if (SUCCEEDED(hr))
+            if (SUCCEEDED(hr) && (i < 2 || !m_sssSkinBlurPso))
             {
                 D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
                 pd.pRootSignature = m_sssRoot;
                 pd.CS = {code[i]->GetBufferPointer(), code[i]->GetBufferSize()};
-                hr = g.dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(i ? &m_sssPsoFirst : &m_sssPso));
+                ID3D12PipelineState** target = i == 0 ? &m_sssPso : i == 1 ? &m_sssPsoFirst : &m_sssSkinBlurPso;
+                hr = g.dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(target));
             }
             code[i]->Release();
-            m_sssCount[i] = want[i];
+            if (i < 2)
+                m_sssCount[i] = want[i];
         }
         m_sssFailed = FAILED(hr);
         Log("screen-space shadows pipeline: %s (%d samples, the first-person view %d, every second pixel)", SUCCEEDED(hr) ? "ready" : "failed", want[0], want[1]);
@@ -137,7 +139,7 @@
         TextureCore* const bendOut = &m_sss;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        while (!m_srvRing.TryAlloc(4, cpu, gpu))
+        while (!m_srvRing.TryAlloc(5, cpu, gpu))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -147,7 +149,7 @@
         const GiSettings& s = Gi();
         // The scene's depth buffer bound for the deferred shadow pass (stencil): the first-person view lies under 0.1.
         TextureCore* hw = m_dsv ? static_cast<TextureCore*>(m_dsv->info) : nullptr;
-        if (hw && (hw->width != w || hw->height != h || hw->samples != 1 || !hw->res))
+        if (hw && (hw->width < w || hw->height < h || hw->samples != 1 || !hw->res))
             hw = nullptr;
         // The foliage mask: whether grass and leaves cast (CRYMT_CONTACTFOLIAGE=0: they do not); skin (HumanSkin's
         // z-prepass marks it 0.3) receives none (the user, 2026-11-15: for now) - so bound whenever it was written.
@@ -176,10 +178,11 @@
         }
         else
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
         ud.Format = DXGI_FORMAT_R8_UNORM;
         ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        g.dev->CreateUnorderedAccessView(bendOut->res, nullptr, &ud, {cpu.ptr + 3 * g.srvInc});
+        g.dev->CreateUnorderedAccessView(bendOut->res, nullptr, &ud, {cpu.ptr + 4 * g.srvInc});
 
         float clip[4] = {m_sssClip[0], m_sssClip[1], m_sssClip[2], m_sssClip[3]};
         int size[2] = {static_cast<int>(w), static_cast<int>(h)}, lo[2] = {0, 0};
@@ -206,8 +209,9 @@
         // The old contact shadows on the first-person view (1) and skin and eyes (2) in place of these (CRYMT_SSS_OLDNEAR, the AO
         // page's "Тени на руках, оружии, лицах"): their pixels marked; the first-person view then needs no second pass.
         const int oldNear = SssOldNear();
-        k[20] = static_cast<uint32_t>(oldNear);
-        const bool second = hw && m_sssPsoFirst && g_giControl.sssFirst && !(oldNear & 1); // the first-person view's pixels: the second pass's alone
+        const int effOldNear = hw ? oldNear : (oldNear & ~1);
+        k[20] = static_cast<uint32_t>(effOldNear);
+        const bool second = hw && m_sssPsoFirst && g_giControl.sssFirst && !(effOldNear & 1); // the first-person view's pixels: the second pass's alone
         if (second)
             put(15, s.sssWeaponThickness + 16.0f);
         m_list->SetComputeRootSignature(m_sssRoot);
@@ -235,6 +239,78 @@
                 memcpy(&k[4], d.WaveOffset_Shader, 2 * sizeof(int));
                 m_list->SetComputeRoot32BitConstants(0, 21, k, 0);
                 m_list->Dispatch(d.WaveCount[0], d.WaveCount[1], d.WaveCount[2]);
+            }
+        }
+        // Optional 2-px cross-bilateral filter strictly on skin pixels when Bend SSS shades skin directly (OldNear bit 2 off).
+        if (!(oldNear & 2) && foliage && m_sssSkinBlurPso)
+        {
+            if (!m_sssTmp.res || m_sssTmp.width != w || m_sssTmp.height != h)
+            {
+                DeferRelease(m_sssTmp.res);
+                m_sssTmp.res = nullptr;
+                D3D12_HEAP_PROPERTIES hp{};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC d{};
+                d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                d.Width = w;
+                d.Height = h;
+                d.DepthOrArraySize = 1;
+                d.MipLevels = 1;
+                d.Format = DXGI_FORMAT_R8_UNORM;
+                d.SampleDesc.Count = 1;
+                if (SUCCEEDED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                             __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_sssTmp.res))))
+                {
+                    m_sssTmp.width = w;
+                    m_sssTmp.height = h;
+                    m_sssTmp.format = DXGI_FORMAT_R8_UNORM;
+                    m_sssTmp.samples = 1;
+                    m_sssTmp.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    if (!m_sssTmpSrv.ptr)
+                        m_sssTmpSrv = g_srvCpu.Alloc();
+                    g.dev->CreateShaderResourceView(m_sssTmp.res, nullptr, m_sssTmpSrv);
+                }
+                else
+                {
+                    m_sssTmp.res = nullptr;
+                    m_sssTmp.width = m_sssTmp.height = 0;
+                }
+            }
+            if (m_sssTmp.res)
+            {
+                D3D12_CPU_DESCRIPTOR_HANDLE bCpu;
+                D3D12_GPU_DESCRIPTOR_HANDLE bGpu;
+                while (!m_srvRing.TryAlloc(5, bCpu, bGpu))
+                {
+                    Submit();
+                    WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+                    PollFence();
+                    m_srvRing.Reclaim();
+                }
+                Require(bendOut, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                Require(&m_sssTmp, D3D12_RESOURCE_STATE_COPY_DEST);
+                FlushBarriers();
+                m_list->CopyResource(m_sssTmp.res, bendOut->res);
+                Require(&m_sssTmp, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                Require(bendOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                FlushBarriers();
+                g.dev->CreateShaderResourceView(z->res, &sd, bCpu);
+                g.dev->CopyDescriptorsSimple(1, {bCpu.ptr + g.srvInc}, foliage->cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                g.dev->CopyDescriptorsSimple(1, {bCpu.ptr + 2 * g.srvInc}, m_sssTmpSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                if (hw)
+                {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC hd = sd;
+                    hd.Format = DepthSrvFormat(hw->format);
+                    g.dev->CreateShaderResourceView(hw->res, &hd, {bCpu.ptr + 3 * g.srvInc});
+                }
+                else
+                    g.dev->CopyDescriptorsSimple(1, {bCpu.ptr + 3 * g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                g.dev->CreateUnorderedAccessView(bendOut->res, nullptr, &ud, {bCpu.ptr + 4 * g.srvInc});
+                m_list->SetComputeRootSignature(m_sssRoot);
+                m_list->SetPipelineState(m_sssSkinBlurPso);
+                m_list->SetComputeRoot32BitConstants(0, 21, k, 0);
+                m_list->SetComputeRootDescriptorTable(1, bGpu);
+                m_list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
             }
         }
         if (m_giDumpWanted) // the capture key: the result as logs\play\<tag>_sss.pgm, the foliage mask as <tag>_foliage.pgm

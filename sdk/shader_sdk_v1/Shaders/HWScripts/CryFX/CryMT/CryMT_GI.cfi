@@ -1,0 +1,19 @@
+#include "CryMT/CryMT_API.cfi"
+
+#ifndef CRYMT_ACTIVE
+#ifndef CRYMT_GI_DECL
+#define CRYMT_GI_DECL
+half4 CryMT_GI(float4 screenProj) { return 0; }
+half CryMT_GIFlags(half w) { return 0; }
+half CryMT_GIShare(half w) { return 0; }
+half3 CryMT_GIAmbient(half3 ambient, float4 screenProj) { return ambient; }
+half CryMT_GISpecular(float4 screenProj) { return 1; }
+float CryMT_GIControl() { return 0; }
+bool CryMT_GIReplaces(float4 screenProj, half bit) { return false; }
+half CryMT_GIBakedShare(float4 screenProj) { return 1; }
+half CryMT_GITerrainAOMix(float4 screenProj, half tao) { return tao; }
+half CryMT_GISSAOMix(float4 screenProj, half ssao) { return ssao; }
+half CryMT_LeavesSSAOMix(float4 screenProj, half ssao) { return ssao; }
+half CryMT_GIBakedMix(float4 screenProj, half baked, half bit) { return baked; }
+#endif
+#endif

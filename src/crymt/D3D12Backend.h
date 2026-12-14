@@ -11,6 +11,16 @@
 // resource's GetDevice gives, so code that takes the device from a texture (D3DX10) goes the engine's way.
 ID3D10Device* D3DLayerPublicDevice();
 void D3DLayerSyncStream();
+bool D3DLayerExclusiveBegin();
+void D3DLayerExclusiveEnd(bool locked);
+struct D3DLayerExclusiveGuard
+{
+    bool locked;
+    D3DLayerExclusiveGuard() : locked(D3DLayerExclusiveBegin()) {}
+    ~D3DLayerExclusiveGuard() { D3DLayerExclusiveEnd(locked); }
+    D3DLayerExclusiveGuard(const D3DLayerExclusiveGuard&) = delete;
+    D3DLayerExclusiveGuard& operator=(const D3DLayerExclusiveGuard&) = delete;
+};
 // Render-thread constant buffer fast helpers (D3DLayer.cpp).
 bool D3DLayerIsDirectBuffer(ID3D10Buffer* buffer);
 void* D3DLayerFastCbDiscard(ID3D10Buffer* buffer);
@@ -42,6 +52,7 @@ int Dx12AaMode();
 int Dx12AaDefault();
 bool Dx12AaAvailable(int mode); // DLAA: DLSS started; FSR: its DLLs load (tried at the first ask)
 bool Dx12ScreenSize(uint32_t* width, uint32_t* height);
+bool Dx12ReadThumbnail(uint8_t* pDst, int stridePx, int dstW, int dstH, bool bRGBA);
 // Any thread: write that many frames from the next present to logs\play\key_<time>_w1_c<n>.ppm (the capture key).
 void Dx12CaptureNow(int frames, int flags); // flags for the name: 1 GI, 2 DLAA jitter, 4 object velocities
 void Dx12SetObjectMotion(bool on);           // the engine's object velocities in DLSS's motion vectors

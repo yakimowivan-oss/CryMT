@@ -484,6 +484,10 @@ void RunTestCommands()
                 g_giControl.pbrLightFresnel = v, keepGi = true;
             else if (_stricmp(name, "pbrfiles") == 0) // the .pbr companions' roughness and AO on Illum 1 / 0
                 g_giControl.pbrFiles = v, keepGi = true;
+            else if (_stricmp(name, "truepbr") == 0) // True PBR v2 for .pbr materials 1 / 0
+                g_giControl.truePbr = v ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "skinpbr") == 0) // Pre-integrated skin SSS + dual-lobe GGX 1 / 0
+                g_giControl.skinPbr = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "pbremis") == 0) // .pbr emissive (_emis.dds / scalar value) on Illum 1 / 0
                 g_giControl.pbrEmis = v ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "pbremisscale") == 0) // .pbr emissive nits->HDR scale percent (100 = 0.01 HDR/nit)
@@ -546,6 +550,8 @@ void RunTestCommands()
                 g_giControl.matSsrLightFree = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "matssrsky") == 0) // the materials' missed rays: the sky from the screen 1 / 0
                 g_giControl.matSsrSky = v != 0 ? 1 : 0, keepGi = true;
+            else if (_stricmp(name, "matssrtemp") == 0) // the materials' SSR temporal accumulation + GGX jitter 1 / 0
+                g_giControl.matSsrTemporal = v != 0 ? 1 : 0, keepGi = true;
             else if (_stricmp(name, "matssrfirst") == 0) // the first-person view's stock materials: 0 screen, 1 cube, 2 B, 3 B lifted
                 g_giControl.matSsrFirst = std::min(std::max(v, 0), 3), keepGi = true;
             else if (_stricmp(name, "glossenv") == 0) // A: Illum's gloss map in the reflection's level 1 / 0
@@ -1072,6 +1078,31 @@ void InstallParticleRays()
     SetupLog(line);
 }
 
+void CmdPbrScan(void*)
+{
+    PbrScan();
+    FocusLog("console: crymt_pbrscan completed");
+}
+
+// Register CryMT commands directly with IConsole (slot 29 = AddCommand in Mod SDK IConsole.h / CryAction.dll) so
+// both the game console and Sandbox X (CRYMT_EDITOR=1) recognize them interactively.
+void RegisterCryMTConsoleCommands()
+{
+    static std::atomic<bool> registered{false};
+    if (registered.load(std::memory_order_acquire))
+        return;
+    const auto* env = EngineEnv();
+    void* console = env ? *reinterpret_cast<void* const*>(env + 0x30) : nullptr;
+    if (!console)
+        return;
+    if (registered.exchange(true, std::memory_order_acq_rel))
+        return;
+    using AddCommandFn = void (*)(void*, const char*, void (*)(void*), int, const char*);
+    reinterpret_cast<AddCommandFn>((*reinterpret_cast<void* const* const*>(console))[29])(
+        console, "crymt_pbrscan", &CmdPbrScan, 0, "Rescan .pbr companion files (CryMT)");
+    FocusLog("console: registered crymt_pbrscan (console %p, editor=%d)", console, g_editor ? 1 : 0);
+}
+
 bool PreUpdateTurn(void* framework, bool engineFocus, unsigned int flags)
 {
     InstallParticleRays();
@@ -1081,6 +1112,7 @@ bool PreUpdateTurn(void* framework, bool engineFocus, unsigned int flags)
 bool HookPreUpdate(void* framework, bool engineFocus, unsigned int flags)
 {
     CryMTForceNoMsaa();
+    RegisterCryMTConsoleCommands();
     {
         static const bool camTraceGame = [] {
             wchar_t v[8] = {};
@@ -1140,9 +1172,21 @@ bool HookPreUpdate(void* framework, bool engineFocus, unsigned int flags)
 // save, LoadGame and process exit wait for the write. A failed write is logged (the game had already shown success).
 using SaveCompleteFn = bool(__fastcall*)(void*, bool);
 
-DWORD WINAPI SaveWriterMain(void* save)
+struct SaveWriteJob
 {
+    void* save;
+    SaveCapture* cap;
+};
+
+DWORD WINAPI SaveWriterMain(void* param)
+{
+    auto* job = static_cast<SaveWriteJob*>(param);
+    void* const save = job->save;
+    SaveCapture* const cap = job->cap;
+    delete job;
     const int64_t start = Now();
+    if (cap)
+        ReplaySaveCapture(save, cap);
     const bool ok = reinterpret_cast<SaveCompleteFn>((*static_cast<void***>(save))[kSaveCompleteSlot])(save, true);
     g_saveWriteTicks += Now() - start;
     g_saveWrites++;
@@ -1166,10 +1210,17 @@ void WaitSaveWriter(DWORD timeoutMs)
 
 extern "C" bool SaveCompleteHook(void* save)
 {
+    SaveCapture* const cap = TakeActiveSaveCapture(save);
     WaitSaveWriter(INFINITE); // one write at a time (a quicksave may rewrite the file of the previous one)
-    HANDLE h = CreateThread(nullptr, 0, SaveWriterMain, save, 0, nullptr);
+    auto* job = new SaveWriteJob{save, cap};
+    HANDLE h = CreateThread(nullptr, 0, SaveWriterMain, job, 0, nullptr);
     if (!h)
+    {
+        delete job;
+        if (cap)
+            ReplaySaveCapture(save, cap);
         return reinterpret_cast<SaveCompleteFn>((*static_cast<void***>(save))[kSaveCompleteSlot])(save, true);
+    }
     g_saveWriter = h;
     return true;
 }
@@ -1178,6 +1229,7 @@ using LoadGameFn = uint64_t(__fastcall*)(void*, uint64_t, uint64_t, uint64_t);
 LoadGameFn g_origLoadGame;
 uint64_t __fastcall HookLoadGame(void* framework, uint64_t path, uint64_t quick, uint64_t ignoreDelay)
 {
+    DiscardActiveSaveCapture();
     WaitSaveWriter(INFINITE);
     return g_origLoadGame(framework, path, quick, ignoreDelay);
 }
@@ -1266,8 +1318,24 @@ void InstallAsyncSave(uintptr_t base)
         if (HMODULE m = module ? GetModuleHandleW(module) : GetModuleHandleW(nullptr))
             patched += CryMTPatchImports(reinterpret_cast<uintptr_t>(m), "KERNEL32.dll", names, hooks, 2);
     g_saveWriterOn = true;
-    char line[96];
-    sprintf_s(line, "async save: on (exit imports patched %d)", patched);
+    wchar_t binVal[8] = {};
+    const bool wantBin = !(GetEnvironmentVariableW(L"CRYMT_ASYNCSAVE_BIN", binVal, 8) && wcscmp(binVal, L"0") == 0);
+    if (wantBin)
+    {
+        const uintptr_t xmlVt = base + 0x370188;
+        const uintptr_t richVt = base + 0x380C78;
+        const auto* xmlSlots = reinterpret_cast<const uintptr_t*>(xmlVt);
+        const auto* richSlots = reinterpret_cast<const uintptr_t*>(richVt);
+        if (xmlSlots[4] == richSlots[4] && xmlSlots[kSaveCompleteSlot] == richSlots[kSaveCompleteSlot])
+        {
+            PatchVtableSlot(xmlVt, 4, reinterpret_cast<uintptr_t*>(&g_origSaveAddSection), reinterpret_cast<const void*>(&HookSaveAddSection));
+            uintptr_t dummyRichOrig = 0;
+            PatchVtableSlot(richVt, 4, &dummyRichOrig, reinterpret_cast<const void*>(&HookSaveAddSection));
+            g_saveBinOn = true;
+        }
+    }
+    char line[128];
+    sprintf_s(line, "async save: on (bin=%d, exit imports patched %d)", g_saveBinOn ? 1 : 0, patched);
     SetupLog(line);
 }
 

@@ -59,8 +59,10 @@ void PaceFrame()
 // texture changes (streaming). The 3D engine's material manager did not hold the imports' materials (FindMaterial gave
 // null and its map never gained them, 2026-11-19), so materials are not looked up at all.
 ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb);
-bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view);
-bool Dx12PbrRegisterEmissive(ID3D10Resource* diffuse, ID3D10ShaderResourceView* emisTex, const float color[3], float intensity, bool hasMap);
+ID3D10ShaderResourceView* Dx12PbrCreateConstRA(float rough, float ao);
+bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view, bool isSkin, float stockBrightness);
+bool Dx12PbrRegisterHq(ID3D10Resource* baseTex, ID3D10ShaderResourceView* hqView);
+bool Dx12PbrRegisterEmissive(ID3D10Resource* diffuse, ID3D10ShaderResourceView* emisTex, const float color[3], float intensity, bool hasMap, float stockBrightness);
 void Dx12PbrStats(uint64_t* binds, int* materials);
 namespace
 {
@@ -73,15 +75,20 @@ struct PbrRegistration
     ID3D10ShaderResourceView* emisView = nullptr; // _emis.dds (sRGB) view currently registered, or null for scalar
     float emisColor[3] = {};
     float emisIntensity = 0.0f;
+    float stockBrightness = 0.5f;
     bool emisHasMap = false;
     bool raRegistered = false;
     bool emisRegistered = false;
+    bool isSkin = false;
+    bool hqDone = false;
     int logs = 0;
     uint64_t retryAt = 0;                      // a failed registration is tried again from this tick frame (as rarely as before: 64 frames)
 };
-std::map<std::string, PbrRegistration> g_pbrRegs; // keyed by PbrTextureKey(albedo), survives rescans without extra AddRef
+std::map<std::pair<std::string, bool>, PbrRegistration> g_pbrRegs; // keyed by (PbrTextureKey(albedo), isSkin)
 std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrViewByPath; // _ra.dds (linear): kept for the run
 std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrEmisViewByPath; // _emis.dds (sRGB): kept for the run
+std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrHqViewByPath;   // hqAlbedo / hqSpecular (BC7 sRGB): kept for the run
+std::map<int, ID3D10ShaderResourceView*> g_pbrConstRaViews; // constant roughness -> 4x4 RGBA8 view
 
 uint64_t FileWriteTicks(const std::wstring& path)
 {
@@ -154,16 +161,16 @@ void PbrRegisterTick()
         {
             if (!kv.second.deviceTexture)
                 continue;
-            const PbrMaterial* cur = PbrForTexture(kv.first.c_str());
-            if ((!cur || !PbrHasRA(*cur)) && kv.second.raRegistered)
+            const PbrMaterial* cur = PbrForTexture(kv.first.first.c_str(), kv.first.second);
+            if ((!cur || !PbrHasSurface(*cur)) && kv.second.raRegistered)
             {
-                Dx12PbrRegister(kv.second.deviceTexture, nullptr);
+                Dx12PbrRegister(kv.second.deviceTexture, nullptr, kv.first.second, 0.5f);
                 kv.second.view = nullptr;
                 kv.second.raRegistered = false;
             }
             if ((!cur || !PbrHasEmissive(*cur)) && kv.second.emisRegistered)
             {
-                Dx12PbrRegisterEmissive(kv.second.deviceTexture, nullptr, nullptr, 0.0f, false);
+                Dx12PbrRegisterEmissive(kv.second.deviceTexture, nullptr, nullptr, 0.0f, false, 0.5f);
                 kv.second.emisView = nullptr;
                 kv.second.emisIntensity = 0.0f;
                 kv.second.emisHasMap = false;
@@ -177,11 +184,12 @@ void PbrRegisterTick()
     for (size_t n = 0; n < list.size(); n++)
     {
         const PbrMaterial* m = list[(cursor + n) % list.size()];
-        const bool wantRa = PbrHasRA(*m);
+        const bool wantRa = PbrHasSurface(*m);
         const bool wantEmis = PbrHasEmissive(*m);
         if ((!wantRa && !wantEmis) || m->albedo.empty())
             continue;
-        PbrRegistration& reg = g_pbrRegs[PbrTextureKey(m->albedo.c_str())];
+        PbrRegistration& reg = g_pbrRegs[{PbrTextureKey(m->albedo.c_str()), m->isSkin}];
+        reg.isSkin = m->isSkin;
         if (!reg.texture)
         {
             if (!wholePass && lookups >= 64)
@@ -198,28 +206,43 @@ void PbrRegisterTick()
         if (!device || frames < reg.retryAt)
             continue;
         const bool devChanged = device != reg.deviceTexture;
-        const bool checkRa = wantRa && (devChanged || !reg.raRegistered || wholePass);
-        const bool checkEmis = wantEmis && (devChanged || !reg.emisRegistered || wholePass ||
+        const bool sbChanged = m->stockBrightness != reg.stockBrightness;
+        const bool checkRa = wantRa && (devChanged || !reg.raRegistered || wholePass || sbChanged);
+        const bool checkEmis = wantEmis && (devChanged || !reg.emisRegistered || wholePass || sbChanged ||
                                             reg.emisIntensity != m->intensity ||
                                             memcmp(reg.emisColor, m->emissive, sizeof(reg.emisColor)) != 0 ||
                                             reg.emisHasMap != (!m->emissiveMap.empty()));
-        if (!checkRa && !checkEmis)
+        if (!checkRa && !checkEmis && (reg.hqDone || (m->hqAlbedo.empty() && m->hqSpecular.empty())))
             continue;
         bool anyFailed = false;
         if (checkRa)
         {
-            const std::wstring path = PbrFilePath(m->roughnessMap.empty() ? m->aoMap : m->roughnessMap);
-            const uint64_t stamp = path.empty() ? 0 : FileWriteTicks(path);
-            ID3D10ShaderResourceView*& view = g_pbrViewByPath[{path, stamp}];
-            if (!view && !path.empty())
-                view = Dx12PbrLoadDds(path.c_str(), false);
-            if (!devChanged && view && view == reg.view && reg.raRegistered)
+            ID3D10ShaderResourceView* view = nullptr;
+            std::wstring path;
+            if (PbrHasRA(*m))
+            {
+                path = PbrFilePath(m->roughnessMap.empty() ? m->aoMap : m->roughnessMap);
+                const uint64_t stamp = path.empty() ? 0 : FileWriteTicks(path);
+                ID3D10ShaderResourceView*& cached = g_pbrViewByPath[{path, stamp}];
+                if (!cached && !path.empty())
+                    cached = Dx12PbrLoadDds(path.c_str(), false);
+                view = cached;
+            }
+            else if (m->roughness >= 0.0f)
+            {
+                const int rKey = std::min(std::max(static_cast<int>(lroundf(m->roughness * 255.0f)), 0), 255);
+                ID3D10ShaderResourceView*& cached = g_pbrConstRaViews[rKey];
+                if (!cached)
+                    cached = Dx12PbrCreateConstRA(m->roughness, 1.0f);
+                view = cached;
+            }
+            if (!devChanged && !sbChanged && view && view == reg.view && reg.raRegistered)
             {
                 // unchanged _ra.dds on the same device texture
             }
             else
             {
-                const bool ok = view && Dx12PbrRegister(device, view);
+                const bool ok = view && Dx12PbrRegister(device, view, m->isSkin, m->stockBrightness);
                 if (ok)
                 {
                     if (!reg.raRegistered || devChanged)
@@ -232,8 +255,8 @@ void PbrRegisterTick()
                 if ((!ok && reg.logs < 3) || (ok && g_pbrRegistered <= 20))
                 {
                     reg.logs++;
-                    FocusLog("frame %llu: pbr %s: %s (texture %p, device %p, view %p)", static_cast<unsigned long long>(g_frame),
-                             m->albedo.c_str(),
+                    FocusLog("frame %llu: pbr%s %s: %s (texture %p, device %p, view %p)", static_cast<unsigned long long>(g_frame),
+                             m->isSkin ? " [skin]" : "", m->albedo.c_str(),
                              ok ? "registered" : path.empty() ? "its _ra.dds not found" : view ? "the device texture is not the back end's" : "_ra.dds not loaded",
                              reinterpret_cast<void*>(reg.texture), static_cast<void*>(device), static_cast<void*>(view));
                 }
@@ -255,14 +278,14 @@ void PbrRegisterTick()
                 emisView = cached;
                 mapOk = emisView != nullptr;
             }
-            if (!devChanged && reg.emisRegistered && reg.emisView == emisView && reg.emisHasMap == hasMap &&
+            if (!devChanged && !sbChanged && reg.emisRegistered && reg.emisView == emisView && reg.emisHasMap == hasMap &&
                 reg.emisIntensity == m->intensity && memcmp(reg.emisColor, m->emissive, sizeof(reg.emisColor)) == 0)
             {
                 // unchanged emissive on the same device texture
             }
             else
             {
-                const bool ok = mapOk && Dx12PbrRegisterEmissive(device, emisView, m->emissive, m->intensity, hasMap);
+                const bool ok = mapOk && Dx12PbrRegisterEmissive(device, emisView, m->emissive, m->intensity, hasMap, m->stockBrightness);
                 if (ok)
                 {
                     if (!reg.emisRegistered || devChanged)
@@ -288,8 +311,44 @@ void PbrRegisterTick()
                 }
             }
         }
+        if ((!reg.hqDone || devChanged) && (!m->hqAlbedo.empty() || (!m->hqSpecular.empty() && !m->f0Map.empty())))
+        {
+            reg.hqDone = true;
+            if (!m->hqAlbedo.empty())
+            {
+                const std::wstring hqPath = PbrFilePath(m->hqAlbedo);
+                if (!hqPath.empty())
+                {
+                    const uint64_t stamp = FileWriteTicks(hqPath);
+                    ID3D10ShaderResourceView*& hqView = g_pbrHqViewByPath[{hqPath, stamp}];
+                    if (!hqView)
+                        hqView = Dx12PbrLoadDds(hqPath.c_str(), true);
+                    if (hqView)
+                        Dx12PbrRegisterHq(device, hqView);
+                }
+            }
+            if (!m->hqSpecular.empty() && !m->f0Map.empty())
+            {
+                const std::wstring hqPath = PbrFilePath(m->hqSpecular);
+                const uintptr_t specTex = hqPath.empty() ? 0 : LoadedTextureByName(m->f0Map.c_str());
+                if (specTex)
+                {
+                    auto* specDev = *reinterpret_cast<ID3D10Resource* const*>(specTex + 0x28);
+                    const uint64_t stamp = FileWriteTicks(hqPath);
+                    ID3D10ShaderResourceView*& hqView = g_pbrHqViewByPath[{hqPath, stamp}];
+                    if (!hqView)
+                        hqView = Dx12PbrLoadDds(hqPath.c_str(), true);
+                    if (specDev && hqView)
+                        Dx12PbrRegisterHq(specDev, hqView);
+                    (*reinterpret_cast<void(__fastcall* const* const*)(uintptr_t)>(specTex))[1](specTex); // Release
+                }
+            }
+        }
         if (reg.raRegistered || reg.emisRegistered)
+        {
             reg.deviceTexture = device;
+            reg.stockBrightness = m->stockBrightness;
+        }
         if (anyFailed)
             reg.retryAt = frames + 64;
     }
@@ -377,18 +436,40 @@ struct PoseEntry
     int lod;
     const void* matrix;
     uint32_t bones;
+    uint32_t arrayBones;
     uint32_t morph;
     void* quats[4];
     void* remap;
     float shape[32];
 };
+struct PrevPoseData
+{
+    uint32_t arrayBones = 0;
+    int lod = 99;
+    uint64_t frame = 0;
+    std::vector<uint8_t> quats[2]; // previous frame's quats[0] (l) and quats[1] (s)
+};
+std::unordered_map<void*, PrevPoseData> g_prevPoseMap;
+uint64_t g_poseFrame = 1;
 std::vector<PoseEntry> g_poseCache;
+
+void ForgetPrevPose(void* skin)
+{
+    g_prevPoseMap.erase(skin);
+}
+void ClearPrevPoses()
+{
+    g_prevPoseMap.clear();
+}
 std::vector<uintptr_t> g_frameObjects;
 std::vector<uintptr_t> g_rtFrameObjects;
 uint64_t g_poseHits;
 uint64_t g_poseMisses;
 uint64_t g_poseMissesLate;
 uint64_t g_posePrepared;
+uint64_t g_prevPoseHits, g_prevPoseMisses, g_prevPoseDiff;
+uint64_t g_skinChunkCalls, g_skinChunkGe75;
+uint32_t g_skinChunkMaxBones;
 LateMiss g_lateMiss[kLateMissLog];
 
 // The input flags ask for the motion-blur bones (4) only inside the object motion blur pass
@@ -411,6 +492,24 @@ void* RtPoseAlloc(size_t bytes)
         return nullptr;
     void* p = g_rtPoseMem + g_rtPoseUsed;
     g_rtPoseUsed += bytes;
+    return p;
+}
+
+// Copies of poses taken on main before queuing the frame: isolated from g_arena so mid-frame WaitIdle()
+// (in Sandbox X or sync slots) cannot reset and overwrite live g_poseCache pointers before next PrepareSkinning().
+constexpr size_t kMainPoseBytes = 16u << 20;
+uint8_t* g_mainPoseMem;
+size_t g_mainPoseUsed;
+
+void* MainPoseAlloc(size_t bytes)
+{
+    bytes = (bytes + 15) & ~size_t{15};
+    if (!g_mainPoseMem)
+        g_mainPoseMem = static_cast<uint8_t*>(VirtualAlloc(nullptr, kMainPoseBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!g_mainPoseMem || g_mainPoseUsed + bytes > kMainPoseBytes)
+        return nullptr;
+    void* p = g_mainPoseMem + g_mainPoseUsed;
+    g_mainPoseUsed += bytes;
     return p;
 }
 
@@ -439,17 +538,97 @@ bool CapturePose(PoseEntry& e, void* (*alloc)(size_t))
     if (e.remap)
         for (uint32_t i = 0; i < e.bones; i++)
             arrayBones = std::max<uint32_t>(arrayBones, static_cast<const uint8_t*>(e.remap)[i] + 1u);
-    for (int k = 0; k < 4; k++)
+    e.arrayBones = arrayBones;
+    const size_t bytes = static_cast<size_t>(arrayBones) * kQuatTSSize;
+    for (int k = 0; k < 2; k++)
     {
         if (!live[k] || !e.bones)
         {
             e.quats[k] = live[k];
             continue;
         }
-        e.quats[k] = alloc(arrayBones * kQuatTSSize);
+        e.quats[k] = alloc(bytes);
         if (!e.quats[k])
             return false;
-        memcpy(e.quats[k], live[k], arrayBones * kQuatTSSize);
+        memcpy(e.quats[k], live[k], bytes);
+    }
+    const auto prevIt = g_prevPoseMap.find(e.skin);
+    const bool havePrev = prevIt != g_prevPoseMap.end() && prevIt->second.frame + 1 == g_poseFrame &&
+                          prevIt->second.arrayBones >= arrayBones &&
+                          (prevIt->second.lod == e.lod || prevIt->second.arrayBones == arrayBones);
+    const bool hasPrevBytes = havePrev && prevIt->second.quats[0].size() >= bytes;
+    const bool diffPrev = hasPrevBytes && e.bones > 0 && e.quats[0] && memcmp(e.quats[0], prevIt->second.quats[0].data(), bytes) != 0;
+    if (e.bones > 0 && e.quats[0])
+    {
+        if (hasPrevBytes)
+        {
+            g_prevPoseHits++;
+            if (diffPrev)
+                g_prevPoseDiff++;
+        }
+        else
+            g_prevPoseMisses++;
+    }
+    static int poseDiagLogs = 0;
+    static const bool ombLog = GetEnvironmentVariableW(L"CRYMT_OMBLOG", nullptr, 0) != 0;
+    if (ombLog && g_poseFrame > 10 && e.bones > 0 && (e.quats[0] || e.quats[1]))
+    {
+        float maxDx = 0.0f, maxDy = 0.0f, maxDz = 0.0f, maxDq = 0.0f;
+        int diagK = -1;
+        if (havePrev)
+        {
+            if (e.quats[0] && prevIt->second.quats[0].size() >= bytes)
+                diagK = 0;
+            else if (e.quats[1] && prevIt->second.quats[1].size() >= bytes)
+                diagK = 1;
+        }
+        if (diagK >= 0)
+        {
+            const auto* cur = static_cast<const float*>(e.quats[diagK]);
+            const auto* prev = reinterpret_cast<const float*>(prevIt->second.quats[diagK].data());
+            for (uint32_t b = 0; b < arrayBones; b++)
+            {
+                const size_t base = static_cast<size_t>(b) * 8;
+                for (int q = 0; q < 4; q++)
+                    maxDq = std::max(maxDq, fabsf(cur[base + q] - prev[base + q]));
+                maxDx = std::max(maxDx, fabsf(cur[base + 4] - prev[base + 4]));
+                maxDy = std::max(maxDy, fabsf(cur[base + 5] - prev[base + 5]));
+                maxDz = std::max(maxDz, fabsf(cur[base + 6] - prev[base + 6]));
+            }
+        }
+        const bool anomaly = (maxDz > 0.05f || maxDx > 0.15f || maxDy > 0.15f);
+        if (poseDiagLogs < 40 || (anomaly && poseDiagLogs < 60))
+        {
+            poseDiagLogs++;
+            FocusLog("pose diag #%d f=%llu skin=%p lod=%d bones=%u arr=%u k=%d havePrev=%d live2!=0=%d live3!=0=%d "
+                     "maxDx=%.4f maxDy=%.4f maxDz=%.4f maxDq=%.4f",
+                     poseDiagLogs, static_cast<unsigned long long>(g_poseFrame), e.skin, e.lod, e.bones, arrayBones, diagK,
+                     havePrev ? 1 : 0, live[2] ? 1 : 0, live[3] ? 1 : 0, maxDx, maxDy, maxDz, maxDq);
+        }
+    }
+    for (int k = 2; k < 4; k++)
+    {
+        if (!e.bones)
+        {
+            e.quats[k] = live[k];
+            continue;
+        }
+        const void* src = nullptr;
+        if (havePrev && prevIt->second.quats[k - 2].size() >= bytes)
+            src = prevIt->second.quats[k - 2].data();
+        else if (live[k - 2])
+            src = live[k - 2];
+        else
+            src = live[k];
+        if (!src)
+        {
+            e.quats[k] = nullptr;
+            continue;
+        }
+        e.quats[k] = alloc(bytes);
+        if (!e.quats[k])
+            return false;
+        memcpy(e.quats[k], src, bytes);
     }
     return true;
 }
@@ -471,6 +650,20 @@ uint32_t __fastcall HookGetPose(void* skin, int lod, const void* matrix, void** 
 {
     if (GetCurrentThreadId() != g_rtTid)
         return OriginalGetPose(skin)(skin, lod, matrix, l, s, mbl, mbs, shape, morph, remap);
+    if (const uintptr_t r = *reinterpret_cast<const uintptr_t*>(kRendererGlobal))
+        if (const uintptr_t re = *reinterpret_cast<const uintptr_t*>(r + kRdRendElement))
+            if (const uintptr_t chunk = *reinterpret_cast<const uintptr_t*>(re + 0x40))
+            {
+                const uint32_t cb = *reinterpret_cast<const uint32_t*>(chunk + 0x40);
+                if (cb > 0 && cb <= 1024)
+                {
+                    g_skinChunkCalls++;
+                    if (cb > g_skinChunkMaxBones)
+                        g_skinChunkMaxBones = cb;
+                    if (cb >= 75)
+                        g_skinChunkGe75++;
+                }
+            }
     for (const PoseEntry& e : g_poseCache)
         if (e.skin == skin && e.lod == lod && e.matrix == matrix)
         {
@@ -529,8 +722,6 @@ uint32_t __fastcall HookGetPose(void* skin, int lod, const void* matrix, void** 
     }
     return OriginalGetPose(skin)(skin, lod, matrix, l, s, mbl, mbs, shape, morph, remap);
 }
-
-void* ArenaAllocPublic(size_t bytes);
 
 // Takes the poses of the characters on the given render objects that are not cached yet.
 void CaptureObjectPoses(std::vector<uintptr_t>& objects, void* (*alloc)(size_t))
@@ -602,7 +793,7 @@ void CaptureShadowSkins()
         e.skin = s.skin;
         e.lod = s.lod;
         e.matrix = identity;
-        if (!CapturePose(e, ArenaAllocPublic))
+        if (!CapturePose(e, MainPoseAlloc))
             break;
         g_poseCache.push_back(e);
         g_shadowSkinCaptures++;
@@ -646,7 +837,7 @@ void CaptureCharacter(void* ci, const float* matrix)
     e.skin = ci;
     e.lod = 0;
     e.matrix = matrix;
-    if (CapturePose(e, ArenaAllocPublic))
+    if (CapturePose(e, MainPoseAlloc))
     {
         g_poseCache.push_back(e);
         g_casterCharPoses++;
@@ -727,7 +918,7 @@ void CaptureCasterCharacters(uint8_t* renderer)
                     if (!slotsBegin[s] || !*reinterpret_cast<void* const*>(slotsBegin[s] + 0x78))
                         continue;
                     // IRenderNode slot 3 (GetEntityCharacter): the character and the slot's world matrix.
-                    float* m = static_cast<float*>(ArenaAllocPublic(48));
+                    float* m = static_cast<float*>(MainPoseAlloc(48));
                     if (!m)
                         return;
                     using GetCharFn = void*(__fastcall*)(void*, int, float*, bool);
@@ -743,9 +934,41 @@ void CaptureCasterCharacters(uint8_t* renderer)
 // Called on main with the render thread idle, right before the frame is queued.
 void PrepareSkinning(uintptr_t renderer)
 {
+    for (const PoseEntry& e : g_poseCache)
+    {
+        if (!e.skin || !e.bones || e.arrayBones == 0)
+            continue;
+        const size_t bytes = static_cast<size_t>(e.arrayBones) * kQuatTSSize;
+        PrevPoseData& dst = g_prevPoseMap[e.skin];
+        if (dst.frame != g_poseFrame || e.lod < dst.lod || (e.lod == dst.lod && e.arrayBones > dst.arrayBones))
+        {
+            dst.frame = g_poseFrame;
+            dst.lod = e.lod;
+            dst.arrayBones = e.arrayBones;
+            for (int k = 0; k < 2; k++)
+            {
+                if (e.quats[k])
+                {
+                    dst.quats[k].resize(bytes);
+                    memcpy(dst.quats[k].data(), e.quats[k], bytes);
+                }
+                else
+                    dst.quats[k].clear();
+            }
+        }
+    }
+    for (auto it = g_prevPoseMap.begin(); it != g_prevPoseMap.end();)
+    {
+        if (g_poseFrame - it->second.frame > 60)
+            it = g_prevPoseMap.erase(it);
+        else
+            ++it;
+    }
+    g_poseFrame++;
     g_poseCache.clear();
     g_rtPoseUsed = 0;
-    CaptureObjectPoses(g_frameObjects, ArenaAllocPublic);
+    g_mainPoseUsed = 0;
+    CaptureObjectPoses(g_frameObjects, MainPoseAlloc);
     if (!g_shadowBarrier)
     {
         CaptureCasterCharacters(reinterpret_cast<uint8_t*>(renderer));
@@ -808,6 +1031,10 @@ void BeginLevelChange()
     WaitIdlePublic(297);
     RunPendingGc();
     RunPendingMaterialDeletes();
+    ClearPrevPoses();
+    g_poseCache.clear();
+    g_rtPoseUsed = 0;
+    g_mainPoseUsed = 0;
     g_levelChange = true;
 }
 

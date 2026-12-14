@@ -41,9 +41,10 @@ foreach ($t in $Tests) {
         $gameArgs = "-dx10 -DEVMODE $($presetArgs[$p]) +r_Width $Width +r_Height $Height +r_Fullscreen 0 +map $($test.Level) +exec $($test.Cfg)"
         $mtLogs = "$g\CryMT\logs\mt"
         if ($splitDir) { Remove-Item "$mtLogs\crymt_frames.txt", "$mtLogs\crymt_detail.txt" -ErrorAction SilentlyContinue; $env:CRYMT_FRAMELOG = '1' }
+        if ($p -eq 'dx12') { $env:CRYMT_AA = 'off' }
         if ($presetCmd[$p]) { $env:CRYMT_TESTCMD = $presetCmd[$p]; $env:CRYMT_TESTCMDSEC = '1' }
         $proc = Start-Process "$g\Bin64\Crysis.exe" -ArgumentList $gameArgs -WorkingDirectory "$g\Bin64" -PassThru
-        Remove-Item Env:CRYMT_FRAMELOG, Env:CRYMT_TESTCMD, Env:CRYMT_TESTCMDSEC -ErrorAction SilentlyContinue
+        Remove-Item Env:CRYMT_FRAMELOG, Env:CRYMT_AA, Env:CRYMT_TESTCMD, Env:CRYMT_TESTCMDSEC -ErrorAction SilentlyContinue
         # 2026-11-18: some runs had every CPU phase ~1.45x slower with the same work and GPU (the PC, not the build): one
         # sample in the run of the CPU clock (% of base) and of other processes' CPU (% of one core, top 3 over 10 %).
         $cpuPerf = $null; $bg = ''

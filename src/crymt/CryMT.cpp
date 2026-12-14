@@ -16,9 +16,11 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <map>
@@ -65,11 +67,15 @@ bool Dx12DlssActive();                       // D3D12Backend.cpp: DLSS runs (Str
 bool Dx12GtaoConfigured();                    // D3D12Backend.cpp: the GI on with GTAO in place of the engine's SSAO
 int Dx12AaMode();                            // D3D12Backend.cpp: the anti-aliasing mode now (GiControl.h kAa*)
 bool D3DLayerScreen(uint32_t* width, uint32_t* height);
+bool D3DLayerReadThumbnail(uint8_t* pDst, int stridePx, int dstW, int dstH, bool bRGBA);
 extern uint64_t g_gcDeferred;
 extern uint64_t g_releaseDeferred;
 void RunDeferredFrees();
 extern uint64_t g_freesDeferred;
 extern uint64_t g_posePrepared;
+extern uint64_t g_prevPoseHits, g_prevPoseMisses, g_prevPoseDiff;
+extern uint64_t g_skinChunkCalls, g_skinChunkGe75;
+extern uint32_t g_skinChunkMaxBones;
 extern uint64_t g_poseHits;
 extern uint64_t g_poseMisses;
 extern uint64_t g_poseMissesLate;
@@ -674,6 +680,9 @@ int EnvCubeOwnFrame()
 }
 uint64_t g_frameIdCaughtUp;
 int* g_mbGate;            // MotionBlurGates: the int the motion blur pass's tests read
+int* g_mbVisualBlur;      // 1 = run visual Object Motion Blur post, 0 = skip straight to epilogue
+uint32_t* g_mbVisualSkipped;
+uint32_t* g_mbVisualRan;
 bool g_mbGateOn;
 uint64_t g_mbGateForced; // frames the pass was let run below r_MotionBlur 3
 bool g_cubeRendering; // render thread, inside the cube's render call
@@ -912,6 +921,7 @@ uint64_t g_resourceAddRefsQueued; // CShader/CTexture AddRef and AddDynamicLight
 uint64_t g_resourceReleasesQueued;
 std::atomic<HANDLE> g_saveWriter; // save file being written (InstallAsyncSave)
 std::atomic<uint64_t> g_saveWrites, g_saveWriteFailures, g_saveWriteTicks, g_saveWaits;
+std::atomic<uint64_t> g_saveCaptures, g_saveCaptureBytes, g_saveReplayTicks, g_saveThumbFastHits;
 bool g_saveWriterOn;
 uint64_t g_texUpdatesQueued, g_texUpdateChecks, g_texUpdateMismatch; // DownLoadToVideoMemory with an existing id
 uint64_t g_occlusionReadsQueued; // CREOcclusionQuery::mfReadResult_Try
@@ -1386,8 +1396,11 @@ void WriteStats()
             zpass::BendBeforeStats(bend, sizeof(bend));
             fprintf(f, "vegetation motion (CRYMT_BENDBEFORE): the previous main bending %s\n", bend);
             zpass::MotionBlurStats(bend, sizeof(bend));
-            fprintf(f, "exact object motion (CRYMT_OMB_EXACT): %s; at any preset (CRYMT_OMB_ANYPRESET) %s, frames let run below r_MotionBlur 3: %llu\n",
-                    bend, g_mbGateOn ? "on" : "off", static_cast<unsigned long long>(g_mbGateForced));
+            fprintf(f,
+                    "exact object motion (CRYMT_OMB_EXACT): %s; at any preset (CRYMT_OMB_ANYPRESET) %s, frames let run below r_MotionBlur 3: %llu, "
+                    "visual post skipped %u ran %u\n",
+                    bend, g_mbGateOn ? "on" : "off", static_cast<unsigned long long>(g_mbGateForced),
+                    g_mbVisualSkipped ? *g_mbVisualSkipped : 0u, g_mbVisualRan ? *g_mbVisualRan : 0u);
         }
         fprintf(f, "engine cube: own frame id %d, main's frame id caught up %llu times\n", EnvCubeOwnFrame(),
                 static_cast<unsigned long long>(g_frameIdCaughtUp));
@@ -1508,9 +1521,17 @@ void WriteStats()
                 static_cast<unsigned long long>(g_meshIndicesQueued), static_cast<unsigned long long>(g_meshChunksQueued),
                 static_cast<unsigned long long>(g_resourceAddRefsQueued), static_cast<unsigned long long>(g_resourceReleasesQueued));
         if (g_saveWrites)
-            fprintf(f, "async save: writes %llu (failed %llu), %.1f ms each on the worker, waited for %llu times\n",
+        {
+            const uint64_t caps = g_saveCaptures.load();
+            fprintf(f, "async save: writes %llu (failed %llu), %.1f ms each on the worker (bin=%llu, %.1f KB/save, %.1f ms replay, thumbFast=%llu), waited for %llu times\n",
                     static_cast<unsigned long long>(g_saveWrites.load()), static_cast<unsigned long long>(g_saveWriteFailures.load()),
-                    g_saveWriteTicks.load() * g_qpcToMs / g_saveWrites.load(), static_cast<unsigned long long>(g_saveWaits.load()));
+                    g_saveWriteTicks.load() * g_qpcToMs / g_saveWrites.load(),
+                    static_cast<unsigned long long>(caps),
+                    caps ? g_saveCaptureBytes.load() / 1024.0 / caps : 0.0,
+                    caps ? g_saveReplayTicks.load() * g_qpcToMs / caps : 0.0,
+                    static_cast<unsigned long long>(g_saveThumbFastHits.load()),
+                    static_cast<unsigned long long>(g_saveWaits.load()));
+        }
         fprintf(f, "texture updates queued=%llu checked=%llu mismatches=%llu, occlusion reads queued=%llu\n",
                 static_cast<unsigned long long>(g_texUpdatesQueued), static_cast<unsigned long long>(g_texUpdateChecks),
                 static_cast<unsigned long long>(g_texUpdateMismatch), static_cast<unsigned long long>(g_occlusionReadsQueued));
@@ -1546,10 +1567,13 @@ void WriteStats()
         for (int i = 0; i < 8 && g_innerFlagCount[i]; i++)
             fprintf(f, " %x x%llu", g_innerFlagValue[i], static_cast<unsigned long long>(g_innerFlagCount[i]));
         fprintf(f, "\n");
-        fprintf(f, "freesDeferred=%llu posesPrepared=%llu poseHits=%llu poseMisses=%llu (after main released %llu)\n",
+        fprintf(f, "freesDeferred=%llu posesPrepared=%llu poseHits=%llu poseMisses=%llu (after main released %llu) prevPoseHits=%llu prevPoseMisses=%llu prevPoseDiff=%llu skinChunks=%llu maxChunkBones=%u ge75=%llu\n",
                 static_cast<unsigned long long>(g_freesDeferred), static_cast<unsigned long long>(g_posePrepared),
                 static_cast<unsigned long long>(g_poseHits), static_cast<unsigned long long>(g_poseMisses),
-                static_cast<unsigned long long>(g_poseMissesLate));
+                static_cast<unsigned long long>(g_poseMissesLate), static_cast<unsigned long long>(g_prevPoseHits),
+                static_cast<unsigned long long>(g_prevPoseMisses), static_cast<unsigned long long>(g_prevPoseDiff),
+                static_cast<unsigned long long>(g_skinChunkCalls), g_skinChunkMaxBones,
+                static_cast<unsigned long long>(g_skinChunkGe75));
         PrintShadowSkins(f);
         for (uint64_t i = 0; i < std::min(g_poseMissesLate, kLateMissLog); i++)
             fprintf(f, "  late pose miss: skin vtable %llx caller %llx object %llx lod %d\n",
@@ -2001,6 +2025,7 @@ void GiHotkeysFallback();
 #include "engine/skinning_level.inc"
 #include "engine/crash_watchdog.inc"
 #include "engine/patches_lights.inc"
+#include "engine/save_recorder.inc"
 #include "engine/console_save.inc"
 #include "engine/locks_fences.inc"
 
@@ -2195,6 +2220,15 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         if (GetEnvironmentVariableW(L"CRYMT_PAK_RESTORED", mask, 16))
             SetupLog(wcscmp(mask, L"1") == 0 ? "GI: Game\\zzCryMT.pak was missing, the loader put it back (CryMTLauncher.exe --gi-install)"
                                              : "GI: Game\\zzCryMT.pak is missing and could not be put back: no GI");
+        wchar_t modMan[256] = {};
+        if (GetEnvironmentVariableW(L"CRYMT_MOD_MANIFEST", modMan, 256))
+        {
+            char narrow[300] = {};
+            WideCharToMultiByte(CP_UTF8, 0, modMan, -1, narrow, sizeof(narrow) - 1, nullptr, nullptr);
+            char line[340];
+            sprintf_s(line, "mod manifest (crymt_mod.ini): %s", narrow);
+            SetupLog(line);
+        }
         // Per-thread render levels: with the early barrier always, otherwise on request (CRYMT_THREADLEVEL=1).
         const bool levelVar = GetEnvironmentVariableW(L"CRYMT_THREADLEVEL", mask, 16) != 0;
         if (levelVar ? wcscmp(mask, L"0") != 0 : !g_shadowBarrier)

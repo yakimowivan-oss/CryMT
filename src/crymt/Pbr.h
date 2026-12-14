@@ -15,11 +15,18 @@ struct PbrMaterial
     float intensity = 0;                 // nits of a white texel (the importer's setting x the source's strength)
     float stockBrightness = 0.5f;        // the .mtl's Diffuse / Specular multiplier the importer wrote
     std::string shader, alphaMode;       // "Illum" (or empty in older files), "Glass", "HumanSkin", ...; "opaque" | "mask" | "blend"
+    bool isSkin = false;                 // shader == "HumanSkin"
+    std::string f0Map, hqAlbedo, hqSpecular; // optional sbx-pbr v2 fields (BC7 high-quality maps)
 };
 
 inline bool PbrHasRA(const PbrMaterial& m)
 {
     return !m.roughnessMap.empty() || !m.aoMap.empty();
+}
+
+inline bool PbrHasSurface(const PbrMaterial& m)
+{
+    return PbrHasRA(m) || m.roughness >= 0.0f;
 }
 
 inline bool PbrHasEmissive(const PbrMaterial& m)
@@ -36,7 +43,7 @@ std::string PbrTextureKey(const char* name);
 void PbrScan();
 // The .pbr material whose albedo map is this texture (a game path in any case, slashes and extension), or null. The
 // pointer stays valid for the run (replaced tables are kept).
-const PbrMaterial* PbrForTexture(const char* name);
+const PbrMaterial* PbrForTexture(const char* name, bool skin = false);
 size_t PbrMaterialCount();
 // Every material of the current table (pointers valid for the run), and a serial that changes at each scan.
 std::vector<const PbrMaterial*> PbrMaterialList(int* serial);

@@ -2,8 +2,8 @@
 # dbghelp loader, like preset_bench.ps1 for Crysis. Writes JSON lines and a table. dx12 runs without anti-aliasing (the
 # mode's Auto gives DLAA on an RTX card since 2026-11-20), dlaa with DLAA, full with DLAA and GI. -Logs <dir>: the run's
 # CryMT logs are copied there as <map>_<preset>_*.
-#   powershell -File tools\prof\wars_bench.ps1 [-Presets 'vanilla,mt,dx12,dlaa'] [-Maps 'Mesa,Steelmill'] [-Width 2560 -Height 1440]
-param([string[]]$Presets = @('vanilla', 'mt', 'dx12', 'dlaa'), [string[]]$Maps = @(), [int]$Width = 2560, [int]$Height = 1440,
+#   powershell -File tools\prof\wars_bench.ps1 [-Presets 'vanilla,mt,dx12,dlaa,full'] [-Maps 'Mesa,Steelmill'] [-Width 2560 -Height 1440]
+param([string[]]$Presets = @('vanilla', 'mt', 'dx12', 'dlaa', 'full'), [string[]]$Maps = @(), [int]$Width = 2560, [int]$Height = 1440,
       [string]$Out = "$PSScriptRoot\..\..\logs\wars_bench.jsonl", [int]$MaxSec = 400, [int]$SampleAt = 45, [string]$Logs = '')
 $Presets = @($Presets | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $Maps = @($Maps | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
@@ -26,7 +26,7 @@ foreach ($map in $Maps) {
         $fb = if (Test-Path $fault) { (Get-Item $fault).Length } else { 0 }
         $t0 = Get-Date
         $gameArgs = "-dx10 -devmode $($presetArgs[$p]) +r_Width $Width +r_Height $Height +r_Fullscreen 0 +sv_gamerules $rules +map multiplayer/$kind/$map s +exec crymt_q_autotest"
-        if ($p -eq 'dx12') { $env:CRYMT_AA = 'off' }
+        if ($p -eq 'dx12') { $env:CRYMT_AA = 'off' } else { Remove-Item Env:CRYMT_AA -ErrorAction SilentlyContinue }
         $proc = Start-Process "$w\Bin64\Crysis.exe" -ArgumentList $gameArgs -WorkingDirectory "$w\Bin64" -PassThru
         Remove-Item Env:CRYMT_AA -ErrorAction SilentlyContinue
         $cpuPerf = $null; $bg = ''

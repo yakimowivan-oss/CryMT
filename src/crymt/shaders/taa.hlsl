@@ -22,6 +22,7 @@ Texture2D<float4> historyTex : register(t1); // the previous output (HDR)
 Texture2D<float2> motionTex : register(t2);  // UV units, current -> previous
 Texture2D<float> depthTex : register(t3);    // device depth, 0 near .. 1 far
 Texture2D<float> biasTex : register(t4);     // water, particles: towards this frame (when biasOn)
+Texture2D<float2> prevMotionTex : register(t5); // previous frame's motion vectors (UV units)
 RWTexture2D<float4> outTex : register(u0);
 RWTexture2D<float4> historyOut : register(u1);
 SamplerState linearClamp : register(s0);
@@ -112,7 +113,7 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     const int2 p = int2(id.xy);
     const int2 last = int2(size) - 1;
-    float3 m1 = 0.0, m2 = 0.0, cmin = 1.0e9, cmax = -1.0e9, filtered = 0.0;
+    float3 m1 = 0.0, m2 = 0.0, cmin = 1.0e9, cmax = -1.0e9, cmin5 = 1.0e9, cmax5 = -1.0e9, filtered = 0.0;
     float wsum = 0.0;
     float nearest = 2.0;
     int2 nearestAt = p;
@@ -130,6 +131,11 @@ void main(uint3 id : SV_DispatchThreadID)
             m2 += c * c;
             cmin = min(cmin, c);
             cmax = max(cmax, c);
+            if (abs(x) + abs(y) <= 1)
+            {
+                cmin5 = min(cmin5, c);
+                cmax5 = max(cmax5, c);
+            }
             const float d = depthTex.Load(int3(q, 0));
             if (d < nearest)
             {
@@ -137,38 +143,79 @@ void main(uint3 id : SV_DispatchThreadID)
                 nearestAt = q;
             }
         }
-    const float3 centre = filtered / wsum;
+    const float3 filteredCentre = filtered / wsum;
     const float4 source = colorTex.Load(int3(p, 0));
+    const float3 rawCentre = RgbToYCoCg(Tonemap(max(source.rgb, 0.0)));
     const float2 motion = motionTex.Load(int3(nearestAt, 0));
+    const float spd = length(motion * size);
+    float velDiff = 0.0;
+    [unroll] for (int y = -1; y <= 1; y++)
+        [unroll] for (int x = -1; x <= 1; x++)
+        {
+            const int2 q = clamp(p + int2(x, y), int2(0, 0), last);
+            velDiff = max(velDiff, length((motionTex.Load(int3(q, 0)) - motion) * size));
+        }
     const float2 prevUv = (float2(p) + 0.5) * invSize + motion;
     const bool weapon = nearest < kWeaponDepth;
-    float3 result = centre;
+    float3 result = filteredCentre;
     float dev = 0.0;
     float3 debugColour = float3(0.0, 0.0, 1.0); // blue: no history
     if (reset < 0.5 && all(prevUv >= 0.0) && all(prevUv <= 1.0))
     {
+        const float2 prevMv = prevMotionTex.SampleLevel(linearClamp, prevUv, 0);
+        const float velDisocc = length((prevMv - motion) * size);
+        const float disoccT = saturate((velDisocc - 0.75) / 2.25);
+        const float moveT = saturate((spd - 0.15) / 3.0);
+        const float edgeT = saturate((velDiff - 0.2) / 2.0);
+        const float dynT = max(moveT, edgeT);
+        const float3 centre = lerp(filteredCentre, rawCentre, saturate(max(dynT, disoccT)));
         const float3 mean = m1 / 9.0;
         const float3 sigma = sqrt(max(m2 / 9.0 - mean * mean, 0.0));
-        const float g = weapon ? min(gamma, 0.75) : gamma;
-        const float3 bmin = max(cmin, mean - g * sigma);
-        const float3 bmax = min(cmax, mean + g * sigma);
+        const float gTarget = disoccT > 0.0 ? min(gamma, 0.72) : min(gamma, 0.78);
+        const float gDyn = lerp(gamma, gTarget, max(dynT, disoccT));
+        const float g = weapon ? min(gamma, 0.75) : gDyn;
+        float3 bmin = max(cmin, mean - g * sigma);
+        float3 bmax = min(cmax, mean + g * sigma);
+        const float moveBoxT = saturate((spd - 0.5) / 2.5) * 0.5;
+        const float edgeBoxT = saturate((velDiff - 1.0) * 0.5);
+        const float crossT = max(max(moveBoxT, edgeBoxT), disoccT);
+        if (crossT > 0.0)
+        {
+            const float3 tightMin = min(max(bmin, cmin5), centre);
+            const float3 tightMax = max(min(bmax, cmax5), centre);
+            bmin = lerp(bmin, tightMin, crossT);
+            bmax = lerp(bmax, tightMax, crossT);
+        }
         const float3 history = RgbToYCoCg(Tonemap(SampleHistory(prevUv)));
         const float3 clipped = ClipToBox(bmin, bmax, history);
         float alpha = 1.0 - feedback;
-        alpha = min(alpha + length(motion * size) * speedScale, 0.5);
+        if (spd >= 0.15 || velDiff >= 0.2)
+            alpha = min(alpha + max(spd - 0.15, 0.0) * speedScale + max(velDiff - 0.2, 0.0) * 0.035, 0.55);
+        if (velDisocc > 0.35)
+        {
+            const float disoccRamp = saturate((velDisocc - 0.35) / 0.40);
+            const float disoccA = lerp(alpha, lerp(0.55, 0.85, disoccT), disoccRamp);
+            alpha = max(alpha, disoccA);
+        }
         if (weapon)
             alpha = max(alpha, 0.25);
         if (biasOn > 0.5)
             alpha = max(alpha, saturate(biasTex.Load(int3(p, 0))) * 0.9);
         result = lerp(clipped, centre, alpha);
-        if (staticShare > 0.0 && !weapon && length(motion * size) < 0.1)
+        if (staticShare > 0.0 && !weapon && spd < 0.1 && velDiff < 0.2 && velDisocc < 0.35)
         {
             const float oldDev = historyTex.SampleLevel(linearClamp, prevUv, 0).a;
             const float3 d = abs(centre - history);
             const float diff = max(d.x, max(d.y, d.z));
-            const float expected = devScale * oldDev + 0.01;
-            // How far the change is the jitter's: 1 within the expected, 0 from twice that on.
+            const float expected = min(devScale * oldDev + 0.008, 0.06);
+            // How far the change is the jitter's: 1 within the expected, 0 from twice that on; suppress on sharp luma/chroma/box jumps.
             float same = saturate((2.0 * expected - diff) / expected);
+            const float3 boxOff = max(max(bmin - history, history - bmax), 0.0);
+            const float boxDist = max(boxOff.x, max(boxOff.y, boxOff.z));
+            const float chromaJump = max(d.y, d.z);
+            same *= saturate(1.0 - max(d.x - 0.035, 0.0) * 16.0);
+            same *= saturate(1.0 - max(chromaJump - 0.02, 0.0) * 25.0);
+            same *= saturate(1.0 - max(boxDist - 0.03, 0.0) * 18.0);
             if (biasOn > 0.5)
                 same *= saturate(1.0 - biasTex.Load(int3(p, 0)) * 4.0);
             result = lerp(result, lerp(history, centre, staticShare), same);

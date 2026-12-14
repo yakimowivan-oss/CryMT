@@ -189,6 +189,45 @@
     {
         if (m_sceneBackbuffer == bb)
             m_sceneBackbuffer = nullptr;
+        if (m_sceneColorRtv && m_sceneColorRtv->info == bb)
+            Bind(m_sceneColorRtv, static_cast<Rtv12*>(nullptr));
+        if (m_shadowMaskRtv && m_shadowMaskRtv->info == bb)
+            Bind(m_shadowMaskRtv, static_cast<Rtv12*>(nullptr));
+        for (UINT i = 0; i < 8; i++)
+            if (m_rtv[i] && m_rtv[i]->info == bb)
+            {
+                m_rtv[i]->info->outputBound--;
+                Bind(m_rtv[i], static_cast<Rtv12*>(nullptr));
+                m_omDirty = m_psoDirty = true;
+            }
+        for (StageState& st : m_stage)
+            for (UINT i = 0; i < st.srvEnd; i++)
+                if (st.srv[i] && st.srv[i]->info == bb)
+                {
+                    Bind(st.srv[i], static_cast<Srv12*>(nullptr));
+                    st.srvDirty = true;
+                    st.srvTableValid = false;
+                    if (i < kTableSrvs)
+                        st.srvBoundMask &= ~(1u << i);
+                }
+        if (m_doneColour == bb)
+            m_doneColour = nullptr;
+        if (m_reflScene == bb)
+            m_reflScene = nullptr;
+        if (m_glowTarget == bb)
+            m_glowTarget = nullptr;
+        if (m_ombTarget == bb)
+            m_ombTarget = nullptr;
+        if (m_waterShadowTarget == bb)
+            m_waterShadowTarget = nullptr;
+        if (m_waterFluidTarget == bb)
+            m_waterFluidTarget = nullptr;
+        if (m_riverFluidTarget == bb)
+            m_riverFluidTarget = nullptr;
+        if (m_vfogTarget == bb)
+            m_vfogTarget = nullptr;
+        if (m_vfogLocalTarget == bb)
+            m_vfogLocalTarget = nullptr;
     }
 
     void ForgetChain(const void* sc)

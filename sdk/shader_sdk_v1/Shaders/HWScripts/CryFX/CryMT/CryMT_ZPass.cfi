@@ -1,0 +1,29 @@
+#include "CryMT/CryMT_API.cfi"
+
+#ifndef CRYMT_ACTIVE
+// Fallback when running on stock Crysis without CryMT.
+// Define CRYMT_NEED_ZPASS 1 after CommonZPass.cfi / ModificatorVT.cfi so CryMT_ZPassVS/PS compile on vanilla.
+#ifdef CRYMT_NEED_ZPASS
+#ifndef CRYMT_BENDBEFORE_DECL
+#define CRYMT_BENDBEFORE_DECL
+float4 CryMT_PosBentBefore(float4x4 VPMatrix, inout streamPos IN, float fTimeShift, float4 vBendBefore, bool bBendBefore)
+{
+  return mul(VPMatrix, IN.Position);
+}
+#endif
+#ifndef CRYMT_ZPASS_DECL
+#define CRYMT_ZPASS_DECL
+#define vert2fragZ_cry vert2fragZ
+#define pixout_cryzpass pixout
+vert2fragZ CryMT_ZPassVS(app2vertZGeneral IN) { return Common_ZPassVS(IN); }
+pixout CryMT_ZPassPS(vert2fragZ IN) { return Common_ZPassPS(IN); }
+#endif
+#else
+#ifndef CRYMT_BENDBEFORE_DECL
+#define CRYMT_BENDBEFORE_DECL
+#endif
+#ifndef CRYMT_ZPASS_DECL
+#define CRYMT_ZPASS_DECL
+#endif
+#endif
+#endif

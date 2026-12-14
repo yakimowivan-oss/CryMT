@@ -711,7 +711,8 @@ bool g_inTopFlush;      // true while inside top-level EF_EndEf3D replay on the 
 uint64_t g_flushUnsuspends; // flushes that ended the suspension themselves (the frame's level-0 camera not seen)
 bool g_topJittered;     // the projection on top of the stack carries this frame's jitter
 uint32_t g_topJitterWidth, g_topJitterHeight; // the size that jitter was made for (undone with the same)
-std::atomic<uint64_t> g_aaCamSkipLevel{0}, g_aaEditorVpRelaxed{0}, g_aaRejitterNear{0}, g_aaRejitterMiss{0}, g_aaFlushJitterFix{0};
+std::atomic<uint64_t> g_aaCamSkipLevel{0}, g_aaEditorVpRelaxed{0}, g_aaRejitterNear{0}, g_aaRejitterMiss{0}, g_aaFlushJitterFix{0},
+    g_aaDoubleJitterSkip{0};
 std::atomic<uint64_t> g_aaRefuse[7]{}; // 1..6 refuse reasons in DlssBeforeList
 uint32_t g_aaDiagLogLines = 0;
 bool g_jitterCheck;
@@ -865,12 +866,18 @@ bool CamTraceOn()
 }
 void CamTraceArm()
 {
-    static const bool off = [] {
+    static const int mode = [] {
         wchar_t v[8] = {};
-        return GetEnvironmentVariableW(L"CRYMT_CAMTRACE", v, 8) && wcscmp(v, L"0") == 0;
+        if (!GetEnvironmentVariableW(L"CRYMT_CAMTRACE", v, 8))
+            return 0;
+        if (wcscmp(v, L"0") == 0)
+            return -1;
+        if (wcscmp(v, L"1") == 0)
+            return 1;
+        return 0;
     }();
     DWORD expected = 0;
-    if (g_editor && !off)
+    if ((g_editor && mode >= 0) || mode > 0)
         g_camTraceAt.compare_exchange_strong(expected, GetTickCount() + 3000);
 }
 const float* CamTraceProj(uintptr_t renderer)
@@ -1139,7 +1146,22 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
     const bool mainCamera = nearZ >= 0.1f;
     if (mainCamera)
         memcpy(g_mainProjPlain, proj, sizeof(g_mainProjPlain));
-    ApplyJitter(proj, width, height, 1.0f);
+    const float expX = -2.0f * g_jitterX / static_cast<float>(width);
+    const float expY = 2.0f * g_jitterY / static_cast<float>(height);
+    if (std::fabs(proj[8] - expX) <= 1e-5f && std::fabs(proj[9] - expY) <= 1e-5f)
+    {
+        g_aaDoubleJitterSkip.fetch_add(1, std::memory_order_relaxed);
+    }
+    else
+    {
+        static int nonzeroProjLogs = 0;
+        if ((std::fabs(proj[8]) > 1e-5f || std::fabs(proj[9]) > 1e-5f) && nonzeroProjLogs < 10)
+        {
+            nonzeroProjLogs++;
+            FocusLog("dlss nonzero proj8/9 before jitter: near=%.3f p8=%.6f p9=%.6f exp=%.6f %.6f", nearZ, proj[8], proj[9], expX, expY);
+        }
+        ApplyJitter(proj, width, height, 1.0f);
+    }
     if (mainCamera)
     {
         memcpy(g_mainProjJittered, proj, sizeof(g_mainProjJittered));
@@ -1630,10 +1652,11 @@ void DlssWriteStats(FILE* f)
             static_cast<unsigned long long>(g_rejitteredLists),
             static_cast<unsigned long long>(g_aaRejitterNear.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_aaRejitterMiss.load(std::memory_order_relaxed)));
-    fprintf(f, "dlss: cam skip level>1 %llu, editor vp relaxed %llu, flush jitter fixes %llu, refuse[1..6] %llu %llu %llu %llu %llu %llu\n",
+    fprintf(f, "dlss: cam skip level>1 %llu, editor vp relaxed %llu, flush jitter fixes %llu, double jitter skipped %llu, refuse[1..6] %llu %llu %llu %llu %llu %llu\n",
             static_cast<unsigned long long>(g_aaCamSkipLevel.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_aaEditorVpRelaxed.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_aaFlushJitterFix.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_aaDoubleJitterSkip.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_aaRefuse[1].load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_aaRefuse[2].load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_aaRefuse[3].load(std::memory_order_relaxed)),

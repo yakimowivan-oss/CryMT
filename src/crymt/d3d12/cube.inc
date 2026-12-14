@@ -79,7 +79,7 @@
             if (errors)
                 errors->Release();
         }
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 4}};
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 4}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.Num32BitValues = 32; // 8 for every entry, then box[0..5]
@@ -175,7 +175,7 @@
         }
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        while (!m_srvRing.TryAlloc(6, cpu, gpu))
+        while (!m_srvRing.TryAlloc(7, cpu, gpu))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -215,6 +215,7 @@
         ud.Texture2DArray = {0, 0, 1, 0};
         g.dev->CreateUnorderedAccessView(m_cubeGi.res, nullptr, &ud, {cpu.ptr + 4 * g.srvInc});
         g.dev->CreateUnorderedAccessView(m_cubeGiMean.res, nullptr, &ud, {cpu.ptr + 5 * g.srvInc});
+        g.dev->CreateUnorderedAccessView(m_cubeGiMean.res, nullptr, &ud, {cpu.ptr + 6 * g.srvInc});
         Require(&m_cubeGi, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         FlushBarriers();
         m_list->SetComputeRootSignature(m_cubeRoot);
@@ -374,6 +375,8 @@
             memset(m_hdrFaceValid, 0, sizeof(m_hdrFaceValid));
             m_ldrPoolReady = false;
             m_ldrCubeReady = false;
+            m_hdrPrefPoolReady = false;
+            m_hdrPrefCubeReady = false;
         }
         if (!EnsureCubePoolTex(m_hdrPool, m_hdrPoolSrv, m_hdrPoolUav, size, mips, "engine cube HDR pool"))
         {
@@ -463,7 +466,7 @@
         Require(&m_hdrPool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         D3D12_CPU_DESCRIPTOR_HANDLE cpu0;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu0;
-        while (!m_srvRing.TryAlloc(6 * mips, cpu0, gpu0))
+        while (!m_srvRing.TryAlloc(7 * mips, cpu0, gpu0))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -475,8 +478,8 @@
         for (UINT m = 0; m < mips; m++)
         {
             const UINT dsize = std::max(1u, size >> m);
-            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 6 * m * g.srvInc};
-            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 6 * m * g.srvInc};
+            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 7 * m * g.srvInc};
+            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 7 * m * g.srvInc};
             if (m == 0)
             {
                 D3D12_SHADER_RESOURCE_VIEW_DESC vd{};
@@ -505,6 +508,7 @@
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 4 * g.srvInc}, m_hdrPoolUav[slot][m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 5 * g.srvInc}, m_hdrPoolUav[slot][m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 6 * g.srvInc}, m_hdrPoolUav[slot][m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             uint32_t k[32] = {dsize, static_cast<uint32_t>(face), 0, 0, 0, 0, 0, m == 0 ? m_rawFaceMask[slot] : 0u};
             memcpy(&k[2], &blend, sizeof(float));
             const float tanHalf = g_engineCubeTanHalf.load();
@@ -578,7 +582,10 @@
             return true;
         DeferRelease(t.res);
         t.res = nullptr;
-        m_ldrCubeReady = false;
+        if (&t == &m_ldrCube || &t == &m_ldrCubeOwn)
+            m_ldrCubeReady = false;
+        else if (&t == &m_hdrPrefCube)
+            m_hdrPrefCubeReady = false;
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC d{};
@@ -658,6 +665,28 @@
         FlushBarriers();
         m_activeFwdSlot = slot;
         m_ldrCubeReady = true;
+        if (m_hdrPrefPoolReady && m_hdrPrefPool.res && m_hdrPrefCube.res && m_hdrPrefCube.mips == mips)
+        {
+            Require(&m_hdrPrefPool, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Require(&m_hdrPrefCube, D3D12_RESOURCE_STATE_COPY_DEST);
+            FlushBarriers();
+            for (UINT f = 0; f < 6; f++)
+                for (UINT m = 0; m < mips; m++)
+                {
+                    D3D12_TEXTURE_COPY_LOCATION sLoc{}, dLoc{};
+                    sLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    sLoc.SubresourceIndex = m + (static_cast<UINT>(6 * slot) + f) * mips;
+                    dLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    dLoc.SubresourceIndex = m + f * mips;
+                    sLoc.pResource = m_hdrPrefPool.res;
+                    dLoc.pResource = m_hdrPrefCube.res;
+                    m_list->CopyTextureRegion(&dLoc, 0, 0, 0, &sLoc, nullptr);
+                }
+            Require(&m_hdrPrefPool, kSrvState);
+            Require(&m_hdrPrefCube, kSrvState);
+            FlushBarriers();
+            m_hdrPrefCubeReady = true;
+        }
         RunCubeBoxData();
         RunEnv2D(mips);
         RestoreListState();
@@ -672,9 +701,11 @@
             !EnsureMaterialsCube(m_ldrCube, m_ldrCubeSrv, m_ldrCubeUav, size, mips) ||
             !EnsureMaterialsCube(m_ldrCubeOwn, m_ldrCubeOwnSrv, m_ldrCubeOwnUav, size, mips))
             return;
+        const bool hdrPrefOk = EnsureCubePoolTex(m_hdrPrefPool, m_hdrPrefPoolSrv, m_hdrPrefPoolUav, size, mips, "engine cube HDR prefilter pool") &&
+                               EnsureMaterialsCube(m_hdrPrefCube, m_hdrPrefCubeSrv, m_hdrPrefCubeUav, size, mips);
         D3D12_CPU_DESCRIPTOR_HANDLE cpu0;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu0;
-        while (!m_srvRing.TryAlloc(6 * mips, cpu0, gpu0))
+        while (!m_srvRing.TryAlloc(7 * mips, cpu0, gpu0))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -684,6 +715,8 @@
         Require(&m_hdrPool, kSrvState);
         Require(&m_ldrPool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Require(&m_ldrPoolOwn, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (hdrPrefOk)
+            Require(&m_hdrPrefPool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         FlushBarriers();
         const bool keys = g_giControl.active;
         const float scaleAll = keys ? g_giControl.envAllScale.load() : 1.0f, scaleOwn = keys ? g_giControl.envOwnScale.load() : 1.0f;
@@ -692,14 +725,15 @@
         for (UINT m = 0; m < mips; m++)
         {
             const UINT dsize = std::max(1u, size >> m);
-            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 6 * m * g.srvInc};
-            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 6 * m * g.srvInc};
+            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 7 * m * g.srvInc};
+            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 7 * m * g.srvInc};
             g.dev->CopyDescriptorsSimple(1, cpu, NullSrv2DArray(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, NullSrvCube(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, m_hdrPoolSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 4 * g.srvInc}, m_ldrPoolUav[slot][m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 5 * g.srvInc}, m_ldrPoolOwnUav[slot][m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 6 * g.srvInc}, hdrPrefOk ? m_hdrPrefPoolUav[slot][m] : m_ldrPoolUav[slot][m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             const float r = std::min(m / 6.0f, 1.0f), alpha = r * r;
             uint32_t k[32] = {dsize, 0, 0, 0, 0, 0, 0, size};
             const float mark = GlossEnv() ? 2.0f : 1.0f;
@@ -715,6 +749,11 @@
         }
         Require(&m_ldrPool, kSrvState);
         Require(&m_ldrPoolOwn, kSrvState);
+        if (hdrPrefOk)
+        {
+            Require(&m_hdrPrefPool, kSrvState);
+            m_hdrPrefPoolReady = true;
+        }
         FlushBarriers();
         m_ldrPoolReady = true;
         const int wantSlot = (m_envPoolPkt.activeFwdSlot >= 0 && m_envPoolPkt.activeFwdSlot < kEnvPoolSlots) ? m_envPoolPkt.activeFwdSlot : 0;
@@ -745,9 +784,10 @@
             (strength > 0 && fb[11] > 0.5f) ? fb[9] : glossMark,
             (strength > 0 && fb[11] > 0.5f) ? fb[10] : glossMark,
             (strength > 0 && fb[11] > 0.5f) ? -12.5f : glossMark};
+        const bool hdrBox = m_hdrPrefCubeReady && m_hdrPrefCube.res && m_hdrPrefCube.mips == mips;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu0;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu0;
-        while (!m_srvRing.TryAlloc(12, cpu0, gpu0))
+        while (!m_srvRing.TryAlloc(14, cpu0, gpu0))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -756,20 +796,23 @@
         }
         Require(&m_ldrCube, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Require(&m_ldrCubeOwn, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (hdrBox)
+            Require(&m_hdrPrefCube, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         FlushBarriers();
         m_list->SetComputeRootSignature(m_cubeRoot);
         m_list->SetPipelineState(m_cubeDataPso);
         for (UINT pass = 0; pass < 2; pass++)
         {
             const UINT m = pass == 0 ? mips - 1 : mips - 2;
-            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 6 * pass * g.srvInc};
-            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 6 * pass * g.srvInc};
+            const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 7 * pass * g.srvInc};
+            const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 7 * pass * g.srvInc};
             g.dev->CopyDescriptorsSimple(1, cpu, NullSrv2DArray(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, NullSrvCube(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, NullSrvCubeArray(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 4 * g.srvInc}, m_ldrCubeUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 5 * g.srvInc}, m_ldrCubeOwnUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 6 * g.srvInc}, hdrBox ? m_hdrPrefCubeUav[m] : m_ldrCubeUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             uint32_t k[32] = {1, pass, 0, 0, 0, 0, 0, 1};
             memcpy(&k[8], face, sizeof(face));
             memcpy(&k[16], before, sizeof(before));
@@ -779,6 +822,8 @@
         }
         Require(&m_ldrCube, kSrvState);
         Require(&m_ldrCubeOwn, kSrvState);
+        if (hdrBox)
+            Require(&m_hdrPrefCube, kSrvState);
         FlushBarriers();
         RestoreListState();
         m_stats.envBoxWrites++;

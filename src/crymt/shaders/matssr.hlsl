@@ -20,7 +20,15 @@ Texture2D<float4> blurScene : register(t6);   // the previous frame's scene halv
 Texture2D<float4> hitTex : register(t7);      // resolve: trace's, ps: resolve's result (the scene x weight, weight)
 Texture2D<float4> giTex : register(t8);       // full-size GI (a = giShare + 2 * flags) for cubemap specular occlusion
 TextureCubeArray<float4> cubePool : register(t9); // 6-slot LRU Env Probe pool (slot 0 outdoor, 1..5 VisArea rooms)
+Texture2D<float> distTex : register(t10);       // normalized hit distance from trace
+Texture2D<float2> bendTex : register(t11);      // wind-bent vegetation screen motion
+Texture2D<float4> histHitTex : register(t12);   // previous frame's SSR hit/weight
+Texture2D<float4> histMetaTex : register(t13);  // previous frame's wP, oct(R), hitDist
+TextureCube<float4> hdrCube : register(t14);    // linear HDR prefiltered cube for True PBR v2
+TextureCubeArray<float4> hdrCubePool : register(t15); // linear HDR prefiltered pool for VisArea rooms
 RWTexture2D<float4> outHit : register(u0);
+RWTexture2D<float> outDist : register(u1);
+RWTexture2D<float4> outMeta : register(u2);
 SamplerState pointClamp : register(s0);
 SamplerState linearClamp : register(s1);
 cbuffer Constants : register(b0)
@@ -44,6 +52,8 @@ cbuffer Constants : register(b0)
     float skyZ;        // the depth pyramid's value (near / w) at and below which a pixel is the sky (near / far, a little over)
     float4 boxH[4];    // ps, the box projection: a pixel's point from s = (u w, v w, w): its offset from the camera (world) is
                        // s.x boxH[0] + s.y boxH[1] + s.z boxH[2] + boxH[3] (xyz); w unused
+    float4 ssrExtra;   // x: frameIdx, y: stochasticOn (trace/resolve), z: temporalHistValid, w: camSpeed (0..1)
+    float4 ssrExtra2;  // x: bendScale (0 if no bendTex)
 };
 cbuffer EnvPoolCb : register(b1)
 {
@@ -148,8 +158,87 @@ float3 HiZMarch(float3 origin, float3 direction, out bool valid, out float stepF
     return pos;
 }
 
-// FFX_SSSR_ValidateHit (as the water's).
-float HiZConfidence(float3 hit, float2 uv, float nearZ)
+float2 IgnBlueNoise2(uint2 p, float frameIdx)
+{
+    const float2 off = frac(frameIdx * float2(0.754877666, 0.569840291));
+    const float2 q = float2(p) + off * 64.0;
+    const float a = frac(52.9829189 * frac(dot(q, float2(0.06711056, 0.00583715))));
+    const float b = frac(52.9829189 * frac(dot(q + float2(17.0, 31.0), float2(0.06711056, 0.00583715))));
+    return float2(a, b);
+}
+
+float2 PackOct(float3 n)
+{
+    n /= (abs(n.x) + abs(n.y) + abs(n.z) + 1e-6);
+    if (n.z < 0.0)
+        n.xy = (1.0 - abs(n.yx)) * float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+    return n.xy;
+}
+
+float3 UnpackOct(float2 e)
+{
+    float3 v = float3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0)
+        v.xy = (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+    return normalize(v);
+}
+
+float3 ReconstructPos(float2 uv, float w)
+{
+    const float3 s3 = float3(uv * w, w);
+    return s3.x * boxH[0].xyz + s3.y * boxH[1].xyz + s3.z * boxH[2].xyz + boxH[3].xyz;
+}
+
+float3 GeoNormalFromHiZ(float2 uv, float nearZ)
+{
+    const float zC = hiz.SampleLevel(pointClamp, uv, 0);
+    if (zC <= 0 || zC <= skyZ)
+        return 0;
+    const float wC = nearZ / zC;
+    const float2 inv = 1.0 / screenSize;
+    const float zL = hiz.SampleLevel(pointClamp, uv - float2(inv.x, 0), 0);
+    const float zR = hiz.SampleLevel(pointClamp, uv + float2(inv.x, 0), 0);
+    const float zU = hiz.SampleLevel(pointClamp, uv - float2(0, inv.y), 0);
+    const float zD = hiz.SampleLevel(pointClamp, uv + float2(0, inv.y), 0);
+    const float wL = zL > 0 ? nearZ / zL : 1e6;
+    const float wR = zR > 0 ? nearZ / zR : 1e6;
+    const float wU = zU > 0 ? nearZ / zU : 1e6;
+    const float wD = zD > 0 ? nearZ / zD : 1e6;
+    const bool pickR = abs(wR - wC) < abs(wL - wC);
+    const bool pickD = abs(wD - wC) < abs(wU - wC);
+    const float wX = pickR ? wR : wL;
+    const float wY = pickD ? wD : wU;
+    if (max(abs(wX - wC), abs(wY - wC)) > 0.25 * wC + 0.25)
+        return 0;
+    const float3 pC = ReconstructPos(uv, wC);
+    const float3 pX = ReconstructPos(uv + float2(pickR ? inv.x : -inv.x, 0), wX);
+    const float3 pY = ReconstructPos(uv + float2(0, pickD ? inv.y : -inv.y), wY);
+    const float3 dx = pickR ? (pX - pC) : (pC - pX);
+    const float3 dy = pickD ? (pY - pC) : (pC - pY);
+    float3 n = cross(dx, dy);
+    const float len2 = dot(n, n);
+    if (len2 <= 1e-12)
+        return 0;
+    n *= rsqrt(len2);
+    if (dot(n, -pC) < 0)
+        n = -n;
+    return n;
+}
+
+float3 SoftCompress(float3 c, float rough)
+{
+    const float m = max(c.r, max(c.g, c.b));
+    const float knee = lerp(12.0, 2.5, saturate(rough * 2.0));
+    if (m > knee)
+    {
+        const float ex = m - knee;
+        c *= (knee + knee * ex / (ex + knee)) / m;
+    }
+    return min(c, 64.0);
+}
+
+// FFX_SSSR_ValidateHit (as the water's), with stricter thickness behind foreground objects & back-face rejection.
+float HiZConfidence(float3 hit, float2 uv, float nearZ, float3 r)
 {
     if (hit.x < 0 || hit.y < 0 || hit.x > 1 || hit.y > 1)
         return 0;
@@ -160,35 +249,41 @@ float HiZConfidence(float3 hit, float2 uv, float nearZ)
     if (surfaceZ <= 0)
         return 0;
     const float wSurface = nearZ / surfaceZ, wHit = nearZ / max(hit.z, 1e-7);
-    float confidence = 1 - smoothstep(0, 0.3 + 0.02 * wSurface, abs(wHit - wSurface));
+    const float dz = wHit - wSurface;
+    const float tol = dz < 0 ? (0.16 + 0.015 * wSurface) : (0.12 + 0.012 * wSurface);
+    float confidence = 1 - smoothstep(0, tol, abs(dz));
     confidence *= confidence;
+    const float3 hitN = GeoNormalFromHiZ(hit.xy, nearZ);
+    if (dot(hitN, hitN) > 0.5)
+        confidence *= smoothstep(0.40, 0.10, dot(r, hitN));
     const float2 fov = edgeFade * float2(screenSize.y / screenSize.x, 1);
     const float2 border = smoothstep(0, fov, hit.xy) * (1 - smoothstep(1 - fov, 1, hit.xy));
     return confidence * border.x * border.y;
 }
 
-// k and the roughness of a pixel; + 2 in the target's alpha marks a material with physical values (a .pbr companion).
-float4 LoadK(int3 p, out bool physical)
+// k and the roughness of a pixel; + 2 marks a physical .pbr material (legacy), + 4 marks True PBR v2 (linear HDR).
+float4 LoadK(int3 p, out bool physical, out bool truePbr)
 {
     float4 kr = reflK.Load(p);
+    truePbr = kr.a > 3.5;
     physical = kr.a > 1.5;
-    kr.a -= physical ? 2 : 0;
+    kr.a -= truePbr ? 4.0 : (physical ? 2.0 : 0.0);
     return kr;
 }
 
 float4 LoadK(int3 p)
 {
-    bool physical;
-    return LoadK(p, physical);
+    bool physical, truePbr;
+    return LoadK(p, physical, truePbr);
 }
 
 // The traced hit of this pixel: the scene there times its weight, the weight (0: the cube alone).
-float4 Trace(int3 p)
+float4 Trace(int3 p, out float outDist)
 {
-    bool physical;
-    const float4 kr = LoadK(p, physical);
-    const float fade = saturate((maxRough - kr.a) / 0.15);
-    if (max(kr.r, max(kr.g, kr.b)) <= 0 || fade <= 0)
+    outDist = 1.0;
+    bool physical, truePbr;
+    const float4 kr = LoadK(p, physical, truePbr);
+    if (max(kr.r, max(kr.g, kr.b)) <= 0)
         return 0;
     const float4 rd = reflDir.Load(p);
     // w: how far the reflection leaves above the geometric surface (the material's CryMT_ReflAbove; 0 below it or not
@@ -197,12 +292,52 @@ float4 Trace(int3 p)
     const float above = nearest ? rd.w - 2 : rd.w;
     if (above <= 0 || (nearestOnly > 0.5 && !nearest))
         return 0;
-    const float3 r = normalize(rd.xyz);
+    float fade;
+    if (truePbr)
+    {
+        const float pbrMaxRough = min(maxRough, nearest ? 0.38 : 0.50);
+        fade = pbrMaxRough > 1e-4 ? (1.0 - smoothstep(pbrMaxRough * 0.45, pbrMaxRough, kr.a)) : 0.0;
+    }
+    else
+    {
+        fade = saturate((maxRough - kr.a) / 0.15);
+    }
+    if (fade <= 0)
+        return 0;
+    float3 r = normalize(rd.xyz);
     const float nearZ = F(7).z;
     if (nearZ <= 0)
         return 0;
     const float2 uvP = (p.xy + 0.5) / screenSize;
     const float4 f0 = F(0), c0 = F(2), c1 = F(3), c3 = F(5);
+    const float zP = nearest ? 0.0 : hiz.Load(p);
+    const float wP = (!nearest && zP > 0) ? (nearZ / zP) : 0.0;
+    // Moderate truncated GGX cone jitter when temporal accumulation is enabled (smooth rough reflections without rings).
+    if (!nearest && zP > 0 && wP <= maxDistance && kr.a > 0.08 && ssrExtra.y > 0.5)
+    {
+        const float3 pCam = ReconstructPos(uvP, wP);
+        const float3 V = normalize(-pCam);
+        const float3 nSum = r + V;
+        if (dot(nSum, nSum) > 1e-4)
+        {
+            const float3 N = normalize(nSum);
+            const float3 up = abs(N.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0);
+            const float3 tangent = normalize(cross(up, N));
+            const float3 bitangent = cross(N, tangent);
+            const float2 rnd = IgnBlueNoise2(uint2(p.xy), ssrExtra.x);
+            const float u1 = rnd.x * 0.65;
+            const float a2 = max(kr.a * kr.a, 1e-4);
+            const float cosTheta = sqrt((1.0 - u1) / (1.0 + (a2 * a2 - 1.0) * u1));
+            const float sinTheta = sqrt(saturate(1.0 - cosTheta * cosTheta));
+            float snPhi, csPhi;
+            sincos(rnd.y * 6.2831853, snPhi, csPhi);
+            const float3 Hggx = tangent * (sinTheta * csPhi) + bitangent * (sinTheta * snPhi) + N * cosTheta;
+            const float3 rCand = reflect(-V, Hggx);
+            const float3 nGeo = GeoNormalFromHiZ(uvP, nearZ);
+            if (dot(rCand, N) > 0.05 && dot(rCand, c3.xyz) > -0.30 && (dot(nGeo, nGeo) < 0.5 || dot(rCand, nGeo) > 0.05))
+                r = normalize(rCand);
+        }
+    }
     // The ray's direction as a homogeneous screen point (u w, v w, w) with the jitter.
     const float xR = dot(r, c0.xyz), yR = dot(r, c1.xyz), wR = dot(r, c3.xyz);
     const float3 Rh = float3(0.5 * xR + (0.5 + f0.x) * wR, -0.5 * yR + (0.5 + f0.y) * wR, wR);
@@ -210,6 +345,7 @@ float4 Trace(int3 p)
     float2 uvPrev;
     float distPx; // the hit's distance on the screen (pixels): the rough reflection's footprint grows with it
     float extraLod = 0;
+    float camFade = 1.0;
     if (nearest)
     {
         // A weapon at the camera sees what the camera sees in that direction (the parallax of a few decimetres is
@@ -236,6 +372,8 @@ float4 Trace(int3 p)
             const float2 edge = smoothstep(0, 0.06, uvR) * (1 - smoothstep(0.94, 1, uvR));
             confidence = weaponMode > 1.5 ? 1 : edge.x * edge.y;
         }
+        if (truePbr && weaponMode > 1.5)
+            extraLod += kr.a * 4.0;
         if (confidence <= 0.02)
             return 0;
         const float zR = hiz.SampleLevel(pointClamp, uvS, 0);
@@ -247,11 +385,10 @@ float4 Trace(int3 p)
     }
     else
     {
-        const float zP = hiz.Load(p);
-        if (zP <= 0)
+        if (zP <= 0 || wP > maxDistance)
             return 0;
-        const float wP = nearZ / zP;
-        if (wP > maxDistance)
+        camFade = smoothstep(-0.35, 0.15, wR);
+        if (camFade <= 0.001)
             return 0;
         // Its far end where it stays in front.
         const float t0 = wR < 0 ? 0.5 * wP / -wR : wP;
@@ -261,13 +398,20 @@ float4 Trace(int3 p)
         bool valid;
         float stepFade;
         const float3 hit = HiZMarch(origin, endPoint - origin, valid, stepFade);
-        confidence = valid ? HiZConfidence(hit, uvP, nearZ) * stepFade : 0;
+        confidence = valid ? HiZConfidence(hit, uvP, nearZ, r) * stepFade : 0;
         if (confidence > 0)
         {
             const float wHit = nearZ / max(hit.z, 1e-7);
             if (!PrevUv(float4(hit.xy * wHit, wHit, 1), uvPrev))
                 return 0;
+            if (ssrExtra2.x > 0.0)
+            {
+                const float2 bend = bendTex.SampleLevel(pointClamp, hit.xy, 0).xy * ssrExtra2.x;
+                if (all(abs(bend) < 0.1) && all(isfinite(bend)))
+                    uvPrev = saturate(uvPrev + bend);
+            }
             distPx = length((hit.xy - uvP) * screenSize);
+            outDist = saturate(distPx / (0.15 * screenSize.y));
         }
         else
         {
@@ -320,15 +464,18 @@ float4 Trace(int3 p)
     const float fpKeep = lod < 1 ? smoothstep(0.5, 0.98, seen4.a) : smoothstep(0.05, 0.5, seen4.a);
     if (fpKeep <= 0.01)
         return 0;
-    const float weight = confidence * fade * above * fpKeep;
+    float weight = confidence * fade * above * fpKeep * camFade;
+    if (truePbr && lod > 5.0)
+        weight *= saturate(1.0 - (lod - 5.0) * 0.45);
+    if (weight <= 0)
+        return 0;
     float3 seen = seen4.rgb;
-    // No NaN, infinite or negative values (the copy is not cleaned; the engine's tone mapping makes them black, and they
-    // would spread through the next frames' reflections); bright ones capped.
+    // No NaN, infinite or negative values; bright specular spikes softly compressed to prevent flickering.
     if (any(!(seen >= 0 && seen < 65504)))
         return 0;
-    seen = min(seen, 64);
+    seen = SoftCompress(seen, kr.a);
     // The first-person view by its own setting (ps: its materials' low reflectance; the user, 2026-11-25).
-    if (nearest ? abs(firstMode - 1) < 0.5 && !(physical && lightFree > 0.5) : encWorld > 0.5 && lightFree < 0.5)
+    if (!truePbr && (nearest ? abs(firstMode - 1) < 0.5 && !(physical && lightFree > 0.5) : encWorld > 0.5 && lightFree < 0.5))
         seen = 1 - exp(-0.5 * encScale * seen);
     return float4(seen * weight, weight);
 }
@@ -337,11 +484,15 @@ float4 Trace(int3 p)
 void trace(uint3 id : SV_DispatchThreadID)
 {
     if (all(id.xy < (uint2)screenSize))
-        outHit[id.xy] = Trace(int3(id.xy, 0));
+    {
+        float hitDist = 1.0;
+        outHit[id.xy] = Trace(int3(id.xy, 0), hitDist);
+        outDist[id.xy] = hitDist;
+    }
 }
 
-// The traced scene and weight of a rough surface blurred together over about its lobe's footprint (alpha x 12 % of the
-// screen's height, at most 12 pixels), over pixels of the same surface: their depth, direction and roughness alike.
+// The traced scene and weight of a rough surface blurred together over its lobe's footprint scaled by hit distance
+// (contact hardening: sharp at base/contacts, wider in the distance), over pixels of the same surface.
 [numthreads(8, 8, 1)]
 void resolve(uint3 id : SV_DispatchThreadID)
 {
@@ -350,13 +501,22 @@ void resolve(uint3 id : SV_DispatchThreadID)
     const int3 p = int3(id.xy, 0);
     const float4 h0 = hitTex.Load(p);
     const float4 kr = LoadK(p);
-    const float radius = min(kr.a * kr.a * 0.12 * screenSize.y, 12);
+    const int2 last = int2(screenSize) - 1;
+    float hitDist = distTex.Load(p);
+    if (h0.a <= 0)
+    {
+        hitDist = min(min(distTex.Load(int3(clamp(p.xy + int2(2, 0), 0, last), 0)),
+                          distTex.Load(int3(clamp(p.xy - int2(2, 0), 0, last), 0))),
+                      min(distTex.Load(int3(clamp(p.xy + int2(0, 2), 0, last), 0)),
+                          distTex.Load(int3(clamp(p.xy - int2(0, 2), 0, last), 0))));
+    }
+    const float contactScale = lerp(0.15, 1.0, sqrt(saturate(hitDist)));
+    const float radius = min(kr.a * kr.a * 0.12 * screenSize.y * contactScale, 12);
     if (smoothing < 0.5 || radius < 0.75 || max(kr.r, max(kr.g, kr.b)) <= 0)
     {
         outHit[id.xy] = h0;
         return;
     }
-    const int2 last = int2(screenSize) - 1;
     const int e = (int)ceil(radius);
     // Nothing around, or all hits with full weight alike: nothing to smooth.
     const float a0 = hitTex.Load(int3(clamp(p.xy + int2(e, 0), 0, last), 0)).a, a1 = hitTex.Load(int3(clamp(p.xy - int2(e, 0), 0, last), 0)).a;
@@ -371,13 +531,14 @@ void resolve(uint3 id : SV_DispatchThreadID)
     const float nearZ = F(7).z;
     const bool nearest0 = rd0.w >= 1.5;
     const float w0 = nearZ / max(hiz.Load(p), 1e-7);
+    const float rot = ssrExtra.y > 0.5 ? IgnBlueNoise2(id.xy, ssrExtra.x).x * 6.2831853 : 0.0;
     float4 sum = h0;
     float weights = 1;
     [unroll] for (int i = 0; i < 10; i++)
     {
         const float d = sqrt((i + 0.5) / 10);
         float sn, cs;
-        sincos(i * 2.39996323, sn, cs);
+        sincos(i * 2.39996323 + rot, sn, cs);
         const int3 q = int3(clamp(p.xy + int2(round(float2(cs, sn) * d * radius)), 0, last), 0);
         const float4 kq = LoadK(q);
         const float4 rq = reflDir.Load(q);
@@ -395,11 +556,82 @@ void resolve(uint3 id : SV_DispatchThreadID)
     outHit[id.xy] = sum / weights;
 }
 
+// Temporal accumulation of world SSR hits/weights with 3x3 depth-weighted variance clamp and camera-cut reset.
+[numthreads(8, 8, 1)]
+void temporal(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= (uint2)screenSize))
+        return;
+    const int3 p = int3(id.xy, 0);
+    const float4 cur = hitTex.Load(p);
+    const float4 kr = LoadK(p);
+    const float4 rd = reflDir.Load(p);
+    const float zP = hiz.Load(p);
+    const float nearZ = F(7).z;
+    const float wP = (zP > 0 && nearZ > 0) ? (nearZ / zP) : 0.0;
+    const float3 r0 = normalize(rd.xyz + 1e-6);
+    const float curDist = distTex.Load(p);
+    const float4 curMeta = float4(wP, PackOct(r0), curDist);
+    outMeta[id.xy] = curMeta;
+    if (ssrExtra.z < 0.5 || rd.w >= 1.5 || wP <= 0 || max(kr.r, max(kr.g, kr.b)) <= 0)
+    {
+        outHit[id.xy] = cur;
+        return;
+    }
+    const float2 uvP = (float2(id.xy) + 0.5) / screenSize;
+    const float4 s = float4(uvP * wP, wP, 1.0);
+    float2 prevUv;
+    if (!PrevUv(s, prevUv))
+    {
+        outHit[id.xy] = cur;
+        return;
+    }
+    const float prevW = dot(s, F(10));
+    const float4 histHit = histHitTex.SampleLevel(linearClamp, prevUv, 0);
+    const float4 histMeta = histMetaTex.SampleLevel(pointClamp, prevUv, 0);
+    const bool validHist = histMeta.x > 0 && abs(prevW - histMeta.x) < 0.03 * prevW + 0.05 &&
+                           dot(r0, UnpackOct(histMeta.yz)) > 0.90 && all(isfinite(histHit));
+    if (!validHist)
+    {
+        outHit[id.xy] = cur;
+        return;
+    }
+    const int2 last = int2(screenSize) - 1;
+    float4 m1 = 0, m2 = 0, bmin = 1e9, bmax = -1e9;
+    float wSum = 0;
+    [unroll] for (int y = -1; y <= 1; y++)
+        [unroll] for (int x = -1; x <= 1; x++)
+        {
+            const int3 q = int3(clamp(p.xy + int2(x, y), 0, last), 0);
+            const float zq = hiz.Load(q);
+            const float wq = (zq > 0 && nearZ > 0) ? (nearZ / zq) : 0.0;
+            const float dw = (x == 0 && y == 0) ? 1.0 : (wq > 0 ? exp(-abs(wq - wP) / (0.04 * wP + 0.05)) : 0.0);
+            const float4 v = hitTex.Load(q);
+            m1 += v * dw;
+            m2 += v * v * dw;
+            if (dw > 0.2)
+            {
+                bmin = min(bmin, v);
+                bmax = max(bmax, v);
+            }
+            wSum += dw;
+        }
+    const float4 mean = m1 / max(wSum, 1e-4);
+    const float4 sigma = sqrt(max(m2 / max(wSum, 1e-4) - mean * mean, 0.0));
+    const float gamma = lerp(1.15, 1.65, saturate(kr.a * 2.0));
+    const float4 lo = max(bmin, mean - gamma * sigma);
+    const float4 hi = min(bmax, mean + gamma * sigma);
+    const float4 clampedHist = clamp(histHit, lo, hi);
+    float hyst = lerp(0.88, 0.55, saturate(ssrExtra.w));
+    hyst *= lerp(0.70, 1.0, saturate(kr.a * 10.0));
+    outHit[id.xy] = lerp(cur, clampedHist, hyst);
+}
+
 float4 ps(float4 position : SV_Position) : SV_Target
 {
     const int3 p = int3(position.xy, 0);
-    bool physical;
-    const float4 kr = LoadK(p, physical);
+    bool physical, truePbr;
+    const float4 kr = LoadK(p, physical, truePbr);
     const float kMax = max(kr.r, max(kr.g, kr.b));
     if (debug > 1.5)
     {
@@ -423,7 +655,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
     if (kMax <= 0)
         return 0;
     const float4 h = hitTex.Load(p);
-    if (h.a <= 0 && lightFree < 0.5 && firstMode < 1.5 && envHeader.x < 0.5)
+    if (h.a <= 0 && !truePbr && lightFree < 0.5 && firstMode < 1.5 && envHeader.x < 0.5)
         return 0;
     const float4 rd = reflDir.Load(p);
     if (debug > 0.5) // the weapon's hits cyan, the world's magenta
@@ -462,13 +694,14 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const float rough = saturate(kr.a);
     float3 cubeTarget = cubeFwd;
     float roomWeight = 0.0;
-    if (envHeader.x > 0.5 && first < 0.5 && zP > 0)
+    int bestRoom = -1;
+    float bestW = 0.0;
+    float3 bestDir = rd.xyz;
+    float roomTargetLod = rough * 6.0;
+    if (envHeader.x > 0.5 && (first > 0.5 || zP > 0))
     {
-        int bestRoom = -1;
         float bestVol = 1e30;
-        float bestW = 0.0;
         float bestT = 10.0;
-        float3 bestDir = rd.xyz;
         [unroll] for (int s = 1; s < 6; s++)
         {
             if (slotProbe[s].w < 1.5)
@@ -488,20 +721,39 @@ float4 ps(float4 position : SV_Position) : SV_Target
         const float3 baseCol = slotProbe[0].w > 0.5 ? max(cubePool.SampleLevel(linearClamp, float4(rd.xyz, 0.0), rough * 6.0).rgb, 0) : cubeFwd;
         if (bestRoom > 0)
         {
-            float targetLod = rough * 6.0;
             if (envHeader.y > 0.5)
             {
                 const float3 he = slotExt[bestRoom].xyz;
                 const float roomScale = max(min(he.x, min(he.y, he.z)) * 2.0, 1.0);
                 const float contactRough = rough * clamp(sqrt(max(bestT, 0.02) / roomScale), 0.35, 1.25);
-                targetLod = lerp(targetLod, contactRough * 6.0, bestW);
+                roomTargetLod = lerp(roomTargetLod, contactRough * 6.0, bestW);
             }
-            const float3 roomCol = max(cubePool.SampleLevel(linearClamp, float4(bestDir, (float)bestRoom), targetLod).rgb, 0);
+            const float3 roomCol = max(cubePool.SampleLevel(linearClamp, float4(bestDir, (float)bestRoom), roomTargetLod).rgb, 0);
             cubeTarget = lerp(baseCol, roomCol, bestW);
             roomWeight = bestW;
         }
         else
             cubeTarget = baseCol;
+    }
+    if (truePbr)
+    {
+        // True PBR v2: forward pass already multiplied env cube by full split-sum envW (stored in kr.rgb) and used linear HDR hdrCube.
+        const float3 cubeFwdHDR = max(hdrCube.SampleLevel(linearClamp, cubeDir, rough * 6.0).rgb, 0);
+        float3 cubeTargetHDR = cubeFwdHDR;
+        if (envHeader.x > 0.5 && (first > 0.5 || zP > 0))
+        {
+            const float3 baseHDR = (first <= 0.5 && slotProbe[0].w > 0.5) ? max(hdrCubePool.SampleLevel(linearClamp, float4(rd.xyz, 0.0), rough * 6.0).rgb, 0) : cubeFwdHDR;
+            if (bestRoom > 0)
+            {
+                const float3 roomHDR = max(hdrCubePool.SampleLevel(linearClamp, float4(bestDir, (float)bestRoom), roomTargetLod).rgb, 0);
+                cubeTargetHDR = lerp(baseHDR, roomHDR, bestW);
+            }
+            else
+                cubeTargetHDR = baseHDR;
+        }
+        const float s = min(strength, 1.0);
+        const float3 desired = kr.rgb * (h.rgb * s + cubeTargetHDR * (1.0 - h.a * s));
+        return float4(max(desired - kr.rgb * cubeFwdHDR, -kr.rgb * cubeFwdHDR), 0);
     }
     if (specOccMode > 0.5)
     {

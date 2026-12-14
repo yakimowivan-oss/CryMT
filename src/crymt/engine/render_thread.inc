@@ -1694,6 +1694,26 @@ extern "C" uintptr_t GateC(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
         }
     if (idx == kDownloadToVideoMemory && g_fillOn && DeferTextureUpdate(idx, f, rbp))
         return kHandled;
+    if (idx == kReadFrameBuffer && D3DLayerPacketsAvailable() && f->rdx)
+    {
+        auto* const pRGB = reinterpret_cast<uint8_t*>(f->rdx);
+        const int nImageX = static_cast<int>(f->r8);
+        const int nSizeX = static_cast<int>(f->r9);
+        const int nSizeY = static_cast<int>(rbp[6]);
+        const int eRBType = static_cast<int>(rbp[7]);
+        const bool bRGBA = (rbp[8] & 0xFF) != 0;
+        const int nScaledX = static_cast<int>(rbp[9]);
+        const int nScaledY = static_cast<int>(rbp[10]);
+        const int dstW = nScaledX > 0 ? nScaledX : nSizeX;
+        const int dstH = nScaledY > 0 ? nScaledY : nSizeY;
+        if (eRBType == 0 && nImageX > 0 && dstW > 0 && dstH > 0 && dstW <= 512 && dstH <= 512 && dstW <= nImageX &&
+            D3DLayerReadThumbnail(pRGB, nImageX, dstW, dstH, bRGBA))
+        {
+            g_saveThumbFastHits++;
+            f->rax = 0;
+            return kHandled;
+        }
+    }
     // Queued calls get their proxies replaced on the render thread (ExecuteCommand); snapshot queries ignore
     // their argument. Any other renderer call that gets a proxy runs after a sync point on the real object.
     const bool snapQuery = idx == kEfQuery && (IsSnapQuery(static_cast<uint32_t>(f->rdx)) || (f->rdx & 0xFF) == kQueryRecurseLevel);
@@ -2182,30 +2202,37 @@ void DrawOverlay(void* renderer)
 
 // Object motion at any preset (CRYMT_OMB_ANYPRESET, 1 the default, with DLSS; 2026-11-13): the engine draws its object
 // motion blur pass (moving objects and the first-person view with their previous transforms: CryMT's motion vectors
-// take them from it) only at r_MotionBlur 3 or more (Very High; High sets 1). The pass's own tests (the pipeline at
-// 0x380AB268 "> 1", FUN_38065C70 at 0x38065CBC ">= 3" and 0x38065F1C "3 or 5", begin and end of the pass) are pointed
-// at an int of ours in a page within 2 GB of the renderer: r_MotionBlur, at least 3. The blur itself (FUN_38069510, the
-// post effect) keeps reading r_MotionBlur, so the picture's blur stays as the preset has it. CryAnimation keeps the
-// characters' previous bones at any r_MotionBlur but 0.
+// take them from it) only at r_MotionBlur 3 or more (Very High; High sets 1), or 5 in editor viewports (0x38065CDD).
+// The 3 entry gates (0x380AB268 "> 1", FUN_38065C70 at 0x38065CBC ">= 3", 0x38065CDD "== 5" in editor) read an int
+// of ours in a page within 2 GB of the renderer (value 5 when temporal AA is on). At kPostSite (0x38065F1C, right after
+// MotionBlurPass finishes and before the visual OMB post effect starts), a trampoline checks whether visual Object
+// Motion Blur is actually wanted (in game: r_MotionBlur >= 3; in editor without Ctrl+G: r_MotionBlur == 5) and either
+// jumps straight to FUN_38065C70's epilogue (kPostEpilogue) or loads the real cvar and runs the visual blur.
+// The camera blur (FUN_38069510) keeps reading r_MotionBlur directly.
 void MotionBlurGates()
 {
     constexpr uintptr_t kMotionBlurCvar = 0x382E992C; // int r_MotionBlur
+    constexpr uintptr_t kPostSite = 0x38065F1C;       // mov eax, [kMotionBlurCvar] (6 bytes) before visual OMB post
+    constexpr uintptr_t kPostEpilogue = 0x38067D93;   // FUN_38065C70 epilogue: restores [gRenDev+0xB10], viewport, bit 24
     static bool tried;
-    if (!tried)
+    wchar_t v[8] = {};
+    const bool wanted = !(GetEnvironmentVariableW(L"CRYMT_OMB_ANYPRESET", v, 8) && _wtoi(v) == 0);
+    const bool needOmb = AaTemporal(Dx12AaMode());
+    const auto calcVisualBlur = [](int real) -> int {
+        void* sys = *reinterpret_cast<void* const*>(kRenderSystemGlobal);
+        const bool editing = sys && reinterpret_cast<bool(__fastcall*)(void*)>((*static_cast<void***>(sys))[0xC8 / 8])(sys);
+        return (editing ? (real == 5) : (real >= 3)) ? 1 : 0;
+    };
+    if (!tried && wanted && g_mode == 2 && (g_dlssOn || needOmb))
     {
         tried = true;
-        wchar_t v[8] = {};
-        const bool wanted = !(GetEnvironmentVariableW(L"CRYMT_OMB_ANYPRESET", v, 8) && _wtoi(v) == 0);
-        const bool dlss = GetEnvironmentVariableW(L"CRYMT_DLSS", v, 8) != 0 && wcscmp(v, L"0") != 0;
-        if (!wanted || !dlss || g_mode != 2)
-            return;
         struct Site
         {
             uintptr_t at;
             uint8_t op0, op1;
             int len;
         };
-        static const Site kSites[] = {{0x380AB268, 0x83, 0x3D, 7}, {0x38065CBC, 0x83, 0x3D, 7}, {0x38065F1C, 0x8B, 0x05, 6}};
+        static const Site kSites[] = {{0x380AB268, 0x83, 0x3D, 7}, {0x38065CBC, 0x83, 0x3D, 7}, {0x38065CDD, 0x83, 0x3D, 7}};
         bool match = true;
         for (const Site& s : kSites)
         {
@@ -2214,16 +2241,138 @@ void MotionBlurGates()
             memcpy(&disp, p + 2, 4);
             match = match && p[0] == s.op0 && p[1] == s.op1 && s.at + s.len + static_cast<intptr_t>(disp) == kMotionBlurCvar;
         }
+        {
+            const auto* p = reinterpret_cast<const uint8_t*>(kPostSite);
+            int32_t disp = 0;
+            memcpy(&disp, p + 2, 4);
+            match = match && p[0] == 0x8B && p[1] == 0x05 && kPostSite + 6 + static_cast<intptr_t>(disp) == kMotionBlurCvar;
+        }
         uint8_t* page = nullptr;
-        for (uintptr_t hint = kRenderBase + kRenderSize + 0x200000; match && hint < kRenderBase + 0x40000000 && !page; hint += 0x10000)
-            page = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(hint), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        const auto inRel32 = [](int64_t d) { return d >= -0x80000000ll && d <= 0x7FFFFFFFll; };
+        const auto inDisp32 = [&](uintptr_t cand) {
+            for (const Site& s : kSites)
+                if (!inRel32(static_cast<int64_t>(cand) - static_cast<int64_t>(s.at + s.len)))
+                    return false;
+            const uintptr_t stub = cand + 0x40;
+            return inRel32(static_cast<int64_t>(stub) - static_cast<int64_t>(kPostSite + 5)) &&
+                   inRel32(static_cast<int64_t>(kPostEpilogue) - static_cast<int64_t>(stub + 21)) &&
+                   inRel32(static_cast<int64_t>(kMotionBlurCvar) - static_cast<int64_t>(stub + 34)) &&
+                   inRel32(static_cast<int64_t>(kPostSite + 6) - static_cast<int64_t>(stub + 39));
+        };
+        if (match)
+        {
+            // Scan the full RIP-relative disp32 (+-2 GB) range around kRenderBase via VirtualQuery
+            // (hosts like SandboxX.exe fill the low [+2 MB..+1 GB] window right after the renderer).
+            const uintptr_t hi = kRenderBase + 0x7FF00000ull;
+            for (uintptr_t cur = kRenderBase + kRenderSize; cur < hi && !page;)
+            {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (!VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)))
+                    break;
+                const uintptr_t regEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+                if (mbi.State == MEM_FREE)
+                {
+                    uintptr_t cand = (cur + 0xFFFFull) & ~0xFFFFull;
+                    while (cand + 4096 <= regEnd && cand < hi && !page)
+                    {
+                        if (inDisp32(cand))
+                            page = static_cast<uint8_t*>(
+                                VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+                        cand += 0x10000ull;
+                    }
+                }
+                if (regEnd <= cur)
+                    break;
+                cur = regEnd;
+            }
+            const uintptr_t lo = kRenderBase > 0x7FF00000ull ? (kRenderBase - 0x7FF00000ull) : 0x00100000ull;
+            for (uintptr_t cur = (kRenderBase - 0x10000ull) & ~0xFFFFull; !page && cur >= lo;)
+            {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (!VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)))
+                    break;
+                const uintptr_t regBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+                const uintptr_t regEnd = regBase + mbi.RegionSize;
+                if (mbi.State == MEM_FREE && regEnd >= regBase + 0x10000ull)
+                {
+                    const uintptr_t lastAligned = (regEnd - 0x10000ull) & ~0xFFFFull;
+                    uintptr_t cand = std::min(cur, lastAligned);
+                    while (cand >= regBase && cand >= lo && !page)
+                    {
+                        if (cand + 4096 <= regEnd && inDisp32(cand))
+                            page = static_cast<uint8_t*>(
+                                VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+                        if (cand < 0x10000ull)
+                            break;
+                        cand -= 0x10000ull;
+                    }
+                }
+                if (regBase <= lo + 0x10000ull)
+                    break;
+                cur = (regBase - 0x10000ull) & ~0xFFFFull;
+            }
+        }
         if (!match || !page)
         {
             FocusLog("object motion at any preset: not patched (%s)", match ? "no page near the renderer" : "unexpected bytes");
             return;
         }
-        g_mbGate = reinterpret_cast<int*>(page);
-        *g_mbGate = *reinterpret_cast<const int*>(kMotionBlurCvar);
+        memset(page, 0, 64);
+        g_mbGate = reinterpret_cast<int*>(page + 0);
+        g_mbVisualBlur = reinterpret_cast<int*>(page + 4);
+        g_mbVisualSkipped = reinterpret_cast<uint32_t*>(page + 8);
+        g_mbVisualRan = reinterpret_cast<uint32_t*>(page + 12);
+        const int initReal = *reinterpret_cast<const int*>(kMotionBlurCvar);
+        *g_mbGate = needOmb ? 5 : initReal;
+        *g_mbVisualBlur = calcVisualBlur(initReal);
+
+        uint8_t* stub = page + 0x40;
+        const uintptr_t stubAddr = reinterpret_cast<uintptr_t>(stub);
+        const uintptr_t visAddr = reinterpret_cast<uintptr_t>(g_mbVisualBlur);
+        const uintptr_t skipAddr = reinterpret_cast<uintptr_t>(g_mbVisualSkipped);
+        const uintptr_t ranAddr = reinterpret_cast<uintptr_t>(g_mbVisualRan);
+        // 39-byte trampoline: check *g_mbVisualBlur; if 0 count skip and jump to epilogue, else count run, load real r_MotionBlur, resume.
+        stub[0] = 0x83;
+        stub[1] = 0x3D;
+        {
+            const int32_t d = static_cast<int32_t>(static_cast<int64_t>(visAddr) - static_cast<int64_t>(stubAddr + 7));
+            memcpy(stub + 2, &d, 4);
+        }
+        stub[6] = 0x00;
+        stub[7] = 0x75;
+        stub[8] = 0x0C; // jne stub+21
+        stub[9] = 0x83;
+        stub[10] = 0x05;
+        {
+            const int32_t d = static_cast<int32_t>(static_cast<int64_t>(skipAddr) - static_cast<int64_t>(stubAddr + 16));
+            memcpy(stub + 11, &d, 4);
+        }
+        stub[15] = 0x01;
+        stub[16] = 0xE9;
+        {
+            const int32_t d = static_cast<int32_t>(static_cast<int64_t>(kPostEpilogue) - static_cast<int64_t>(stubAddr + 21));
+            memcpy(stub + 17, &d, 4);
+        }
+        stub[21] = 0x83;
+        stub[22] = 0x05;
+        {
+            const int32_t d = static_cast<int32_t>(static_cast<int64_t>(ranAddr) - static_cast<int64_t>(stubAddr + 28));
+            memcpy(stub + 23, &d, 4);
+        }
+        stub[27] = 0x01;
+        stub[28] = 0x8B;
+        stub[29] = 0x05;
+        {
+            const int32_t d = static_cast<int32_t>(static_cast<int64_t>(kMotionBlurCvar) - static_cast<int64_t>(stubAddr + 34));
+            memcpy(stub + 30, &d, 4);
+        }
+        stub[34] = 0xE9;
+        {
+            const int32_t d = static_cast<int32_t>(static_cast<int64_t>(kPostSite + 6) - static_cast<int64_t>(stubAddr + 39));
+            memcpy(stub + 35, &d, 4);
+        }
+        FlushInstructionCache(GetCurrentProcess(), stub, 39);
+
         for (const Site& s : kSites)
         {
             auto* p = reinterpret_cast<uint8_t*>(s.at);
@@ -2234,6 +2383,19 @@ void MotionBlurGates()
                 memcpy(p + 2, &d32, 4);
                 VirtualProtect(p + 2, 4, old, &old);
                 FlushInstructionCache(GetCurrentProcess(), p, s.len);
+            }
+        }
+        {
+            auto* p = reinterpret_cast<uint8_t*>(kPostSite);
+            uint8_t jmpPost[6] = {0xE9, 0, 0, 0, 0, 0x90};
+            const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(stubAddr) - static_cast<int64_t>(kPostSite + 5));
+            memcpy(jmpPost + 1, &rel, 4);
+            DWORD old = 0;
+            if (VirtualProtect(p, 6, PAGE_EXECUTE_READWRITE, &old))
+            {
+                memcpy(p, jmpPost, 6);
+                VirtualProtect(p, 6, old, &old);
+                FlushInstructionCache(GetCurrentProcess(), p, 6);
             }
         }
         g_mbGateOn = true;
@@ -2252,15 +2414,55 @@ void MotionBlurGates()
             FlushInstructionCache(GetCurrentProcess(), cmp, 5);
             entPatched = true;
         }
-        FocusLog("object motion at any preset: the motion blur pass's tests read CryMT's value (r_MotionBlur, at least 3); "
-                 "entities flagged at any value: %s", entPatched ? "yes" : "no (unexpected bytes)");
+        // Skinned characters & attachments (CryAnimation CSkinInstance::Render + CCharInstance::Render):
+        // keep m_nMotionBlurAmount = 0x80 and valid m_PrevMatrix even when r_MotionBlur == 0 or root matrix is still.
+        const auto anim = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"CryAnimation.dll"));
+        int animPatched = 0;
+        if (anim)
+        {
+            struct AnimPatch
+            {
+                uintptr_t rva;
+                uint8_t len;
+                uint8_t expect[8];
+                uint8_t patch[8];
+            };
+            static const AnimPatch kAnimSites[] = {
+                {0x366Cu, 8, {0x85, 0xC0, 0x0F, 0x84, 0x24, 0x01, 0x00, 0x00}, {0xE9, 0x0E, 0x01, 0x00, 0x00, 0x90, 0x90, 0x90}}, // 6156 CSkinInstance -> +0x377F
+                {0xB4B9u, 8, {0x85, 0xC0, 0x0F, 0x84, 0x36, 0x01, 0x00, 0x00}, {0xE9, 0x1E, 0x01, 0x00, 0x00, 0x90, 0x90, 0x90}}, // 6156 CCharInstance -> +0xB5DC
+                {0x3668u, 5, {0x83, 0xF8, 0x01, 0x7F, 0x10, 0, 0, 0}, {0xE9, 0x2E, 0x01, 0x00, 0x00, 0, 0, 0}},                   // Wars CSkinInstance -> +0x379B
+                {0xB4C9u, 5, {0x83, 0xF8, 0x01, 0x7F, 0x10, 0, 0, 0}, {0xE9, 0x3E, 0x01, 0x00, 0x00, 0, 0, 0}},                   // Wars CCharInstance -> +0xB60C
+            };
+            for (const AnimPatch& s : kAnimSites)
+            {
+                auto* p = reinterpret_cast<uint8_t*>(anim + s.rva);
+                DWORD aold = 0;
+                if (memcmp(p, s.expect, s.len) == 0 && VirtualProtect(p, s.len, PAGE_EXECUTE_READWRITE, &aold))
+                {
+                    memcpy(p, s.patch, s.len);
+                    VirtualProtect(p, s.len, aold, &aold);
+                    FlushInstructionCache(GetCurrentProcess(), p, s.len);
+                    animPatched++;
+                }
+            }
+        }
+        FocusLog("object motion at any preset: the motion blur pass's tests read CryMT's value (value 5 when temporal AA is on) (page %p); "
+                 "visual blur gated at %p -> epilogue %p; entities flagged at any value: %s; characters flagged at any value: %s (%d/2)",
+                 page, reinterpret_cast<void*>(kPostSite), reinterpret_cast<void*>(kPostEpilogue),
+                 entPatched ? "yes" : "no (unexpected bytes)", animPatched == 2 ? "yes" : "partial/no", animPatched);
     }
     if (!g_mbGateOn)
         return;
     const int real = *reinterpret_cast<const int*>(kMotionBlurCvar);
-    if (real < 3)
-        g_mbGateForced++;
-    *g_mbGate = real < 3 ? 3 : real;
+    *g_mbVisualBlur = calcVisualBlur(real);
+    if (needOmb)
+    {
+        if (real < 3)
+            g_mbGateForced++;
+        *g_mbGate = 5;
+    }
+    else
+        *g_mbGate = real;
 }
 
 void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
@@ -2349,6 +2551,11 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
         if (const int hooked = HookGameSpyLookups(reinterpret_cast<uintptr_t>(GetModuleHandleW(L"CryNetwork.dll"))))
             FocusLog("frame %llu: GameSpy name lookups: %d slot hooked, %d writes so far (2: the load-time patch was bound over)",
                      static_cast<unsigned long long>(g_frame), hooked, g_gameSpySlotWrites);
+    }
+    if (GetCurrentThreadId() == g_mainThread)
+    {
+        void RegisterCryMTConsoleCommands();
+        RegisterCryMTConsoleCommands();
     }
     g_renderer = reinterpret_cast<uintptr_t>(self);
     if (g_editor) // the main viewport for DlssCamera (GetMainViewport.patch)
@@ -2512,7 +2719,11 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
     {
         EarlyFenceWait(2);
         if (g_depth == 0)
+        {
+            void RegisterCryMTConsoleCommands();
+            RegisterCryMTConsoleCommands();
             GiHotkeysFallback();
+        }
     }
     return r;
 }

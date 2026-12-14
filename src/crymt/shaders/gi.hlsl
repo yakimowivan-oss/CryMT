@@ -1888,13 +1888,52 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
         uint control = mask | ((((uint)options >> 21) & 1u) << 5) | ((((uint)options >> 16) & 31u) << 6);
         outTex[id.xy] = float4((float)(((uint)frame >> 16) & 7) * 0.25 + 2 * (float)(((uint)frame >> 19) & 3),
                                (((uint)options & 32) ? 1 : 0) + 2 * (float)(((uint)frame >> 10) & 1),
-                               (float)((((uint)frame >> 11) & 31) | ((((uint)frame >> 21) & 7) << 5)),
+                               (float)((((uint)frame >> 11) & 31) | ((((uint)frame >> 21) & 7) << 5) | ((((uint)frame >> 24) & 3) << 8)),
                                2.0 * control);
         return;
     }
     if (d < kWeaponDepth)
     {
-        outTex[id.xy] = ((uint)options & 16) ? historyTex.Load(int3(0, 0, 0)) + float4(0, 0, 0, flags) : 0;
+        if (((uint)options & 16) == 0 || d <= 0)
+        {
+            outTex[id.xy] = float4(0, 0, 0, flags);
+            return;
+        }
+        int2 lim = int2(fullSize) - 1;
+        int2 px = int2(id.xy);
+        float2 uv = (px + 0.5) / fullSize;
+        float3 P = ViewPosAt(uv, d * 10.0);
+        int2 pxR = min(px + int2(1, 0), lim), pxL = max(px - int2(1, 0), 0);
+        int2 pxD = min(px + int2(0, 1), lim), pxU = max(px - int2(0, 1), 0);
+        float dr = depthTex.Load(int3(pxR, 0)), dl = depthTex.Load(int3(pxL, 0));
+        float dd = depthTex.Load(int3(pxD, 0)), du = depthTex.Load(int3(pxU, 0));
+        bool okR = dr > 0 && dr < kWeaponDepth, okL = dl > 0 && dl < kWeaponDepth;
+        bool okD = dd > 0 && dd < kWeaponDepth, okU = du > 0 && du < kWeaponDepth;
+        float4 camGi = historyTex.Load(int3(0, 0, 0));
+        if ((okR || okL) && (okD || okU))
+        {
+            float3 pr = okR ? ViewPosAt((pxR + 0.5) / fullSize, dr * 10.0) : 0;
+            float3 pl = okL ? ViewPosAt((pxL + 0.5) / fullSize, dl * 10.0) : 0;
+            float3 pd = okD ? ViewPosAt((pxD + 0.5) / fullSize, dd * 10.0) : 0;
+            float3 pu = okU ? ViewPosAt((pxU + 0.5) / fullSize, du * 10.0) : 0;
+            float3 dx = (okR && okL) ? (abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl) : (okR ? pr - P : P - pl);
+            float3 dy = (okD && okU) ? (abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu) : (okD ? pd - P : P - pu);
+            float3 cr = cross(dx, dy);
+            float len2 = dot(cr, cr);
+            if (len2 > 1e-12)
+            {
+                float3 Nv = cr * rsqrt(len2);
+                if (dot(Nv, P) > 0)
+                    Nv = -Nv;
+                float3 Ne = float3(Nv.xy, -Nv.z);
+                float3 Nw = normalize(float3(dot(Ne, toWorldX.xyz), dot(Ne, toWorldY.xyz), dot(Ne, toWorldZ.xyz)));
+                float3 n2 = Nw * Nw;
+                camGi = n2.x * historyTex.Load(int3(Nw.x >= 0 ? 1 : 2, 0, 0)) +
+                        n2.y * historyTex.Load(int3(Nw.y >= 0 ? 3 : 4, 0, 0)) +
+                        n2.z * historyTex.Load(int3(Nw.z >= 0 ? 5 : 6, 0, 0));
+            }
+        }
+        outTex[id.xy] = camGi + float4(0, 0, 0, flags);
         return;
     }
     if (d >= 0.99999)
@@ -1961,31 +2000,107 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
 }
 
 // GI for the first-person view (weapon, hands, objects held: drawn with their own camera into depth under kWeaponDepth,
-// where the screen part has nothing to go by): one value for the frame, 32 cones from the eye over the sphere through
-// the voxel grid (mean light times the cones' strength, mean occlusion times theirs), blended over frames in u0 (1x1:
-// the previous value in, the new out). The upsample gives it to those pixels (options & 16).
+// where the screen part has nothing to go by): 32 cones from the eye with VisArea room lock, RoofCover fallback, sky
+// hemisphere weights and DDGI probes, packed into 6 world-axis lobes (u0 texels 1..6) + average fallback (texel 0).
 groupshared float4 cameraCones[32];
+groupshared float3 cameraDirs[32];
 [numthreads(32, 1, 1)]
 void camera(uint3 id : SV_DispatchThreadID)
 {
     float3 eye = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
+    const int area = VisAreaAt(eye);
+    if (area >= 0 && visAreas[0].y > 0.5)
+        SetRoom(area);
     float k = id.x + 0.5;
     float z = 1 - 2 * k / 32;
     float r = sqrt(saturate(1 - z * z));
-    float phi = k * 2.39996323 + frac(FramePhase() * 0.618034) * 6.2831853;
+    float phase = frac(FramePhase() * 0.618034);
+    float phi = k * 2.39996323 + phase * 6.2831853;
     float3 dir = float3(r * cos(phi), r * sin(phi), z);
-    cameraCones[id.x] = ConeTrace(eye, dir, 0.577, voxParams.x * 2, voxParams.z, false, false, eye, dir, frac(FramePhase() * 0.618034 + k * 0.1), false, occRange.x);
+    cameraDirs[id.x] = dir;
+    cameraCones[id.x] = ConeTrace(eye, dir, 0.577, voxParams.x * 2, voxParams.z, false, false, eye, dir, frac(phase + k * 0.1), false, occRange.x);
     GroupMemoryBarrierWithGroupSync();
     if (id.x != 0)
         return;
-    float4 sum = 0;
-    for (int i = 0; i < 32; i++)
-        sum += cameraCones[i];
-    sum /= 32;
-    float roof = max(VisInside(eye), ((uint)options & 128) != 0 ? RoofAt(eye) : 0); // blended over frames below
-    float4 value = float4(sum.rgb * voxParams.w, Strengthen(sum.a * voxParams2.x, roof));
-    float4 previous = outTex[uint2(0, 0)];
-    outTex[uint2(0, 0)] = temporal > 0 && Finite(previous) ? lerp(value, previous, 0.9) : value;
+    float roof = max(area >= 0 ? 1.0 : 0.0, ((uint)options & 128) != 0 ? RoofAt(eye) : 0.0);
+    const bool cascFix = ((uint)options & (1u << 28)) != 0;
+    const float lvs = cascFix ? LocalVoxelSize(eye) : voxParams.x;
+    if (roof < 1.0 && occRange.y != motionParams.w)
+    {
+        float ra = phase * 6.2831853;
+        float3 up = normalize(float3(0, 0, 1) + float3(cos(ra), sin(ra), 0) * 0.25);
+        const float rcStart = cascFix ? max(voxParams.x, lvs * 0.75) * (1.0 + 0.5 * frac(phase + 0.5)) : voxParams.x * (1.0 + frac(phase + 0.5));
+        const float upReach = cascFix ? max(occRange.x > 0 ? occRange.x * 0.7 : 11.0, 11.0) : (occRange.x > 0 ? occRange.x * 0.5 : 8.0);
+        const float sideReach = occRange.x > 0 ? occRange.x * 0.5 : 8.0;
+        const float cover = RoofCover(eye, up, frac(phase + 0.5), rcStart, upReach);
+        float closed = 0;
+        [loop] for (int s = 0; s < 4; s++)
+        {
+            const float a = ra + s * 1.5707963;
+            const float fk = frac(phase + 0.25 * s);
+            const float skStart = cascFix ? max(voxParams.x, lvs * 0.75) * (1.0 + 0.5 * fk) : voxParams.x * (1.0 + fk);
+            closed += RoofCover(eye, float3(cos(a), sin(a), 0), fk, skStart, sideReach);
+        }
+        const float enclosed = saturate((closed / 4.0 - 0.25) / 0.5);
+        const float overheadShare = cascFix ? max(enclosed, cover * 0.55) : enclosed;
+        roof = max(roof, cover * overheadShare);
+    }
+    const float3 kBasis[6] = {float3(1, 0, 0), float3(-1, 0, 0), float3(0, 1, 0), float3(0, -1, 0), float3(0, 0, 1), float3(0, 0, -1)};
+    const bool skyOcc = visAreas[kProbeOptions].y > 0.5;
+    const float probeW = abs(visAreas[0].w);
+    const bool probeLightOnly = probeW >= 100;
+    const float probeStrength = probeLightOnly ? probeW - 100 : probeW;
+    const int probeRoom = ((options & (1u << 24)) != 0 && visAreas[0].y > 0.5) ? area : -1;
+    const float matchScale = (visAreas[0].w != 0 && probeMatch[7] != 0) ? asfloat(probeMatch[6]) : 1.0;
+    float4 avg = 0;
+    [unroll] for (int b = 0; b < 6; b++)
+    {
+        const float3 N = kBasis[b];
+        float3 cRgb = 0;
+        float wRgb = 0, cOcc = 0, wOcc = 0;
+        for (int i = 0; i < 32; i++)
+        {
+            const float3 d = cameraDirs[i];
+            const float w = saturate(dot(d, N));
+            if (w <= 0)
+                continue;
+            const float4 cn = cameraCones[i];
+            cRgb += cn.rgb * w;
+            wRgb += w;
+            const float sky = skyOcc ? (area >= 0 ? max(saturate(0.5 + d.z), 0.35) : saturate(0.5 + d.z)) : 1.0;
+            cOcc += cn.a * w * sky;
+            wOcc += w * sky;
+        }
+        float3 light = (wRgb > 1e-4 ? cRgb / wRgb : 0) * (voxParams.w / 3.0) * matchScale;
+        float occ = wOcc > 0.05 ? cOcc / wOcc : 0;
+        if (visAreas[0].w != 0)
+        {
+            float probeIn = 0, rest = 1;
+            float4 probe = 0;
+            [loop] for (int pc = 0; pc < kProbeCascades && rest > 0; pc++)
+            {
+                float inC = 0;
+                const float4 pl = ProbeLight(eye, N, pc, probeRoom, false, inC);
+                probe += pl * inC * rest;
+                probeIn += inC * rest;
+                rest *= 1 - inC;
+            }
+            probe = probeIn > 0 ? probe / probeIn : 0;
+            light = lerp(light, probe.rgb * probeStrength, probeIn);
+            if (!probeLightOnly)
+                occ = lerp(occ, probe.a, probeIn);
+        }
+        const float effOcc = Strengthen(occ * voxParams2.x, roof);
+        // Open-air 1P weapons keep full sky ambient (no screen GTAO/world GI darkening), so attenuate diffuse bounce outdoors
+        // while preserving directional bounce & darkening under roofs / inside VisAreas.
+        light *= lerp(0.45, 0.90, saturate(max(effOcc, roof)));
+        float4 value = float4(light, effOcc);
+        float4 previous = outTex[uint2(1 + b, 0)];
+        float4 blended = temporal > 0 && Finite(previous) ? lerp(value, previous, 0.9) : value;
+        outTex[uint2(1 + b, 0)] = blended;
+        avg += blended;
+    }
+    outTex[uint2(0, 0)] = avg / 6.0;
 }
 
 // Motion vectors for DLSS (full size, screen units, previous minus current, camera motion included): t0 depth, t1 object
@@ -2118,9 +2233,105 @@ void gtao(uint3 id : SV_DispatchThreadID)
     int2 px = min(int2(id.xy) * aoS, int2(fullSize) - 1);
     float2 uv = (px + 0.5) / fullSize;
     float d0 = depthTex.Load(int3(px, 0));
-    if (d0 < kWeaponDepth || d0 >= 0.99999)
+    if (d0 >= 0.99999 || d0 <= 0)
     {
         distOut[id.xy] = 0;
+        return;
+    }
+    if (d0 < kWeaponDepth)
+    {
+        if (((uint)options & 16) == 0)
+        {
+            distOut[id.xy] = 0;
+            return;
+        }
+        int2 lim = int2(fullSize) - 1;
+        int2 pxR = min(px + int2(1, 0), lim), pxL = max(px - int2(1, 0), 0);
+        int2 pxD = min(px + int2(0, 1), lim), pxU = max(px - int2(0, 1), 0);
+        float dr = depthTex.Load(int3(pxR, 0)), dl = depthTex.Load(int3(pxL, 0));
+        float dd = depthTex.Load(int3(pxD, 0)), du = depthTex.Load(int3(pxU, 0));
+        bool okR = dr > 0 && dr < kWeaponDepth, okL = dl > 0 && dl < kWeaponDepth;
+        bool okD = dd > 0 && dd < kWeaponDepth, okU = du > 0 && du < kWeaponDepth;
+        if ((!okR && !okL) || (!okD && !okU))
+        {
+            distOut[id.xy] = 0;
+            return;
+        }
+        float3 P = ViewPosAt(uv, d0 * 10.0);
+        float3 pr = okR ? ViewPosAt((pxR + 0.5) / fullSize, dr * 10.0) : 0;
+        float3 pl = okL ? ViewPosAt((pxL + 0.5) / fullSize, dl * 10.0) : 0;
+        float3 pd = okD ? ViewPosAt((pxD + 0.5) / fullSize, dd * 10.0) : 0;
+        float3 pu = okU ? ViewPosAt((pxU + 0.5) / fullSize, du * 10.0) : 0;
+        float3 dx = (okR && okL) ? (abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl) : (okR ? pr - P : P - pl);
+        float3 dy = (okD && okU) ? (abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu) : (okD ? pd - P : P - pu);
+        float3 cr = cross(dx, dy);
+        float len2 = dot(cr, cr);
+        if (len2 <= 1e-12)
+        {
+            distOut[id.xy] = 0;
+            return;
+        }
+        float3 N = cr * rsqrt(len2);
+        if (dot(N, P) > 0)
+            N = -N;
+        float gR = 0.10;
+        float2 gRUv = min(gR / (P.z * invProj) * 0.5, 0.035);
+        float radiusPx = length(gRUv * fullSize);
+        if (radiusPx < 2)
+        {
+            distOut[id.xy] = 0;
+            return;
+        }
+        float rot = (kBayer4[(id.x & 3) + (id.y & 3) * 4] + 0.5) / 16;
+        float stepNoise = frac(rot * 7 + 0.37);
+        float3 Vv = normalize(-P);
+        float minS = 1.0 / radiusPx;
+        float falloffMul = -1 / (gR * 0.615), falloffAdd = 0.385 / 0.615 + 1;
+        float vis = 0;
+        [unroll] for (int k = 0; k < 2; k++)
+        {
+            float a = (k + rot) * (3.14159265 / 2);
+            float2 dir = float2(cos(a), sin(a));
+            float3 dvec = ViewPosAt(uv + dir / fullSize, d0 * 10.0) - P;
+            float3 ortho = dvec - dot(dvec, Vv) * Vv;
+            float3 axis = normalize(cross(ortho, Vv));
+            float3 pn = N - axis * dot(N, axis);
+            float pnLen = length(pn);
+            float cosN = saturate(dot(pn, Vv) / max(pnLen, 1e-5));
+            float n = (dot(ortho, pn) < 0 ? -1.0 : 1.0) * acos(cosN);
+            float low0 = cos(n + 1.5707963), low1 = cos(n - 1.5707963);
+            float hc0 = low0, hc1 = low1;
+            [unroll] for (int st = 0; st < 4; st++)
+            {
+                float sN = (st + stepNoise) / 4;
+                sN = sN * sN + minS;
+                float2 offset = dir * gRUv * sN;
+                [unroll] for (int side = 0; side < 2; side++)
+                {
+                    float2 suv = uv + (side == 0 ? offset : -offset);
+                    if (any(suv < 0) || any(suv > 1))
+                        continue;
+                    int2 spx = min(int2(suv * fullSize), lim);
+                    float sd = depthTex.Load(int3(spx, 0));
+                    if (sd <= 0 || sd >= kWeaponDepth)
+                        continue;
+                    float3 dv = ViewPosAt((spx + 0.5) / fullSize, sd * 10.0) - P;
+                    float dist = length(dv);
+                    float wgt = saturate(dist * falloffMul + falloffAdd);
+                    float shc = lerp(side == 0 ? low0 : low1, dot(dv / max(dist, 1e-5), Vv), wgt);
+                    if (side == 0)
+                        hc0 = max(hc0, shc);
+                    else
+                        hc1 = max(hc1, shc);
+                }
+            }
+            float h0 = -acos(clamp(hc1, -1, 1)), h1 = acos(clamp(hc0, -1, 1));
+            h0 = n + clamp(h0 - n, -1.5707963, 1.5707963);
+            h1 = n + clamp(h1 - n, -1.5707963, 1.5707963);
+            float sinN = sin(n);
+            vis += pnLen * ((cosN + 2 * h0 * sinN - cos(2 * h0 - n)) + (cosN + 2 * h1 * sinN - cos(2 * h1 - n))) * 0.25;
+        }
+        distOut[id.xy] = saturate(1 - vis / 2) * 0.65;
         return;
     }
     float3 P = ViewPosAt(uv, d0);
@@ -2270,9 +2481,34 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
     int2 lim = int2(fullSize) - 1;
     int2 pc = min(int2(id.xy) * aoS, lim);
     float dc = depthTex.Load(int3(pc, 0));
-    if (dc < kWeaponDepth || dc >= 0.99999)
+    if (dc >= 0.99999 || dc <= 0)
     {
         outTex[id.xy] = float4(0, 0, 0, 0);
+        return;
+    }
+    if (dc < kWeaponDepth)
+    {
+        if (((uint)options & 16) == 0)
+        {
+            outTex[id.xy] = float4(0, 0, 0, 0);
+            return;
+        }
+        float zc = depthParams.y / (dc * 10.0 + depthParams.x);
+        float sum = 0, weights = 0;
+        [unroll] for (int y = -2; y <= 1; y++)
+            [unroll] for (int x = -2; x <= 1; x++)
+            {
+                int2 t = clamp(int2(id.xy) + int2(x, y), 0, aoSize - 1);
+                int2 p = min(t * aoS, lim);
+                float d = depthTex.Load(int3(p, 0));
+                if (d <= 0 || d >= kWeaponDepth)
+                    continue;
+                float zp = depthParams.y / (d * 10.0 + depthParams.x);
+                float w = exp(-abs(zp - zc) / (0.02 * zc + 0.05));
+                sum += srcTex.Load(int3(t, 0)).x * w;
+                weights += w;
+            }
+        outTex[id.xy] = float4(weights > 0 ? sum / weights : 0, zc, 0, 0);
         return;
     }
     float zc = ZAt(pc);
@@ -2363,8 +2599,49 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
     if (id.x >= (uint)fullSize.x || id.y >= (uint)fullSize.y)
         return;
     float d = depthTex.Load(int3(id.xy, 0));
-    if (d < kWeaponDepth || d >= 0.99999 || (id.x == 0 && id.y == 0)) // the top-left texel holds the shaders' control
+    if (d >= 0.99999 || d <= 0 || (id.x == 0 && id.y == 0)) // the top-left texel holds the shaders' control
         return;
+    if (d < kWeaponDepth)
+    {
+        if (((uint)options & 16) == 0)
+            return;
+        float z = depthParams.y / (d * 10.0 + depthParams.x);
+        int aoS = AoScale();
+        int2 aoSize = int2((fullSize + aoS - 1) / aoS);
+        int2 lim = int2(fullSize) - 1;
+        float aoVal = 0;
+        if (aoS == 1)
+        {
+            aoVal = srcTex.Load(int3(id.xy, 0)).x;
+        }
+        else
+        {
+            float2 tc = (id.xy + 0.5) * 0.5 - 0.5;
+            int2 t0 = int2(floor(tc));
+            float2 f = tc - t0;
+            float sum = 0, weights = 0;
+            [unroll] for (int j = 0; j < 4; j++)
+            {
+                int2 o = int2(j & 1, j >> 1);
+                int2 t = clamp(t0 + o, 0, aoSize - 1);
+                float td = depthTex.Load(int3(min(t * 2, lim), 0));
+                if (td <= 0 || td >= kWeaponDepth)
+                    continue;
+                float tz = depthParams.y / (td * 10.0 + depthParams.x);
+                float bil = (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y);
+                float w = bil * (exp(-abs(tz - z) / (0.02 * z + 0.05)) + 1e-3);
+                sum += srcTex.Load(int3(t, 0)).x * w;
+                weights += w;
+            }
+            aoVal = weights > 1e-5 ? sum / weights : 0;
+        }
+        float ao = saturate(aoVal * motionParams.y);
+        float4 g = outTex[id.xy];
+        float flags = floor(g.a * 0.5);
+        float share = g.a - 2 * flags;
+        outTex[id.xy] = float4(g.rgb * (1 - ao), 1 - (1 - share) * (1 - ao) + 2 * flags);
+        return;
+    }
     float z = depthParams.y / (d + depthParams.x);
     int2 aoSize = int2((fullSize + 1) / 2);
     int2 lim = int2(fullSize) - 1;

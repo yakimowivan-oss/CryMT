@@ -348,6 +348,29 @@
         return haveTerr && terrChanged;
     }
 
+    void EnsureWaterFoam()
+    {
+        if (m_waterFoamTried)
+            return;
+        m_waterFoamTried = true;
+        const std::wstring dir = CryMTDirW();
+        const auto loadOne = [&](const wchar_t* name) -> ID3D10ShaderResourceView* {
+            ID3D10ShaderResourceView* v = ::Dx12PbrLoadDds((dir + L"custom\\" + name).c_str(), false);
+            if (!v)
+                v = ::Dx12PbrLoadDds((dir + L"cache\\" + name).c_str(), false);
+            return v;
+        };
+        m_waterFoamLaceView = loadOne(L"water_foam_lace.dds");
+        m_waterFoamBubblesView = loadOne(L"water_foam_bubbles.dds");
+        if (m_waterFoamLaceView || m_waterFoamBubblesView)
+        {
+            std::lock_guard<std::recursive_mutex> guard(g.lock);
+            ExecuteUploads();
+        }
+        Log("water foam runtime views: water_foam_lace.dds=%s water_foam_bubbles.dds=%s",
+            m_waterFoamLaceView ? "ready" : "stock", m_waterFoamBubblesView ? "ready" : "stock");
+    }
+
     void RunWaterFluid()
     {
         const auto* rt = m_rtv[0] ? static_cast<const TextureCore*>(m_rtv[0]->info) : nullptr;
@@ -359,6 +382,7 @@
         if (!s.on || s.waterFluid <= 0 || !m_giHaveCamera || m_giOceanLevel <= -1e5f || m_waterFluidFailed ||
             m_zTargetFrame != m_frame || !m_zTarget || !m_zTarget->res || m_zTarget->samples != 1)
             return;
+        EnsureWaterFoam();
         if (!EnsureWaterFluidPipeline())
             return;
 

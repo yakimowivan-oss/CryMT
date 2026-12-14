@@ -130,11 +130,14 @@
         if (v != m_ps)
         {
             const auto env = [](const PS12* p) {
-                return p && (p->envCubeSlot >= 0 || p->env2DSlot >= 0 || p->pbrSlot >= 0 || p->pbrEmisMetaSlot >= 0 ||
-                             p->pbrParamSlot >= 0);
+                return p && (p->envCubeSlot >= 0 || p->env2DSlot >= 0 || p->pbrSlot >= 0 || p->pbrEmisSlot >= 0 ||
+                             p->foamSlot >= 0 || p->foamSecSlot >= 0 || p->waterFluidSlot >= 0);
             };
             if (env(v) || env(m_ps))
+            {
                 m_stage[kPS].srvDirty = true;
+                m_stage[kPS].samplerDirty = true;
+            }
             Bind(m_ps, v);
             m_psoDirty = true;
         }

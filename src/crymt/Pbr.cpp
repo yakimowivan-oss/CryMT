@@ -193,7 +193,8 @@ std::string PathKey(const char* path)
     return k;
 }
 
-using PbrTable = std::map<std::string, PbrMaterial>;
+using PbrTableKey = std::pair<std::string, bool>; // (albedoKey, isSkin)
+using PbrTable = std::map<PbrTableKey, PbrMaterial>;
 std::shared_ptr<const PbrTable> g_table;
 std::vector<std::shared_ptr<const PbrTable>> g_oldTables; // kept: PbrForTexture's pointers outlive a rescan
 std::mutex g_tableLock;
@@ -322,9 +323,11 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
     {
         const Json& m = list->items[i];
         const std::string shader = m.Str("shader");
-        if (!shader.empty() && _stricmp(shader.c_str(), "illum") != 0)
+        const bool isIllum = shader.empty() || _stricmp(shader.c_str(), "illum") == 0;
+        const bool isSkin = _stricmp(shader.c_str(), "humanskin") == 0;
+        if (!isIllum && !isSkin)
         {
-            nonIllum++; // Glass, HumanSkin, Hair, Eye keep their own look and must not overwrite Illum sharing albedo.map
+            nonIllum++; // Glass, Hair, Eye keep their own look and must not overwrite Illum sharing albedo.map
             continue;
         }
         const std::string albedo = MapOf(m.Get("albedo"));
@@ -338,9 +341,19 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
         e.mtl = root.Str("mtl");
         e.albedo = albedo;
         e.material = m.Str("name");
-        e.stockBrightness = static_cast<float>(stockBrightness);
+        e.stockBrightness = static_cast<float>(m.Num("stockBrightness", stockBrightness));
         e.shader = shader;
         e.alphaMode = m.Str("alphaMode");
+        e.isSkin = isSkin;
+        e.f0Map = MapOf(m.Get("f0"));
+        if (const Json* aj = m.Get("albedo"); aj && aj->kind == Json::kObject)
+            e.hqAlbedo = aj->Str("hqMap");
+        if (e.hqAlbedo.empty())
+            e.hqAlbedo = m.Str("hqAlbedo");
+        if (const Json* fj = m.Get("f0"); fj && fj->kind == Json::kObject)
+            e.hqSpecular = fj->Str("hqMap");
+        if (e.hqSpecular.empty())
+            e.hqSpecular = m.Str("hqSpecular");
         if (const Json* rough = m.Get("roughness"))
         {
             e.roughnessMap = rough->Str("map");
@@ -367,10 +380,10 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
             else if (!e.emissiveMap.empty() || e.emissive[0] > 0.0f || e.emissive[1] > 0.0f || e.emissive[2] > 0.0f)
                 e.intensity = 100.0f;
         }
-        const std::string key = PathKey(albedo.c_str());
+        const PbrTableKey key{PathKey(albedo.c_str()), isSkin};
         const auto existing = table.find(key);
-        const bool hasData = PbrHasRA(e) || PbrHasEmissive(e);
-        if (existing != table.end() && !hasData && (PbrHasRA(existing->second) || PbrHasEmissive(existing->second)))
+        const bool hasData = PbrHasSurface(e) || PbrHasEmissive(e);
+        if (existing != table.end() && !hasData && (PbrHasSurface(existing->second) || PbrHasEmissive(existing->second)))
         {
             materials++;
             continue;
@@ -400,7 +413,12 @@ void PbrScan()
         g_gameDir = root + L"Game\\";
         g_modDir = mod;
     }
-    for (const std::wstring& dir : {root + L"Game\\Objects\\", mod.empty() ? std::wstring() : mod + L"Objects\\"})
+    for (const std::wstring& dir : {
+             root + L"Game\\Objects\\",
+             root + L"Game\\Materials\\",
+             mod.empty() ? std::wstring() : mod + L"Objects\\",
+             mod.empty() ? std::wstring() : mod + L"Materials\\",
+         })
         if (!dir.empty())
             FindPbrFiles(dir, paths);
     auto table = std::make_shared<PbrTable>();
@@ -431,7 +449,7 @@ void PbrScan()
     CryMTSetupLog(line);
 }
 
-const PbrMaterial* PbrForTexture(const char* name)
+const PbrMaterial* PbrForTexture(const char* name, bool skin)
 {
     if (!name || !*name)
         return nullptr;
@@ -444,7 +462,7 @@ const PbrMaterial* PbrForTexture(const char* name)
     }
     if (!table || table->empty())
         return nullptr;
-    const auto it = table->find(PathKey(name));
+    const auto it = table->find(PbrTableKey{PathKey(name), skin});
     return it == table->end() ? nullptr : &it->second; // the table is never freed (g_oldTables)
 }
 

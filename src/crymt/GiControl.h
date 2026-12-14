@@ -140,6 +140,7 @@ struct GiControl
     std::atomic<int> matSsrEnc{-1};       // ... the scene as the cube holds it 1 / as on the screen 0; -1 as CRYMT_MATSSR_ENC
     std::atomic<int> matSsrLightFree{-1}; // ... B: without the engine's light factor 1 / 0; -1 as CRYMT_MATSSR_LIGHTFREE
     std::atomic<int> matSsrSky{-1};       // ... missed rays: the sky from the screen 1 / 0; -1 as CRYMT_MATSSR_SKY
+    std::atomic<int> matSsrTemporal{-1};  // ... temporal stabilization + GGX jitter 1 / 0
     std::atomic<int> matSsrFirst{-1};     // ... the first-person view's stock materials' way 0..3; -1 as CRYMT_MATSSR_FIRST
     std::atomic<int> glossEnv{-1};        // A: Illum's gloss map in the reflection's level 1 / 0; -1 as CRYMT_GLOSSENV
     std::atomic<int> giLamps{24};         // tests: how many of the GI's lamps light the voxels (8 as before 2026-11-25)
@@ -176,6 +177,8 @@ struct GiControl
     std::atomic<int> pbrEnv{-1}, specShadow{-1}, envSun{-1}; // ... its environment shape, no highlight in shadow, the
                                                              // environment's sun hidden in shadow 1 / 0; -1 as CRYMT_*
     std::atomic<int> pbrFiles{-1}; // the .pbr companions' maps (Illum) 1 / 0; -1 as CRYMT_PBR_FILES
+    std::atomic<int> truePbr{-1};  // True PBR v2 for .pbr materials 1 / 0; -1 as CRYMT_TRUEPBR (1)
+    std::atomic<int> skinPbr{-1};  // Pre-integrated skin SSS + dual-lobe GGX 1 / 0; -1 as CRYMT_SKINPBR (1)
     std::atomic<int> pbrEmis{-1};  // .pbr emissive (_emis.dds / scalar value) on Illum: 1 / 0; -1 as CRYMT_PBR_EMISSIVE (1)
     std::atomic<int> pbrEmisScale{-1}; // .pbr emissive nits->HDR scale percent (100 = 0.01 HDR/nit); -1 as CRYMT_PBR_EMISSIVE_SCALE (100)
     std::atomic<int> taaFeedback{-1}, taaGamma{-1}, taaSharpen{-1}; // TAA tuning, percent; -1 as CRYMT_TAA_*
@@ -193,8 +196,8 @@ struct GiControl
     // viewport depth cut-out (the editors), 4 no hand-over work at all (the jitter alone), 5 no jitter given back to
     // batch lists that lost it (CryMT.cpp RejitterList).
     std::atomic<int> aaDebug{0};
-    std::atomic<int> aa{-1}; // the anti-aliasing mode (kAa* below, panel: Engine > Anti-aliasing); -1: DLAA where DLSS
-                             // started, else SMAA T2x (Dx12AaDefault)
+    std::atomic<int> aa{-1}; // the anti-aliasing mode (kAa* below, panel: Engine > Anti-aliasing); -1 Auto: DLAA -> FSR -> TAA
+                             // (Dx12AaDefault); SMAA T2x is manual
     std::atomic<int> pbrEnergy{-1}, pbrSmith{-1}, pbrLightFresnel{-1}; // ... Illum's lights: energy conservation, Smith G
                                                                        // and N.L, the Fresnel per light 1 / 0; -1 as CRYMT_PBR_*
     std::atomic<int> resetSerial{0}; // crymt_gictl: the GI's history (probes, accumulation) starts over at each change
@@ -204,7 +207,7 @@ struct GiControl
     std::atomic<int> particleOut{-1}; // their darkening outdoors, percent of the indoor one (50 70 100 150 200)
     std::atomic<int> bakedOff{-1}; // the engine's baked occlusion the GI replaces (bits 2 the objects' RAM, 4 their sky
                                    // amount, 8 TerrainAO, 16 the terrain's vertex AO)
-    std::atomic<float> occlusionScale{1.0f}, bounceScale{2.0f};
+    std::atomic<float> occlusionScale{1.0f}, bounceScale{1.0f};
     std::atomic<float> timeOfDay{-1.0f}; // the time of day as main last read it (hours), -1 unknown
     std::atomic<float> startTime{11.5f}; // the time tab's default (CRYMT_GI_STARTTIME, else 11:30)
     // The panel: its tab (GI, voxels, reflections, engine, time) and the selected row on each; NumLock off (the numpad

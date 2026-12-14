@@ -1,5 +1,5 @@
-CryMT v21 for Crysis (2007): multithreaded rendering, DirectX 12, anti-aliasing of your choice, global illumination
-=================================================================================================================
+CryMT v22 for Crysis (2007): multithreaded rendering, DirectX 12, anti-aliasing of your choice, global illumination, water & PBR
+=================================================================================================================================
 
 What it is
 ----------
@@ -16,10 +16,14 @@ the full one with GI).
     (no first-use stutter).
   * Anti-aliasing of your choice: NVIDIA DLAA (needs an RTX card), AMD FSR, TAA or SMAA T2x.
   * Global illumination: bounced light and occlusion from the surroundings (voxels and probes
-    around the camera), GTAO, contact shadows, lit smoke and dust.
-  * Reflections: SSR on water and materials, an environment cube map from the engine, fitted to
-    the room indoors. Volumetric fog with GI and sun shadows.
-  * Launcher: ready-made modes, every setting with an explanation, updates.
+    around the camera), GTAO, contact shadows (Bend SSS), lit smoke and dust.
+  * Reflections & PBR: SSR on water and materials, a dynamic environment cube map from the
+    engine (fitted to the room indoors), True PBR v2 (.pbr materials and Skin PBR).
+  * Water & fog: interactive surf and foam simulation (Water Fluid), volumetric fog with GI
+    and sun shadows.
+  * Launcher: ready-made modes, 5 themes, launch arguments, every setting with an explanation,
+    updates, and CryMT Shader SDK v1 support for mods (crymt_mod.ini).
+  * In-game debug menu: press Num/ for 8 tabs of live settings (matches the launcher language).
 
 Requirements
 ------------
@@ -41,11 +45,12 @@ Install
   2. Start CryMT\CryMTLauncher.exe, pick a mode and press Play.
 
 Mods: put the mod into the game's Mods folder and pick it on the launcher's home page (Mod).
-Play starts the game with -mod <name>. If the mod changes the shaders the GI patches, the GI
-is off for it. The Editor button (with the Mod SDK installed) opens the Sandbox Editor with the
-chosen mod and with CryMT (DirectX 12, the GI and DLAA in the main viewport); the launcher's
-"Editor with CryMT" switch turns CryMT off for the editor. An editor started outside the
-launcher runs without CryMT.
+Play starts the game with -mod <name>. For mods using CryMT Shader SDK v1, add
+Mods\<ModName>\crymt_mod.ini ([CryMTMod] section) so GI stays enabled; otherwise GI turns
+off automatically if a mod overrides shaders patched by GI. The Editor button (with the Mod
+SDK installed) opens Sandbox Editor with the chosen mod and with CryMT (DirectX 12, GI and
+DLAA in the main viewport); "Editor w/ CryMT" turns CryMT off for the editor. An editor
+started outside the launcher runs without CryMT.
 
 Starting the game the usual way (Steam, shortcut, a mod's .bat) works too. It then uses
 CryMT\CryMT.ini, which the launcher writes.

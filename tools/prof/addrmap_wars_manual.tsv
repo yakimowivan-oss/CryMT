@@ -4,3 +4,5 @@ CryRenderD3D10.dll	381BE590	381BF990	manual: the calls at the mapped sites 380E6
 Cry3DEngine.dll	3010D807	3010D8B7	manual: kCbufShadowsSite (RenderPotentialOccludersIntoCoverageBuffer e_shadows=0)
 CryRenderD3D10.dll	3804225A	380424B1	manual: kRainObjFadeMul (per-object rain distance fade mulss)
 CryRenderD3D10.dll	382E9900	382EC900	manual: kCV_r_rain_maxviewdist (CV_r_rain_maxviewdist float)
+CryRenderD3D10.dll	38065CDD	38065ECD	manual: MotionBlurGates editor check (cmp [r_MotionBlur], 5)
+CryRenderD3D10.dll	38067D93	38067F83	manual: FUN_38065C70 epilogue (skip visual Object Motion Blur)

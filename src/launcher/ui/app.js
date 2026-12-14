@@ -1,18 +1,17 @@
-// CryMT launcher UI. Everything shown comes from options.js, CryMT.ini goes through ini.js; this file draws and talks to
-// the window (CryMTLauncher.exe, WebView2): messages 'load', 'save\n<ini>', 'play\n<gi>\n<args>\n<after>',
-// 'editor\n<gi>\n<crymt>\n<args>\n<after>', 'drag', 'min', 'max', 'resize\n<edge>', 'close', 'open\n<what>'; replies {type: 'state' |
-// 'saved' | 'played' | 'window' | 'error'}. Opened as a plain page in a
-// browser it works on localStorage and shows what the window would do.
+// CryMT launcher v2 UI. Renders from options.js, reads/writes CryMT.ini via ini.js, and talks to CryMTLauncher.exe
+// (WebView2 messages: 'load', 'save\n<ini>', 'play\n...', 'editor\n...', 'drag', 'min', 'max', 'resize\n<edge>', 'close',
+// 'open\n<what>', 'fetch\n...', 'update-manifest\n...', 'update-install\n...', 'rollback', 'verify', 'restart', 'lang\n<lang>', 'compat-fix').
 (function () {
     'use strict';
     const I = window.CryIni;
     const STORE = 'crymt.launcher.v2';
-
-    // Language. Every text of options.js is a pair L('русский', 'English'); C is options.js with the pairs resolved to
-    // the current language (made again on a switch). The page's own strings are pairs tt('русский', 'English').
+    const THEMES = ['emerald', 'green', 'amber', 'blue', 'white'];
     const LANGS = [['ru', 'RU'], ['en', 'EN']];
+
     let lang = 'ru';
+    let theme = 'emerald';
     const tt = (ru, en) => (lang === 'en' ? en : ru);
+
     function localize(x) {
         if (Array.isArray(x)) return x.map(localize);
         if (x && typeof x === 'object' && Object.getPrototypeOf(x) === Object.prototype) {
@@ -24,28 +23,41 @@
         }
         return x;
     }
+
     let C, byId, secById, PERSONAL;
-    const CUSTOM = '__custom'; // a dropdown's "Custom…" entry (options with `custom`: a typed number)
+    const CUSTOM = '__custom';
+
+    function applyMods() {
+        if (!byId.mod) return;
+        const base = byId.mod.choices.slice(0, 1);
+        const list = (C.STATUS.mods || []).map(m => {
+            let suffix = '';
+            if (m.sdk) suffix = ' (CryMT SDK)';
+            else if (m.gi) suffix = tt(' (конфликт шейдеров)', ' (shader conflict)');
+            return {v: m.name, label: m.name + suffix};
+        });
+        byId.mod.choices = base.concat(list);
+    }
+
     function setLang(l) {
         lang = l === 'en' ? 'en' : 'ru';
         C = localize(window.CRYMT);
-        C.STATUS = window.CRYMT.STATUS; // filled in by the window, kept across switches
+        C.STATUS = window.CRYMT.STATUS;
         byId = {};
         C.OPTIONS.forEach(o => (byId[o.id] = o));
         secById = {};
         C.SECTIONS.forEach((sec, i) => (secById[sec.id] = Object.assign({n: String(i + 1).padStart(2, '0')}, sec)));
-        PERSONAL = C.OPTIONS.filter(o => o.personal).map(o => o.id); // kept when a preset is picked
+        PERSONAL = C.OPTIONS.filter(o => o.personal).map(o => o.id);
         applyMods();
     }
-    // The mod select: "no mod" + the folders of <game>\Mods the window found (STATUS.mods).
-    function applyMods() {
-        if (byId.mod) byId.mod.choices = byId.mod.choices.slice(0, 1).concat((C.STATUS.mods || []).map(m => ({v: m.name, label: m.name})));
-    }
+
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem(STORE) || 'null'); } catch (e) { /* no storage */ }
     const hashLang = (location.hash.match(/lang=(ru|en)/) || [])[1];
+    if (saved && THEMES.includes(saved.theme)) theme = saved.theme;
     setLang(hashLang || (saved && saved.lang) || (/^ru/i.test(navigator.language || '') ? 'ru' : 'en'));
-    const MS_SCALE = 8; // the load meter's full width, ms
+
+    const MS_SCALE = 7.5;
     const wv = window.chrome && window.chrome.webview;
 
     const $ = (s, r) => (r || document).querySelector(s);
@@ -60,100 +72,123 @@
     const fmt = v => String(Math.round(v * 100) / 100);
     const same = I.same;
 
-    // ---------------------------------------------------------------- state
     function defaults() {
         const v = {};
         C.OPTIONS.forEach(o => (v[o.id] = o.def));
         return v;
     }
-    const S = {values: defaults(), tab: 'home', expert: false, focus: 'mode', query: '', channel: C.STATUS.channel, iniText: '', busy: false};
+
+    const S = {
+        values: defaults(),
+        tab: 'home',
+        expert: false,
+        focus: 'mode',
+        query: '',
+        perfOpen: false,
+        channel: C.STATUS.channel || 'stable',
+        activeKey: 'Num /',
+        iniText: '',
+        busy: false,
+    };
+
     try {
         if (saved) {
-            ['tab', 'expert', 'focus', 'channel'].forEach(k => (saved[k] != null ? (S[k] = saved[k]) : 0));
+            ['tab', 'expert', 'focus', 'channel', 'perfOpen'].forEach(k => (saved[k] != null ? (S[k] = saved[k]) : 0));
             if (!wv) Object.keys(saved.values || {}).forEach(k => (byId[k] && I.valid(byId[k], saved.values[k]) ? (S.values[k] = saved.values[k]) : 0));
             if (!byId[S.focus]) S.focus = 'mode';
         }
-    } catch (e) { /* no storage: defaults */ }
+    } catch (e) { /* ignore */ }
+
     const hashTab = location.hash.slice(1).split('?')[0];
-    const autoAction = (location.hash.match(/auto=(update|rollback)/) || [])[1]; // tests (CryMTLauncher --page=#news?auto=update)
+    const autoAction = (location.hash.match(/auto=(update|rollback)/) || [])[1];
     if (['home', 'adv', 'keys', 'news'].includes(hashTab)) S.tab = hashTab;
-    function save() {
-        try { localStorage.setItem(STORE, JSON.stringify({values: S.values, tab: S.tab, expert: S.expert, focus: S.focus, channel: S.channel, lang})); } catch (e) { /* ignore */ }
+
+    function saveLocal() {
+        try {
+            localStorage.setItem(STORE, JSON.stringify({
+                values: S.values, tab: S.tab, expert: S.expert, focus: S.focus,
+                channel: S.channel, perfOpen: S.perfOpen, lang, theme,
+            }));
+        } catch (e) { /* ignore */ }
     }
 
     // ---------------------------------------------------------------- logic
     const MODES = {
         mtMode: v => v.mode !== 'off',
         dx12Mode: v => v.mode === 'dx12' || v.mode === 'dlaa',
-        // DLAA can run: DirectX 12 with the anti-aliasing at Auto or DLAA (the old 'dlaa' mode too).
         dlaaMode: v => v.mode === 'dlaa' || (v.mode === 'dx12' && (v.aaMode === 'auto' || v.aaMode === 'dlaa')),
     };
-    const MODE_NEED = () => ({mtMode: tt('режим с CryMT', 'a CryMT mode'), dx12Mode: tt('режим DirectX 12 или DLAA', 'DirectX 12 or DLAA mode'), dlaaMode: tt('DirectX 12 со сглаживанием «Авто» или DLAA', 'DirectX 12 with the anti-aliasing at Auto or DLAA')});
+    const MODE_NEED = () => ({
+        mtMode: tt('режим CryMT', 'CryMT mode'),
+        dx12Mode: tt('режим MT + DX12', 'MT + DX12 mode'),
+        dlaaMode: tt('DirectX 12 со сглаживанием Авто или DLAA', 'DirectX 12 with Auto or DLAA'),
+    });
+
     function isOn(o, v) {
         if (o.type === 'toggle') return !!v;
-        if (o.type === 'select') return v !== 'off' && v !== o.offValue;
+        if (o.type === 'select') return v !== 'off' && v !== o.offValue && v !== '0';
         return true;
     }
-    // What has to be turned on for this option to matter (null: it works now). Launcher options always work.
+
+    const modOf = vals => (vals.mod && (C.STATUS.mods || []).find(m => m.name === vals.mod)) || null;
+    const modGiOff = vals => { const m = modOf(vals); return !!(m && m.gi && !vals.modShaders); };
+    const modGiRisk = vals => { const m = modOf(vals); return !!(m && m.gi && vals.modShaders && MODES.dx12Mode(vals) && vals.gi); };
+
     function blocker(o, vals) {
         if (o.ini[0] === 'Launcher') return null;
-        if (o.id !== 'mode' && vals.mode === 'off') return tt('режим с CryMT', 'a CryMT mode');
-        if (o.id === 'gi' && MODES.dx12Mode(vals) && modGiOff(vals)) return tt('мод без своих шейдеров GI', 'a mod without its own GI shaders');
+        if (o.id !== 'mode' && vals.mode === 'off') return tt('режим CryMT', 'CryMT mode');
+        if (o.id === 'gi' && MODES.dx12Mode(vals) && modGiOff(vals)) return tt('совместимость шейдеров мода', 'compatible mod shaders');
         if (!o.needs) return null;
         if (MODES[o.needs]) return MODES[o.needs](vals) ? null : MODE_NEED()[o.needs];
         const p = byId[o.needs];
+        if (!p) return null;
         return blocker(p, vals) || (isOn(p, vals[p.id]) ? null : p.label);
     }
-    // The chosen mod ({name, dll, dll32, shaders, gi} from the window), if its folder is still there.
-    const modOf = vals => (vals.mod && (C.STATUS.mods || []).find(m => m.name === vals.mod)) || null;
-    // A mod with its own versions of the shaders CryMT's GI patches: the game reads the mod's, so the GI is off for it,
-    // unless the player turned on modShaders (GI at their own risk); modGiRisk: that case.
-    const modGiOff = vals => { const m = modOf(vals); return !!(m && m.gi && !vals.modShaders); };
-    const modGiRisk = vals => { const m = modOf(vals); return !!(m && m.gi && vals.modShaders && MODES.dx12Mode(vals) && vals.gi); };
+
     const featureOn = (id, vals) => !blocker(byId[id], vals) && isOn(byId[id], vals[id]);
+
     function loadMs(vals) {
         let ms = 0;
         C.OPTIONS.forEach(o => { if (o.ms && !blocker(o, vals)) ms += o.ms(vals[o.id]); });
         return ms;
     }
+
     const shadersNeeded = vals => featureOn('gi', vals);
+    const aaTemporal = vals => MODES.dx12Mode(vals) && ['auto', 'dlaa', 'fsr', 'taa', 'smaat2x'].includes(vals.aaMode);
+
     function launchArgs(vals) {
         const m = modOf(vals);
-        return '-dx10' + (vals.devmode ? ' -DEVMODE' : '') + (m ? ' -mod ' + (/\s/.test(m.name) ? '"' + m.name + '"' : m.name) : '') +
-            (modGiOff(vals) ? ' -crymt-gi=0' : '');
+        const extra = (vals.launchArgs || '').replace(/[\r\n]+/g, ' ').trim();
+        return '-dx10' + (vals.devmode ? ' -DEVMODE' : '') +
+            (m ? ' -mod ' + (/\s/.test(m.name) ? '"' + m.name + '"' : m.name) : '') +
+            (modGiOff(vals) ? ' -crymt-gi=0' : '') +
+            (extra ? ' ' + extra : '');
     }
-    // The editor with CryMT (option editorCryMT, a CryMT mode): its GI as the game's, -crymt-gi=0 for a mod with its own shaders.
+
     const editorCryMT = vals => !!vals.editorCryMT && MODES.mtMode(vals);
     const editorArgs = vals => {
         const m = modOf(vals);
-        return (m ? '-mod ' + (/\s/.test(m.name) ? '"' + m.name + '"' : m.name) : '') + (modGiOff(vals) && editorCryMT(vals) ? ' -crymt-gi=0' : '');
+        return (m ? '-mod ' + (/\s/.test(m.name) ? '"' + m.name + '"' : m.name) : '') +
+            (modGiOff(vals) && editorCryMT(vals) ? ' -crymt-gi=0' : '');
     };
-    // The game's MSAA (Options, anti-aliasing quality) is turned off by CryMT in the DirectX 12 modes (not supported yet:
-    // with it DLAA and GI did not start and shadows were missing). Vanilla and Multithreading keep it (2026-11-20).
     const msaaOff = vals => !!C.STATUS.msaa && MODES.dx12Mode(vals);
+
     function valueLabel(o, v) {
-        if (o.type === 'toggle') return v ? tt('вкл', 'on') : tt('выкл', 'off');
+        if (o.type === 'toggle') return v ? tt('Вкл', 'On') : tt('Выкл', 'Off');
+        if (o.type === 'text') return v || tt('пусто', 'empty');
         if (o.type === 'select') return (o.choices.find(c => c.v === v) || {label: o.custom && o.custom.unit ? v + ' ' + o.custom.unit : v}).label;
         return fmt(v) + (o.unit ? ' ' + o.unit : '');
     }
-    function needChain(o) {
-        const out = [];
-        for (let n = o.needs; n;) {
-            if (MODES[n]) { out.push(MODE_NEED()[n]); break; }
-            out.push(byId[n].label);
-            n = byId[n].needs;
-        }
-        return out;
-    }
-    const iniText = vals => I.merge(C, S.iniText, vals);
 
-    // Presets
+    const iniExtra = () => [['Launcher', 'Lang', lang], ['Launcher', 'Theme', theme]];
+    const iniText = vals => I.merge(C, S.iniText, vals, iniExtra());
+
     function presetValues(p, base) {
         const v = Object.assign(defaults(), p.values);
         PERSONAL.forEach(k => (v[k] = (base || S.values)[k]));
         return v;
     }
-    // {preset, diff}: the preset whose own values match, and how many working options differ from it.
+
     function currentPreset(vals) {
         for (const p of C.PRESETS) {
             if (!Object.keys(p.values).every(k => same(vals[k], p.values[k]))) continue;
@@ -163,15 +198,6 @@
         }
         return {preset: null, diff: 0};
     }
-    const FEATURES = () => [
-        [tt('Многопоточность', 'Multithreading'), v => v.mode !== 'off'],
-        ['DirectX 12', v => MODES.dx12Mode(v)],
-        [tt('Сглаживание CryMT', 'CryMT anti-aliasing'), v => MODES.dx12Mode(v) && v.aaMode !== 'off' && v.aaMode !== 'edge'],
-        [tt('Глобальное освещение', 'Global illumination'), v => featureOn('gi', v)],
-        ['GTAO', v => featureOn('gtao', v)],
-        [tt('Контактные тени', 'Contact shadows'), v => featureOn('contact', v)],
-        [tt('GI для дыма и пыли', 'GI for smoke and dust'), v => featureOn('particles', v)],
-    ];
 
     // ---------------------------------------------------------------- host
     let saveTimer = 0;
@@ -179,6 +205,7 @@
     const host = wv ? {
         save: () => { clearTimeout(saveTimer); send('save\n' + iniText(S.values)); },
         saveSoon: () => { clearTimeout(saveTimer); saveTimer = setTimeout(host.save, 400); },
+        backupIni: () => send('backup-ini'),
         play: () => {
             host.save();
             S.busy = true;
@@ -206,39 +233,39 @@
         restart: () => send('restart'),
         compatFix: () => send('compat-fix'),
     } : {
-        compatFix: () => toast(tt('В окне лаунчера: убрать режим совместимости у Bin64\\Crysis.exe', 'In the launcher window: remove the compatibility mode of Bin64\\Crysis.exe')),
+        compatFix: () => toast(tt('В окне лаунчера: снять режим совместимости у Bin64\\Crysis.exe', 'In launcher window: remove compatibility mode on Bin64\\Crysis.exe')),
         save: () => {},
         saveSoon: () => {},
-        play: () => toast(tt('В окне лаунчера: записать CryMT.ini → ', 'In the launcher window: write CryMT.ini → ') + (shadersNeeded(S.values) ? tt('поставить шейдеры GI → ', 'install the GI shaders → ') : tt('убрать шейдеры GI → ', 'remove the GI shaders → ')) +
-            tt('запустить Bin64\\Crysis.exe ', 'start Bin64\\Crysis.exe ') + launchArgs(S.values)),
-        editor: () => toast(tt('В окне лаунчера: запустить редактор ', 'In the launcher window: start the editor ') + (editorCryMT(S.values) ? tt('с CryMT ', 'with CryMT ') : '') + editorArgs(S.values)),
+        backupIni: () => {},
+        play: () => toast(tt('Запуск: Bin64\\Crysis.exe ', 'Launch: Bin64\\Crysis.exe ') + launchArgs(S.values)),
+        editor: () => toast(tt('Запуск редактора ', 'Start editor ') + (editorCryMT(S.values) ? tt('с CryMT ', 'with CryMT ') : '') + editorArgs(S.values)),
         drag: () => {},
         max: () => {},
         resize: () => {},
-        min: () => toast(tt('Свернуть — в окне лаунчера', 'Minimize — in the launcher window')),
-        close: () => toast(tt('Закрыть — в окне лаунчера', 'Close — in the launcher window')),
-        open: what => toast(tt('Открыть папку «', 'Open folder «') + what + tt('» — в окне лаунчера', '» — in the launcher window')),
-        // In a plain browser the release list still comes from GitHub (its API allows pages of any origin).
+        min: () => toast(tt('Свернуть — в окне лаунчера', 'Minimize — in launcher window')),
+        close: () => toast(tt('Закрыть — в окне лаунчера', 'Close — in launcher window')),
+        open: what => toast(tt('Открыть папку «', 'Open folder «') + what + tt('» — в окне лаунчера', '» — in launcher window')),
         fetch: (id, url) => window.fetch(url).then(r => r.text().then(body => onHost({type: 'fetched', id, ok: r.ok, status: r.status, body})),
                                                    e => onHost({type: 'fetched', id, ok: false, status: 0, error: String(e), body: ''})),
-        manifest: () => onHost({type: 'manifest', ok: false, error: tt('подпись проверяет окно лаунчера', 'the launcher window checks the signature')}),
-        install: () => toast(tt('Обновление ставит окно лаунчера', 'the launcher window installs updates')),
-        rollback: () => toast(tt('Откат — в окне лаунчера', 'Rollback — in the launcher window')),
-        verify: () => toast(tt('Проверка файлов — в окне лаунчера', 'File check — in the launcher window')),
-        restart: () => toast(tt('Перезапуск — в окне лаунчера', 'Restart — in the launcher window')),
+        manifest: () => onHost({type: 'manifest', ok: false, error: tt('подпись проверяет окно лаунчера', 'signature is verified by launcher window')}),
+        install: () => toast(tt('Обновление устанавливает окно лаунчера', 'Updates install in launcher window')),
+        rollback: () => toast(tt('Откат — в окне лаунчера', 'Rollback — in launcher window')),
+        verify: () => toast(tt('Проверка файлов — в окне лаунчера', 'Verify files — in launcher window')),
+        restart: () => toast(tt('Перезапуск — в окне лаунчера', 'Restart — in launcher window')),
     };
 
-    // Updates: releases of C.UPDATE.repo on GitHub. Stable channel: releases; test channel: pre-releases too. A release
-    // newer than the installed CryMT\version.txt is offered after the window has checked its manifest's signature.
+    // Updates
     S.upd = {state: 'idle', releases: null, release: null, manifest: null, progress: null, error: ''};
     const tagNumber = tag => parseInt(String(tag || '').replace(/[^0-9]/g, ''), 10) || 0;
     const asset = (rel, test) => (rel.assets || []).find(a => test(a.name));
+
     function checkUpdates() {
         S.upd = Object.assign(S.upd, {state: 'checking', error: '', release: null, manifest: null, progress: null});
-        buildNews();
+        if (S.tab === 'news') buildNews();
         syncFooter();
         host.fetch('releases', C.UPDATE.api);
     }
+
     function pickRelease() {
         const list = (S.upd.releases || []).filter(r => !r.draft && (S.channel === 'test' || !r.prerelease));
         list.sort((x, y) => tagNumber(y.tag_name) - tagNumber(x.tag_name));
@@ -250,6 +277,7 @@
         S.upd.state = 'verifying';
         host.manifest(asset(rel, n => n === 'manifest.txt').browser_download_url, asset(rel, n => n === 'manifest.sig').browser_download_url);
     }
+
     function installUpdate() {
         const u = S.upd;
         if (u.state !== 'available') return;
@@ -259,6 +287,7 @@
         syncFooter();
         host.install(asset(u.release, n => /\.zip$/i.test(n)).browser_download_url);
     }
+
     function restartLauncher() {
         host.save();
         Object.assign(S.upd, {state: 'restarting'});
@@ -266,6 +295,7 @@
         syncFooter();
         host.restart();
     }
+
     function parseManifest(text) {
         const lines = String(text || '').split(/\r?\n/);
         const head = (lines[0] || '').split(' ');
@@ -273,66 +303,78 @@
         const files = lines.filter(l => /^(file|keep) /.test(l)).map(l => l.split(' '));
         return {version: head[1] || '?', date, files: files.length, bytes: files.reduce((n, f) => n + (parseInt(f[2], 10) || 0), 0)};
     }
+
     if (wv) {
         wv.addEventListener('message', e => onHost(typeof e.data === 'string' ? JSON.parse(e.data) : e.data));
         send('load');
     }
+
     let firstState = true, shownWars = false;
     function onHost(m) {
         if (m.type === 'state') {
             S.iniText = m.ini || '';
             Object.assign(C.STATUS, m.status || {});
-            applyMods(); // before reading: a Mod= line is valid only for a folder that is there
-            let migrated = [];
+            applyMods();
+            let migrated = [], rebuilt = false;
             const first = firstState;
             if (m.exists) {
-                const mg = I.migrate(C, S.iniText); // old defaults of CryMT itself (options.js MIGRATIONS), once per file
+                const iniLang = (I.get(S.iniText, 'Launcher', 'Lang') || '').toLowerCase();
+                if ((iniLang === 'ru' || iniLang === 'en') && iniLang !== lang && !hashLang) {
+                    setLang(iniLang);
+                }
+                const iniTheme = (I.get(S.iniText, 'Launcher', 'Theme') || '').toLowerCase();
+                if (THEMES.includes(iniTheme) && iniTheme !== theme) {
+                    theme = iniTheme;
+                }
+                const mg = I.migrate(C, S.iniText, iniExtra());
                 S.iniText = mg.text;
                 migrated = mg.notes;
+                rebuilt = !!mg.rebuilt;
                 S.values = I.readValues(C, S.iniText);
             }
             document.documentElement.classList.toggle('maxed', !!C.STATUS.max);
-            if (m.reason === 'external') toast(tt('CryMT.ini изменён вне лаунчера — настройки перечитаны', 'CryMT.ini changed outside the launcher — settings read again'));
+            if (m.reason === 'external') toast(tt('CryMT.ini изменён вне лаунчера — настройки перечитаны', 'CryMT.ini changed outside launcher — settings reloaded'));
             if (firstState) {
                 firstState = false;
                 if (autoAction === 'rollback') host.rollback();
                 else checkUpdates();
             }
-            if (isWars() !== shownWars) { // the page was drawn before the window said which game this is
-                shownWars = isWars();
-                applyLangChrome();
-                buildHome();
-            }
+            if (isWars() !== shownWars) shownWars = isWars();
+            applyChrome();
+            buildHome();
+            buildAdv();
+            buildKeys();
             buildNews();
             sync();
             if (migrated.length) {
+                if (rebuilt) host.backupIni();
                 host.save();
-                toast(tt('Обновлены настройки CryMT: ', 'CryMT settings updated: ') + migrated.join('; '));
+                toast(rebuilt ? migrated[0] : (tt('Обновлены настройки CryMT: ', 'CryMT settings updated: ') + migrated.join('; ')));
             } else if (first && compatLayers()) {
-                toast(tt('Crysis.exe стоит в режиме совместимости с ', 'Crysis.exe runs in compatibility mode for ') + compatName() +
-                      tt(' — это замедляет игру с CryMT (до 8 % на тяжёлых картах)', ' — it slows the game with CryMT down (up to 8 % on heavy maps)'),
+                toast(tt('Crysis.exe стоит в режиме совместимости с ', 'Crysis.exe uses compatibility mode for ') + compatName() +
+                      tt(' — это замедляет CryMT (до 8% на тяжёлых картах)', ' — it slows CryMT down (up to 8% on heavy maps)'),
                       {label: tt('Снять', 'Remove'), run: fixCompat});
             }
         } else if (m.type === 'compat') {
-            toast(m.ok ? tt('Режим совместимости снят', 'Compatibility mode removed') : tt('Режим совместимости не снят: ', 'Compatibility mode not removed: ') + m.error);
+            toast(m.ok ? tt('Режим совместимости снят', 'Compatibility mode removed') : tt('Не удалось снять режим: ', 'Failed to remove mode: ') + m.error);
             send('load');
         } else if (m.type === 'saved') {
             S.iniText = m.ini;
         } else if (m.type === 'played') {
             S.busy = false;
             syncFooter();
-            toast(m.ok ? (m.editor ? tt('Редактор запущен', 'Editor started') : tt('Игра запущена', 'Game started')) : tt('Не удалось запустить: ', 'Could not start: ') + m.error);
+            toast(m.ok ? (m.editor ? tt('Редактор запущен', 'Editor started') : tt('Игра запущена', 'Game started')) : tt('Ошибка запуска: ', 'Launch error: ') + m.error);
         } else if (m.type === 'window') {
             document.documentElement.classList.toggle('maxed', !!m.max);
             $('#winMax').title = m.max ? tt('Восстановить', 'Restore') : tt('Развернуть', 'Maximize');
         } else if (m.type === 'fetched' && m.id === 'releases') {
-            if (!m.ok) Object.assign(S.upd, {state: 'error', error: tt('GitHub не ответил: ', 'GitHub did not answer: ') + (m.error || m.status)});
+            if (!m.ok) Object.assign(S.upd, {state: 'error', error: tt('GitHub не ответил: ', 'GitHub did not respond: ') + (m.error || m.status)});
             else {
                 try {
                     S.upd.releases = JSON.parse(m.body);
                     pickRelease();
                 } catch (e) {
-                    Object.assign(S.upd, {state: 'error', error: tt('ответ GitHub не читается', 'GitHub\'s answer cannot be read')});
+                    Object.assign(S.upd, {state: 'error', error: tt('ответ GitHub не читается', 'unreadable GitHub response')});
                 }
             }
             buildNews();
@@ -342,9 +384,9 @@
                 Object.assign(S.upd, {state: 'available', manifest: parseManifest(m.text)});
                 if (autoAction === 'update') setTimeout(installUpdate, 500);
                 else if (S.tab !== 'news')
-                    toast(tt('Доступна CryMT v', 'CryMT v') + S.upd.manifest.version + tt('', ' is available'), {label: tt('Обновить', 'Update'), run: installUpdate});
+                    toast(tt('Доступна CryMT v', 'CryMT v') + S.upd.manifest.version + tt('', ' available'), {label: tt('Обновить', 'Update'), run: installUpdate});
             } else {
-                Object.assign(S.upd, {state: 'error', error: m.error || tt('проверка не удалась', 'the check failed')});
+                Object.assign(S.upd, {state: 'error', error: m.error || tt('ошибка проверки подписи', 'signature check failed')});
             }
             buildNews();
             syncFooter();
@@ -354,10 +396,9 @@
         } else if (m.type === 'installed' || m.type === 'rolledback') {
             const what = m.type === 'installed' ? tt('Обновление до v', 'Update to v') + m.version : tt('Откат', 'Rollback');
             if (m.ok) {
-                // Files of the launcher itself changed: the window and this page are the old ones until a restart.
                 Object.assign(S.upd, {state: 'done', progress: null, done: what, restart: !!m.restart});
-                if (m.restart && autoAction) setTimeout(restartLauncher, 1500); // tests (--page=#news?auto=...)
-                else if (m.restart) toast(what + tt(': готово. Перезапустите лаунчер', ': done. Restart the launcher'), {label: tt('Перезапустить', 'Restart'), run: restartLauncher});
+                if (m.restart && autoAction) setTimeout(restartLauncher, 1500);
+                else if (m.restart) toast(what + tt(': готово. Перезапустите лаунчер', ': done. Restart launcher'), {label: tt('Перезапустить', 'Restart'), run: restartLauncher});
                 else toast(what + tt(': готово', ': done'));
                 send('load');
             } else {
@@ -367,9 +408,9 @@
             buildNews();
             syncFooter();
         } else if (m.type === 'verified') {
-            toast(!m.ok ? tt('Нет CryMT\\version.txt: файлы ставились не через лаунчер', 'No CryMT\\version.txt: the files were not installed by the launcher') :
-                m.wrong ? tt('Проверено файлов: ', 'Files checked: ') + m.checked + tt(', не совпало: ', ', differing: ') + m.wrong + ' (' + m.bad.join(', ') + ')' :
-                tt('Проверено файлов: ', 'Files checked: ') + m.checked + tt(', все совпали с версией v', ', all equal to version v') + C.STATUS.installed);
+            toast(!m.ok ? tt('Нет CryMT\\version.txt: файлы ставились не через лаунчер', 'No CryMT\\version.txt: files were not installed via launcher') :
+                m.wrong ? tt('Проверено файлов: ', 'Files checked: ') + m.checked + tt(', не совпало: ', ', mismatched: ') + m.wrong + ' (' + m.bad.join(', ') + ')' :
+                tt('Проверено файлов: ', 'Files checked: ') + m.checked + tt(', все совпали с версией v', ', all match v') + C.STATUS.installed);
         } else if (m.type === 'error') {
             S.busy = false;
             syncFooter();
@@ -377,7 +418,7 @@
         }
     }
 
-    // ---------------------------------------------------------------- common widgets
+    // ---------------------------------------------------------------- widgets
     function toast(msg, action) {
         const t = el('div', 'toast panel cut', '<span>' + esc(msg) + '</span>');
         if (action) {
@@ -386,37 +427,21 @@
             t.append(b);
         }
         $('#toasts').append(t);
-        setTimeout(() => t.classList.add('out'), action ? 7000 : 4200);
-        setTimeout(() => t.remove(), action ? 7600 : 4800);
+        setTimeout(() => { if (t.parentNode) t.remove(); }, action ? 10000 : 4200);
     }
-    function changed() {
-        save();
-        host.saveSoon();
-        sync();
-    }
-    function setValues(next, msg) {
-        const prev = Object.assign({}, S.values);
-        S.values = next;
-        changed();
-        if (msg) toast(msg, {label: tt('Отменить', 'Undo'), run: () => { S.values = prev; changed(); }});
-    }
-    function set(id, v) {
-        S.values[id] = v;
-        S.focus = id;
-        changed();
-    }
+
     function seg(items, cur, onPick) {
-        const box = el('div', 'seg');
-        items.forEach(([v, label, title]) => {
+        const wrap = el('div', 'seg');
+        items.forEach(([v, label]) => {
             const b = el('button', v === cur ? 'on' : '', esc(label));
             b.type = 'button';
             b.dataset.v = v;
-            if (title) b.title = title;
             b.addEventListener('click', () => onPick(v));
-            box.append(b);
+            wrap.append(b);
         });
-        return box;
+        return wrap;
     }
+
     function toggleButton(on, onClick) {
         const b = el('button', 'tg', tt('<span>Выкл</span><span>Вкл</span>', '<span>Off</span><span>On</span>'));
         b.type = 'button';
@@ -424,133 +449,201 @@
         b.addEventListener('click', onClick);
         return b;
     }
-    const pct = (v, o) => Math.max(0, Math.min(100, ((v - o.min) / (o.max - o.min)) * 100));
-    function control(o) {
+
+    function set(id, v) {
+        S.values[id] = v;
+        S.focus = id;
+        saveLocal();
+        host.saveSoon();
+        sync();
+    }
+
+    function setValues(next, msg) {
+        S.values = next;
+        saveLocal();
+        host.save();
+        sync();
+        if (msg) toast(msg);
+    }
+
+    function pickPreset(p) {
+        setValues(presetValues(p));
+    }
+
+    function resetAll() {
+        const keep = {mod: S.values.mod, afterStart: S.values.afterStart};
+        const next = Object.assign(defaults(), C.PRESETS[3].values, keep);
+        setValues(next, tt('Настройки сброшены к «Полный»', 'Settings reset to Full'));
+    }
+
+    function makeControl(o, compact) {
         const wrap = el('div', 'ctl');
+        wrap.dataset.id = o.id;
+        wrap.dataset.type = o.type;
+        const v = S.values[o.id];
         if (o.type === 'toggle') {
-            wrap.append(toggleButton(S.values[o.id], () => set(o.id, !S.values[o.id])));
+            wrap.append(toggleButton(!!v, () => set(o.id, !S.values[o.id])));
+        } else if (o.type === 'text') {
+            const inp = el('input', 'ctl-text');
+            inp.type = 'text';
+            inp.value = v || '';
+            inp.placeholder = o.placeholder || '';
+            inp.addEventListener('input', () => set(o.id, inp.value));
+            inp.addEventListener('change', () => { inp.value = inp.value.trim(); set(o.id, inp.value); host.save(); });
+            wrap.append(inp);
         } else if (o.type === 'select' && o.dropdown) {
-            const box = el('select', 'ctl-select');
-            box.setAttribute('aria-label', o.label);
-            wrap.append(box);
+            const sel = el('select', 'ctl-select');
+            o.choices.forEach(c => {
+                const op = document.createElement('option');
+                op.value = c.v;
+                op.textContent = c.label;
+                sel.append(op);
+            });
             if (o.custom) {
-                // "Custom…" opens a number box next to the list; the list goes back to a preset when one is picked.
-                const num = el('input', 'ctl-num');
-                num.type = 'number';
-                num.min = o.custom.min;
-                num.max = o.custom.max;
-                num.step = 1;
-                num.hidden = true;
-                num.setAttribute('aria-label', o.label);
-                num.addEventListener('change', () => {
-                    const n = Math.round(Math.min(o.custom.max, Math.max(o.custom.min, parseFloat(num.value) || o.custom.min)));
-                    num.value = n;
+                const op = document.createElement('option');
+                op.value = CUSTOM;
+                op.textContent = tt('Своё…', 'Custom…');
+                sel.append(op);
+            }
+            const known = o.choices.some(c => c.v === v);
+            sel.value = known ? v : (o.custom ? CUSTOM : o.choices[0].v);
+            let numBox = null;
+            if (o.custom) {
+                numBox = el('input', 'ctl-num' + (known ? '' : ' on'));
+                numBox.type = 'number';
+                numBox.min = o.custom.min;
+                numBox.max = o.custom.max;
+                numBox.value = known ? '120' : v;
+                numBox.addEventListener('change', () => {
+                    const n = Math.min(o.custom.max, Math.max(o.custom.min, Math.round(parseFloat(numBox.value) || o.custom.min)));
+                    numBox.value = String(n);
                     set(o.id, String(n));
                 });
-                wrap.append(num);
-                box.addEventListener('change', () => {
-                    if (box.value === CUSTOM) {
-                        wrap.dataset.custom = '1';
-                        const cur = S.values[o.id];
-                        num.value = /^\d/.test(cur) ? cur : '100';
-                        num.hidden = false;
-                        num.focus();
-                        set(o.id, num.value);
-                    } else {
-                        delete wrap.dataset.custom;
-                        set(o.id, box.value);
-                    }
-                });
-            } else
-                box.addEventListener('change', () => set(o.id, box.value));
+            }
+            sel.addEventListener('change', () => {
+                if (sel.value === CUSTOM && o.custom) {
+                    const curNum = parseInt(numBox.value, 10) || 120;
+                    numBox.classList.add('on');
+                    set(o.id, String(Math.min(o.custom.max, Math.max(o.custom.min, curNum))));
+                    numBox.focus();
+                } else {
+                    if (numBox) numBox.classList.remove('on');
+                    set(o.id, sel.value);
+                }
+            });
+            wrap.append(sel);
+            if (numBox) wrap.append(numBox);
         } else if (o.type === 'select') {
-            wrap.append(seg(o.choices.map(c => [c.v, c.label, c.desc]), S.values[o.id], v => set(o.id, v)));
+            wrap.append(seg(o.choices.map(c => [c.v, c.label]), v, nv => set(o.id, nv)));
         } else {
-            const box = el('div', 'sl');
-            const track = el('div', 'sl-track');
-            const r = el('input');
-            r.type = 'range';
-            r.min = o.min; r.max = o.max; r.step = o.step; r.value = S.values[o.id];
-            r.setAttribute('aria-label', o.label);
-            r.addEventListener('input', () => set(o.id, parseFloat(r.value)));
-            const d = el('i', 'sl-def');
-            const p = pct(o.def, o);
-            d.style.left = 'calc(' + p + '% + ' + (0.5 - p / 100) * 12 + 'px)';
-            d.title = tt('по умолчанию: ', 'default: ') + valueLabel(o, o.def);
-            track.append(r, d);
-            const val = el('button', 'sl-v');
-            val.type = 'button';
-            val.title = tt('Двойной щелчок — значение по умолчанию', 'Double-click: default value');
-            val.addEventListener('dblclick', () => set(o.id, o.def));
-            box.append(track, val);
-            wrap.append(box);
+            const sl = el('div', 'sl');
+            const tr = el('div', 'sl-track');
+            const inp = el('input');
+            inp.type = 'range';
+            inp.min = o.min; inp.max = o.max; inp.step = o.step; inp.value = v;
+            inp.style.setProperty('--p', (((v - o.min) / (o.max - o.min)) * 100) + '%');
+            inp.addEventListener('input', () => set(o.id, parseFloat(inp.value)));
+            const def = el('i', 'sl-def');
+            def.style.left = (((o.def - o.min) / (o.max - o.min)) * 100) + '%';
+            tr.append(inp, def);
+            const valBtn = el('button', 'sl-v' + (Math.abs(v - o.def) > 1e-6 ? ' chg' : ''), fmt(v));
+            valBtn.type = 'button';
+            valBtn.title = tt('Двойной клик: сброс', 'Double click: reset');
+            valBtn.addEventListener('dblclick', () => set(o.id, o.def));
+            sl.append(tr, valBtn);
+            wrap.append(sl);
         }
         return wrap;
     }
-    function syncControl(wrap, o) {
+
+    function syncControl(wrap) {
+        const o = byId[wrap.dataset.id];
+        if (!o) return;
         const v = S.values[o.id];
-        if (o.type === 'toggle') $('.tg', wrap).setAttribute('aria-pressed', v ? 'true' : 'false');
-        else if (o.type === 'select' && o.dropdown) {
-            const box = $('select', wrap);
-            const list = o.choices.concat(o.custom ? [{v: CUSTOM, label: tt('Своё значение…', 'Custom…')}] : []);
-            // The choices can change (the window rescans Mods): the list is made again when they differ.
-            if (Array.from(box.options).map(x => x.value).join('\n') !== list.map(x => x.v).join('\n') ||
-                Array.from(box.options).map(x => x.textContent).join('\n') !== list.map(x => x.label).join('\n')) {
-                box.textContent = '';
-                list.forEach(x => { const opt = el('option'); opt.value = x.v; opt.textContent = x.label; box.append(opt); });
+        if (o.type === 'toggle') {
+            const b = $('.tg', wrap);
+            if (b) b.setAttribute('aria-pressed', v ? 'true' : 'false');
+        } else if (o.type === 'text') {
+            const inp = $('.ctl-text', wrap);
+            if (inp && document.activeElement !== inp) inp.value = v || '';
+        } else if (o.type === 'select' && o.dropdown) {
+            const sel = $('.ctl-select', wrap);
+            const numBox = $('.ctl-num', wrap);
+            const known = o.choices.some(c => c.v === v);
+            if (sel) sel.value = known ? v : (o.custom ? CUSTOM : o.choices[0].v);
+            if (numBox) {
+                numBox.classList.toggle('on', !known);
+                if (!known && document.activeElement !== numBox) numBox.value = v;
             }
-            const custom = !!o.custom && (!o.choices.some(c => c.v === v) || wrap.dataset.custom === '1');
-            box.value = custom ? CUSTOM : v;
-            const num = $('.ctl-num', wrap);
-            if (num) {
-                num.hidden = !custom;
-                if (custom && document.activeElement !== num)
-                    num.value = /^\d/.test(v) ? v : '';
+        } else if (o.type === 'select') {
+            $$('.seg button', wrap).forEach(b => b.classList.toggle('on', b.dataset.v === v));
+        } else {
+            const inp = $('input[type="range"]', wrap);
+            const valBtn = $('.sl-v', wrap);
+            if (inp) {
+                inp.value = v;
+                inp.style.setProperty('--p', (((v - o.min) / (o.max - o.min)) * 100) + '%');
             }
-        } else if (o.type === 'select') $$('.seg button', wrap).forEach(b => b.classList.toggle('on', b.dataset.v === v));
-        else {
-            const r = $('input', wrap);
-            if (document.activeElement !== r) r.value = v;
-            r.style.setProperty('--p', pct(v, o) + '%');
-            const val = $('.sl-v', wrap);
-            val.textContent = valueLabel(o, v);
-            val.classList.toggle('chg', !same(v, o.def));
+            if (valBtn) {
+                valBtn.textContent = fmt(v);
+                valBtn.classList.toggle('chg', Math.abs(v - o.def) > 1e-6);
+            }
         }
     }
-    function badges(o) {
-        let h = '';
-        if (o.hotkey) h += tt('<kbd title="Клавиша в игре">', '<kbd title="Key in game">') + esc(o.hotkey) + '</kbd>';
-        if (o.cost) h += tt('<span class="chip cost" title="Цена на видеокарте">', '<span class="chip cost" title="GPU cost">') + esc(o.cost) + '</span>';
-        if (o.shaders) h += tt('<span class="chip shd" title="Нужны шейдеры CryMT">шейдеры</span>', '<span class="chip shd" title="Needs CryMT shaders">shaders</span>');
-        if (o.expert) h += tt('<span class="chip exp" title="Для энтузиастов">тонкая</span>', '<span class="chip exp" title="For enthusiasts">fine-tuning</span>');
-        return h;
-    }
-    const meter = ms => '<span class="meter"><i style="width:' + Math.min(100, (ms / MS_SCALE) * 100) + '%"></i></span>';
 
-    // ---------------------------------------------------------------- title bar and tabs
-    const TABS = () => [['home', tt('Главная', 'Home')], ['adv', tt('Настройки', 'Settings')], ['keys', tt('Клавиши', 'Keys')], ['news', tt('Обновления', 'Updates')]];
+    // ---------------------------------------------------------------- chrome / header
+    const TABS = () => [
+        ['home', tt('Главная', 'Home')],
+        ['adv', tt('Настройки', 'Settings')],
+        ['keys', tt('Клавиши', 'Keys')],
+        ['news', tt('Обновления', 'Updates')],
+    ];
+
     function buildTabs() {
         const tabs = $('#tabs');
         tabs.innerHTML = '';
-        TABS().forEach(([id, label]) => {
-            const b = el('button', 'tab', '<span>' + esc(label) + '</span>');
+        TABS().forEach(([id, lbl]) => {
+            const b = el('button', 'tab' + (S.tab === id ? ' on' : ''), esc(lbl));
             b.type = 'button';
             b.dataset.tab = id;
-            b.setAttribute('role', 'tab');
             b.addEventListener('click', () => showTab(id));
             tabs.append(b);
         });
     }
+
+    function buildSwatches() {
+        const sw = $('#swatches');
+        sw.innerHTML = '<span>' + tt('Цвет', 'Hue') + '</span>';
+        const titles = {
+            emerald: tt('Изумруд (CryMT)', 'Emerald (CryMT)'),
+            green: tt('Зелёный (Crysis)', 'Green (Crysis)'),
+            amber: tt('Жёлтый (Crysis)', 'Amber (Crysis)'),
+            blue: tt('Голубой (Crysis)', 'Blue (Crysis)'),
+            white: tt('Белый (Crysis)', 'White (Crysis)'),
+        };
+        THEMES.forEach(t => {
+            const b = el('button', 'sw' + (theme === t ? ' on' : ''));
+            b.type = 'button';
+            b.dataset.t = t;
+            b.title = titles[t];
+            b.addEventListener('click', () => switchTheme(t));
+            sw.append(b);
+        });
+    }
+
     function buildHeader() {
         buildTabs();
+        buildSwatches();
         const langSeg = seg(LANGS, lang, l => switchLang(l));
         langSeg.id = 'langSeg';
         $('#langSeg').replaceWith(langSeg);
-        // The header is the window's title bar: dragging its empty parts moves the window.
+
         $('.top').addEventListener('mousedown', e => {
-            if (e.button === 0 && !e.target.closest('button, input, a, [role="button"]')) { e.preventDefault(); host.drag(); }
+            if (e.button === 0 && !e.target.closest('button, input, select, a, [role="button"]')) { e.preventDefault(); host.drag(); }
         });
-        $('.top').addEventListener('dblclick', e => { if (!e.target.closest('button, input, a, select, [role="button"]')) host.max(); });
+        $('.top').addEventListener('dblclick', e => {
+            if (!e.target.closest('button, input, select, a, [role="button"]')) host.max();
+        });
         $$('.grips i').forEach(g => g.addEventListener('mousedown', e => { if (e.button === 0) { e.preventDefault(); host.resize(g.dataset.e); } }));
         $('#winMax').addEventListener('click', host.max);
         $('#winMin').addEventListener('click', host.min);
@@ -558,12 +651,21 @@
         $('#play').addEventListener('click', () => { if (!S.busy) host.play(); });
         document.documentElement.classList.toggle('in-host', !!wv);
     }
-    // A language switch: every view is drawn again in the other language; the window gets it for its own messages.
+
+    function switchTheme(t) {
+        if (!THEMES.includes(t) || t === theme) return;
+        theme = t;
+        saveLocal();
+        host.saveSoon();
+        applyChrome();
+    }
+
     function switchLang(l) {
         if (l === lang) return;
         setLang(l);
-        save();
-        applyLangChrome();
+        saveLocal();
+        host.saveSoon();
+        applyChrome();
         buildTabs();
         buildHome();
         buildAdv();
@@ -571,464 +673,462 @@
         buildNews();
         showTab(S.tab);
     }
-    function applyLangChrome() {
+
+    const isWars = () => !!(C.STATUS && C.STATUS.wars);
+    const gameName = () => isWars() ? 'Crysis Wars 1.5' : 'Crysis 1.2.1';
+    const bench = () => (isWars() && C.BENCH_WARS ? C.BENCH_WARS : C.BENCH);
+
+    function applyChrome() {
         document.documentElement.lang = lang;
+        document.documentElement.dataset.theme = theme;
+        $('#brandVer').textContent = C.STATUS.installed ? 'v' + C.STATUS.installed : 'v22';
+        $('#brandSub').textContent = gameName() + ' · 64-bit';
+        $$('#swatches .sw').forEach(b => b.classList.toggle('on', b.dataset.t === theme));
         $$('#langSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === lang));
-        $('.brand-sub').textContent = tt('MT · DirectX 12 · DLAA · GI для ', 'MT · DirectX 12 · DLAA · GI for ') + gameName();
         $('#winMin').title = tt('Свернуть', 'Minimize');
         $('#winMax').title = document.documentElement.classList.contains('maxed') ? tt('Восстановить', 'Restore') : tt('Развернуть', 'Maximize');
         $('#winClose').title = tt('Закрыть', 'Close');
         send('lang\n' + lang);
     }
+
     function showTab(id) {
         S.tab = id;
-        save();
+        saveLocal();
         $$('.tab').forEach(b => b.classList.toggle('on', b.dataset.tab === id));
         $$('.view').forEach(v => v.classList.toggle('on', v.id === 'view-' + id));
         sync();
     }
 
-    // ---------------------------------------------------------------- home (presets)
-    // The game this CryMT folder serves (STATUS.wars: Crysis Wars 6729, CryMT_Wars.dll) and its own numbers.
-    function isWars() { return !!(C.STATUS && C.STATUS.wars); }
-    function gameName() { return isWars() ? 'Crysis Wars 1.5' : 'Crysis 1.2.1'; }
-    function bench() { return isWars() && C.BENCH_WARS ? C.BENCH_WARS : C.BENCH; }
-    // The author's FPS for a preset on each test (BENCH / BENCH_WARS in options.js): average, + the change against vanilla.
-    function benchBlock(p) {
-        const B = bench(), base = B.fps.vanilla;
-        // The DX12 card measures what it runs: DLAA's figures where Auto or DLAA gives DLAA (an RTX card).
-        const key = p.id === 'dx12' && C.STATUS.dlss && MODES.dlaaMode(presetValues(p)) && B.fps.dlaa ? 'dlaa' : p.id;
-        const mine = B.fps[key];
-        if (!mine) return '';
-        return '<div class="bench">' + B.tests.map(t => {
-            const v = mine[t.id], b = base && base[t.id];
-            if (!v) return '<div title="' + esc(t.hint) + '"><span>' + esc(t.label) + '</span><b>—</b></div>';
-            const gain = b && p.id !== 'vanilla' ? Math.round((v[0] / b[0] - 1) * 100) : null;
-            return '<div title="' + esc(t.hint + (v[1] ? ' · ' + tt('мин.', 'min') + ' ' + fmt(v[1]) : '')) + '"><span>' + esc(t.label) + '</span><b>' + Math.round(v[0]) +
-                (gain === null ? '' : '<i class="' + (gain >= 0 ? 'up' : 'down') + '">' + (gain >= 0 ? '+' : '') + gain + '%</i>') + '</b></div>';
-        }).join('') + '</div>';
-    }
-
-    // The anti-aliasing at the foot of a preset card (2026-11-20, the user: on the card itself, and good-looking): the
-    // DirectX 12 cards pick it from a grid of chips (aaMode, a personal option: it stays with whichever card is picked),
-    // with what Auto turns into on this card and the cost; Vanilla and MT name the game's own (MSAA, edge blur).
-    const AA_CHIP = () => ({auto: tt('Авто', 'Auto'), dlaa: 'DLAA', fsr: 'FSR', taa: 'TAA', smaat2x: 'T2x', edge: 'EdgeAA', off: tt('Выкл', 'Off')});
-    const AA_LINE = () => ({
-        auto: C.STATUS.dlss ? tt('DLAA на этой видеокарте RTX', 'DLAA on this RTX card') : tt('SMAA T2x: для DLAA нужна NVIDIA RTX', 'SMAA T2x: DLAA needs an NVIDIA RTX'),
-        dlaa: C.STATUS.dlss ? tt('NVIDIA DLAA — лучшее качество', 'NVIDIA DLAA: the best quality') : tt('Нужна NVIDIA RTX — без неё «Авто»', 'Needs an NVIDIA RTX, else Auto'),
-        fsr: tt('AMD FSR 3.1, на Radeon RX 6000+ сам станет FSR 4', 'AMD FSR 3.1; FSR 4 by itself on Radeon RX 6000+'),
-        taa: tt('TAA CryMT: почти как DLAA, чуть мягче', 'CryMT\'s TAA: nearly DLAA, a little softer'),
-        smaat2x: tt('Ровные края за два кадра, листва мерцает', 'Clean edges over two frames, foliage flickers'),
-        edge: tt('Размытие краёв самой игры', 'The game\'s own edge blur'),
-        off: tt('Без сглаживания', 'No anti-aliasing'),
-    });
-    const aaAutoTo = () => (C.STATUS.dlss ? 'DLAA' : 'SMAA T2x');
-    function aaBlock(p) {
-        const box = el('div', 'card-aa');
-        box.dataset.p = p.id;
-        box.append(el('div', 'card-aa-head', '<span>' + esc(tt('Сглаживание', 'Anti-aliasing')) + '</span><b></b>'));
-        if (MODES.dx12Mode(p.values) && byId.aaMode) {
-            const chips = el('div', 'aa-chips');
-            byId.aaMode.choices.forEach(c => {
-                const b = el('button', 'aa-chip', '<span>' + esc(AA_CHIP()[c.v] || c.label) + '</span><i></i>');
-                b.type = 'button';
-                b.dataset.v = c.v;
-                b.title = c.desc || '';
-                b.addEventListener('click', () => set('aaMode', c.v));
-                chips.append(b);
-            });
-            ['click', 'keydown'].forEach(ev => chips.addEventListener(ev, e => e.stopPropagation()));
-            box.append(chips);
-        }
-        box.append(el('div', 'card-aa-desc'));
-        return box;
-    }
-    function syncAa() {
-        const o = byId.aaMode;
-        if (!o) return;
-        const v = S.values.aaMode, line = AA_LINE(), chip = AA_CHIP();
-        const cost = x => { const ms = o.ms(x); return ms ? '≈ ' + fmt(ms) + tt(' мс', ' ms') : '—'; };
-        $$('#view-home .card-aa').forEach(box => {
-            const p = C.PRESETS.find(x => x.id === box.dataset.p);
-            const dx12 = p && MODES.dx12Mode(p.values);
-            $('.card-aa-head b', box).textContent = !dx12 ? (p && p.id === 'mt' ? tt('MSAA игры', 'the game\'s MSAA') : tt('игры', 'the game\'s'))
-                : (v === 'auto' ? aaAutoTo() : (o.choices.find(c => c.v === v) || {label: v}).label) + (v === 'off' || v === 'edge' ? '' : ' · ' + cost(v));
-            $$('.aa-chip', box).forEach(b => {
-                const x = b.dataset.v;
-                b.classList.toggle('on', x === v);
-                b.classList.toggle('na', x === 'dlaa' && !!C.STATUS.gpu && !C.STATUS.dlss);
-                $('i', b).textContent = x === 'auto' ? '→ ' + (C.STATUS.dlss ? 'DLAA' : 'T2x') : x === 'edge' ? tt('игры', 'game') : x === 'off' ? '—' : fmt(o.ms(x)) + tt(' мс', ' ms');
-                b.setAttribute('aria-pressed', x === v ? 'true' : 'false');
-            });
-            $('.card-aa-desc', box).textContent = dx12 ? line[v] || '' : p && p.id === 'mt'
-                ? tt('Из настроек игры: MSAA и размытие краёв', 'From the game\'s options: MSAA and the edge blur')
-                : tt('Как в настройках игры', 'As in the game\'s options');
-        });
-    }
-
+    // ---------------------------------------------------------------- home
     function buildHome() {
-        const v = $('#view-home');
-        v.innerHTML = tt('<div class="home-head"><h2>Режим запуска</h2><p>Выберите готовый набор. Всё тонкое — во вкладке «Настройки», ', '<div class="home-head"><h2>Launch mode</h2><p>Pick a ready-made set. Everything finer is on the Settings tab, ') +
-            tt('там же подсказки, что за что отвечает.</p></div>', 'with explanations of what each option does.</p></div>');
-        const grid = el('div', 'presets');
-        C.PRESETS.forEach((p, i) => {
-            const pv = presetValues(p);
-            const ms = loadMs(pv);
+        const root = $('#view-home');
+        root.innerHTML =
+            '<div class="home-head"><h2>' + tt('Режим запуска', 'Launch mode') + '</h2>' +
+            '<p>' + tt('Выберите базовый режим — сглаживание и параметры эффектов настраиваются ниже.', 'Select a base mode — anti-aliasing and effects are configured below.') + '</p></div>' +
+            '<div class="presets" id="presetGrid"></div>' +
+            '<div class="deck">' +
+              '<div class="panel cut deck-box" id="deckLeft"></div>' +
+              '<div class="panel cut deck-box" id="deckRight"></div>' +
+            '</div>';
+
+        const grid = $('#presetGrid', root);
+        C.PRESETS.forEach((p, idx) => {
             const card = el('div', 'card panel cut');
-            card.dataset.p = p.id;
-            card.tabIndex = 0;
-            card.setAttribute('role', 'button');
+            card.dataset.preset = p.id;
             card.innerHTML =
-                '<div class="card-top"><span class="card-idx">' + String(i + 1).padStart(2, '0') + '</span><span class="card-tag">' + esc(p.tag) + '</span></div>' +
+                '<div class="card-top"><span class="card-idx">' + String(idx + 1).padStart(2, '0') + '</span><span class="card-tag">' + esc(p.tag) + '</span></div>' +
                 '<div class="card-name">' + esc(p.label) + '</div>' +
                 '<div class="card-text">' + esc(p.text) + '</div>' +
-                '<ul class="feats">' + FEATURES().map(([n, f]) => '<li class="' + (f(pv) ? 'on' : '') + '"><i></i>' + esc(n) + '</li>').join('') + '</ul>' +
-                tt('<div class="card-meta card-gpu"><span>Видеокарта</span><b>', '<div class="card-meta card-gpu"><span>GPU</span><b>') + (ms ? '≈ ' + fmt(ms) + tt(' мс', ' ms') : '—') + '</b></div>' + meter(ms) +
-                tt('<div class="card-meta"><span>Шейдеры</span><b>', '<div class="card-meta"><span>Shaders</span><b>') + esc(p.shaders) + '</b></div>' +
-                benchBlock(p) +
-                '<div class="card-badge"></div>';
-            const pick = () => {
-                const cur = currentPreset(S.values);
-                if (cur.preset === p && cur.diff === 0) return;
-                const custom = cur.diff > 0 || !cur.preset;
-                setValues(presetValues(p), custom ? tt('Режим «', 'Mode «') + p.label + tt('»: свои настройки сброшены', '»: your own settings were reset') : null);
-            };
-            card.addEventListener('click', pick);
-            card.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); } });
-            // Every card ends with its anti-aliasing (aaBlock); the Full preset's quality switches (GI, reflections) follow.
-            // A click on them does not pick the card (they apply to it whenever it is picked: personal options).
-            card.insertBefore(aaBlock(p), $('.card-badge', card));
-            if (p.id === 'full') {
-                const q = el('div', 'card-q');
-                [byId.giQuality, byId.reflQuality].filter(Boolean).forEach(o => {
-                    const row = el('div', 'card-q-row');
-                    row.dataset.o = o.id;
-                    row.append(el('span', 'card-q-label', esc(o.label)), control(o));
-                    q.append(row);
-                });
-                ['click', 'keydown'].forEach(ev => q.addEventListener(ev, e => e.stopPropagation()));
-                card.insertBefore(q, $('.card-badge', card));
-            }
+                '<div class="pills">' + p.pills.map(([k, on]) => '<span class="pill' + (on ? ' on' : '') + '">' + esc(k) + '</span>').join('') + '</div>' +
+                '<div class="card-foot">' +
+                  '<div class="card-stat"><span>' + tt('Нагрузка GPU', 'GPU load') + '</span><b></b></div>' +
+                  '<span class="meter"><i></i></span>' +
+                  '<div class="card-state"></div>' +
+                '</div>';
+            card.addEventListener('click', () => pickPreset(p));
             grid.append(card);
         });
-        v.append(grid);
-        v.append(el('div', 'bench-note', esc(tt('FPS — замер автора, второй из двух проходов: ', 'FPS: the author\'s measurement, second of two passes: ') + bench().system +
-            tt('. У вас будет по-другому.', '. Yours will differ.'))));
-        const low = el('div', 'home-low');
-        low.append(el('div', 'panel cut detail'));
-        const quick = el('div', 'panel cut quick');
-        quick.append(el('h3', null, tt('Игра и окно', 'Game and window')));
-        // The personal switches in groups, two columns (the user, 2026-11-15: one long column pushed the page down and left
-        // the panel beside it half empty). GI quality and reflections are on the Full card, not here again; a personal
-        // option no group names goes under "Launch".
-        const groups = [
-            [tt('Изображение', 'Picture'), ['fpsLimit']],
-            [tt('Окно и управление', 'Window and controls'), ['borderless', 'pause', 'keys', 'overlay']],
-            [tt('Запуск', 'Launch'), ['mod', 'modShaders', 'editorCryMT', 'afterStart']],
-        ];
-        const placed = new Set(['aaMode', 'giQuality', 'reflQuality'].concat(...groups.map(g => g[1])));
-        PERSONAL.filter(id => !placed.has(id)).forEach(id => groups[2][1].push(id));
-        const cols = el('div', 'quick-cols');
-        const colA = el('div', 'quick-col'), colB = el('div', 'quick-col');
-        groups.forEach(([title, ids], gi) => {
-            const box = el('div', 'quick-group');
-            box.append(el('div', 'quick-sub', esc(title)));
-            ids.filter(id => byId[id] && !byId[id].expert).forEach(id => box.append(optRow(byId[id], true)));
-            (gi < 2 ? colA : colB).append(box);
+
+        const left = $('#deckLeft', root);
+        left.innerHTML =
+            '<div class="deck-head"><h3>' + tt('Параметры режима', 'Mode settings') + '</h3><span id="deckLeftMode"></span></div>' +
+            '<div class="aa-strip">' +
+              '<div class="aa-label"><span>' + tt('Сглаживание', 'Anti-aliasing') + '</span><b id="aaValLabel"></b></div>' +
+              '<div class="aa-row" id="aaRow"></div>' +
+              '<div class="aa-hint" id="aaHint"></div>' +
+            '</div>' +
+            '<div class="q-grid" id="qGrid"></div>' +
+            '<button type="button" class="perf-toggle" id="perfBtn"><span>' + tt('Оценка нагрузки GPU и замеры FPS (2560×1440)', 'GPU cost breakdown & FPS bench (2560x1440)') + '</span><b id="perfSummary"></b></button>' +
+            '<div class="perf-drawer" id="perfDrawer"></div>' +
+            '<ul class="home-notes" id="homeNotes"></ul>';
+
+        const aaRow = $('#aaRow', left);
+        byId.aaMode.choices.forEach(c => {
+            const b = el('button', 'aa-btn');
+            b.type = 'button';
+            b.dataset.v = c.v;
+            b.addEventListener('click', () => set('aaMode', c.v));
+            aaRow.append(b);
         });
-        cols.append(colA, colB);
-        quick.append(cols);
-        const btns = el('div', 'quick-btns');
-        const adv = el('button', 'btn ghost', tt('Тонкая настройка', 'Fine-tuning'));
-        adv.addEventListener('click', () => showTab('adv'));
-        const mods = el('button', 'btn ghost', tt('Папка Mods', 'Mods folder'));
-        mods.addEventListener('click', () => host.open('mods'));
-        // Shown only when the window finds Bin64\Editor.exe (syncHome).
-        const ed = el('button', 'btn ghost editor', tt('Редактор', 'Editor'));
-        ed.addEventListener('click', () => { if (!S.busy) host.editor(); });
-        btns.append(adv, mods, ed);
-        quick.append(btns);
-        low.append(quick);
-        v.append(low);
+
+        const qGrid = $('#qGrid', left);
+        ['giQuality', 'waterFluid', 'vfogVolumes'].forEach(id => {
+            const o = byId[id];
+            const item = el('div', 'q-item');
+            item.dataset.id = id;
+            item.title = o.hint;
+            item.innerHTML = '<span>' + esc(o.label) + '</span>';
+            item.append(makeControl(o, true));
+            qGrid.append(item);
+        });
+
+        $('#perfBtn', left).addEventListener('click', () => {
+            S.perfOpen = !S.perfOpen;
+            saveLocal();
+            syncHome();
+        });
+
+        const right = $('#deckRight', root);
+        right.innerHTML =
+            '<div class="deck-head"><h3>' + tt('Запуск и моды', 'Launch & mods') + '</h3><span>' + esc(gameName()) + ' · x64</span></div>' +
+            '<div class="quick-cols">' +
+              '<div><div class="qgroup-title">' + tt('Игра и окно', 'Game & window') + '</div><div id="qColA"></div></div>' +
+              '<div><div class="qgroup-title">' + tt('Моды и редактор', 'Mods & editor') + '</div><div id="qColB"></div></div>' +
+            '</div>' +
+            '<div class="quick-btns">' +
+              '<button type="button" class="btn ghost" id="btnAdv">' + tt('Все настройки', 'All settings') + '</button>' +
+              '<button type="button" class="btn ghost" id="btnMods">' + tt('Папка Mods', 'Mods folder') + '</button>' +
+              '<button type="button" class="btn" id="btnEditor">' + tt('Редактор', 'Editor') + '</button>' +
+            '</div>';
+
+        ['fpsLimit', 'borderless', 'pause', 'keys', 'overlay'].forEach(id => {
+            const o = byId[id];
+            const row = el('div', 'qrow');
+            row.dataset.id = id;
+            row.title = o.hint;
+            row.innerHTML = '<span>' + esc(o.label) + '</span>';
+            row.append(makeControl(o, true));
+            $('#qColA', right).append(row);
+        });
+        ['mod', 'modShaders', 'editorCryMT', 'afterStart'].forEach(id => {
+            const o = byId[id];
+            const row = el('div', 'qrow');
+            row.dataset.id = id;
+            row.title = o.hint;
+            row.innerHTML = '<span>' + esc(o.label) + '</span>';
+            row.append(makeControl(o, true));
+            $('#qColB', right).append(row);
+        });
+
+        $('#btnAdv', right).addEventListener('click', () => showTab('adv'));
+        $('#btnMods', right).addEventListener('click', () => host.open('mods'));
+        $('#btnEditor', right).addEventListener('click', () => { if (!S.busy) host.editor(); });
     }
+
     function syncHome() {
-        const cur = currentPreset(S.values);
-        $$('#view-home .card').forEach(c => {
-            const mine = cur.preset && cur.preset.id === c.dataset.p;
-            c.classList.toggle('on', !!mine);
-            $('.card-badge', c).innerHTML = mine ? (cur.diff ? tt('выбрано · изменено: ', 'selected · changed: ') + cur.diff : tt('выбрано', 'selected')) : '';
-            // The quality switches change the card's GPU load: its figure and meter follow them.
-            const p = C.PRESETS.find(x => x.id === c.dataset.p);
-            const gpu = $('.card-gpu b', c);
-            if (p && gpu) {
-                const ms = loadMs(presetValues(p));
-                gpu.textContent = ms ? '≈ ' + fmt(ms) + tt(' мс', ' ms') : '—';
-                const bar = $('.meter i', c);
-                if (bar) bar.style.width = Math.min(100, (ms / MS_SCALE) * 100) + '%';
-            }
-        });
-        $$('#view-home .card-q-row').forEach(r => syncControl($('.ctl', r), byId[r.dataset.o]));
-        syncAa();
+        const root = $('#view-home');
         const vals = S.values;
-        const rows = C.OPTIONS.filter(o => o.ms && !blocker(o, vals) && o.ms(vals[o.id]) > 0);
-        const ms = loadMs(vals);
+        const cur = currentPreset(vals);
+        const dx12 = MODES.dx12Mode(vals);
+        const giActive = dx12 && vals.gi && !modGiOff(vals);
+
+        $$('#presetGrid .card', root).forEach(card => {
+            const p = C.PRESETS.find(x => x.id === card.dataset.preset);
+            const pv = presetValues(p, vals);
+            const ms = loadMs(pv);
+            const isCur = cur.preset && cur.preset.id === p.id;
+            card.classList.toggle('on', isCur);
+            $('.card-stat b', card).textContent = ms ? '≈ ' + fmt(ms) + tt(' мс', ' ms') : '—';
+            $('.meter i', card).style.width = Math.min(100, (ms / MS_SCALE) * 100) + '%';
+            $('.card-state', card).textContent = isCur
+                ? (cur.diff ? tt('● Изменено (', '● Modified (') + cur.diff + ')' : tt('● Выбрано', '● Selected'))
+                : '';
+        });
+
+        $('#deckLeftMode', root).textContent = cur.preset ? cur.preset.label : tt('Свои настройки', 'Custom');
+
+        const curAa = byId.aaMode.choices.find(c => c.v === vals.aaMode) || byId.aaMode.choices[0];
+        $('#aaValLabel', root).textContent = dx12 ? curAa.label : tt('MSAA из настроек игры', 'In-game MSAA');
+        $$('#aaRow .aa-btn', root).forEach(b => {
+            const c = byId.aaMode.choices.find(x => x.v === b.dataset.v);
+            const cost = byId.aaMode.ms(c.v);
+            b.classList.toggle('on', dx12 && vals.aaMode === c.v);
+            b.disabled = !dx12;
+            b.innerHTML = '<span>' + esc(c.label) + '</span><i>' +
+                (c.v === 'auto' ? (C.STATUS.dlss ? 'DLAA' : 'FSR') : (cost ? fmt(cost) + tt(' мс', ' ms') : '—')) + '</i>';
+        });
+        $('#aaHint', root).textContent = dx12
+            ? curAa.desc
+            : tt('В режиме без DirectX 12 работает штатный MSAA или выкл из настроек Crysis.', 'Outside DirectX 12, stock MSAA/Off from Crysis settings applies.');
+
+        const qGrid = $('#qGrid', root);
+        qGrid.style.display = giActive ? 'grid' : 'none';
+        if (giActive) $$('.ctl', qGrid).forEach(syncControl);
+
+        $$('#deckRight .qrow', root).forEach(row => {
+            const o = byId[row.dataset.id];
+            if (o.id === 'mod') {
+                const sel = $('.ctl-select', row);
+                if (sel) {
+                    const prev = sel.value;
+                    sel.innerHTML = '';
+                    o.choices.forEach(c => {
+                        const op = document.createElement('option');
+                        op.value = c.v;
+                        op.textContent = c.label;
+                        sel.append(op);
+                    });
+                    sel.value = vals.mod || prev || '';
+                }
+            }
+            const b = blocker(o, vals);
+            row.style.opacity = b ? '0.52' : '';
+            syncControl($('.ctl', row));
+        });
+
+        const editorBtn = $('#btnEditor', root);
+        if (editorBtn) {
+            editorBtn.disabled = S.busy;
+            editorBtn.textContent = S.busy ? tt('Запуск…', 'Starting…') : tt('Редактор', 'Editor');
+        }
+
+        const totalMs = loadMs(vals);
+        $('#perfSummary', root).textContent = '≈ ' + fmt(totalMs) + tt(' мс ', ' ms ') + (S.perfOpen ? '▲' : '▼');
+        const drawer = $('#perfDrawer', root);
+        drawer.classList.toggle('open', !!S.perfOpen);
+        if (S.perfOpen) {
+            const activeCosts = C.OPTIONS.filter(o => o.ms && !blocker(o, vals) && o.ms(vals[o.id]) > 0);
+            const B = bench(), base = B.fps.vanilla;
+            let bKey = cur.preset ? cur.preset.id : 'full';
+            if (bKey === 'dx12' && C.STATUS.dlss && MODES.dlaaMode(vals) && B.fps.dlaa) bKey = 'dlaa';
+            const curBench = B.fps[bKey] || null;
+            drawer.innerHTML =
+                '<div class="perf-col"><h4>' + tt('Проходы на GPU (1440p)', 'GPU pass breakdown (1440p)') + '</h4>' +
+                (activeCosts.length
+                    ? activeCosts.map(o => '<div class="kv-line"><span>' + esc(o.label) + '</span><b>' + fmt(o.ms(vals[o.id])) + tt(' мс', ' ms') + '</b></div>').join('')
+                    : '<div class="kv-line"><span>' + tt('Доп. нагрузка CryMT', 'CryMT GPU overhead') + '</span><b>' + tt('0 мс', '0 ms') + '</b></div>') +
+                '</div>' +
+                '<div class="perf-col"><h4>' + esc(tt('Замер автора (', 'Author bench (') + B.system.split('·')[1].trim() + ')') + '</h4>' +
+                B.tests.map(t => {
+                    const v = curBench && curBench[t.id];
+                    const b = base && base[t.id];
+                    if (!v) return '<div class="kv-line"><span>' + esc(t.label) + '</span><b>—</b></div>';
+                    const avg = Math.round(v[0]);
+                    const g = bKey === 'vanilla' || !b || !b[0] ? null : Math.round((v[0] / b[0] - 1) * 100);
+                    return '<div class="kv-line" title="' + esc(t.hint) + '"><span>' + esc(t.label) + '</span><b>' + avg + ' FPS' +
+                        (g === null ? '' : '<i class="' + (g >= 0 ? 'up' : 'down') + '">' + (g >= 0 ? '+' : '') + g + '%</i>') + '</b></div>';
+                }).join('') + '</div>';
+        }
+
         const notes = [];
-        if (vals.mode === 'off') notes.push(tt('CryMT не загружается: игра запускается как есть, со своими настройками.', 'CryMT is not loaded: the game starts as it is, with its own settings.'));
-        if (MODES.mtMode(vals)) notes.push(tt('Многопоточность ускоряет процессорную часть кадра; на видеокарту не влияет.', 'Multithreading speeds up the CPU part of the frame; it does not change the GPU load.'));
-        if (MODES.dlaaMode(vals) && C.STATUS.gpu && !C.STATUS.dlss)
-            notes.push(tt('Видеокарта ', 'The graphics card ') + C.STATUS.gpu + tt(' не поддерживает DLAA (нужна NVIDIA RTX): сглаживает SMAA T2x, остальное работает. FSR или TAA — в «Сглаживании».', ' has no DLAA (it needs an NVIDIA RTX): SMAA T2x smooths instead, the rest works. FSR or TAA: in "Anti-aliasing".'));
         const mod = modOf(vals);
         if (mod) {
-            notes.push(tt('Мод «', 'Mod «') + mod.name + tt('»: игра запускается с -mod ', '»: the game starts with -mod ') + mod.name +
-                (mod.dll ? tt('. У мода своя DLL игры — CryMT с ней работает.', '. It has its own game DLL; CryMT works with it.') : '.'));
-            if (modGiRisk(vals))
-                notes.push(tt('Мод меняет шейдеры, которые правит GI, а GI включён на ваш риск («GI с модом, у которого свои шейдеры GI»): GI виден только там, где мод не заменил шейдеры, возможны ошибки картинки.', 'The mod changes the shaders the GI patches and the GI is on at your own risk ("GI with a mod that has its own GI shaders"): the GI shows only where the mod kept the shaders, the picture can break.'));
-            else if (mod.gi && MODES.dx12Mode(vals) && vals.gi)
-                notes.push(tt('Мод меняет шейдеры, которые правит GI: с ним GI выключается (-crymt-gi=0), остальное работает. Запустить с GI на свой риск: «GI с модом, у которого свои шейдеры GI».', 'The mod changes the shaders the GI patches: with it the GI is off (-crymt-gi=0), the rest works. To start it with the GI at your own risk: "GI with a mod that has its own GI shaders".'));
-            else if (mod.shaders && featureOn('gi', vals))
-                notes.push(tt('Мод меняет шейдеры (не те, что правит GI). Если картинка сломается — «MT + DLAA».', 'The mod changes shaders (not the ones the GI patches). If the image breaks, use «MT + DLAA».'));
-            if (mod.dll32) notes.push(tt('У мода только 32-битная DLL (Bin32): в 64-битной игре его код не загрузится.', 'The mod has only a 32-bit DLL (Bin32): its code does not load in the 64-bit game.'));
-        } else if (vals.mod) notes.push(tt('Мода «', 'The mod «') + vals.mod + tt('» нет в папке Mods — запуск без мода.', '» is not in the Mods folder: starting without a mod.'));
-        if (msaaOff(vals))
-            notes.push(tt('В настройках игры включено сглаживание MSAA', 'The game\'s MSAA anti-aliasing is on') + ' (' + C.STATUS.msaa + '). ' +
-                       tt('В режимах с DirectX 12 оно пока не поддерживается и выключается при запуске — там сглаживает CryMT («Сглаживание»). В режимах «Ваниль» и «Многопоточность» работает как обычно.',
-                          'The DirectX 12 modes do not support it yet and turn it off at start: CryMT\'s anti-aliasing works there ("Anti-aliasing"). In the Vanilla and Multithreading modes it works as usual.'));
-        if (shadersNeeded(vals)) notes.push(tt('GI ставит 5 файлов шейдеров (Game\\zzCryMT.pak). Со сторонними шейдерами GI не совместим — для них «Только MT» или «MT + DLAA».', 'GI installs 5 shader files (Game\\zzCryMT.pak). It does not work with third-party shaders — use «MT only» or «MT + DLAA» with them.'));
-        $('#view-home .detail').innerHTML =
-            tt('<h3>Сейчас: ', '<h3>Now: ') + esc(cur.preset ? cur.preset.label : tt('свои настройки', 'own settings')) + (cur.diff ? tt(' <span class="chip">изменено: ', ' <span class="chip">changed: ') + cur.diff + '</span>' : '') + '</h3>' +
-            '<div class="cost-list">' + rows.map(o => '<div><span>' + esc(o.label) + (o.type === 'select' ? ' · ' + esc(valueLabel(o, vals[o.id])) : '') +
-                '</span><b>' + fmt(o.ms(vals[o.id])) + tt(' мс</b></div>', ' ms</b></div>')).join('') +
-            tt('<div class="total"><span>Итого на видеокарте</span><b>', '<div class="total"><span>Total on the GPU</span><b>') + (ms ? '≈ ' + fmt(ms) + tt(' мс', ' ms') : '0') + '</b></div></div>' +
-            tt('<p class="fine">Оценка по замерам автора, 2560×1440: разница кадра между пресетами. При 60 FPS кадр — 16.7 мс.</p>', '<p class="fine">Estimate from the author\'s measurements, 2560×1440: frame time differences between presets. At 60 FPS a frame is 16.7 ms.</p>') +
-            '<ul class="notes">' + notes.map(n => '<li>' + esc(n) + '</li>').join('') + '</ul>';
-        $$('#view-home .quick .opt[data-id]').forEach(syncRow);
-        const edBtn = $('#view-home .quick .editor');
-        edBtn.hidden = !C.STATUS.editor;
-        edBtn.title = editorCryMT(vals)
-            ? tt('Sandbox Editor из Mod SDK с выбранным модом и CryMT (DirectX 12, GI). Без CryMT: выключите «Редактор с CryMT».',
-                 'The Mod SDK\'s Sandbox Editor with the chosen mod and CryMT (DirectX 12, GI). Without CryMT: turn off "Editor with CryMT".')
-            : tt('Sandbox Editor из Mod SDK с выбранным модом, без CryMT', 'The Mod SDK\'s Sandbox Editor with the chosen mod, without CryMT');
+            if (mod.sdk) {
+                notes.push([false, mod.name + tt(': использует CryMT Shader SDK — эффекты работают без конфликта.', ': uses CryMT Shader SDK — effects run without conflicts.')]);
+                if (mod.off && mod.off.length) {
+                    notes.push([true, mod.name + tt(': отключено автором мода: ', ': disabled by mod manifest: ') + mod.off.join(', ')]);
+                }
+            } else if (modGiOff(vals) && dx12 && vals.gi) {
+                notes.push([true, mod.name + tt(': меняет шейдеры игры — GI автоматически выключен во избежание артефактов.', ': overrides game shaders — GI auto-disabled to avoid visual glitches.')]);
+            } else if (modGiRisk(vals)) {
+                notes.push([true, mod.name + tt(': GI принудительно включён поверх чужих шейдеров на ваш риск.', ': GI forced over non-SDK mod shaders at your own risk.')]);
+            }
+        }
+        if (msaaOff(vals)) notes.push([true, tt('MSAA из настроек игры автоматически выключен (в DirectX 12 используйте сглаживание выше).', 'In-game MSAA is disabled in DX12 mode (pick anti-aliasing above).')]);
+        if (dx12 && vals.gi && vals.reflQuality === 'normal') notes.push([true, tt('Выбран режим отражений «Воксели» — PBR-материалы отключены (переключите в PBR и отражения).', 'Reflections set to Voxels — PBR materials inactive (change in PBR & reflections).')]);
+        if (giActive) notes.push([false, tt('Подключается пакет шейдеров Game\\zzCryMT.pak (24 файла CryFX + CryMT Shader SDK).', 'Mounts Game\\zzCryMT.pak shader patch (24 CryFX files + CryMT Shader SDK).')]);
+        $('#homeNotes', root).innerHTML = notes.map(([w, txt]) => '<li' + (w ? ' class="warn"' : '') + '>' + esc(txt) + '</li>').join('');
     }
 
-    // ---------------------------------------------------------------- advanced
-    function optRow(o, compact) {
-        const row = el('div', 'opt' + (compact ? ' compact' : ''));
-        row.dataset.id = o.id;
-        row.innerHTML = '<div class="opt-main"><div class="opt-label">' + esc(o.label) + (compact || !S.expert ? '' : '<span class="badges">' + badges(o) + '</span>') +
-            '</div><div class="opt-why"></div></div>';
-        row.append(control(o));
-        row.addEventListener('mouseenter', () => focusOpt(o.id));
-        row.addEventListener('focusin', () => focusOpt(o.id));
-        return row;
-    }
-    function syncRow(row) {
-        const o = byId[row.dataset.id];
-        const b = blocker(o, S.values);
-        row.classList.toggle('off', !!b);
-        row.classList.toggle('cur', S.focus === o.id && !row.classList.contains('compact'));
-        $('.opt-why', row).textContent = b ? tt('не действует: нужно — ', 'no effect: needs ') + b : '';
-        syncControl($('.ctl', row), o);
-    }
-    function focusOpt(id) {
-        if (S.focus === id) return;
-        S.focus = id;
-        syncAdvSide();
-        $$('#view-adv .opt').forEach(r => r.classList.toggle('cur', r.dataset.id === id));
-    }
+    // ---------------------------------------------------------------- adv (all settings)
     function matches(o, q) {
         if (!q) return true;
-        const text = [o.label, o.hint, o.affects, o.hotkey, secById[o.section].label].concat(I.keysOf(o).map(k => k[1])).join(' ').toLowerCase();
-        return q.toLowerCase().split(/\s+/).filter(Boolean).every(t => text.includes(t));
+        const iniKey = Array.isArray(o.ini[0]) ? o.ini.map(p => p[1]).join(' ') : o.ini[1];
+        return (o.label + ' ' + o.hint + ' ' + o.affects + ' ' + iniKey).toLowerCase().includes(q);
     }
+
     function buildAdv() {
-        const v = $('#view-adv');
-        v.innerHTML = '';
-        // Without "for enthusiasts": no CryMT.ini panel and no badges in the rows; the help has the whole side.
-        const wrap = el('div', 'adv' + (S.expert ? '' : ' simple'));
-        const nav = el('aside', 'nav panel cut');
-        nav.append(el('div', 'nav-title', tt('Разделы', 'Sections')));
-        C.SECTIONS.forEach(s => {
-            const a = el('button', 'nav-item', '<span class="sec-n">' + secById[s.id].n + '</span><span>' + esc(s.label) + '</span><em></em>');
-            a.type = 'button';
-            a.dataset.sec = s.id;
-            a.addEventListener('click', () => {
-                const sec = $('#sec-' + s.id);
-                if (sec) $('.list-body').scrollTo({top: sec.offsetTop - 6, behavior: 'smooth'});
-            });
-            nav.append(a);
-        });
-        const exp = el('div', 'nav-exp');
-        exp.append(el('div', 'nav-exp-text', tt('<b>Для энтузиастов</b><span>все параметры, включая отладочные</span>', '<b>For enthusiasts</b><span>all settings, debugging ones too</span>')));
-        exp.append(toggleButton(S.expert, () => { S.expert = !S.expert; save(); buildAdv(); sync(); }));
-        nav.append(exp);
-        const reset = el('button', 'btn ghost', tt('Всё по умолчанию', 'All to defaults'));
-        reset.addEventListener('click', () => setValues(presetValues(C.PRESETS[C.PRESETS.length - 1]), tt('Все настройки — по умолчанию', 'All settings at their defaults')));
-        nav.append(reset);
+        const root = $('#view-adv');
+        root.innerHTML =
+            '<div class="adv">' +
+              '<aside class="nav panel cut" id="advNav"></aside>' +
+              '<div class="list panel cut">' +
+                '<div class="list-head"><input class="search" id="advSearch" type="search" placeholder="' + tt('Поиск по настройкам и ключам CryMT.ini…', 'Search settings or CryMT.ini keys…') + '" value="' + esc(S.query) + '"></div>' +
+                '<div class="list-body" id="advBody"></div>' +
+              '</div>' +
+              '<aside class="side" id="advSide"></aside>' +
+            '</div>';
 
-        const list = el('div', 'list panel cut');
-        const head = el('div', 'list-head');
-        const search = el('input', 'search');
-        search.type = 'search';
-        search.placeholder = tt('Поиск: опция, ключ ini, клавиша, «трава», «дым»…', 'Search: option, ini key, key, «grass», «smoke»…');
-        search.value = S.query;
-        search.addEventListener('input', () => { S.query = search.value.trim(); buildList(); sync(); });
-        head.append(search);
-        list.append(head, el('div', 'list-body'));
-        $('.list-body', list).addEventListener('scroll', syncNav);
-
-        const side = el('aside', 'side');
-        side.append(el('div', 'help panel cut'));
-        const ini = el('div', 'ini panel cut');
-        ini.innerHTML = tt('<div class="ini-head"><span>CryMT.ini</span><span class="ini-btns"><button class="btn small ghost" type="button" data-a="copy">Копировать</button>', '<div class="ini-head"><span>CryMT.ini</span><span class="ini-btns"><button class="btn small ghost" type="button" data-a="copy">Copy</button>') +
-            tt('<button class="btn small ghost" type="button" data-a="folder">Папка</button></span></div><pre></pre>', '<button class="btn small ghost" type="button" data-a="folder">Folder</button></span></div><pre></pre>');
-        $('[data-a="copy"]', ini).addEventListener('click', () => {
-            const text = iniText(S.values);
-            const done = () => toast(tt('CryMT.ini скопирован', 'CryMT.ini copied'));
-            if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, () => toast(tt('Буфер обмена недоступен', 'Clipboard not available')));
-            else toast(tt('Буфер обмена недоступен', 'Clipboard not available'));
+        $('#advSearch', root).addEventListener('input', e => {
+            S.query = e.target.value;
+            buildAdvList();
+            syncAdvSide();
         });
-        $('[data-a="folder"]', ini).addEventListener('click', () => host.open('crymt'));
-        if (S.expert) side.append(ini);
-        wrap.append(nav, list, side);
-        v.append(wrap);
-        buildList();
+        buildAdvList();
+        syncAdvSide();
     }
-    function buildList() {
-        const body = $('#view-adv .list-body');
+
+    function buildAdvList() {
+        const nav = $('#advNav');
+        const body = $('#advBody');
+        if (!nav || !body) return;
+        const q = S.query.trim().toLowerCase();
+        nav.innerHTML = '<div class="nav-title">' + tt('Разделы', 'Sections') + '</div>';
         body.innerHTML = '';
-        const q = S.query;
-        let shown = 0;
+
+        let totalShown = 0;
         C.SECTIONS.forEach(s => {
             const all = C.OPTIONS.filter(o => o.section === s.id && matches(o, q));
             const vis = all.filter(o => q || S.expert || !o.expert);
-            const hidden = all.length - vis.length;
-            const navItem = $('#view-adv .nav-item[data-sec="' + s.id + '"]');
-            navItem.classList.toggle('empty', vis.length === 0);
-            $('em', navItem).textContent = vis.length ? vis.length : '';
+            totalShown += vis.length;
+            const a = el('button', 'nav-item' + (vis.length ? '' : ' empty'));
+            a.type = 'button';
+            a.innerHTML = '<span class="n">' + secById[s.id].n + '</span><span>' + esc(s.label) + '</span><em>' + vis.length + '</em>';
+            a.addEventListener('click', () => {
+                const secEl = $('#sec-' + s.id);
+                if (secEl) body.scrollTo({top: secEl.offsetTop - 6, behavior: 'smooth'});
+            });
+            nav.append(a);
+
             if (!vis.length) return;
-            shown += vis.length;
             const sec = el('div', 'sec');
             sec.id = 'sec-' + s.id;
-            sec.innerHTML = '<h3><span class="sec-n">' + secById[s.id].n + '</span>' + esc(s.label) +
-                (hidden ? '<button class="sec-more" type="button">+' + hidden + tt(' для энтузиастов</button>', ' for enthusiasts</button>') : '') + '</h3>';
-            if (hidden) $('.sec-more', sec).addEventListener('click', () => { S.expert = true; save(); buildAdv(); sync(); });
-            vis.forEach(o => sec.append(optRow(o)));
+            const hidden = all.length - vis.length;
+            sec.innerHTML = '<h3><span>' + secById[s.id].n + ' · ' + esc(s.label) + '</span>' +
+                (hidden ? '<button type="button" class="sec-more">+' + hidden + tt(' для энтузиастов', ' expert') + '</button>' : '') + '</h3>';
+            if (hidden) $('.sec-more', sec).addEventListener('click', () => { S.expert = true; saveLocal(); buildAdvList(); syncAdvSide(); });
+
+            vis.forEach(o => {
+                const b = blocker(o, S.values);
+                const row = el('div', 'opt' + (S.focus === o.id ? ' cur' : '') + (b ? ' off' : '') + (!same(S.values[o.id], o.def) ? ' changed' : ''));
+                row.dataset.id = o.id;
+                row.innerHTML = '<div class="opt-main"><div class="opt-label"><i class="opt-chg"></i><span>' + esc(o.label) + '</span></div>' +
+                    '<div class="opt-why">' + (b ? tt('не активно: требуется ', 'inactive: requires ') + esc(b) : '') + '</div></div>';
+                row.append(makeControl(o, false));
+                row.addEventListener('mouseenter', () => {
+                    if (S.focus !== o.id) {
+                        S.focus = o.id;
+                        $$('#advBody .opt').forEach(x => x.classList.toggle('cur', x === row));
+                        syncAdvSide();
+                    }
+                });
+                sec.append(row);
+            });
             body.append(sec);
         });
-        if (!shown) body.innerHTML = tt('<div class="empty-list">Ничего не нашлось по «', '<div class="empty-list">Nothing found for «') + esc(q) + '»</div>';
-    }
-    function syncNav() {
-        const body = $('#view-adv .list-body');
-        let cur = null;
-        $$('.sec', body).forEach(s => { if (s.offsetTop - 40 <= body.scrollTop) cur = s.id.slice(4); });
-        if (!cur) { const first = $('.sec', body); cur = first ? first.id.slice(4) : null; }
-        $$('#view-adv .nav-item').forEach(a => a.classList.toggle('on', a.dataset.sec === cur));
-    }
-    function syncAdvSide() {
-        const o = byId[S.focus] || byId.mode;
-        const v = S.values[o.id];
-        const b = blocker(o, S.values);
-        const chain = needChain(o);
-        const vals = I.writeOf(o, v);
-        const iniDesc = I.keysOf(o).map(([sec, key], i) => (vals[i] != null ? '<code>[' + esc(sec) + '] ' + esc(key) + '=' + esc(vals[i]) + '</code>' : '')).filter(Boolean).join('<br>') ||
-            tt('<span class="dim">строки нет — действует значение по умолчанию в коде</span>', '<span class="dim">no line — the code\'s default applies</span>');
-        const row = (k, val) => (val ? '<div class="kv"><span>' + k + '</span><div>' + val + '</div></div>' : '');
-        const help = $('#view-adv .help');
-        help.innerHTML =
-            '<div class="help-sec">' + secById[o.section].n + ' · ' + esc(secById[o.section].label) + '</div>' +
-            '<h3>' + esc(o.label) + '</h3>' +
-            (b ? tt('<div class="warn">Сейчас не действует: нужно — ', '<div class="warn">No effect now: needs ') + esc(b) + '</div>' : '') +
-            '<p>' + esc(o.hint || '') + '</p>' +
-            // A choice's own description (e.g. the DLAA models): the current one.
-            (o.type === 'select' && o.choices ? row(tt('Этот вариант', 'This choice'), esc((o.choices.find(c => c.v === v) || {}).desc || '')) : '') +
-            row(tt('Влияет на', 'Affects'), esc(o.affects || '')) +
-            row(tt('Цена', 'Cost'), o.cost ? esc(o.cost) : tt('<span class="dim">незаметна</span>', '<span class="dim">negligible</span>')) +
-            row(tt('В игре', 'In game'), o.hotkey ? '<kbd>' + esc(o.hotkey) + tt('</kbd> <span class="dim">до выхода из игры</span>', '</kbd> <span class="dim">until the game exits</span>') : '') +
-            row(tt('Требует', 'Needs'), chain.length ? esc(chain.join(' → ')) : '') +
-            row(tt('Шейдеры', 'Shaders'), o.shaders ? tt('да — ставятся вместе с GI', 'yes — installed with the GI') : '') +
-            row(tt('Сейчас', 'Now'), '<b class="' + (same(v, o.def) ? '' : 'acc') + '">' + esc(valueLabel(o, v)) + '</b>' +
-                (same(v, o.def) ? tt(' <span class="dim">(по умолчанию)</span>', ' <span class="dim">(default)</span>') : tt(' <span class="dim">по умолчанию: ', ' <span class="dim">default: ') + esc(valueLabel(o, o.def)) + '</span>')) +
-            (S.expert ? row('CryMT.ini', iniDesc) : '');
-        if (!same(v, o.def)) {
-            const r = el('button', 'btn small ghost', tt('Вернуть по умолчанию', 'Back to default'));
-            r.addEventListener('click', () => set(o.id, o.def));
-            help.append(r);
+
+        if (!totalShown) {
+            body.innerHTML = '<div class="empty-list">' + tt('Ничего не найдено по запросу «', 'Nothing matched «') + esc(S.query) + '»</div>';
         }
-        if (!$('#view-adv .ini pre')) return;
-        const entries = I.wanted(C, S.values).filter(x => x.val != null);
-        $('#view-adv .ini pre').innerHTML = ['CryMT', 'Env', 'CVars', 'Launcher'].map(sec => {
-            const mine = entries.filter(x => x.sec === sec);
-            return mine.length ? '<span class="ln sec">[' + sec + ']</span>' + mine.map(x =>
-                '<span class="ln' + (x.opt === o.id ? ' cur' : '') + (x.opt && !same(S.values[x.opt], byId[x.opt].def) ? ' chg' : '') + '"' +
-                (x.opt ? ' data-id="' + x.opt + '"' : '') + '><b>' + esc(x.key) + '</b>=' + esc(x.val) + '</span>').join('') : '';
-        }).join('');
-        $$('#view-adv .ini .ln[data-id]').forEach(l => l.addEventListener('click', () => gotoOpt(l.dataset.id)));
+
+        const exp = el('div', 'nav-exp');
+        exp.innerHTML = '<div><b>' + tt('Режим энтузиаста', 'Enthusiast mode') + '</b><span>' + tt('показать все тонкие опции', 'show all fine-tuning options') + '</span></div>';
+        exp.append(toggleButton(S.expert, () => { S.expert = !S.expert; saveLocal(); buildAdvList(); syncAdvSide(); }));
+        const rst = el('button', 'btn ghost', esc(tt('Сбросить всё', 'Reset all')));
+        rst.type = 'button';
+        rst.addEventListener('click', resetAll);
+        nav.append(exp, rst);
     }
-    function gotoOpt(id) {
-        const o = byId[id];
-        if (S.tab !== 'adv') showTab('adv');
-        if (o.expert && !S.expert && !S.query) { S.expert = true; buildAdv(); }
-        if (S.query && !matches(o, S.query)) { S.query = ''; $('#view-adv .search').value = ''; buildList(); }
-        S.focus = id;
-        save();
-        sync();
-        const r = $('#view-adv .opt[data-id="' + id + '"]');
-        if (r) {
-            const body = $('#view-adv .list-body');
-            body.scrollTo({top: r.offsetTop - body.clientHeight / 2 + r.offsetHeight / 2, behavior: 'smooth'});
-            r.classList.remove('flash');
-            void r.offsetWidth;
-            r.classList.add('flash');
+
+    function syncRows() {
+        $$('#advBody .opt').forEach(row => {
+            const o = byId[row.dataset.id];
+            if (!o) return;
+            const b = blocker(o, S.values);
+            row.classList.toggle('cur', S.focus === o.id);
+            row.classList.toggle('off', !!b);
+            row.classList.toggle('changed', !same(S.values[o.id], o.def));
+            const why = $('.opt-why', row);
+            if (why) why.textContent = b ? tt('не активно: требуется ', 'inactive: requires ') + b : '';
+            syncControl($('.ctl', row));
+        });
+    }
+
+    function syncAdvSide() {
+        const side = $('#advSide');
+        if (!side) return;
+        const o = byId[S.focus] || byId.mode;
+        const iniLine = Array.isArray(o.ini[0]) ? o.ini.map(p => '[' + p[0] + '] ' + p[1]).join(', ') : '[' + o.ini[0] + '] ' + o.ini[1];
+        const iniPreview = S.expert ? iniText(S.values) : '';
+        side.innerHTML =
+            '<div class="help panel cut">' +
+              '<div class="help-sec">' + secById[o.section].n + ' · ' + esc(secById[o.section].label) + '</div>' +
+              '<h3>' + esc(o.label) + '</h3>' +
+              '<p>' + esc(o.hint) + '</p>' +
+              '<div class="kv"><span>' + tt('Влияет на', 'Affects') + '</span><div>' + esc(o.affects) + '</div></div>' +
+              '<div class="kv"><span>' + tt('Сейчас', 'Current') + '</span><div><b>' + esc(valueLabel(o, S.values[o.id])) + '</b></div></div>' +
+              (o.hotkey ? '<div class="kv"><span>' + tt('В игре', 'In game') + '</span><div><kbd>' + esc(o.hotkey) + '</kbd></div></div>' : '') +
+              '<div class="kv"><span>CryMT.ini</span><div><code>' + esc(iniLine) + '</code></div></div>' +
+            '</div>' +
+            (S.expert
+                ? '<div class="ini panel cut"><div class="ini-head"><span>CryMT.ini</span><button class="btn small ghost" id="copyIniBtn" type="button">' + tt('Копировать', 'Copy') + '</button></div><pre>' + esc(iniPreview) + '</pre></div>'
+                : '');
+        const cp = $('#copyIniBtn', side);
+        if (cp) {
+            cp.addEventListener('click', () => {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(iniPreview).then(() => toast(tt('CryMT.ini скопирован', 'CryMT.ini copied')), () => {});
+                }
+            });
         }
     }
 
     // ---------------------------------------------------------------- keys
     function buildKeys() {
-        const v = $('#view-keys');
-        v.innerHTML = tt('<div class="keys-intro panel cut"><h3>Клавиши в игре</h3><p>Панель CryMT в углу экрана показывает, что включено. ', '<div class="keys-intro panel cut"><h3>Keys in game</h3><p>The CryMT panel in the corner of the screen shows what is on. ') +
-            tt('Клавиши меняют настройки на лету — для сравнения «было / стало». Изменения действуют до выхода из игры; ', 'The keys change settings on the fly, to compare before / after. Changes last until the game exits; ') +
-            tt('постоянные — здесь, в лаунчере.</p><div class="keys-off warn"></div></div>', 'the lasting ones are made here, in the launcher.</p><div class="keys-off warn"></div></div>');
-        const grid = el('div', 'keys');
-        C.HOTKEYS.forEach(g => {
-            const p = el('div', 'panel cut keygroup');
-            p.innerHTML = '<h3>' + esc(g.group) + '</h3>' + g.keys.map(([k, text, id]) =>
-                '<div class="key' + (id ? ' link' : '') + '"' + (id ? ' data-id="' + id + '"' : '') + '><span class="caps">' +
-                k.split(' / ').map(x => '<kbd>' + esc(x) + '</kbd>').join('<i>/</i>') + '</span><span class="key-text">' + esc(text) + '</span>' +
-                (id ? '<span class="key-now"></span>' : '') + '</div>').join('');
-            grid.append(p);
+        const root = $('#view-keys');
+        root.innerHTML =
+            '<div class="keys-layout">' +
+              '<div class="panel cut keys-card">' +
+                '<h3>' + tt('Управление панелью CryMT (Numpad)', 'CryMT in-game panel (Numpad)') + '</h3>' +
+                '<p>' + tt('Панель открывается прямо поверх игры (нужен включённый NumLock). Язык панели синхронизируется с языком лаунчера.', 'Opens live over the game (keep NumLock on). Panel language matches launcher language.') + '</p>' +
+                '<div class="numpad" id="numpadGrid">' +
+                  '<div class="nkey muted"><b>NumLock</b><span>' + tt('Включён', 'Keep on') + '</span></div>' +
+                  '<div class="nkey active" data-k="Num /"><b>Num /</b><span>' + tt('Показать / скрыть', 'Show / hide') + '</span></div>' +
+                  '<div class="nkey muted"><b>Num *</b><span>—</span></div>' +
+                  '<div class="nkey active" data-k="Num -"><b>Num -</b><span>' + tt('Время −1 ч', 'Time -1 h') + '</span></div>' +
+
+                  '<div class="nkey active" data-k="Num 7"><b>Num 7</b><span>' + tt('Пред. вкладка', 'Prev tab') + '</span></div>' +
+                  '<div class="nkey active" data-k="Num 8"><b>Num 8</b><span>' + tt('Строка вверх', 'Row up') + '</span></div>' +
+                  '<div class="nkey active" data-k="Num 9"><b>Num 9</b><span>' + tt('След. вкладка', 'Next tab') + '</span></div>' +
+                  '<div class="nkey active tall" data-k="Num +"><b>Num +</b><span>' + tt('Время +1 ч', 'Time +1 h') + '</span></div>' +
+
+                  '<div class="nkey active" data-k="Num 4"><b>Num 4</b><span>' + tt('Значение −', 'Value -') + '</span></div>' +
+                  '<div class="nkey active" data-k="Num 5"><b>Num 5</b><span>' + tt('Сброс строки', 'Reset row') + '</span></div>' +
+                  '<div class="nkey active" data-k="Num 6"><b>Num 6</b><span>' + tt('Значение +', 'Value +') + '</span></div>' +
+
+                  '<div class="nkey muted"><b>Num 1</b><span>—</span></div>' +
+                  '<div class="nkey active" data-k="Num 2"><b>Num 2</b><span>' + tt('Строка вниз', 'Row down') + '</span></div>' +
+                  '<div class="nkey muted"><b>Num 3</b><span>—</span></div>' +
+                  '<div class="nkey muted tall"><b>Enter</b><span>—</span></div>' +
+
+                  '<div class="nkey active wide" data-k="Num 0"><b>Num 0</b><span>' + tt('Снимок кубкарты в logs\\play', 'Dump cubemap to logs\\play') + '</span></div>' +
+                  '<div class="nkey muted"><b>Num .</b><span>—</span></div>' +
+                '</div>' +
+                '<div class="key-readout" id="keyReadout"></div>' +
+              '</div>' +
+              '<div class="panel cut keys-card">' +
+                '<h3>' + tt('Дополнительные клавиши', 'Extra shortcuts') + '</h3>' +
+                '<p>' + tt('Работают на основной клавиатуре в режимах CryMT.', 'Work on the main keyboard in CryMT modes.') + '</p>' +
+                '<div class="key-list">' +
+                  '<div class="key-item"><kbd>Ctrl+F11</kbd><div><b>' + tt('Оверлей производительности', 'Performance overlay') + '</b><span>' + tt('FPS, время кадра GPU/CPU и загрузка потоков.', 'FPS, GPU/CPU frame time and thread load.') + '</span></div></div>' +
+                  '<div class="key-item"><kbd>PgUp</kbd><div><b>' + tt('Снимок 8 кадров для отчёта', 'Capture 8 frames for bug report') + '</b><span>' + tt('Сохраняет логи и серию кадров в CryMT\\logs\\play.', 'Saves logs and frame sequence into CryMT\\logs\\play.') + '</span></div></div>' +
+                '</div>' +
+              '</div>' +
+            '</div>';
+
+        $$('#numpadGrid .nkey.active', root).forEach(kEl => {
+            const pick = () => { S.activeKey = kEl.dataset.k; syncKeys(); };
+            kEl.addEventListener('mouseenter', pick);
+            kEl.addEventListener('click', pick);
         });
-        v.append(grid);
-        $$('#view-keys .key.link').forEach(k => k.addEventListener('click', () => gotoOpt(k.dataset.id)));
+        syncKeys();
     }
+
     function syncKeys() {
-        const kb = blocker(byId.keys, S.values);
-        const off = $('#view-keys .keys-off');
-        off.textContent = kb ? tt('Сейчас клавиши не работают: нужно — ', 'The keys do not work now: needs ') + kb + '.' : S.values.keys ? '' : tt('Сейчас клавиши выключены: опция «Клавиши CryMT в игре» на главной.', 'The keys are off now: option «CryMT keys in game» on the Home tab.');
-        off.style.display = off.textContent ? '' : 'none';
-        $$('#view-keys .key.link').forEach(k => {
-            const o = byId[k.dataset.id];
-            const b = blocker(o, S.values);
-            $('.key-now', k).textContent = b ? tt('не действует', 'no effect') : tt('при запуске: ', 'at start: ') + valueLabel(o, S.values[o.id]);
-            k.classList.toggle('off', !!b);
-        });
+        const root = $('#view-keys');
+        const grid = $('#numpadGrid', root);
+        if (!grid) return;
+        $$('.nkey.active', grid).forEach(kEl => kEl.classList.toggle('sel', kEl.dataset.k === S.activeKey));
+        const info = C.KEY_INFO[S.activeKey] || '';
+        $('#keyReadout', root).innerHTML = '<b>' + esc(S.activeKey) + '</b><span>' + esc(info) + '</span>';
     }
 
     // ---------------------------------------------------------------- news / updates
     function buildNews() {
         const st = C.STATUS, u = S.upd;
         const v = $('#view-news');
+        if (!v) return;
         v.innerHTML = '';
         const wrap = el('div', 'news');
-        const list = el('div', 'panel cut news-list');
+        const list = el('div', 'panel cut news-box');
         const day = iso => (iso ? iso.slice(8, 10) + '.' + iso.slice(5, 7) + '.' + iso.slice(0, 4) : '');
-        // The release notes' section in the launcher's language ("## Русский" / "## English"), whole, as simple HTML.
         const notes = body => {
             const text = String(body || '').replace(/\r/g, '');
             const parts = text.split(/^## +/m);
             const mine = parts.find(x => x.startsWith(lang === 'en' ? 'English' : 'Русский' /* not ui */));
             const lines = (mine ? mine.slice(mine.indexOf('\n') + 1) : text).split('\n');
             let html = '', inList = false;
-            const inline = t => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
+            const inline = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
             for (const raw of lines) {
                 const item = raw.match(/^(\s*)(?:[-*]|\d+\.)\s+(.*)$/);
                 if (item) {
@@ -1046,8 +1146,9 @@
             ? rels.map(r => '<article><time>' + esc(day(r.published_at)) + '</time><div><b>' + esc(r.name || r.tag_name) +
                 (r.prerelease ? tt(' <span class="chip">тест</span>', ' <span class="chip">test</span>') : '') + '</b>' + notes(r.body) + '</div></article>').join('')
             : C.NEWS.map(n => '<article><time>' + esc(n.date) + '</time><div><b>' + esc(n.title) + '</b><p>' + esc(n.text) + '</p></div></article>').join(''));
-        const side = el('div', 'panel cut news-side');
-        const installed = st.installed ? 'v' + st.installed + (st.installedDate ? ' · ' + st.installedDate : '') : tt('не через лаунчер', 'not by the launcher');
+
+        const side = el('div', 'panel cut news-box');
+        const installed = st.installed ? 'v' + st.installed + (st.installedDate ? ' · ' + st.installedDate : '') : tt('не через лаунчер', 'not installed via launcher');
         let box = '';
         if (u.state === 'checking' || u.state === 'verifying') box = tt('<div class="kv"><span>Обновления</span><div class="dim">проверяю…</div></div>', '<div class="kv"><span>Updates</span><div class="dim">checking…</div></div>');
         else if (u.state === 'available' && u.manifest)
@@ -1059,110 +1160,111 @@
             const pct = p.total ? Math.round(p.done / p.total * 100) : 0;
             box = '<div class="upd"><div><b>' + esc(names[p.stage] || tt('начинаю', 'starting')) + (p.total ? ' · ' + pct + '%' : '') + '</b>' +
                 (p.stage === 'download' ? '<span>' + (p.done / 1048576).toFixed(1) + tt(' МБ', ' MB') + (p.total ? tt(' из ', ' of ') + (p.total / 1048576).toFixed(1) : '') + '</span>' : '') +
-                '</div>' + meter(p.total ? pct / 100 * MS_SCALE : 0) + '</div>';
+                '</div><span class="meter"><i style="width:' + Math.min(100, pct) + '%"></i></span></div>';
         }
-        else if (u.state === 'latest') box = tt('<div class="kv"><span>Обновления</span><div>установлена последняя</div></div>', '<div class="kv"><span>Updates</span><div>the latest is installed</div></div>');
+        else if (u.state === 'latest') box = tt('<div class="kv"><span>Обновления</span><div>установлена последняя</div></div>', '<div class="kv"><span>Updates</span><div>up to date</div></div>');
         else if (u.state === 'none') box = tt('<div class="kv"><span>Обновления</span><div class="dim">в канале пока нет сборок</div></div>', '<div class="kv"><span>Updates</span><div class="dim">no builds in this channel yet</div></div>');
         else if (u.state === 'restarting') box = tt('<div class="kv"><span>Обновления</span><div>перезапуск…</div></div>', '<div class="kv"><span>Updates</span><div>restarting…</div></div>');
         else if (u.state === 'done')
             box = '<div class="upd"><div><b>' + esc(u.done) + tt(': готово</b><span>', ': done</b><span>') +
                 (u.restart ? tt('Перезапустите лаунчер, чтобы закончить', 'Restart the launcher to finish') : tt('Можно играть', 'Ready to play')) + '</span></div></div>';
         else if (u.state === 'error') box = tt('<div class="kv"><span>Обновления</span><div class="warn">', '<div class="kv"><span>Updates</span><div class="warn">') + esc(u.error) + '</div></div>';
-        side.innerHTML = tt('<h3>Версия</h3>', '<h3>Version</h3>') +
+
+        side.innerHTML = tt('<h3>Версия и обновления</h3>', '<h3>Version & updates</h3>') +
             tt('<div class="kv"><span>Установлено</span><div>', '<div class="kv"><span>Installed</span><div>') + esc(installed) + '</div></div>' + box +
             tt('<div class="kv"><span>Канал</span><div class="chan"></div></div>', '<div class="kv"><span>Channel</span><div class="chan"></div></div>') +
             '<div class="btns"></div>' +
-            tt('<p class="fine">Сборки берутся из релизов github.com/', '<p class="fine">Builds come from the releases of github.com/') + esc(C.UPDATE.repo) + tt('. Перед установкой проверяются подпись списка файлов ', '. Before installing, the signature of the file list ') +
-            tt('и SHA-256 каждого файла; заменённые файлы сохраняются для отката. CryMT.ini обновление не трогает.</p>', 'and the SHA-256 of every file are checked; replaced files are kept for rollback. Updates never touch CryMT.ini.</p>');
+            tt('<p class="fine">Сборки загружаются из релизов github.com/', '<p class="fine">Builds are fetched from github.com/') + esc(C.UPDATE.repo) +
+            tt('. Проверяются цифровая подпись манифеста и SHA-256 каждого файла; старые файлы сохраняются для отката. CryMT.ini не перезаписывается.</p>',
+               '. Manifest signature and file SHA-256 checksums are verified before install; previous files are kept for rollback. CryMT.ini is preserved.</p>');
+
         $('.chan', side).append(seg([['stable', tt('Стабильный', 'Stable')], ['test', tt('Тестовый', 'Test')]], S.channel, c => {
             S.channel = c;
-            save();
-            toast(c === 'test' ? tt('Тестовый канал: сборки сразу после правок, могут быть ошибки', 'Test channel: builds right after changes, may have bugs') : tt('Стабильный канал', 'Stable channel'));
+            saveLocal();
+            toast(c === 'test' ? tt('Тестовый канал: ранние сборки сразу после правок', 'Test channel: early pre-release builds') : tt('Стабильный канал', 'Stable channel'));
             checkUpdates();
         }));
         const btns = $('.btns', side);
-        const button = (label, cls, run) => {
+        const addBtn = (label, cls, run) => {
             const b = el('button', 'btn' + (cls ? ' ' + cls : ''), esc(label));
+            b.type = 'button';
             b.disabled = u.state === 'installing' || u.state === 'restarting';
             b.addEventListener('click', run);
             btns.append(b);
         };
-        if (u.state === 'available') button(tt('Обновить до v', 'Update to v') + u.manifest.version, '', installUpdate);
-        if (u.state === 'done' && u.restart) button(tt('Перезапустить лаунчер', 'Restart the launcher'), '', restartLauncher);
-        button(tt('Проверить обновления', 'Check for updates'), 'ghost', checkUpdates);
-        button(tt('Проверить файлы', 'Check files'), 'ghost', host.verify);
-        button(tt('Откатить', 'Roll back'), 'ghost', host.rollback);
-        button(tt('Папка игры', 'Game folder'), 'ghost', () => host.open('game'));
-        button(tt('Логи CryMT', 'CryMT logs'), 'ghost', () => host.open('logs'));
+        if (u.state === 'available') addBtn(tt('Обновить до v', 'Update to v') + u.manifest.version, '', installUpdate);
+        if (u.state === 'done' && u.restart) addBtn(tt('Перезапустить лаунчер', 'Restart launcher'), '', restartLauncher);
+        addBtn(tt('Проверить обновления', 'Check updates'), 'ghost', checkUpdates);
+        addBtn(tt('Проверить файлы', 'Verify files'), 'ghost', host.verify);
+        addBtn(tt('Откатить', 'Roll back'), 'ghost', host.rollback);
+        addBtn(tt('Папка игры', 'Game folder'), 'ghost', () => host.open('game'));
+        addBtn(tt('Логи CryMT', 'CryMT logs'), 'ghost', () => host.open('logs'));
         wrap.append(list, side);
         v.append(wrap);
     }
 
-    // Windows compatibility mode on Bin64\Crysis.exe (STATUS.compat from the window: {layers: 'VISTASP2', user, machine}):
-    // GOG's installer sets "Windows Vista SP2"; its heap shim slows CryMT's D3D12 thread (miami 2026-11-27: -8 % frame time
-    // without it). The window drops only the older-Windows layers (machine-wide ones ask for administrator rights).
+    // ---------------------------------------------------------------- compat & footer
     const compatLayers = () => (C.STATUS.compat && C.STATUS.compat.layers) || '';
     function compatName() {
         const names = {WIN95: 'Windows 95', WIN98: 'Windows 98', NT4SP5: 'Windows NT 4.0 SP5', WIN2000: 'Windows 2000', WINXP: 'Windows XP',
                        WINXPSP2: 'Windows XP SP2', WINXPSP3: 'Windows XP SP3', WINSRV03SP1: 'Windows Server 2003 SP1', WINSRV08SP1: 'Windows Server 2008 SP1',
-                       VISTARTM: 'Windows Vista', VISTASP1: 'Windows Vista SP1', VISTASP2: 'Windows Vista SP2', WIN7RTM: 'Windows 7', WIN8RTM: 'Windows 8',
-                       WIN81RTM: 'Windows 8.1'};
+                       VISTARTM: 'Windows Vista', VISTASP1: 'Windows Vista SP1', VISTASP2: 'Windows Vista SP2', WIN7RTM: 'Windows 7', WIN8RTM: 'Windows 8', WIN81RTM: 'Windows 8.1'};
         return compatLayers().split(' ').filter(Boolean).map(l => names[l] || l).join(', ');
     }
     function fixCompat() {
         if (C.STATUS.compat && C.STATUS.compat.machine)
-            toast(tt('Windows спросит права администратора: режим задан для всех пользователей', 'Windows will ask for administrator rights: the mode is set for all users'));
+            toast(tt('Windows запросит права администратора: режим совместимости задан для всех пользователей', 'Windows will request admin rights: compatibility mode is machine-wide'));
         host.compatFix();
     }
 
-    // ---------------------------------------------------------------- footer
     function syncFooter() {
         const st = C.STATUS, vals = S.values;
         const dot = cls => '<i class="dot ' + cls + '"></i>';
-        const shd = shadersNeeded(vals) ? dot('acc') + tt('Шейдеры GI ставятся при запуске', 'GI shaders are installed at start') : dot('dim') + tt('Шейдеры не нужны', 'No shaders needed');
+        const shd = shadersNeeded(vals)
+            ? dot('ok') + tt('Шейдеры: zzCryMT.pak (24)', 'Shaders: zzCryMT.pak (24)')
+            : aaTemporal(vals)
+                ? dot('ok') + tt('Шейдеры: малый пак (AA)', 'Shaders: small pak (AA)')
+                : dot('') + tt('Шейдеры: сток', 'Shaders: stock');
+        const mod = modOf(vals);
         $('#status').innerHTML =
-            '<span title="' + esc(st.game) + '">' + dot(st.buildOk ? 'ok' : 'bad') + (isWars() ? 'Crysis Wars' : 'Crysis') + tt(' · сборка ', ' · build ') + esc(st.build) +
-                (st.buildOk ? '' : isWars() ? tt(' — нужна 6729 (патч 1.5)', ' — needs 6729 (patch 1.5)') : tt(' — нужна 6156 (патч 1.2.1)', ' — needs 6156 (patch 1.2.1)')) +
+            '<span title="' + esc(st.game) + '">' + dot(st.buildOk ? 'ok' : 'bad') + (isWars() ? 'Crysis Wars' : 'Crysis') + ' · ' + esc(st.build) +
+                (st.buildOk ? '' : isWars() ? tt(' (нужен 6729)', ' (needs 6729)') : tt(' (нужен 6156)', ' (needs 6156)')) +
                 (isWars() && st.warsDll === false ? tt(' · нет CryMT_Wars.dll', ' · no CryMT_Wars.dll') : '') + '</span>' +
-            '<span' + (st.launcherWarn ? ' title="' + esc(tt('c1-launcher v8 исправляет больше ошибок игры: https://github.com/ccomrade/c1-launcher/releases', 'c1-launcher v8 fixes more of the game\'s bugs: https://github.com/ccomrade/c1-launcher/releases')) + '"' : '') + '>' +
-                dot(st.launcherOk ? (st.launcherWarn ? 'warn' : 'ok') : 'bad') + esc(st.launcher) + '</span>' +
-            (st.proxy === false ? '<span>' + dot('bad') + tt('Нет Bin64\\dbghelp.dll</span>', 'No Bin64\\dbghelp.dll</span>') : '') +
+            '<span>' + dot(st.launcherOk ? (st.launcherWarn ? 'warn' : 'ok') : 'bad') + esc(st.launcher) + '</span>' +
+            (st.proxy === false ? '<span>' + dot('bad') + tt('Нет Bin64\\dbghelp.dll', 'Missing Bin64\\dbghelp.dll') + '</span>' : '') +
             '<span>' + shd + '</span>' +
-            (modOf(vals) ? '<span' + (modOf(vals).gi && MODES.dx12Mode(vals) && vals.gi ? ' class="warn"' : '') + '>' + dot(modOf(vals).gi && MODES.dx12Mode(vals) && vals.gi ? 'warn' : 'acc') +
-                tt('Мод: ', 'Mod: ') + esc(modOf(vals).name) + (modOf(vals).gi && MODES.dx12Mode(vals) && vals.gi ? (modGiRisk(vals) ? tt(' · GI на свой риск', ' · GI at own risk') : tt(' · GI выкл', ' · GI off')) : '') + '</span>' : '') +
-            (msaaOff(vals) ? '<span class="warn" title="' + esc(tt('MSAA из настроек игры в режимах с DirectX 12 выключается (пока не поддерживается)', 'The game\'s MSAA is turned off in the DirectX 12 modes (not supported yet)')) + '">' +
-                dot('warn') + tt('MSAA выключен', 'MSAA off') + '</span>' : '') +
-            (st.lastOff ? '<span class="warn" title="' + esc(st.lastOff) + '">' + dot('warn') + tt('Прошлый запуск: CryMT был выключен</span>', 'Last start: CryMT was off</span>') : '') +
-            (compatLayers() ? '<button class="linkish warn" type="button" id="compatLink" title="' +
-                esc(tt('Режим совместимости с ', 'Compatibility mode for ') + compatName() + tt(' у Bin64\\Crysis.exe замедляет игру с CryMT. Нажмите, чтобы снять (остальные флаги совместимости остаются).', ' on Bin64\\Crysis.exe slows the game with CryMT down. Click to remove it (other compatibility flags stay).')) + '">' +
-                dot('warn') + tt('Режим совместимости: ', 'Compatibility mode: ') + esc(compatName()) + tt(' — снять', ' — remove') + '</button>' : '') +
-            (S.upd.state === 'available' ? '<button class="linkish" type="button" id="updLink">' + dot('acc') + tt('Есть обновление v', 'Update available: v') +
-                esc(S.upd.manifest.version) + '</button>' : '') +
-            (S.upd.state === 'done' && S.upd.restart ? '<button class="linkish" type="button" id="restartLink">' + dot('acc') +
-                tt('Обновлено — перезапустить лаунчер', 'Updated — restart the launcher') + '</button>' : '');
+            (mod ? '<span' + (modGiOff(vals) || modGiRisk(vals) ? ' class="warn"' : '') + '>' + dot(modGiOff(vals) || modGiRisk(vals) ? 'warn' : 'ok') +
+                tt('Мод: ', 'Mod: ') + esc(mod.name) + (mod.sdk ? ' (SDK)' : (mod.gi && MODES.dx12Mode(vals) && vals.gi ? (modGiRisk(vals) ? tt(' · на свой риск', ' · force GI') : tt(' · GI выкл', ' · GI off')) : '')) + '</span>' : '') +
+            (compatLayers() ? '<button class="linkish warn" type="button" id="compatLink">' + dot('warn') + tt('Совместимость: ', 'Compat: ') + esc(compatName()) + tt(' — снять', ' — remove') + '</button>' : '') +
+            (S.upd.state === 'available' ? '<button class="linkish" type="button" id="updLink">' + dot('ok') + tt('Обновление v', 'Update v') + esc(S.upd.manifest.version) + '</button>' : '') +
+            (S.upd.state === 'done' && S.upd.restart ? '<button class="linkish" type="button" id="restartLink">' + dot('ok') + tt('Перезапустить лаунчер', 'Restart launcher') + '</button>' : '');
+
         const u = $('#updLink');
         if (u) u.addEventListener('click', () => showTab('news'));
         const r = $('#restartLink');
         if (r) r.addEventListener('click', restartLauncher);
         const cl = $('#compatLink');
         if (cl) cl.addEventListener('click', fixCompat);
+
         $$('.tab').forEach(b => b.classList.toggle('badge', b.dataset.tab === 'news' && (S.upd.state === 'available' || (S.upd.state === 'done' && S.upd.restart))));
+
         const cur = currentPreset(vals);
         const ms = loadMs(vals);
-        $('#barLoad').innerHTML = '<div><span>' + esc(cur.preset ? cur.preset.label : tt('Свои настройки', 'Own settings')) + (cur.diff ? tt(' · изменено ', ' · changed ') + cur.diff : '') +
-            '</span><b>' + (ms ? '≈ ' + fmt(ms) + tt(' мс', ' ms') : '—') + '</b></div>' + meter(ms);
+        $('#barLoad').innerHTML =
+            '<div><span>' + esc(cur.preset ? cur.preset.label : tt('Свои настройки', 'Custom')) + (cur.diff ? ' · ±' + cur.diff : '') + '</span>' +
+            '<b>' + (ms ? '≈ ' + fmt(ms) + tt(' мс', ' ms') : '—') + '</b></div>' +
+            '<span class="meter"><i style="width:' + Math.min(100, (ms / MS_SCALE) * 100) + '%"></i></span>';
+
         const play = $('#play');
         play.disabled = S.busy;
         play.textContent = S.busy ? tt('Запуск…', 'Starting…') : tt('Играть', 'Play');
     }
 
-    // ---------------------------------------------------------------- sync everything that depends on values
     function sync() {
         if (S.tab === 'home') syncHome();
         if (S.tab === 'adv') {
-            $$('#view-adv .opt').forEach(syncRow);
+            syncRows();
             syncAdvSide();
-            syncNav();
             $$('#view-adv .nav-exp .tg').forEach(t => t.setAttribute('aria-pressed', S.expert ? 'true' : 'false'));
         }
         if (S.tab === 'keys') syncKeys();
@@ -1170,11 +1272,11 @@
     }
 
     buildHeader();
-    applyLangChrome();
+    applyChrome();
     buildHome();
     buildAdv();
     buildKeys();
     buildNews();
     showTab(TABS().some(t => t[0] === S.tab) ? S.tab : 'home');
-    if (!wv) checkUpdates(); // in a plain browser too (the window checks once it has read the game's state)
+    if (!wv) checkUpdates();
 })();

@@ -22,6 +22,12 @@
                 memcpy(m_ssrPrevShift, m_ssrCurShift, sizeof(m_ssrPrevShift));
                 m_ssrPrevCamFrame = m_ssrCurFrame;
             }
+            float dt = info->frameTime;
+            if (m_ssrHavePrevTime && info->time > m_ssrPrevTime)
+                dt = info->time - m_ssrPrevTime;
+            m_ssrPrevTime = info->time;
+            m_ssrHavePrevTime = info->time > 0.0f;
+            m_ssrFrameDt = std::min(std::max(dt, 0.0f), 0.1f);
             m_ssrCurFrame = m_frame;
         }
         memcpy(m_ssrCurView, info->view, sizeof(m_ssrCurView));
@@ -30,6 +36,10 @@
         m_ssrCurShift[0] = info->shiftU;
         m_ssrCurShift[1] = info->shiftV;
         const bool prevCamera = m_ssrPrevCamFrame + 1 == m_frame;
+        const double camJump = prevCamera ? CameraJump(info->view, info->camPos, m_ssrPrevView, m_ssrPrevCamPos) : 1e9;
+        const double turnCos = prevCamera ? ViewTurnCos(info->view, m_ssrPrevView) : 0.0;
+        m_ssrCamCut = info->reset != 0 || !prevCamera || camJump > 10.0 || turnCos < 0.7071;
+        m_ssrCamSpeed = m_ssrCamCut ? 1.0f : static_cast<float>(std::min(1.0, std::max(0.0, camJump * 2.0 + (1.0 - turnCos) * 40.0)));
         // CRYMT_SSR_PREV=0: the current scene copy only, as before (A/B).
         static const bool allowed = [] {
             wchar_t v[8] = {};
@@ -363,50 +373,389 @@
         Log("tone mapping: %s (exposure scale %.3f)", names[mode], data[1]);
     }
 
+    bool EnsurePbrEmisPipeline()
+    {
+        if (m_pbrEmisPso)
+            return true;
+        if (m_pbrEmisFailed)
+            return false;
+        m_pbrEmisFailed = true;
+        using CompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+        auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
+        ID3DBlob* code = nullptr;
+        ID3DBlob* errors = nullptr;
+        if (compile && g_serializeRoot &&
+            SUCCEEDED(compile(kPbrEmisBakeShader, strlen(kPbrEmisBakeShader), "CryMT_PbrEmisBake", nullptr, nullptr, "main", "cs_5_0", 1 << 15, 0, &code, &errors)))
+        {
+            D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+            D3D12_ROOT_PARAMETER params[2]{};
+            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            params[0].Constants.Num32BitValues = 8;
+            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[1].DescriptorTable = {2, ranges};
+            D3D12_ROOT_SIGNATURE_DESC rd{};
+            rd.NumParameters = 2;
+            rd.pParameters = params;
+            ID3DBlob* blob = nullptr;
+            HRESULT hr = g_serializeRoot(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr);
+            if (SUCCEEDED(hr))
+                hr = g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                                reinterpret_cast<void**>(&m_pbrEmisRoot));
+            if (blob)
+                blob->Release();
+            if (SUCCEEDED(hr))
+            {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+                pd.pRootSignature = m_pbrEmisRoot;
+                pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+                hr = g.dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_pbrEmisPso));
+            }
+            m_pbrEmisFailed = FAILED(hr);
+            if (m_pbrEmisFailed)
+            {
+                m_pbrEmisPso = nullptr;
+                Log("pbr emissive bake pipeline: 0x%08x", static_cast<unsigned>(hr));
+            }
+        }
+        else
+            Log("pbr emissive bake shader: %s", errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
+        if (code)
+            code->Release();
+        if (errors)
+            errors->Release();
+        return m_pbrEmisPso != nullptr;
+    }
+
     void UpdatePbrParams()
     {
-        if (!m_pbrParam)
-        {
-            D3D12_HEAP_PROPERTIES hp{};
-            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-            D3D12_RESOURCE_DESC d{};
-            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            d.Width = 1;
-            d.Height = 1;
-            d.DepthOrArraySize = 1;
-            d.MipLevels = 1;
-            d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-            d.SampleDesc.Count = 1;
-            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSrvState, nullptr, __uuidof(ID3D12Resource),
-                                                      reinterpret_cast<void**>(&m_pbrParam))))
-            {
-                m_pbrParam = nullptr;
-                return;
-            }
-            m_pbrParamSrv = g_srvCpu.Alloc();
-            g.dev->CreateShaderResourceView(m_pbrParam, nullptr, m_pbrParamSrv);
-        }
         const float scale = PbrEmisOn() ? (static_cast<float>(PbrEmisScale()) / 10000.0f) : 0.0f;
-        const float data[4] = {scale, 0.0f, 0.0f, 0.0f};
-        if (!memcmp(data, m_pbrParamLast, sizeof(data)))
+        const uint32_t serial = dx12::g_pbrEmisSerial.load(std::memory_order_acquire);
+        if (scale == m_pbrEmisScaleLast && serial == m_pbrEmisSerialLast)
             return;
-        const UploadAlloc up = FrameUpload(256, 512);
-        if (!up.cpu)
+        std::vector<dx12::PbrEmisBinding*> todo;
+        {
+            std::lock_guard<std::mutex> guard(dx12::g_pbrLock);
+            for (const auto& kv : dx12::g_pbrEmisBindings)
+            {
+                dx12::PbrEmisBinding* b = kv.second.get();
+                if (!b->bakedRes || b->bakedScale != scale)
+                    todo.push_back(b);
+            }
+        }
+        if (todo.empty())
+        {
+            m_pbrEmisScaleLast = scale;
+            m_pbrEmisSerialLast = serial;
             return;
-        memcpy(up.cpu, data, sizeof(data));
-        m_barriers.push_back(Transition(m_pbrParam, kSrvState, D3D12_RESOURCE_STATE_COPY_DEST));
+        }
+        bool allDone = true;
+        bool didCompute = false;
+        for (dx12::PbrEmisBinding* b : todo)
+        {
+            if (!b->hasMap)
+            {
+                if (!b->bakedRes)
+                {
+                    D3D12_HEAP_PROPERTIES hp{};
+                    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                    D3D12_RESOURCE_DESC d{};
+                    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                    d.Width = 1;
+                    d.Height = 1;
+                    d.DepthOrArraySize = 1;
+                    d.MipLevels = 1;
+                    d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                    d.SampleDesc.Count = 1;
+                    if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                              __uuidof(ID3D12Resource), reinterpret_cast<void**>(&b->bakedRes))))
+                    {
+                        b->bakedRes = nullptr;
+                        allDone = false;
+                        continue;
+                    }
+                    b->bakedState = D3D12_RESOURCE_STATE_COPY_DEST;
+                    b->bakedSrv = g_srvCpu.Alloc();
+                    g.dev->CreateShaderResourceView(b->bakedRes, nullptr, b->bakedSrv);
+                }
+                const UploadAlloc up = FrameUpload(256, 512);
+                if (!up.cpu)
+                {
+                    allDone = false;
+                    continue;
+                }
+                const float data[4] = {b->rawRgb[0] * scale, b->rawRgb[1] * scale, b->rawRgb[2] * scale, b->stockBrightness};
+                memcpy(up.cpu, data, sizeof(data));
+                if (b->bakedState != D3D12_RESOURCE_STATE_COPY_DEST)
+                {
+                    m_barriers.push_back(Transition(b->bakedRes, b->bakedState, D3D12_RESOURCE_STATE_COPY_DEST));
+                    b->bakedState = D3D12_RESOURCE_STATE_COPY_DEST;
+                }
+                FlushBarriers();
+                D3D12_TEXTURE_COPY_LOCATION dst{}, srcLoc{};
+                dst.pResource = b->bakedRes;
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                srcLoc.pResource = up.res;
+                srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                srcLoc.PlacedFootprint.Offset = up.offset;
+                srcLoc.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 1, 256};
+                NoteCopy("pbremis", dst, 0, 0, 0, srcLoc, nullptr);
+                m_list->CopyTextureRegion(&dst, 0, 0, 0, &srcLoc, nullptr);
+                m_barriers.push_back(Transition(b->bakedRes, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
+                b->bakedState = kSrvState;
+                b->bakedScale = scale;
+                continue;
+            }
+            if (!b->srcView || !EnsurePbrEmisPipeline())
+            {
+                allDone = false;
+                continue;
+            }
+            auto* src = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(b->srcView));
+            src->Refresh();
+            if (!src->info || !src->info->res || src->info->buffer)
+            {
+                allDone = false;
+                continue;
+            }
+            const D3D12_RESOURCE_DESC sdesc = src->info->res->GetDesc();
+            const UINT w0 = static_cast<UINT>(sdesc.Width);
+            const UINT h0 = sdesc.Height;
+            const UINT mips = std::max<UINT>(sdesc.MipLevels, 1u);
+            if (!w0 || !h0)
+            {
+                allDone = false;
+                continue;
+            }
+            if (!b->bakedRes)
+            {
+                D3D12_HEAP_PROPERTIES hp{};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC d{};
+                d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                d.Width = w0;
+                d.Height = h0;
+                d.DepthOrArraySize = 1;
+                d.MipLevels = static_cast<UINT16>(mips);
+                d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                d.SampleDesc.Count = 1;
+                d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                          __uuidof(ID3D12Resource), reinterpret_cast<void**>(&b->bakedRes))))
+                {
+                    b->bakedRes = nullptr;
+                    allDone = false;
+                    continue;
+                }
+                b->bakedState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                b->bakedSrv = g_srvCpu.Alloc();
+                D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+                sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                sd.Texture2D.MipLevels = mips;
+                g.dev->CreateShaderResourceView(b->bakedRes, &sd, b->bakedSrv);
+                b->bakedUavs.resize(mips);
+                for (UINT m = 0; m < mips; m++)
+                {
+                    b->bakedUavs[m] = g_srvCpu.Alloc();
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+                    ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    ud.Texture2D.MipSlice = m;
+                    g.dev->CreateUnorderedAccessView(b->bakedRes, nullptr, &ud, b->bakedUavs[m]);
+                }
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu0;
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu0;
+            while (!m_srvRing.TryAlloc(2 * mips, cpu0, gpu0))
+            {
+                Submit();
+                WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+                PollFence();
+                m_srvRing.Reclaim();
+            }
+            Require(src->info, kSrvState);
+            if (b->bakedState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            {
+                m_barriers.push_back(Transition(b->bakedRes, b->bakedState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                b->bakedState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            }
+            FlushBarriers();
+            m_list->SetComputeRootSignature(m_pbrEmisRoot);
+            m_list->SetPipelineState(m_pbrEmisPso);
+            const float mul[4] = {b->rawRgb[0] * scale, b->rawRgb[1] * scale, b->rawRgb[2] * scale, b->stockBrightness};
+            for (UINT m = 0; m < mips; m++)
+            {
+                const UINT mw = std::max(w0 >> m, 1u);
+                const UINT mh = std::max(h0 >> m, 1u);
+                const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 2 * m * g.srvInc};
+                const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 2 * m * g.srvInc};
+                g.dev->CopyDescriptorsSimple(1, cpu, src->cpu, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, b->bakedUavs[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                uint32_t k[8] = {};
+                memcpy(k, mul, sizeof(mul));
+                k[4] = mw;
+                k[5] = mh;
+                k[6] = m;
+                m_list->SetComputeRoot32BitConstants(0, 8, k, 0);
+                m_list->SetComputeRootDescriptorTable(1, gpu);
+                m_list->Dispatch((mw + 7) / 8, (mh + 7) / 8, 1);
+            }
+            m_barriers.push_back(Transition(b->bakedRes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState));
+            b->bakedState = kSrvState;
+            b->bakedScale = scale;
+            didCompute = true;
+        }
         FlushBarriers();
-        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
-        dst.pResource = m_pbrParam;
-        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        src.pResource = up.res;
-        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        src.PlacedFootprint.Offset = up.offset;
-        src.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 1, 256};
-        NoteCopy("pbrparams", dst, 0, 0, 0, src, nullptr);
-        m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-        m_barriers.push_back(Transition(m_pbrParam, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
-        memcpy(m_pbrParamLast, data, sizeof(data));
+        if (didCompute)
+            RestoreListState();
+        if (allDone)
+        {
+            m_pbrEmisScaleLast = scale;
+            m_pbrEmisSerialLast = serial;
+        }
+    }
+
+    Srv12* StockBrSrv(float stockBr)
+    {
+        const float sb = std::min(std::max(stockBr, 0.05f), 2.0f);
+        const int key = static_cast<int>(lroundf(sb * 1000.0f));
+        auto it = m_pbrStockBrSrvs.find(key);
+        if (it != m_pbrStockBrSrvs.end())
+            return it->second;
+        const float texel[4] = {0.0f, 0.0f, 0.0f, sb};
+        D3D10_TEXTURE2D_DESC d{1, 1, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D10_USAGE_IMMUTABLE, D3D10_BIND_SHADER_RESOURCE, 0, 0};
+        D3D10_SUBRESOURCE_DATA init{texel, 16, 0};
+        ID3D10Texture2D* tex = nullptr;
+        ID3D10ShaderResourceView* view = nullptr;
+        Srv12* out = nullptr;
+        if (SUCCEEDED(CreateTexture2D(&d, &init, &tex)) && tex && SUCCEEDED(CreateShaderResourceView(tex, nullptr, &view)) && view)
+            out = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(view));
+        if (tex)
+            tex->Release();
+        m_pbrStockBrSrvs[key] = out;
+        return out;
+    }
+
+    static uint16_t FloatToHalf(float x)
+    {
+        uint32_t bits;
+        memcpy(&bits, &x, sizeof(bits));
+        const uint32_t sign = (bits >> 16) & 0x8000u;
+        const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = bits & 0x7FFFFFu;
+        if (exp <= 0)
+        {
+            if (exp < -10)
+                return static_cast<uint16_t>(sign);
+            mant = (mant | 0x800000u) >> (1 - exp);
+            return static_cast<uint16_t>(sign | ((mant + 0x1000u) >> 13));
+        }
+        if (exp >= 31)
+            return static_cast<uint16_t>(sign | 0x7BFFu);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x1000u) >> 13));
+    }
+
+    // Pre-integrated skin diffuse LUT (Penner & Borshukov, GPU Pro 2 / GDC 2011) using the 6-Gaussian skin
+    // diffusion profile (d'Eon & Irving, GPU Gems 3): u = (N.L + 1) * 0.5, v = curvature (0..0.12 mm^-1).
+    void EnsureSkinLut()
+    {
+        if (m_skinLutView || m_skinLutTried)
+            return;
+        m_skinLutTried = true;
+        constexpr int kSize = 256;
+        constexpr int kSteps = 512;
+        constexpr float kPi = 3.14159265358979323846f;
+        static constexpr float kGauss[6][4] = {
+            {0.0064f, 0.233f, 0.455f, 0.649f},
+            {0.0484f, 0.100f, 0.336f, 0.344f},
+            {0.1870f, 0.118f, 0.198f, 0.000f},
+            {0.5670f, 0.113f, 0.007f, 0.007f},
+            {1.9900f, 0.358f, 0.004f, 0.000f},
+            {7.4100f, 0.078f, 0.000f, 0.000f},
+        };
+        float invSqrt2PiV[6];
+        float invTwoV[6];
+        for (int i = 0; i < 6; i++)
+        {
+            invSqrt2PiV[i] = 1.0f / std::sqrt(2.0f * kPi * kGauss[i][0]);
+            invTwoV[i] = 0.5f / kGauss[i][0];
+        }
+        std::vector<uint16_t> data(kSize * kSize * 4);
+        std::vector<float> aSamples(kSteps);
+        std::vector<float> daWeights(kSteps);
+        const float dt = 2.0f / static_cast<float>(kSteps);
+        for (int k = 0; k < kSteps; k++)
+        {
+            const float t = -1.0f + (k + 0.5f) * dt;
+            aSamples[k] = kPi * t * t * t;
+            daWeights[k] = 3.0f * kPi * t * t * dt;
+        }
+        std::vector<float> gR(kSteps), gG(kSteps), gB(kSteps);
+        const uint16_t oneHalf = FloatToHalf(1.0f);
+        for (int y = 0; y < kSize; y++)
+        {
+            const float curv = ((y + 0.5f) / static_cast<float>(kSize)) * 0.12f;
+            const float r = 1.0f / std::max(curv, 1e-4f);
+            float normR = 0.0f, normG = 0.0f, normB = 0.0f;
+            for (int k = 0; k < kSteps; k++)
+            {
+                const float d = 2.0f * r * std::sin(0.5f * std::fabs(aSamples[k]));
+                const float d2 = d * d;
+                float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+                for (int i = 0; i < 6; i++)
+                {
+                    const float g1d = invSqrt2PiV[i] * std::exp(-d2 * invTwoV[i]);
+                    sr += kGauss[i][1] * g1d;
+                    sg += kGauss[i][2] * g1d;
+                    sb += kGauss[i][3] * g1d;
+                }
+                const float w = daWeights[k];
+                gR[k] = sr * w;
+                gG[k] = sg * w;
+                gB[k] = sb * w;
+                normR += gR[k];
+                normG += gG[k];
+                normB += gB[k];
+            }
+            const float invNR = 1.0f / std::max(normR, 1e-12f);
+            const float invNG = 1.0f / std::max(normG, 1e-12f);
+            const float invNB = 1.0f / std::max(normB, 1e-12f);
+            for (int x = 0; x < kSize; x++)
+            {
+                const float cosT = ((x + 0.5f) / static_cast<float>(kSize)) * 2.0f - 1.0f;
+                const float theta = std::acos(std::min(std::max(cosT, -1.0f), 1.0f));
+                float sumR = 0.0f, sumG = 0.0f, sumB = 0.0f;
+                for (int k = 0; k < kSteps; k++)
+                {
+                    const float c = std::cos(theta + aSamples[k]);
+                    if (c > 0.0f)
+                    {
+                        sumR += c * gR[k];
+                        sumG += c * gG[k];
+                        sumB += c * gB[k];
+                    }
+                }
+                const size_t idx = (static_cast<size_t>(y) * kSize + x) * 4;
+                data[idx + 0] = FloatToHalf(std::min(std::max(sumR * invNR, 0.0f), 1.0f));
+                data[idx + 1] = FloatToHalf(std::min(std::max(sumG * invNG, 0.0f), 1.0f));
+                data[idx + 2] = FloatToHalf(std::min(std::max(sumB * invNB, 0.0f), 1.0f));
+                data[idx + 3] = oneHalf;
+            }
+        }
+        D3D10_TEXTURE2D_DESC td{kSize, kSize, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D10_USAGE_IMMUTABLE, D3D10_BIND_SHADER_RESOURCE, 0, 0};
+        D3D10_SUBRESOURCE_DATA init{data.data(), kSize * 8, 0};
+        ID3D10Texture2D* tex = nullptr;
+        ID3D10ShaderResourceView* view = nullptr;
+        if (SUCCEEDED(CreateTexture2D(&td, &init, &tex)) && tex && SUCCEEDED(CreateShaderResourceView(tex, nullptr, &view)) && view)
+        {
+            m_skinLutView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(view));
+            m_skinLutSrv = m_skinLutView->cpu;
+            Log("skin pre-integrated LUT 256x256 ready");
+        }
+        if (tex)
+            tex->Release();
     }
 
     // The Forward+ test (CRYMT_FPLUS=1 or the engine page's Num1): -1 until the panel sets it.

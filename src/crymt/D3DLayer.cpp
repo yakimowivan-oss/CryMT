@@ -17,6 +17,7 @@ bool CryMtPassMatrices(float* out);
 
 void CryMTInstallPakLog(); // CryMT.cpp: CRYMT_PAKLOG
 void CryMTForceNoMsaa();   // CryMT.cpp: MSAA is not supported with CryMT yet
+bool CryMTIsEditor();      // CryMT.cpp: CRYMT_EDITOR=1
 
 #include <immintrin.h>
 
@@ -1792,7 +1793,7 @@ std::atomic<HRESULT> g_presentResult{S_OK};
 
 HRESULT STDMETHODCALLTYPE StreamPresent(IDXGISwapChain* self, UINT sync, UINT flags)
 {
-    if (!g_asyncPresent || (flags & DXGI_PRESENT_TEST) || *reinterpret_cast<const void* const*>(self) != g_presentVtable)
+    if (!g_asyncPresent || ::CryMTIsEditor() || (flags & DXGI_PRESENT_TEST) || *reinterpret_cast<const void* const*>(self) != g_presentVtable)
     {
         StreamSync(kSyncPresent);
         return g_presentOriginal(self, sync, flags);
@@ -2863,6 +2864,28 @@ void D3DLayerSyncStream()
     StreamSync(kSyncSwapChainRelease);
 }
 
+bool D3DLayerExclusiveBegin()
+{
+    if (!g_streamDevice || GetCurrentThreadId() == g_streamTid.load(std::memory_order_acquire))
+        return false;
+    if (g_recordLockReady)
+        EnterCriticalSection(&g_recordLock);
+    const uint64_t target = g_recordPos.load(std::memory_order_acquire);
+    if (g_streamRead.load(std::memory_order_acquire) < target)
+    {
+        StreamPublish();
+        while (g_streamRead.load(std::memory_order_acquire) < target)
+            _mm_pause();
+    }
+    return g_recordLockReady;
+}
+
+void D3DLayerExclusiveEnd(bool locked)
+{
+    if (locked && g_recordLockReady)
+        LeaveCriticalSection(&g_recordLock);
+}
+
 bool D3DLayerIsDirectBuffer(ID3D10Buffer* buffer)
 {
     return IsDirectBufferImpl(buffer);
@@ -2965,6 +2988,11 @@ bool D3DLayerDlssScreen(uint32_t* width, uint32_t* height)
 bool D3DLayerScreen(uint32_t* width, uint32_t* height)
 {
     return g_d3d12Device && Dx12ScreenSize(width, height);
+}
+
+bool D3DLayerReadThumbnail(uint8_t* pDst, int stridePx, int dstW, int dstH, bool bRGBA)
+{
+    return g_d3d12Device && Dx12ReadThumbnail(pDst, stridePx, dstW, dstH, bRGBA);
 }
 
 // Draw packets need the D3D12 back end; in stream order when the command stream runs.

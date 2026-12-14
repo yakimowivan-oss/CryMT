@@ -36,43 +36,54 @@
         return {lines, keys, sections};
     }
     const getter = p => (sec, key) => (p.keys[id(sec, key)] ? p.keys[id(sec, key)].value : null);
+    function get(text, sec, key) {
+        return getter(parse(text))(sec, key);
+    }
 
     function valid(o, v) {
         if (v === undefined || v === null) return false;
         if (o.type === 'toggle') return typeof v === 'boolean';
+        if (o.type === 'text') return typeof v === 'string';
         if (o.type === 'select')
             return o.choices.some(c => c.v === v) ||
                    (!!o.custom && typeof v === 'string' && /^\d+(\.\d+)?$/.test(v) && +v >= o.custom.min && +v <= o.custom.max);
         return typeof v === 'number' && isFinite(v);
     }
-    function readOption(o, get) {
-        const raw = keysOf(o).map(([sec, key]) => get(sec, key));
+    function optionLineValid(o, getFn) {
+        const raw = keysOf(o).map(([sec, key]) => getFn(sec, key));
+        if (!raw.some(x => x != null)) return true;
+        const v = o.codec.read(multi(o) ? raw : raw[0]);
+        return valid(o, v);
+    }
+    function readOption(o, getFn) {
+        const raw = keysOf(o).map(([sec, key]) => getFn(sec, key));
         const v = o.codec.read(multi(o) ? raw : raw[0]);
         return valid(o, v) ? v : o.def;
     }
     // Values the game will use with this file (options without a valid line: what the code does without it).
     function readValues(C, text) {
-        const get = getter(parse(text));
+        const getFn = getter(parse(text));
         const v = {};
-        C.OPTIONS.forEach(o => (v[o.id] = readOption(o, get)));
+        C.OPTIONS.forEach(o => (v[o.id] = readOption(o, getFn)));
         return v;
     }
 
     // [{sec, key, val, opt}] the launcher wants in the file (val null: no line).
-    function wanted(C, values) {
+    function wanted(C, values, extra) {
         const out = [];
         C.OPTIONS.forEach(o => {
             const vals = writeOf(o, values[o.id]);
             keysOf(o).forEach(([sec, key], i) => out.push({sec, key, val: vals[i], opt: o.id}));
         });
         C.ALWAYS.forEach(([sec, key, val]) => out.push({sec, key, val, always: true}));
+        (extra || []).forEach(([sec, key, val]) => out.push({sec, key, val, always: true}));
         return out;
     }
 
-    function merge(C, text, values) {
-        if (!String(text || '').trim()) return fresh(C, values);
+    function merge(C, text, values, extra) {
+        if (!String(text || '').trim()) return fresh(C, values, extra);
         const p = parse(text);
-        const get = getter(p);
+        const getFn = getter(p);
         const nl = /\r\n/.test(text) ? '\r\n' : '\n';
         const replace = {}, remove = {}, append = {}; // line -> text, line -> true, section name -> [text]
         const add = (sec, line) => (append[sec] = append[sec] || []).push(line);
@@ -83,11 +94,12 @@
             else if (at.value !== val) replace[at.line] = p.lines[at.line].replace(/=.*$/, '=' + val);
         };
         C.OPTIONS.forEach(o => {
-            if (same(readOption(o, get), values[o.id])) return; // the file already says this: leave its lines alone
+            if (optionLineValid(o, getFn) && same(readOption(o, getFn), values[o.id])) return; // valid and matches: leave lines alone
             const vals = writeOf(o, values[o.id]);
             keysOf(o).forEach(([sec, key], i) => settle(sec, key, vals[i]));
         });
         C.ALWAYS.forEach(([sec, key, val]) => settle(sec, key, val));
+        (extra || []).forEach(([sec, key, val]) => settle(sec, key, val));
 
         const after = {}; // line -> [text] for sections that exist
         const newSections = [];
@@ -106,14 +118,27 @@
         return out.join(nl) + nl;
     }
 
-    // The steps of C.MIGRATIONS above the file's [Launcher] ConfigVersion: {text, notes, from} (text unchanged when none
-    // applies). Only the dropped lines go here; the version line itself is written by the next save (C.ALWAYS).
-    function migrate(C, text) {
+    // The steps of C.MIGRATIONS above the file's [Launcher] ConfigVersion: {text, notes, from, rebuilt}.
+    function migrate(C, text, extra) {
         const p = parse(text);
+        const getFn = getter(p);
         const at = p.keys[id('Launcher', 'ConfigVersion')];
         const from = at ? parseInt(at.value, 10) || 0 : 0;
+        const steps = (C.MIGRATIONS || []).filter(m => m.v > from);
+        const rebuildSteps = steps.filter(m => m.rebuild);
+        if (rebuildSteps.length) {
+            const rb = rebuildSteps[rebuildSteps.length - 1];
+            const vals = {};
+            const keepSet = new Set(rb.keep || []);
+            C.OPTIONS.forEach(o => { vals[o.id] = keepSet.has(o.id) ? readOption(o, getFn) : o.def; });
+            const keepExtra = extra && extra.length
+                ? extra
+                : [['Launcher', 'Lang', getFn('Launcher', 'Lang')], ['Launcher', 'Theme', getFn('Launcher', 'Theme')]].filter(x => x[2] != null);
+            const clean = fresh(C, vals, keepExtra);
+            return {text: clean, notes: rb.note ? [rb.note] : [], from, rebuilt: true};
+        }
         const remove = {}, notes = [];
-        (C.MIGRATIONS || []).filter(m => m.v > from).forEach(m => {
+        steps.forEach(m => {
             let hit = false;
             (m.drop || []).forEach(([sec, key, val]) => {
                 const k = p.keys[id(sec, key)];
@@ -121,13 +146,13 @@
             });
             if (hit && m.note) notes.push(m.note);
         });
-        if (!Object.keys(remove).length) return {text, notes, from};
+        if (!Object.keys(remove).length) return {text, notes, from, rebuilt: false};
         const nl = /\r\n/.test(text) ? '\r\n' : '\n';
-        return {text: p.lines.filter((l, i) => !remove[i]).join(nl), notes, from};
+        return {text: p.lines.filter((l, i) => !remove[i]).join(nl), notes, from, rebuilt: false};
     }
 
-    function fresh(C, values) {
-        const w = wanted(C, values).filter(x => x.val != null);
+    function fresh(C, values, extra) {
+        const w = wanted(C, values, extra).filter(x => x.val != null);
         const lines = ['; CryMT settings, read at every start of Bin64\\Crysis.exe. Written by the CryMT launcher;',
                        '; lines and comments added by hand are kept when it saves.'];
         SECTION_ORDER.forEach(sec => {
@@ -137,5 +162,5 @@
         return lines.join('\r\n') + '\r\n';
     }
 
-    root.CryIni = {parse, readValues, readOption, wanted, merge, migrate, fresh, keysOf, writeOf, valid, same};
+    root.CryIni = {parse, get, readValues, readOption, wanted, merge, migrate, fresh, keysOf, writeOf, valid, same};
 })(typeof window !== 'undefined' ? window : globalThis);

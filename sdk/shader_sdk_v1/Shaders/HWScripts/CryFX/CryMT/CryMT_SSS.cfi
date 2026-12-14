@@ -1,0 +1,9 @@
+#include "CryMT/CryMT_API.cfi"
+
+#ifndef CRYMT_ACTIVE
+#ifndef CRYMT_SSS_DECL
+#define CRYMT_SSS_DECL
+half CryMT_SunShadow(half mask, float4 screenProj) { return mask; }
+half CryMT_ContactShadow(float4 screenProj) { return 0; }
+#endif
+#endif

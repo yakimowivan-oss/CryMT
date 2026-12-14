@@ -399,5 +399,123 @@
   ],
   "count": 1,
   "max": 0
+ },
+ {
+  "name": "water fluid runs",
+  "file": "d3d10_census.txt",
+  "pattern": "water fluid: runs (\\d+)",
+  "presets": [
+   "full"
+  ],
+  "min": 200
+ },
+ {
+  "name": "water fluid dense mesh",
+  "file": "d3d10_census.txt",
+  "pattern": "water fluid: runs \\d+, draws \\d+, meshDraws (\\d+)",
+  "presets": [
+   "full"
+  ],
+  "min": 200
+ },
+ {
+  "name": "PBR placeholder recognized",
+  "file": "d3d12.txt",
+  "pattern": "pbr companion placeholder texture recognized",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "count": 1,
+  "min": 1
+ },
+ {
+  "name": "PBR stats line",
+  "file": "crymt_stats.txt",
+  "pattern": "^pbr: \\d+ of \\d+ \\.pbr files read",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "count": 1,
+  "min": 1
+ },
+ {
+  "name": "SSMS pipeline ready",
+  "file": "d3d12.txt",
+  "pattern": "SSMS pipeline: ready",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "count": 1,
+  "min": 1
+ },
+ {
+  "name": "SSMS frames",
+  "file": "d3d10_census.txt",
+  "pattern": "fog volumes & SSMS: FogVolume draws \\d+, local-only runs \\d+, SSMS frames (\\d+)",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "min": 200
+ },
+ {
+  "name": "skin pre-integrated LUT ready",
+  "file": "d3d12.txt",
+  "pattern": "skin pre-integrated LUT 256x256 ready",
+  "presets": [
+   "full"
+  ],
+  "count": 1,
+  "min": 1
+ },
+ {
+  "name": "volumetric fog placeholder",
+  "file": "d3d12.txt",
+  "pattern": "volumetric fog placeholder texture recognized",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "count": 1,
+  "min": 1
+ },
+ {
+  "name": "volumetric fog runs",
+  "file": "d3d10_census.txt",
+  "pattern": "volumetric fog \\(GI in the fog\\): made in (\\d+) frames",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "min": 200
+ },
+ {
+  "name": "subsystem init failures",
+  "file": "d3d12.txt",
+  "pattern": "(SSMS pipeline|water fluid|skin pre-integrated LUT|volumetric fog)[^\\r\\n]*failed",
+  "presets": [
+   "full",
+   "warsfull"
+  ],
+  "count": 1,
+  "max": 0
+ },
+ {
+  "name": "shader errors in Game.log",
+  "file": "Game.log",
+  "pattern": "Error:.*\\.cf[xi]|Couldn't compile|error X\\d{4}",
+  "presets": [
+   "full",
+   "dlaa",
+   "dx12",
+   "warsfull",
+   "mt",
+   "warsmt"
+  ],
+  "count": 1,
+  "max": 0
  }
 ]

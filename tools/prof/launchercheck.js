@@ -18,7 +18,7 @@ const INTERNAL = /^CRYMT_(BACKGROUND|USERDOCS|POISON|CAPTURE_|.*CENSUS|.*VERIFY|
 // Knobs known and kept out of the launcher on purpose (experiments, comparisons, fixed tuning): a new variable in the
 // code shows up below until it gets an option in options.js or a place here.
 const HIDDEN = new Set([
-    'ASYNCPSO', 'ASYNCPSO_WAIT', 'ASYNCSAVE', 'BUFFERS', 'COMPILEFENCE', 'D3DWRAP', 'DLSS_AUTOEXPOSURE', 'DLSS_CLAMP', 'SUBMITDRAWS',
+    'ASYNCPSO', 'ASYNCPSO_WAIT', 'ASYNCSAVE', 'ASYNCSAVE_BIN', 'ASYNCSAVE_THUMB', 'BUFFERS', 'COMPILEFENCE', 'D3DWRAP', 'DLSS_AUTOEXPOSURE', 'DLSS_CLAMP', 'SUBMITDRAWS',
     'DLSS_EXPOSURE', 'DLSS_EXPOSUREKEY', 'DLSS_EXPOSURESCALE', 'DLSS_JITTER', 'DLSS_MVSCALE', 'EARLYBARRIER',
     'FENCE', 'FENCEAT', 'FRUSTUMTEST', 'GI_CONELIFT', 'SSR_PREV', 'SSR_PARTICLES', 'GI_PROBEFAST', 'GI_FLASHLIGHT', 'GI_SKYOCC', 'GI_CELLAXES', 'GI_FARPROBES', 'POM_OLD', 'PAK_RESTORE', 'PAK_RESTORED', 'GI_CONESTART', 'GI_DISTANCE', 'GI_VOXELS',
     'GI_FIXEDNOISE', 'GI_FLOOR', 'GI_FOLIAGE', 'GI_LAMPS', 'GI_MATERIALS', 'GI_MIPOPACITY', 'GI_NARROWNORMALS',
@@ -41,12 +41,13 @@ const HIDDEN = new Set([
     'JITTERCHECK', 'LIGHTAGE', 'LIGHTCAP', 'LIGHTHOLD', 'LIGHTPICK', 'LIGHTPORTAL', 'MATSSR', 'MATSSR_ROUGH', 'MATSSR_SKY', 'MATSSR_STRENGTH', 'MATSSR_WEAPON', 'PAK_KEEP', 'SSR_NOWEAPON',
     'PBRLITE', 'PBR_EMISSIVE', 'PBR_EMISSIVE_SCALE', 'PBR_ENERGY', 'PBR_ENV', 'PBR_ENV_STRENGTH', 'PBR_FILES', 'PBR_LIGHTFRESNEL', 'PBR_SMITH', 'REPLAYHOLD', 'SPECSHADOW',
     'SUIT_ENV', 'TAA_STATIC', 'TONEMAP', 'TONEMAP_EXPOSURE', 'WATER_SSR_BLUR',
-    // Stage 2 (2026-12-08): FogVolume volumetric light + SSMS + smooth rain layer fade + water sun shadows + ocean fluid
-    'VFOG_VOLUMES', 'SSMS', 'SSMS_STRENGTH', 'SSMS_RADIUS', 'RAIN_SMOOTH', 'WATER_SHADOW', 'WATER_FLUID', 'WATER_FLUID_STRENGTH', 'WATER_FLUID_FOAM', 'WATERFLUID_SURF', 'WATERFLUID_SEA', 'WATERFLUID_RANGE', 'WATERFLUID_VORT', 'WATERFLUID_DAMP', 'WATERFLUID_MESH', 'RIVER_STYLE'
+    // Stage 2 (2026-12-08): internal tuning knobs (main toggles VFOG_VOLUMES, SSMS, WATER_SHADOW, WATER_FLUID, TRUEPBR, SKINPBR are now in options.js)
+    'SSMS_STRENGTH', 'SSMS_RADIUS', 'RAIN_SMOOTH', 'WATER_FLUID_STRENGTH', 'WATER_FLUID_FOAM', 'WATERFLUID_SURF', 'WATERFLUID_SEA', 'WATERFLUID_RANGE', 'WATERFLUID_VORT', 'WATERFLUID_DAMP', 'WATERFLUID_MESH', 'RIVER_STYLE',
+    'PANEL_DEBUG'
 ].map(k => 'CRYMT_' + k));
-// Set by the proxy from [CryMT] Mode / GI / Borderless / PauseOnFocusLoss.
+// Set by the proxy from [CryMT] Mode / GI / Borderless / PauseOnFocusLoss or [Launcher].
 const FROM_MODE = new Set(['CRYMT_MODE', 'CRYMT_LEVEL', 'CRYMT_FILL', 'CRYMT_TERRAINOWN', 'CRYMT_D3D12', 'CRYMT_D3DSTREAM', 'CRYMT_DLSS',
-                           'CRYMT_GI', 'CRYMT_BORDERLESS', 'CRYMT_PAUSEONFOCUS']);
+                           'CRYMT_GI', 'CRYMT_BORDERLESS', 'CRYMT_PAUSEONFOCUS', 'CRYMT_LANG', 'CRYMT_MOD', 'CRYMT_MOD_MANIFEST']);
 
 const src = path.join(repo, 'src', 'crymt');
 const files = ['CryMT.cpp', 'D3D12Backend.cpp', 'D3DLayer.cpp', 'Dlss.cpp', 'ZPass.cpp', 'Window.cpp', 'RenderDocCapture.cpp', 'MemoryFix.cpp']
@@ -95,6 +96,41 @@ const text = mg.text === raw && !/ConfigVersion=/i.test(raw) ? I.merge(C, raw, I
                 ((saved.match(/ConfigVersion=(\d+)/) || [])[1] || 'НЕТ') + ', буфер ' + (I.readValues(C, saved).cbuffer ? 'вкл' : 'ВЫКЛ') +
                 '; выключенный игроком после этого: ' + (b.notes.length ? 'МИГРАЦИЯ СНОВА' : 'остаётся'));
 }
+{
+    const old2 = '[CryMT]\r\nMode=dx12\r\n[Env]\r\nCRYMT_GI_VOXELSTRENGTH=4.5\r\nCRYMT_GI_VOXELAO=1.2\r\nCRYMT_GI_TEMPORAL=0.7\r\n[Launcher]\r\nConfigVersion=1\r\n';
+    const a2 = I.migrate(C, old2), saved2 = I.merge(C, a2.text, I.readValues(C, a2.text));
+    const manual = saved2.replace('[Env]', '[Env]\r\nCRYMT_GI_VOXELSTRENGTH=4.5');
+    const b2 = I.migrate(C, manual);
+    const v2 = I.readValues(C, saved2);
+    console.log('  миграция v2 (4.5/1.2/0.7): ' + (/CRYMT_GI_VOXELSTRENGTH=4\.5|CRYMT_GI_VOXELAO=1\.2|CRYMT_GI_TEMPORAL=0\.7/.test(saved2) ? 'строки ОСТАЛИСЬ' : 'строки убраны') +
+                ', ConfigVersion ' + ((saved2.match(/ConfigVersion=(\d+)/) || [])[1] || 'НЕТ') +
+                ', vox=' + v2.voxStrength + '/' + v2.voxAo + '/' + v2.giTemporal +
+                '; ручной 4.5 после миграции: ' + (b2.notes.length ? 'МИГРАЦИЯ СНОВА' : 'остаётся'));
+}
+{
+    const modOpt = C.OPTIONS.find(o => o.id === 'mod');
+    modOpt.choices.push({v: 'MyMod', label: 'MyMod'});
+    for (const cv of ['1', '2']) {
+        const old3 = '; old comment\r\n[CryMT]\r\nMode=dlaa\r\nBorderless=0\r\n[Env]\r\nCRYMT_GI_VOXELSTRENGTH=4.5\r\nCRYMT_AA=edge\r\nCRYMT_OLD_GARBAGE=999\r\n' +
+                     '[CVars]\r\ne_cbuffer=0\r\n[Launcher]\r\nMod=MyMod\r\nLang=en\r\nTheme=amber\r\nLaunchArgs=+con_restricted 0\r\nConfigVersion=' + cv + '\r\n';
+        const m3 = I.migrate(C, old3);
+        const re3 = I.migrate(C, m3.text);
+        const v3 = I.readValues(C, m3.text);
+        const ok = m3.rebuilt === true && !re3.rebuilt && re3.notes.length === 0 &&
+                   /ConfigVersion=3/.test(m3.text) && !/CRYMT_OLD_GARBAGE|CRYMT_AA=edge|4\.5|e_cbuffer=0|old comment/.test(m3.text) &&
+                   /Mode=dx12/.test(m3.text) && /Borderless=0/.test(m3.text) && /Mod=MyMod/.test(m3.text) &&
+                   /Lang=en/.test(m3.text) && /Theme=amber/.test(m3.text) && /LaunchArgs=\+con_restricted 0/.test(m3.text) &&
+                   v3.mode === 'dx12' && v3.aaMode === 'auto' && v3.mod === 'MyMod' && v3.borderless === false;
+        console.log('  миграция v3 (из ConfigVersion=' + cv + '): ' + (ok ? 'OK (пересобран, личные сохранены, мусор убран, повторно 0 изменений)' : 'ОШИБКА!\n' + m3.text));
+        if (!ok) process.exitCode = 1;
+    }
+    const edgeDirty = '[CryMT]\r\nMode=dx12\r\n[Env]\r\nCRYMT_AA=edge\r\n[Launcher]\r\nConfigVersion=3\r\n';
+    const edgeCleaned = I.merge(C, edgeDirty, I.readValues(C, edgeDirty));
+    const edgeOk = !/CRYMT_AA=edge/.test(edgeCleaned);
+    console.log('  очистка невалидного CRYMT_AA=edge в merge(): ' + (edgeOk ? 'OK (удалено)' : 'ОШИБКА (осталось)'));
+    if (!edgeOk) process.exitCode = 1;
+    modOpt.choices.pop();
+}
 const values = I.readValues(C, text);
 const same = I.merge(C, text, values);
 const lines = t => t.split(/\r?\n/);
@@ -106,7 +142,7 @@ const diff = (a, b) => {
     return out;
 };
 console.log('CryMT.ini (' + lines(text).length + ' строк): сохранение без изменений ' + (same === text ? 'даёт тот же файл' : 'МЕНЯЕТ файл:\n  ' + diff(text, same).join('\n  ')));
-const tries = [['voxStrength', 3], ['zown', !values.zown], ['geometry', values.geometry === 'off' ? 'on' : 'off'], ['keys', !values.keys], ['devmode', !values.devmode]];
+const tries = [['voxStrength', 3], ['zown', !values.zown], ['geometry', values.geometry === 'off' ? 'on' : 'off'], ['keys', !values.keys], ['devmode', !values.devmode], ['waterFluid', values.waterFluid === '0' ? '1' : '0'], ['launchArgs', '+con_restricted 0']];
 for (const [k, v] of tries) {
     const t = I.merge(C, text, Object.assign({}, values, {[k]: v}));
     const d = diff(text, t);

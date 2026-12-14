@@ -402,8 +402,10 @@ void PrintShadowSkins(FILE* f)
     fprintf(f, "\n");
 }
 
+void ForgetPrevPose(void* skin);
 void ForgetShadowSkin(void* skin)
 {
+    ForgetPrevPose(skin);
     for (auto* list : {&g_shadowSkins, &g_rtShadowSkins})
         for (size_t i = 0; i < list->size();)
             if ((*list)[i].skin == skin)

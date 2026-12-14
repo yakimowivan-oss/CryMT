@@ -1,0 +1,44 @@
+#include "CryMT/CryMT_API.cfi"
+#include "CryMT/CryMT_GI.cfi"
+
+#ifndef CRYMT_ACTIVE
+#ifndef CRYMT_ENVBOX_DECL
+#define CRYMT_ENVBOX_DECL
+float3 CryMT_BoxDir(samplerCUBE s, float3 R, float3 toPoint) { return R; }
+#endif
+
+#ifndef CRYMT_LIGHT_PBR_DECL
+#define CRYMT_LIGHT_PBR_DECL
+float2 CryMT_EnvBRDF_AB(float rough, float NoV) { return float2(1, 0); }
+half CryMT_GGX_DV(half NoH, half NoV, half NoL, half r) { return 0; }
+#endif
+
+#ifndef CRYMT_PBRLITE_DECL
+#define CRYMT_PBRLITE_DECL
+float CryMT_PBRFlags() { return 0; }
+bool CryMT_PBRLiteOff() { return true; }
+bool CryMT_EnvCubeFor2D() { return false; }
+bool CryMT_TruePbrOn() { return false; }
+bool CryMT_SkinPbrOn() { return false; }
+bool CryMT_EnvMapActive() { return false; }
+bool CryMT_PBROff(float part) { return true; }
+float CryMT_EnvShapeWeak() { return 1; }
+float CryMT_SuitScale() { return 1; }
+float CryMT_SpecAA(float specPow, float3 N) { return specPow; }
+half3 CryMT_SpecFresnel(half3 spec, half3 acc, half NdotE, half specPow, half3 lightsAcc, half3 lightsW, half3 gloss, half perLight) { return spec; }
+half4 CryMT_PbrRA(float2 uv) { return 0; }
+half3 CryMT_PbrEmissive(float2 uv) { return 0; }
+half CryMT_PbrStockBrightness(float2 uv) { return 0.5; }
+half3 CryMT_LightPbrFlags(half mark) { return 0; }
+float CryMT_EnvBRDF(float f0, float rough, float NoV) { return f0; }
+half CryMT_DiffuseKeep(half3 specCol, half NdotE, half specPow) { return 1; }
+half CryMT_EnvShape(half3 specCol, half NdotE, half specPow, float3 R, float3 ng, float3 n) { return 1; }
+half CryMT_EnvPow(half specPow, half4 envCube) { return specPow; }
+half CryMT_SpecFresnelWeight(half NdotE, half specPow) { return 0; }
+half4 CryMT_ReflK(half3 envFinal, half4 cubeSample) { return 0; }
+half CryMT_ReflLight(half3 light) { return 1; }
+half CryMT_ReflAbove(float3 R, float3 ng, float3 n) { return 1; }
+half CryMT_SpecShadow(half raw, half lifted) { return 1; }
+half CryMT_SunEnvOcc(half raw, float3 R, float3 L, half specPow) { return 0; }
+#endif
+#endif

@@ -1,0 +1,16 @@
+#include "CryMT/CryMT_API.cfi"
+
+#ifndef CRYMT_ACTIVE
+#ifdef CRYMT_NEED_MOTION
+#ifndef CRYMT_MOTION_DECL
+#define CRYMT_MOTION_DECL
+#define pixout_crymb pixout
+vert2fragMotionBlur CryMT_MotionBlurPassVS(app2vertMotionBlur IN) { return Common_MotionBlurPassVS(IN); }
+pixout CryMT_MotionBlurPassPS(vert2fragMotionBlur IN) { return Common_MotionBlurPassPS(IN); }
+#endif
+#else
+#ifndef CRYMT_MOTION_DECL
+#define CRYMT_MOTION_DECL
+#endif
+#endif
+#endif

@@ -2,7 +2,7 @@
     // The anti-aliasing mode kAaTaa at the scene's hand-over (SceneDone), where DLAA and FSR run, with their inputs (the
     // sanitized HDR colour, the motion vectors, the jitter, the bias mask) and the scene's depth; two history textures in
     // turn (the colour's format), the result into m_dlssOut, which SceneDone puts back into the scene as DLAA's.
-    // CRYMT_TAA_FEEDBACK (0.9), CRYMT_TAA_GAMMA (1.25: 1.0 flickered more on the rails), CRYMT_TAA_SPEED (0.002 a pixel of motion), CRYMT_TAA_SHARPEN (0.3)
+    // CRYMT_TAA_FEEDBACK (0.9), CRYMT_TAA_GAMMA (1.25: 1.0 flickered more on the rails), CRYMT_TAA_SPEED (0.045 a pixel of motion), CRYMT_TAA_SHARPEN (0.3)
     // for tuning (feedback, gamma and sharpening also live: crymt_gictl taafeedback / taagamma / taasharpen, percent); the
     // panel's "TAA: debug" shows where the history was clipped (red), used (green) or missing (blue). The output is the
     // result sharpened (a second pass, CAS), the history the result itself.
@@ -13,6 +13,8 @@
     bool m_taaFailed = false;
     ID3D12Resource* m_taaHist[2] = {};
     D3D12_RESOURCE_STATES m_taaState[2] = {};
+    ID3D12Resource* m_taaPrevMv = nullptr;
+    D3D12_RESOURCE_STATES m_taaPrevMvState = D3D12_RESOURCE_STATE_COMMON;
     UINT m_taaW = 0, m_taaH = 0;
     DXGI_FORMAT m_taaFormat = DXGI_FORMAT_UNKNOWN;
     int m_taaCur = 0;
@@ -64,7 +66,7 @@
             }
             if (errors)
                 errors->Release();
-            D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 5}};
+            D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 6, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 0, 6}};
             D3D12_ROOT_PARAMETER params[2]{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             params[0].Constants.Num32BitValues = 16;
@@ -111,13 +113,15 @@
         }
         if (!m_taaPso)
             return false;
-        if (m_taaHist[0] && m_taaW == w && m_taaH == h && m_taaFormat == format)
+        if (m_taaHist[0] && m_taaPrevMv && m_taaW == w && m_taaH == h && m_taaFormat == format)
             return true;
         for (ID3D12Resource*& r : m_taaHist)
         {
             DeferRelease(r);
             r = nullptr;
         }
+        DeferRelease(m_taaPrevMv);
+        m_taaPrevMv = nullptr;
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC d{};
@@ -139,6 +143,15 @@
             }
             m_taaState[i] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         }
+        d.Format = DXGI_FORMAT_R16G16_FLOAT;
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSrvState, nullptr, __uuidof(ID3D12Resource),
+                                                  reinterpret_cast<void**>(&m_taaPrevMv))))
+        {
+            m_taaPrevMv = nullptr;
+            return false;
+        }
+        m_taaPrevMvState = kSrvState;
         m_taaW = w;
         m_taaH = h;
         m_taaFormat = format;
@@ -176,7 +189,7 @@
         const bool sharpen = !debugView && sharpness > 0.0f;
         static const float speed = [] {
             char t[32] = {};
-            return GetEnvironmentVariableA("CRYMT_TAA_SPEED", t, sizeof(t)) ? static_cast<float>(atof(t)) : 0.002f;
+            return GetEnvironmentVariableA("CRYMT_TAA_SPEED", t, sizeof(t)) ? static_cast<float>(atof(t)) : 0.045f;
         }();
         // A camera cut (more than 10 m or 45 degrees in a frame), the first frame, or a gap (another mode, menus): no history.
         const float* pos = info.camPos[3] == 1.0f ? info.camPos : nullptr;
@@ -200,7 +213,7 @@
         const bool reset = info.reset || cut || m_taaFrame + 1 != m_frame;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        while (!m_srvRing.TryAlloc(14, cpu, gpu))
+        while (!m_srvRing.TryAlloc(16, cpu, gpu))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -209,17 +222,20 @@
         }
         const int prev = m_taaCur ^ 1;
         Require(depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        D3D12_RESOURCE_BARRIER b[2];
+        D3D12_RESOURCE_BARRIER b[3];
         UINT nb = 0;
         if (m_taaState[prev] != kSrvState)
             b[nb++] = Transition(m_taaHist[prev], m_taaState[prev], kSrvState);
         if (m_taaState[m_taaCur] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
             b[nb++] = Transition(m_taaHist[m_taaCur], m_taaState[m_taaCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (m_taaPrevMvState != kSrvState)
+            b[nb++] = Transition(m_taaPrevMv, m_taaPrevMvState, kSrvState);
         FlushBarriers();
         if (nb)
             m_list->ResourceBarrier(nb, b);
         m_taaState[prev] = kSrvState;
         m_taaState[m_taaCur] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        m_taaPrevMvState = kSrvState;
         const auto at = [&](int i) { return D3D12_CPU_DESCRIPTOR_HANDLE{cpu.ptr + i * g.srvInc}; };
         D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = TypedColour(colourFormat);
@@ -235,8 +251,9 @@
             g.dev->CreateShaderResourceView(bias->info->res, nullptr, at(4));
         else
             g.dev->CopyDescriptorsSimple(1, at(4), g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        g.dev->CreateUnorderedAccessView(m_dlssOut, nullptr, nullptr, at(5));
-        g.dev->CreateUnorderedAccessView(m_taaHist[m_taaCur], nullptr, nullptr, at(6));
+        g.dev->CreateShaderResourceView(m_taaPrevMv, nullptr, at(5));
+        g.dev->CreateUnorderedAccessView(m_dlssOut, nullptr, nullptr, at(6));
+        g.dev->CreateUnorderedAccessView(m_taaHist[m_taaCur], nullptr, nullptr, at(7));
         const float c[16] = {static_cast<float>(w), static_cast<float>(h), 1.0f / w, 1.0f / h, reset ? 1.0f : 0.0f, feedback, gamma,
                              bias ? 1.0f : 0.0f, debugView ? 1.0f : 0.0f, speed, info.jitterX, info.jitterY, sharpness, sharpen ? 0.0f : 1.0f,
                              staticShare, 5.0f};
@@ -249,20 +266,35 @@
         if (sharpen)
         {
             // The second table: t0 the colour (its alpha), t1 this frame's result, u0 the output.
-            const auto at2 = [&](int i) { return D3D12_CPU_DESCRIPTOR_HANDLE{cpu.ptr + (7 + i) * g.srvInc}; };
+            const auto at2 = [&](int i) { return D3D12_CPU_DESCRIPTOR_HANDLE{cpu.ptr + (8 + i) * g.srvInc}; };
             D3D12_RESOURCE_BARRIER toRead = Transition(m_taaHist[m_taaCur], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState);
             m_list->ResourceBarrier(1, &toRead);
             m_taaState[m_taaCur] = kSrvState;
             g.dev->CopyDescriptorsSimple(1, at2(0), at(0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             sd.Format = TypedColour(colourFormat);
             g.dev->CreateShaderResourceView(m_taaHist[m_taaCur], &sd, at2(1));
-            for (int i = 2; i < 5; i++)
+            for (int i = 2; i < 6; i++)
                 g.dev->CopyDescriptorsSimple(1, at2(i), at(i), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, at2(5), at(5), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, at2(6), m_taaNullUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, at2(6), at(6), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, at2(7), m_taaNullUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             m_list->SetPipelineState(m_taaSharpenPso);
-            m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + 7 * g.srvInc});
+            m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + 8 * g.srvInc});
             m_list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        }
+        if (m_dlssMvec && m_taaPrevMv && m_dlssWidth == w && m_dlssHeight == h)
+        {
+            const D3D12_RESOURCE_BARRIER toCopy[2] = {
+                Transition(m_dlssMvec, kSrvState, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                Transition(m_taaPrevMv, m_taaPrevMvState, D3D12_RESOURCE_STATE_COPY_DEST),
+            };
+            m_list->ResourceBarrier(2, toCopy);
+            m_list->CopyResource(m_taaPrevMv, m_dlssMvec);
+            const D3D12_RESOURCE_BARRIER toSrv[2] = {
+                Transition(m_dlssMvec, D3D12_RESOURCE_STATE_COPY_SOURCE, kSrvState),
+                Transition(m_taaPrevMv, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState),
+            };
+            m_list->ResourceBarrier(2, toSrv);
+            m_taaPrevMvState = kSrvState;
         }
         PassNameEnd();
         RestoreListState();

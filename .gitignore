@@ -26,6 +26,10 @@
 /tools/prof/ghidra/*.txt
 /tools/prof/__pycache__/
 !/tools/release/
+!/tools/mod_shader_audit.py
+!/sdk/
+/sdk/*
+!/sdk/shader_sdk_v1/
 
 *.o
 *.map

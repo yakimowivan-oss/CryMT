@@ -116,6 +116,7 @@
     }
     static int GlossEnv() { return g_giControl.glossEnv >= 0 ? g_giControl.glossEnv.load() : GlossEnvBase(); }
     static int MatSsrSpecOcc() { return g_giControl.matSsrSpecOcc >= 0 ? std::min(g_giControl.matSsrSpecOcc.load(), 2) : 1; }
+    static int MatSsrTemporal() { return g_giControl.matSsrTemporal >= 0 ? (g_giControl.matSsrTemporal.load() != 0 ? 1 : 0) : 1; }
 
     // The first-person weapon and hands (CRYMT_MATSSR_WEAPON): 0 none, 1 exact (only directions that land on the screen),
     // 2 the screen as a probe (default: off-screen directions take the nearest screen point, blurred and weaker the
@@ -265,10 +266,10 @@
         auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
         if (!compile || !g_serializeRoot)
             return false;
-        ID3DBlob* code[4] = {};
-        const char* entries[4] = {"vs", "ps", "trace", "resolve"};
-        const char* targets[4] = {"vs_5_0", "ps_5_0", "cs_5_0", "cs_5_0"};
-        for (int i = 0; i < 4; i++)
+        ID3DBlob* code[5] = {};
+        const char* entries[5] = {"vs", "ps", "trace", "resolve", "temporal"};
+        const char* targets[5] = {"vs_5_0", "ps_5_0", "cs_5_0", "cs_5_0", "cs_5_0"};
+        for (int i = 0; i < 5; i++)
         {
             ID3DBlob* errors = nullptr;
             if (FAILED(compile(kMatSsrShader, strlen(kMatSsrShader), "CryMT_MatSsr", nullptr, nullptr, entries[i], targets[i], 1 << 15, 0, &code[i], &errors)))
@@ -283,11 +284,11 @@
             if (errors)
                 errors->Release();
         }
-        // One layout for the three passes: t0..t9, then u0 (the compute passes'), plus b1 (EnvPoolCb).
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 10, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 10}};
+        // One layout for the four passes: t0..t15, then u0..u2 (the compute passes'), plus b1 (EnvPoolCb).
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 16, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 16}};
         D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.Num32BitValues = 32; // 14, 2 unused, the box projection's pixel-to-point rows (boxH)
+        params[0].Constants.Num32BitValues = 40;
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {2, ranges};
@@ -346,7 +347,7 @@
             pd.SampleDesc.Count = 1;
             hr = g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_matSsrPso));
         }
-        for (int i = 0; i < 2 && SUCCEEDED(hr); i++)
+        for (int i = 0; i < 3 && SUCCEEDED(hr); i++)
         {
             D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
             cd.pRootSignature = m_matSsrRoot;
@@ -355,6 +356,22 @@
         }
         for (ID3DBlob* c : code)
             c->Release();
+        if (SUCCEEDED(hr) && !m_ssrNullUav.ptr)
+        {
+            m_ssrNullUav = g_srvCpu.Alloc();
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            g.dev->CreateUnorderedAccessView(nullptr, nullptr, &ud, m_ssrNullUav);
+        }
+        if (SUCCEEDED(hr) && !m_ssrNullDistUav.ptr)
+        {
+            m_ssrNullDistUav = g_srvCpu.Alloc();
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+            ud.Format = DXGI_FORMAT_R16_FLOAT;
+            ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            g.dev->CreateUnorderedAccessView(nullptr, nullptr, &ud, m_ssrNullDistUav);
+        }
         if (FAILED(hr))
             m_matSsrPso = nullptr;
         m_matSsrFailed = FAILED(hr);
@@ -362,14 +379,13 @@
         return SUCCEEDED(hr);
     }
 
-    // The trace's result and the smoothed one (RGBA16F, unordered access, at the reflection targets' size).
+    // The trace/resolve results (RGBA16F), hit distance (R16F), and ping-pong temporal history + metadata (RGBA16F).
     bool EnsureSsrHit()
     {
-        for (int i = 0; i < 2; i++)
-        {
-            TextureCore& t = m_ssrHit[i];
+        auto ensureTex = [&](TextureCore& t, D3D12_CPU_DESCRIPTOR_HANDLE& srv, D3D12_CPU_DESCRIPTOR_HANDLE& uav, DXGI_FORMAT fmt,
+                             D3D12_RESOURCE_STATES initState) -> bool {
             if (t.res && t.width == m_reflW && t.height == m_reflH)
-                continue;
+                return true;
             DeferRelease(t.res);
             t.res = nullptr;
             t.width = t.height = 0;
@@ -381,25 +397,43 @@
             d.Height = m_reflH;
             d.DepthOrArraySize = 1;
             d.MipLevels = 1;
-            d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            d.Format = fmt;
             d.SampleDesc.Count = 1;
             d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
-                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.res))))
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, initState, nullptr, __uuidof(ID3D12Resource),
+                                                      reinterpret_cast<void**>(&t.res))))
             {
                 t.res = nullptr;
                 return false;
             }
             t.width = m_reflW;
             t.height = m_reflH;
-            t.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            t.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            if (!m_ssrHitSrv[i].ptr)
-                m_ssrHitSrv[i] = g_srvCpu.Alloc();
-            if (!m_ssrHitUav[i].ptr)
-                m_ssrHitUav[i] = g_srvCpu.Alloc();
-            g.dev->CreateShaderResourceView(t.res, nullptr, m_ssrHitSrv[i]);
-            g.dev->CreateUnorderedAccessView(t.res, nullptr, nullptr, m_ssrHitUav[i]);
+            t.format = fmt;
+            t.state = initState;
+            if (!srv.ptr)
+                srv = g_srvCpu.Alloc();
+            if (!uav.ptr)
+                uav = g_srvCpu.Alloc();
+            g.dev->CreateShaderResourceView(t.res, nullptr, srv);
+            g.dev->CreateUnorderedAccessView(t.res, nullptr, nullptr, uav);
+            return true;
+        };
+        const bool histNew = !m_ssrHitHist[0].res || m_ssrHitHist[0].width != m_reflW || m_ssrHitHist[0].height != m_reflH;
+        for (int i = 0; i < 2; i++)
+        {
+            if (!ensureTex(m_ssrHit[i], m_ssrHitSrv[i], m_ssrHitUav[i], DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                return false;
+            if (!ensureTex(m_ssrHitHist[i], m_ssrHitHistSrv[i], m_ssrHitHistUav[i], DXGI_FORMAT_R16G16B16A16_FLOAT, kSrvState))
+                return false;
+            if (!ensureTex(m_ssrMetaHist[i], m_ssrMetaHistSrv[i], m_ssrMetaHistUav[i], DXGI_FORMAT_R16G16B16A16_FLOAT, kSrvState))
+                return false;
+        }
+        if (!ensureTex(m_ssrDist, m_ssrDistSrv, m_ssrDistUav, DXGI_FORMAT_R16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+            return false;
+        if (histNew)
+        {
+            m_ssrHistFrame = ~0ull;
+            m_ssrHistCur = 0;
         }
         return true;
     }
@@ -444,9 +478,15 @@
         params[0].Constants.Num32BitValues = 6;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {2, ranges};
+        D3D12_STATIC_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX;
         D3D12_ROOT_SIGNATURE_DESC rd{};
         rd.NumParameters = 2;
         rd.pParameters = params;
+        rd.NumStaticSamplers = 1;
+        rd.pStaticSamplers = &sampler;
         ID3DBlob* blob = nullptr;
         ID3DBlob* rootErrors = nullptr;
         HRESULT hr = g_serializeRoot(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &rootErrors);
@@ -563,6 +603,15 @@
             g.dev->CreateShaderResourceView(m_ssrBlur.res, nullptr, m_ssrBlurSrv);
             for (UINT m = 0; m < kSsrBlurLevels; m++)
             {
+                if (!m_ssrBlurMipSrv[m].ptr)
+                    m_ssrBlurMipSrv[m] = g_srvCpu.Alloc();
+                D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+                sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                sd.Texture2D.MostDetailedMip = m;
+                sd.Texture2D.MipLevels = 1;
+                g.dev->CreateShaderResourceView(m_ssrBlur.res, &sd, m_ssrBlurMipSrv[m]);
                 if (!m_ssrBlurUav[m].ptr)
                     m_ssrBlurUav[m] = g_srvCpu.Alloc();
                 D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
@@ -573,6 +622,11 @@
             }
             Log("SSR blur %ux%u, %u levels", w, h, kSsrBlurLevels);
         }
+        auto subTransition = [](ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after, UINT sub) {
+            D3D12_RESOURCE_BARRIER b = Transition(r, before, after);
+            b.Transition.Subresource = sub;
+            return b;
+        };
         D3D12_CPU_DESCRIPTOR_HANDLE cpu0;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu0;
         while (!m_srvRing.TryAlloc(4 * kSsrBlurLevels, cpu0, gpu0))
@@ -591,17 +645,15 @@
             const UINT dw = std::max(1u, w >> m), dh = std::max(1u, h >> m);
             const D3D12_CPU_DESCRIPTOR_HANDLE cpu{cpu0.ptr + 4 * m * g.srvInc};
             const D3D12_GPU_DESCRIPTOR_HANDLE gpu{gpu0.ptr + 4 * m * g.srvInc};
-            g.dev->CopyDescriptorsSimple(1, cpu, m ? g_nullSrv : m_ssrPrevSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, m_ssrBlurUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, m_ssrBlurUav[m ? m - 1 : 0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             if (m > 0)
             {
-                D3D12_RESOURCE_BARRIER uav{};
-                uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                uav.UAV.pResource = m_ssrBlur.res;
-                m_list->ResourceBarrier(1, &uav);
+                m_barriers.push_back(subTransition(m_ssrBlur.res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState, m - 1));
+                FlushBarriers();
             }
+            g.dev->CopyDescriptorsSimple(1, cpu, m ? m_ssrBlurMipSrv[m - 1] : m_ssrPrevSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, m_ssrBlurUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, m_ssrBlurUav[m], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             const uint32_t k[6] = {dw, dh, pw, ph, 0, 0};
             m_list->SetPipelineState(m_ssrBlurPso[m ? 1 : 0]);
             m_list->SetComputeRoot32BitConstants(0, 6, k, 0);
@@ -610,8 +662,9 @@
             pw = dw;
             ph = dh;
         }
-        Require(&m_ssrBlur, kSrvState);
+        m_barriers.push_back(subTransition(m_ssrBlur.res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState, kSsrBlurLevels - 1));
         FlushBarriers();
+        m_ssrBlur.state = kSrvState;
         RestoreListState();
         m_ssrBlurFrame = m_frame;
     }
@@ -673,10 +726,10 @@
             }
         }
         const D3D12_GPU_VIRTUAL_ADDRESS poolCbGpu = poolUp.res ? (poolUp.res->GetGPUVirtualAddress() + poolUp.offset) : 0;
-        constexpr UINT kTable = 11; // t0..t9, u0
+        constexpr UINT kTable = 19; // t0..t15, u0..u2
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        while (!m_srvRing.TryAlloc(3 * kTable, cpu, gpu))
+        while (!m_srvRing.TryAlloc(4 * kTable, cpu, gpu))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -686,14 +739,37 @@
         const bool blur = m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr;
         const bool smooth = MatSsrSmooth() != 0;
         const bool giOk = Gi().on && m_giRunFrame == m_frame && m_giCpu.ptr != 0;
+        const bool isMainWorld = !nearestOnly && !late;
+        const bool wantTemporal = isMainWorld && MatSsrTemporal() != 0;
+        const bool histValid = wantTemporal && !m_ssrCamCut && m_ssrHistFrame + 1 == m_frame && m_ssrPrevOn;
+        const int prevHist = m_ssrHistCur;
+        const int curHist = 1 - m_ssrHistCur;
+        const bool bendOk = g_objectMotion && m_bendSrv && m_bendSrv->info && m_bendFrame == m_frame && m_bendW == m_reflW && m_bendH == m_reflH;
+        if (bendOk)
+            m_bendSrv->Refresh();
         const D3D12_CPU_DESCRIPTOR_HANDLE poolSrv = poolReady ? m_ldrPoolSrv : NullSrvCubeArray();
-        for (UINT pass = 0; pass < 3; pass++)
+        const bool hdrPrefOk = m_hdrPrefCubeReady && m_hdrPrefCubeSrv.ptr;
+        const bool hdrPrefPoolOk = poolReady && m_hdrPrefPoolReady && m_hdrPrefPoolSrv.ptr;
+        const D3D12_CPU_DESCRIPTOR_HANDLE hdrCubeSrv = hdrPrefOk ? m_hdrPrefCubeSrv : NullSrvCube();
+        const D3D12_CPU_DESCRIPTOR_HANDLE hdrPoolSrv = hdrPrefPoolOk ? m_hdrPrefPoolSrv : NullSrvCubeArray();
+        const D3D12_CPU_DESCRIPTOR_HANDLE resolvedSrv = m_ssrHitSrv[smooth ? 1 : 0];
+        const D3D12_CPU_DESCRIPTOR_HANDLE finalSrv = wantTemporal ? m_ssrHitHistSrv[curHist] : resolvedSrv;
+        for (UINT pass = 0; pass < 4; pass++)
         {
-            const D3D12_CPU_DESCRIPTOR_HANDLE views[kTable] = {m_reflSrv[0]->cpu, m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv,
-                                                               blur ? m_ssrBlurSrv : m_ssrPrevSrv,
-                                                               pass == 0 ? m_ssrHitSrv[1] : m_ssrHitSrv[pass == 2 && smooth ? 1 : 0],
-                                                               giOk ? m_giCpu : g_nullSrv, poolSrv,
-                                                               m_ssrHitUav[pass == 1 ? 1 : 0]};
+            const D3D12_CPU_DESCRIPTOR_HANDLE views[kTable] = {
+                m_reflSrv[0]->cpu, m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv,
+                blur ? m_ssrBlurSrv : m_ssrPrevSrv,
+                pass == 0 ? g_nullSrv : pass == 3 ? finalSrv : pass == 2 ? resolvedSrv : m_ssrHitSrv[0],
+                giOk ? m_giCpu : g_nullSrv, poolSrv,
+                (pass == 1 || pass == 2) ? m_ssrDistSrv : g_nullSrv,
+                (pass == 0 && bendOk) ? m_bendSrv->cpu : g_nullSrv,
+                pass == 2 ? m_ssrHitHistSrv[prevHist] : g_nullSrv,
+                pass == 2 ? m_ssrMetaHistSrv[prevHist] : g_nullSrv,
+                pass == 3 ? hdrCubeSrv : NullSrvCube(),
+                pass == 3 ? hdrPoolSrv : NullSrvCubeArray(),
+                pass == 0 ? m_ssrHitUav[0] : pass == 1 ? m_ssrHitUav[1] : pass == 2 ? m_ssrHitHistUav[curHist] : m_ssrNullUav,
+                pass == 0 ? m_ssrDistUav : m_ssrNullDistUav,
+                pass == 2 ? m_ssrMetaHistUav[curHist] : m_ssrNullUav};
             for (UINT i = 0; i < kTable; i++)
                 g.dev->CopyDescriptorsSimple(1, {cpu.ptr + (pass * kTable + i) * g.srvInc}, views[i], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
@@ -703,22 +779,34 @@
         Require(&m_ldrCube, kSrvState);
         if (poolReady)
             Require(&m_ldrPool, kSrvState);
+        if (hdrPrefOk)
+            Require(&m_hdrPrefCube, kSrvState);
+        if (hdrPrefPoolOk)
+            Require(&m_hdrPrefPool, kSrvState);
         if (blur)
             Require(&m_ssrBlur, kSrvState);
+        if (bendOk)
+            Require(m_bendSrv->info, kSrvState);
         Require(&m_ssrHit[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        Require(&m_ssrDist, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         Require(&m_ssrHit[1], kSrvState);
         FlushBarriers();
         const int mode = MatSsrMode();
         const float scaleAll = g_giControl.active ? g_giControl.envAllScale.load() : 1.0f; // as the cube holds it (EncodeMaterialsCube)
-        float k[32] = {static_cast<float>(m_reflW), static_cast<float>(m_reflH), MatSsrRough() / 100.0f, MatSsrStrength() / 100.0f,
+        float k[40] = {static_cast<float>(m_reflW), static_cast<float>(m_reflH), MatSsrRough() / 100.0f, MatSsrStrength() / 100.0f,
                        mode == 2 ? 1.0f : mode == 3 ? 2.0f : 0.0f, 120.0f, nearestOnly ? 1.0f : 0.0f, static_cast<float>(MatSsrWeapon()),
                        MatSsrEdge() / 100.0f, std::max(scaleAll, 0.01f), MatSsrLightFree() ? 1.0f : 0.0f, smooth ? 1.0f : 0.0f,
                        MatSsrEnc() ? 1.0f : 0.0f, static_cast<float>(MatSsrFirst()),
                        MatSsrSky() && m_hizNearOverFar > 0 ? 1.0f : 0.0f, m_hizNearOverFar * 1.02f}; // the sky: near / w <= near / far
         memcpy(&k[16], m_matSsrBoxH, sizeof(m_matSsrBoxH)); // the box projection (the ps reads its cube's data as fragLib does)
         k[31] = giOk ? static_cast<float>(MatSsrSpecOcc()) : 0.0f; // boxH[3].w: cubemap specular occlusion mode
+        k[32] = static_cast<float>(m_frame & 255ull);
+        k[33] = wantTemporal ? 1.0f : 0.0f;
+        k[34] = histValid ? 1.0f : 0.0f;
+        k[35] = m_ssrCamSpeed;
+        k[36] = bendOk ? std::min(std::max(m_ssrFrameDt, 0.0f), 0.1f) * 60.0f : 0.0f;
         m_list->SetComputeRootSignature(m_matSsrRoot);
-        m_list->SetComputeRoot32BitConstants(0, 32, k, 0);
+        m_list->SetComputeRoot32BitConstants(0, 40, k, 0);
         if (poolCbGpu)
             m_list->SetComputeRootConstantBufferView(2, poolCbGpu);
         m_list->SetComputeRootDescriptorTable(1, gpu);
@@ -727,15 +815,31 @@
         if (smooth)
         {
             Require(&m_ssrHit[0], kSrvState);
+            Require(&m_ssrDist, kSrvState);
             Require(&m_ssrHit[1], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             FlushBarriers();
             m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + kTable * g.srvInc});
             m_list->SetPipelineState(m_matSsrCs[1]);
             m_list->Dispatch((m_reflW + 7) / 8, (m_reflH + 7) / 8, 1);
         }
+        if (wantTemporal)
+        {
+            Require(&m_ssrHit[smooth ? 1 : 0], kSrvState);
+            Require(&m_ssrDist, kSrvState);
+            Require(&m_ssrHitHist[prevHist], kSrvState);
+            Require(&m_ssrMetaHist[prevHist], kSrvState);
+            Require(&m_ssrHitHist[curHist], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Require(&m_ssrMetaHist[curHist], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            FlushBarriers();
+            m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + 2 * kTable * g.srvInc});
+            m_list->SetPipelineState(m_matSsrCs[2]);
+            m_list->Dispatch((m_reflW + 7) / 8, (m_reflH + 7) / 8, 1);
+            m_ssrHistCur = curHist;
+            m_ssrHistFrame = m_frame;
+        }
         if (m_ssrDumpWanted && !nearestOnly && m_matSsrLateFrame != m_frame) // the capture: k, the direction, the hits (<tag>_reflk.f16 ...)
         {
-            TextureCore* hit = &m_ssrHit[smooth ? 1 : 0];
+            TextureCore* hit = wantTemporal ? &m_ssrHitHist[curHist] : &m_ssrHit[smooth ? 1 : 0];
             Require(m_reflSrv[0]->info, D3D12_RESOURCE_STATE_COPY_SOURCE);
             Require(m_reflSrv[1]->info, D3D12_RESOURCE_STATE_COPY_SOURCE);
             Require(hit, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -749,14 +853,20 @@
         }
         Require(&m_ssrHit[0], kSrvState);
         Require(&m_ssrHit[1], kSrvState);
+        Require(&m_ssrDist, kSrvState);
+        if (wantTemporal)
+        {
+            Require(&m_ssrHitHist[curHist], kSrvState);
+            Require(&m_ssrMetaHist[curHist], kSrvState);
+        }
         Require(scene->info, D3D12_RESOURCE_STATE_RENDER_TARGET);
         FlushBarriers();
         m_list->SetGraphicsRootSignature(m_matSsrRoot);
         m_list->SetPipelineState(m_matSsrPso);
-        m_list->SetGraphicsRoot32BitConstants(0, 32, k, 0);
+        m_list->SetGraphicsRoot32BitConstants(0, 40, k, 0);
         if (poolCbGpu)
             m_list->SetGraphicsRootConstantBufferView(2, poolCbGpu);
-        m_list->SetGraphicsRootDescriptorTable(1, {gpu.ptr + 2 * kTable * g.srvInc});
+        m_list->SetGraphicsRootDescriptorTable(1, {gpu.ptr + 3 * kTable * g.srvInc});
         const D3D12_VIEWPORT viewport = {0, 0, static_cast<float>(m_reflW), static_cast<float>(m_reflH), 0, 1};
         const D3D12_RECT scissor = {0, 0, static_cast<LONG>(m_reflW), static_cast<LONG>(m_reflH)};
         m_list->RSSetViewports(1, &viewport);

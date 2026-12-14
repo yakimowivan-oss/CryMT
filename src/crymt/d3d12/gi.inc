@@ -536,7 +536,8 @@
                                                           (EnvEngineOn() && m_ldrCubeReady && (!g_giControl.active || g_giControl.envAll) ? 16 : 0)) << 11) |
                                    (static_cast<uint32_t>(4 - std::min(std::max((s.envShape + 12) / 25, 0), 4)) << 16) |
                                    (static_cast<uint32_t>(s.suitEnv & 3) << 19) |
-                                   (static_cast<uint32_t>((s.pbrEnergy ? 0 : 1) + (s.pbrSmith ? 0 : 2) + (s.pbrLightFresnel ? 0 : 4)) << 21);
+                                   (static_cast<uint32_t>((s.pbrEnergy ? 0 : 1) + (s.pbrSmith ? 0 : 2) + (s.pbrLightFresnel ? 0 : 4)) << 21) |
+                                   ((s.truePbr && EnvEngineOn() && m_hdrPrefCubeReady) ? (1u << 24) : 0u) | (s.skinPbr ? (1u << 25) : 0u);
         const uint32_t optionBits = (s.fixedNoise ? 1u : 0u) | (s.nearest ? 2u : 0u) | (s.farProbes && s.probes > 0 ? 4u : 0u) |
                                     (s.narrowNormals ? 8u : 0u) | (cones && s.weaponGi && m_giCam && m_giPsoCamera ? 16u : 0u) |
                                     (s.pomOld ? 0u : 32u) | (s.mipOpacity >= 4 ? 64u : 0u) | (s.roofCells ? 128u : 0u) |

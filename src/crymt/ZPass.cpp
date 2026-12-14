@@ -1440,12 +1440,17 @@ void WriteMotionBlurShutter(uintptr_t params, int count, void* dst, int stage, u
         const float mx = o ? o[0x20 / 4] - o[0x60 / 4] : 0.0f, my = o ? o[0x30 / 4] - o[0x70 / 4] : 0.0f, mz = o ? o[0x40 / 4] - o[0x80 / 4] : 0.0f;
         const float* cam = reinterpret_cast<const float*>(r + kRdRelativeOrigin);
         const float cx = o ? o[0x20 / 4] - cam[0] : 0.0f, cy = o ? o[0x30 / 4] - cam[1] : 0.0f, cz = o ? o[0x40 / 4] - cam[2] : 0.0f;
-        const bool moved = mx * mx + my * my + mz * mz > 1e-4f && cx * cx + cy * cy + cz * cz < 400.0f; // within 20 m
+        const uint32_t rtFlags = *reinterpret_cast<const uint32_t*>(r + 0xAEC);
+        const bool skinned = (rtFlags & 0x01000000u) != 0;
+        const bool bigDelta = skinned && (fabsf(mz) > 0.02f || fabsf(mx) > 0.02f || fabsf(my) > 0.02f);
+        const bool moved = bigDelta || ((skinned || mx * mx + my * my + mz * mz > 1e-4f) && cx * cx + cy * cy + cz * cz < 400.0f); // within 20 m
         if (log && obj && moved && lines < 3000 && (obj != lastObj || frame != lastFrame))
         {
+            void* sys = *reinterpret_cast<void* const*>(kRenderSystemGlobal);
+            const int ed = (sys && reinterpret_cast<bool(__fastcall*)(void*)>((*static_cast<void***>(sys))[0xC8 / 8])(sys)) ? 1 : 0;
             // 3x4 rows from +0x14 (now) and +0x54 (previous): translation at +0x20, +0x30, +0x40 / +0x60, +0x70, +0x80
-            fprintf(log, "%d obj %p flags %08x now %.4f %.4f %.4f prev %.4f %.4f %.4f f %.4f\n", frame, reinterpret_cast<void*>(obj),
-                    *reinterpret_cast<const uint32_t*>(r + 0xAEC), o[0x20 / 4], o[0x30 / 4], o[0x40 / 4], o[0x60 / 4], o[0x70 / 4], o[0x80 / 4],
+            fprintf(log, "%d obj %p flags %08x ed=%d now %.4f %.4f %.4f prev %.4f %.4f %.4f f %.4f\n", frame, reinterpret_cast<void*>(obj),
+                    *reinterpret_cast<const uint32_t*>(r + 0xAEC), ed, o[0x20 / 4], o[0x30 / 4], o[0x40 / 4], o[0x60 / 4], o[0x70 / 4], o[0x80 / 4],
                     MotionBlurShutterF());
             lines++;
             if (lines == 3000)

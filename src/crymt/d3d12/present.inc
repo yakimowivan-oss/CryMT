@@ -431,6 +431,8 @@ void CaptureWrite(int index)
 
 HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, TextureCore* backbuffer, UINT sync, UINT flags)
 {
+    if (!chain || !target || !backbuffer || !backbuffer->res)
+        return S_OK;
     if (g.deviceLost.load(std::memory_order_acquire))
         return DXGI_ERROR_DEVICE_REMOVED;
     DropVoxDraws(); // of a frame whose GI pass did not take them
@@ -620,12 +622,18 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         else
             Log("engine cube picture: no engine cube now (water reflection CUBE MAP or SSR + CUBE MAP with the engine's cube)");
     }
+    RecordThumbCapture(backbuffer, !g_capture.buffers.empty());
     Require(backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE);
     m_barriers.push_back(Transition(target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST));
     FlushBarriers();
     m_list->CopyResource(target, backbuffer->res);
     m_barriers.push_back(Transition(target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
     Submit();
+    if (m_thumbWriteSlot >= 0)
+    {
+        m_thumbFence[m_thumbWriteSlot] = g.signaled;
+        m_thumbWriteSlot = -1;
+    }
     SyncStreamBindMode(g_giControl.cpuOpt2.load(std::memory_order_relaxed) != 0);
     if (g_streamBindActive)
         SweepStreamHeld(true);
@@ -822,13 +830,15 @@ public:
         const ULONG refs = m_refs.fetch_sub(1) - 1;
         if (refs == 0)
         {
-            ::D3DLayerSyncStream();
-            g_device->WaitIdle();
-            ReleaseBuffers();
-            g_device->ForgetChain(chain);
-            if (!windowed)
-                chain->SetFullscreenState(FALSE, nullptr);
-            chain->Release();
+            {
+                ::D3DLayerExclusiveGuard excl;
+                g_device->WaitIdle();
+                ReleaseBuffers();
+                g_device->ForgetChain(chain);
+                if (!windowed)
+                    chain->SetFullscreenState(FALSE, nullptr);
+                chain->Release();
+            }
             PrivateErase(this);
             delete this;
         }
@@ -864,7 +874,13 @@ public:
             return chain->Present(sync, presentFlags);
         if (windowed && sync == 0 && (flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING))
             presentFlags |= DXGI_PRESENT_ALLOW_TEARING;
-        return g_device->PresentFrame(chain, buffers[chain->GetCurrentBackBufferIndex()], backbuffer, sync, presentFlags);
+        ::D3DLayerExclusiveGuard excl;
+        if (!chain || !backbuffer || !backbuffer->res)
+            return S_OK;
+        const UINT idx = chain->GetCurrentBackBufferIndex();
+        if (idx >= kSwapBuffers || !buffers[idx])
+            return S_OK;
+        return g_device->PresentFrame(chain, buffers[idx], backbuffer, sync, presentFlags);
     }
 
     HRESULT STDMETHODCALLTYPE GetBuffer(UINT, REFIID riid, void** surface) override
@@ -880,6 +896,7 @@ public:
             Log("SetFullscreenState(%d): borderless", fullscreen);
             return S_OK;
         }
+        ::D3DLayerExclusiveGuard excl;
         g_device->WaitIdle();
         const HRESULT hr = chain->SetFullscreenState(fullscreen, target);
         if (SUCCEEDED(hr))
@@ -910,13 +927,19 @@ public:
 
     HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT, UINT width, UINT height, DXGI_FORMAT format, UINT) override
     {
+        ::D3DLayerExclusiveGuard excl;
         g_device->WaitIdle();
         ReleaseBuffers();
         if (format != DXGI_FORMAT_UNKNOWN)
             desc.BufferDesc.Format = format;
         const HRESULT hr = chain->ResizeBuffers(kSwapBuffers, width, height, format != DXGI_FORMAT_UNKNOWN ? SwapFormat(format) : DXGI_FORMAT_UNKNOWN, flags);
-        if (!CreateBuffers())
-            Log("ResizeBuffers: buffers not recreated");
+        if (SUCCEEDED(hr))
+        {
+            if (!CreateBuffers())
+                Log("ResizeBuffers: buffers not recreated");
+        }
+        else
+            Log("ResizeBuffers failed %08lx", static_cast<unsigned long>(hr));
         Log("ResizeBuffers %ux%u fmt %d: %08lx, now %ux%u", width, height, format, static_cast<unsigned long>(hr), desc.BufferDesc.Width,
             desc.BufferDesc.Height);
         return hr;

@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="ru">
+<html lang="ru" data-theme="emerald">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CryMT Launcher</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Oswald:wght@400;500;600&family=Exo+2:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Exo+2:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&family=Oswald:wght@500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -15,11 +15,12 @@
     <div class="brand">
       <img class="mark-img" src="logo.png" alt="CryMT">
       <div>
-        <div class="brand-name">CryMT</div>
-        <div class="brand-sub">MT · DirectX 12 · DLAA · GI для Crysis 1.2.1</div>
+        <div class="brand-row"><span class="brand-name">CryMT</span><span class="brand-ver" id="brandVer">v22</span></div>
+        <div class="brand-sub" id="brandSub"></div>
       </div>
     </div>
     <nav class="tabs" id="tabs" role="tablist"></nav>
+    <div class="swatches" id="swatches"></div>
     <div class="seg lang" id="langSeg"></div>
   </header>
   <div class="wincaps">
@@ -38,7 +39,7 @@
   <footer class="bar panel cut">
     <div class="status" id="status"></div>
     <div class="bar-load" id="barLoad"></div>
-    <button class="btn play" id="play">Играть</button>
+    <button class="btn cta play" id="play"></button>
   </footer>
 </div>
 <div class="toasts" id="toasts"></div>

@@ -3,9 +3,11 @@ using both fxc.exe (/Fc instruction & temp register counts) and C:\\Windows\\Sys
 (D3DX10CompileFromMemory -> D3DCompiler_34.dll) with a 10s hang timeout.
 
 Usage:
-  python tools/prof/water_compile_check.py
+  python tools/prof/water_compile_check.py [--pak path/to/zzCryMT.pak]
 """
+import argparse
 import ctypes
+import datetime
 import os
 import re
 import shutil
@@ -20,9 +22,9 @@ FXC = r'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe'
 STOCK_PAK = r'D:\Games\Crysis\Game\Shaders.pak'
 TEST_PAK = os.path.join(ROOT, 'logs', 'pak', 'Game', 'zzCryMT.pak')
 
-MAX_PS_INSNS = 2050
-MAX_PS_TEMPS = 45
-MAX_D3D10_SEC = 4.0
+MAX_PS_INSNS = 1950
+MAX_PS_TEMPS = 38
+MAX_D3D10_SEC = 1.0
 TIMEOUT_D3D10_SEC = 10.0
 
 
@@ -86,11 +88,13 @@ def run_d3d10_worker(hlsl_path: str, entry: str, profile: str, q0: str, q1: str,
     err = ctypes.c_void_p()
     flags = 0x1000  # D3D10_SHADER_ENABLE_BACKWARDS_COMPATIBILITY
     t0 = time.perf_counter()
+    tc0 = time.thread_time()
     hr = fn(src, len(src), os.path.basename(hlsl_path).encode('ascii'), macros, None,
             entry.encode('ascii'), profile.encode('ascii'), flags, 0, None,
             ctypes.byref(shader), ctypes.byref(err), None)
     dt = time.perf_counter() - t0
-    print(f'D3DX10CompileFromMemory {entry} ({profile}): hr=0x{hr & 0xffffffff:08x} time={dt:.3f}s')
+    dtc = time.thread_time() - tc0
+    print(f'D3DX10CompileFromMemory {entry} ({profile}): hr=0x{hr & 0xffffffff:08x} time={dt:.3f}s cpu={dtc:.3f}s')
     if err.value:
         # ID3D10Blob vtable: [0] QI, [1] AddRef, [2] Release, [3] GetBufferPointer, [4] GetBufferSize
         vtbl = ctypes.cast(ctypes.cast(err.value, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
@@ -277,7 +281,7 @@ def preprocess_cryfx(text: str) -> str:
     return text
 
 
-def build_combined_hlsl(work_dir: str) -> str:
+def build_combined_hlsl(work_dir: str, test_pak: str) -> str:
     cryfx_dir = os.path.join(work_dir, 'Shaders', 'HWScripts', 'CryFX')
     os.makedirs(cryfx_dir, exist_ok=True)
     with zipfile.ZipFile(STOCK_PAK) as z:
@@ -286,7 +290,7 @@ def build_combined_hlsl(work_dir: str) -> str:
                 dst = os.path.join(work_dir, n)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 open(dst, 'wb').write(z.read(n))
-    with zipfile.ZipFile(TEST_PAK) as z:
+    with zipfile.ZipFile(test_pak) as z:
         for n in z.namelist():
             if not n.endswith('/') and n.startswith('Shaders/HWScripts/CryFX/'):
                 dst = os.path.join(work_dir, n)
@@ -352,11 +356,22 @@ def main():
     if len(sys.argv) == 8 and sys.argv[1] == '--d3d10':
         sys.exit(run_d3d10_worker(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7]))
 
+    parser = argparse.ArgumentParser(description='Offline compiler check for patched Water.cfx')
+    parser.add_argument('--pak', default=TEST_PAK, help='Path to zzCryMT.pak to validate')
+    args = parser.parse_args()
+    test_pak = os.path.abspath(args.pak)
+    if not os.path.isfile(test_pak):
+        print(f'ERROR: pak not found: {test_pak}', file=sys.stderr)
+        sys.exit(2)
+    st = os.stat(test_pak)
+    ts = datetime.datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M:%S')
+    print(f'Checking pak: {test_pak} ({st.st_size} bytes, mtime {ts})')
+
     work_dir = os.path.join(tempfile.gettempdir(), 'crymt_water_check')
     if os.path.exists(work_dir):
         shutil.rmtree(work_dir)
     os.makedirs(work_dir, exist_ok=True)
-    hlsl_path = build_combined_hlsl(work_dir)
+    hlsl_path = build_combined_hlsl(work_dir, test_pak)
 
     failed = False
     perms = [
@@ -384,8 +399,10 @@ def main():
                 if 'warning X4000' in r.stdout or 'warning X4000' in r.stderr:
                     print(f'FAIL: {pname} {entry} emitted warning X4000')
                     failed = True
-                if r.returncode != 0 or dt > MAX_D3D10_SEC:
-                    print(f'FAIL: {pname} {entry} {prof} rc={r.returncode} time={dt:.2f}s (limit {MAX_D3D10_SEC}s)')
+                m_time = re.search(r'\btime=(\d+(?:\.\d+)?)s\b', r.stdout)
+                pure_dt = float(m_time.group(1)) if m_time else dt
+                if r.returncode != 0 or pure_dt > MAX_D3D10_SEC:
+                    print(f'FAIL: {pname} {entry} {prof} rc={r.returncode} time={pure_dt:.3f}s (wall={dt:.2f}s, limit {MAX_D3D10_SEC}s)')
                     failed = True
             except subprocess.TimeoutExpired:
                 print(f'HANG/TIMEOUT: {pname} {entry} ({prof}) exceeded {TIMEOUT_D3D10_SEC}s!')
@@ -395,7 +412,8 @@ def main():
             print(f'FAIL: {pname} WaterPS insns={ps_insns} (limit <= {MAX_PS_INSNS})')
             failed = True
         if ps_temps > MAX_PS_TEMPS:
-            print(f'NOTE/WARN: {pname} WaterPS temps={ps_temps} (target <= {MAX_PS_TEMPS})')
+            print(f'FAIL: {pname} WaterPS temps={ps_temps} (limit <= {MAX_PS_TEMPS})')
+            failed = True
     if failed:
         sys.exit(1)
     print('OK: WaterVS & WaterPS passed fxc + d3dx10_34.dll (D3DCompiler_34.dll) checks!')

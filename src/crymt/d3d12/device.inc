@@ -1119,6 +1119,13 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     }
 
     const bool opt2 = g_giControl.cpuOpt2.load(std::memory_order_relaxed) != 0;
+    if (s == kPS && Gi().truePbr != m_truePbrLast)
+    {
+        m_truePbrLast = Gi().truePbr;
+        st.srvDirty = true;
+        st.srvTableValid = false;
+        m_srvCacheSerial++;
+    }
     if (srvEnd > kTableSrvs)
     {
         LogLimited("srvslot", "stage %d uses texture slot %u beyond the root signature", s, srvEnd - 1);
@@ -1134,11 +1141,68 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 return true;
         return false;
     };
+    // Resolve .pbr _ra.dds and stockBrightness before env cube selection so True PBR v2 uses linear HDR m_hdrPrefCube.
+    Srv12* pbrView = nullptr;
+    float pbrStockBr = 0.5f;
+    if (s == kPS && st.srvDirty && g_pbrPlaceholder && m_ps && m_ps->diffuseSlot >= 0 &&
+        m_ps->diffuseSlot < static_cast<int>(kTableSrvs) && st.srv[m_ps->diffuseSlot] && PbrFilesOn())
+    {
+        ResourceInfo* diffInfo = st.srv[m_ps->diffuseSlot]->info;
+        if (m_ps->isSkin)
+        {
+            if (ID3D10ShaderResourceView* raw = diffInfo->pbrSkinView.load(std::memory_order_acquire))
+            {
+                pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : raw));
+                pbrStockBr = diffInfo->pbrSkinStockBrightness.load(std::memory_order_acquire);
+            }
+        }
+        else if (g_pbrCount.load(std::memory_order_relaxed))
+        {
+            if (opt2)
+            {
+                if (ID3D10ShaderResourceView* raw = diffInfo->pbrView.load(std::memory_order_acquire))
+                {
+                    pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : raw));
+                    pbrStockBr = diffInfo->pbrStockBrightness.load(std::memory_order_acquire);
+                }
+            }
+            else
+            {
+                if (g_pbrSerial.load(std::memory_order_acquire) != m_pbrViewsSerial)
+                {
+                    std::lock_guard<std::mutex> guard(g_pbrLock);
+                    m_pbrViews = g_pbrViews;
+                    m_pbrViewsSerial = g_pbrSerial.load(std::memory_order_relaxed);
+                }
+                const auto it = m_pbrViews.find(diffInfo);
+                if (it != m_pbrViews.end())
+                {
+                    pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : it->second));
+                    pbrStockBr = diffInfo->pbrStockBrightness.load(std::memory_order_acquire);
+                }
+            }
+        }
+    }
+    if (pbrView && !isBoundOutput(pbrView->info))
+    {
+        pbrView->Refresh();
+        Require(pbrView->info, kSrvState);
+        g_pbrBinds++;
+    }
+    else
+        pbrView = nullptr;
+    const bool useTruePbrHdrCube = (pbrView != nullptr) && m_ps && !m_ps->isSkin && !m_ps->refractive && !m_ps->noEnv &&
+                                   Gi().truePbr && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube);
     EnvView envSub[2] = {};
     EnvView envAll;
-    if (s == kPS && m_ps && (m_ps->wetLayer || ((!g_giControl.active || g_giControl.envAll) && !m_ps->refractive && !m_ps->noEnv)))
+    if (s == kPS && m_ps && (m_ps->wetLayer || useTruePbrHdrCube || ((!g_giControl.active || g_giControl.envAll) && !m_ps->refractive && !m_ps->noEnv)))
     {
-        if (EnvEngineOn() && m_ldrCubeReady)
+        if (useTruePbrHdrCube)
+        {
+            envAll.info = &m_hdrPrefCube;
+            envAll.cpu = m_hdrPrefCubeSrv;
+        }
+        else if (EnvEngineOn() && m_ldrCubeReady)
         {
             envAll.info = &m_ldrCube;
             envAll.cpu = m_ldrCubeSrv;
@@ -1158,7 +1222,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         for (int k = 0; k < 2; k++)
             if (const int slot = k ? m_ps->env2DSlot : m_ps->envCubeSlot; slot >= 0 && slot < static_cast<int>(kTableSrvs) && st.srv[slot])
             {
-                const EnvView sub = EnvSubstitute(slot);
+                const EnvView sub = EnvSubstitute(slot, useTruePbrHdrCube);
                 if (sub.info && !isBoundOutput(sub.info))
                 {
                     envSub[k] = sub;
@@ -1217,6 +1281,20 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             Require(LastParticleLayer()->info, kSrvState);
         if (s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlur.res && !isBoundOutput(&m_ssrBlur))
             Require(&m_ssrBlur, kSrvState);
+        if (s == kPS && g_pbrHqCount.load(std::memory_order_relaxed) && PbrFilesOn() && m_ps &&
+            static_cast<int>(i) != m_ps->pbrSlot && static_cast<int>(i) != m_ps->pbrEmisSlot &&
+            static_cast<int>(i) != m_ps->skinLutSlot)
+        {
+            if (ID3D10ShaderResourceView* hq = v->info->pbrHqView.load(std::memory_order_acquire))
+            {
+                auto* hqs = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(hq));
+                if (hqs && hqs->info && !isBoundOutput(hqs->info))
+                {
+                    hqs->Refresh();
+                    Require(hqs->info, kSrvState);
+                }
+            }
+        }
     };
     if (opt2)
     {
@@ -1258,62 +1336,72 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         else if (oceanValid)
             Require(&m_waterFluidOut, kSrvState);
     }
-    // A material's .pbr _ra.dds in place of Textures/CryMT/pbr.dds (Illum's CryMT_PbrSampler), found by the diffuse texture
-    // it draws with (Dx12PbrRegister); the placeholder stays where there is none (its alpha 0: the shader keeps the .mtl's).
-    Srv12* pbrView = nullptr;
-    if (s == kPS && st.srvDirty && g_pbrPlaceholder && g_pbrCount.load(std::memory_order_relaxed) && m_ps && m_ps->diffuseSlot >= 0 &&
-        m_ps->diffuseSlot < static_cast<int>(kTableSrvs) && st.srv[m_ps->diffuseSlot] && PbrFilesOn())
+    Srv12* waterFoamLaceSrv = nullptr;
+    Srv12* waterFoamBubSrv = nullptr;
+    const bool waterFoamSlots = s == kPS && m_ps && (m_ps->waterFluidSlot >= 0 || m_ps->foamSlot >= 0 || m_ps->foamSecSlot >= 0);
+    if (waterFoamSlots)
     {
-        if (opt2)
-        {
-            if (ID3D10ShaderResourceView* raw = st.srv[m_ps->diffuseSlot]->info->pbrView.load(std::memory_order_acquire))
-                pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : raw));
-        }
-        else
-        {
-            // Main's registrations copied when they change (the lock once then, not at every table).
-            if (g_pbrSerial.load(std::memory_order_acquire) != m_pbrViewsSerial)
-            {
-                std::lock_guard<std::mutex> guard(g_pbrLock);
-                m_pbrViews = g_pbrViews;
-                m_pbrViewsSerial = g_pbrSerial.load(std::memory_order_relaxed);
-            }
-            const auto it = m_pbrViews.find(st.srv[m_ps->diffuseSlot]->info);
-            if (it != m_pbrViews.end())
-                pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : it->second));
-        }
+        st.srvDirty = true;
+        st.srvTableValid = false;
     }
-    if (pbrView && !isBoundOutput(pbrView->info))
+    const bool waterFluidActiveNow = m_waterFluidFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+                                     m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
+    if (s == kPS && st.srvDirty && m_ps && waterFluidActiveNow)
     {
-        pbrView->Refresh();
-        Require(pbrView->info, kSrvState);
-        g_pbrBinds++;
-    }
-    else
-        pbrView = nullptr;
-    Srv12* pbrEmisTex = nullptr;
-    Srv12* pbrEmisMeta = nullptr;
-    if (s == kPS && st.srvDirty && m_ps && m_ps->pbrEmisMetaSlot >= 0 && g_pbrEmisCount.load(std::memory_order_relaxed) &&
-        m_ps->diffuseSlot >= 0 && m_ps->diffuseSlot < static_cast<int>(kTableSrvs) && st.srv[m_ps->diffuseSlot] && PbrEmisOn())
-    {
-        if (const PbrEmisBinding* eb = st.srv[m_ps->diffuseSlot]->info->pbrEmis.load(std::memory_order_acquire); eb && eb->metaView)
+        if (m_ps->foamSlot >= 0 && m_waterFoamLaceView)
         {
-            auto* meta = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(eb->metaView));
-            auto* tex = eb->texView ? static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(eb->texView)) : nullptr;
-            if (!isBoundOutput(meta->info) && (!tex || !isBoundOutput(tex->info)))
+            auto* fs = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(m_waterFoamLaceView));
+            if (fs && fs->info && !isBoundOutput(fs->info))
             {
-                meta->Refresh();
-                Require(meta->info, kSrvState);
-                pbrEmisMeta = meta;
-                if (tex)
-                {
-                    tex->Refresh();
-                    Require(tex->info, kSrvState);
-                    pbrEmisTex = tex;
-                }
-                g_pbrEmisBinds++;
+                fs->Refresh();
+                Require(fs->info, kSrvState);
+                waterFoamLaceSrv = fs;
             }
         }
+        if (m_ps->foamSecSlot >= 0 && m_waterFoamBubblesView)
+        {
+            auto* fs = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(m_waterFoamBubblesView));
+            if (fs && fs->info && !isBoundOutput(fs->info))
+            {
+                fs->Refresh();
+                Require(fs->info, kSrvState);
+                waterFoamBubSrv = fs;
+            }
+        }
+        if (waterFoamLaceSrv || waterFoamBubSrv)
+        {
+            static bool loggedFoamBind = false;
+            if (!loggedFoamBind)
+            {
+                loggedFoamBind = true;
+                Log("water foam bound: foamSlot=%d (%s) foamSecSlot=%d (%s)", m_ps->foamSlot,
+                    waterFoamLaceSrv ? "lace" : "stock", m_ps->foamSecSlot, waterFoamBubSrv ? "bubbles" : "stock");
+            }
+        }
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE pbrEmisCpu = g_nullSrv;
+    if (s == kPS && st.srvDirty && m_ps && m_ps->pbrEmisSlot >= 0 && m_ps->diffuseSlot >= 0 &&
+        m_ps->diffuseSlot < static_cast<int>(kTableSrvs) && st.srv[m_ps->diffuseSlot])
+    {
+        const PbrEmisBinding* eb = g_pbrEmisCount.load(std::memory_order_relaxed) && PbrEmisOn()
+                                       ? st.srv[m_ps->diffuseSlot]->info->pbrEmis.load(std::memory_order_acquire)
+                                       : nullptr;
+        if (eb && eb->bakedRes && eb->bakedSrv.ptr && eb->bakedScale >= 0.0f)
+        {
+            pbrEmisCpu = eb->bakedSrv;
+            g_pbrEmisBinds++;
+        }
+        else if (pbrView != nullptr)
+        {
+            if (Srv12* sb = StockBrSrv(pbrStockBr))
+                pbrEmisCpu = sb->cpu;
+        }
+    }
+    if (s == kPS && st.srvDirty && m_ps && m_ps->skinLutSlot >= 0)
+    {
+        EnsureSkinLut();
+        if (m_skinLutView && !isBoundOutput(m_skinLutView->info))
+            Require(m_skinLutView->info, kSrvState);
     }
     // The table always holds all bound views (and the GI slot), so a later shader reading further slots finds them.
     if (srvEnd && st.srvDirty)
@@ -1346,8 +1434,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 h = waterEnv.cpu;
             if (envSub[1].info && static_cast<int>(i) == m_ps->env2DSlot)
                 h = envSub[1].cpu;
-            if (pbrView && v->info == g_pbrPlaceholder && static_cast<int>(i) != m_ps->pbrEmisSlot &&
-                static_cast<int>(i) != m_ps->pbrEmisMetaSlot && static_cast<int>(i) != m_ps->pbrParamSlot)
+            if (pbrView && v->info == g_pbrPlaceholder && static_cast<int>(i) != m_ps->pbrEmisSlot)
                 h = pbrView->cpu;
             if (s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder && !isBoundOutput(m_foliageSrv->info))
                 h = m_foliageSrv->cpu;
@@ -1367,6 +1454,20 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             }
             if (s == kPS && m_pvolBuilt && m_pvolCpu.ptr && v->info == g_pvolPlaceholder && Gi().on && Gi().particlesGi)
                 h = m_pvolCpu;
+            if (s == kPS && g_pbrHqCount.load(std::memory_order_relaxed) && PbrFilesOn() && m_ps &&
+                static_cast<int>(i) != m_ps->pbrSlot && static_cast<int>(i) != m_ps->pbrEmisSlot &&
+                static_cast<int>(i) != m_ps->skinLutSlot)
+            {
+                if (ID3D10ShaderResourceView* hq = v->info->pbrHqView.load(std::memory_order_acquire))
+                {
+                    auto* hqs = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(hq));
+                    if (hqs && hqs->info && !isBoundOutput(hqs->info))
+                    {
+                        hqs->Refresh();
+                        h = hqs->cpu;
+                    }
+                }
+            }
             src[i] = h;
         };
         if (opt2)
@@ -1383,11 +1484,9 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 if (static_cast<UINT>(m_ps->postParamSlot) < kTableSrvs)
                     src[m_ps->postParamSlot] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
                 if (static_cast<UINT>(m_ps->pbrEmisSlot) < kTableSrvs)
-                    src[m_ps->pbrEmisSlot] = pbrEmisTex ? pbrEmisTex->cpu : g_nullSrv;
-                if (static_cast<UINT>(m_ps->pbrEmisMetaSlot) < kTableSrvs)
-                    src[m_ps->pbrEmisMetaSlot] = pbrEmisMeta ? pbrEmisMeta->cpu : g_nullSrv;
-                if (static_cast<UINT>(m_ps->pbrParamSlot) < kTableSrvs)
-                    src[m_ps->pbrParamSlot] = m_pbrParamSrv.ptr ? m_pbrParamSrv : g_nullSrv;
+                    src[m_ps->pbrEmisSlot] = pbrEmisCpu;
+                if (static_cast<UINT>(m_ps->skinLutSlot) < kTableSrvs)
+                    src[m_ps->skinLutSlot] = m_skinLutSrv.ptr ? m_skinLutSrv : g_nullSrv;
                 if (m_ps->vfogSlot >= 0)
                 {
                     const bool valid = m_vfogFrame == m_frame && m_rtv[0] && m_rtv[0]->info == m_vfogTarget && m_vfogParamSrv.ptr;
@@ -1424,6 +1523,10 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                                             m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
                     src[m_ps->riverFluidSlot] = riverValid ? m_riverFluidOutSrv : (oceanValid ? m_waterFluidOutSrv : g_nullSrv);
                 }
+                if (waterFoamLaceSrv && static_cast<UINT>(m_ps->foamSlot) < kTableSrvs)
+                    src[m_ps->foamSlot] = waterFoamLaceSrv->cpu;
+                if (waterFoamBubSrv && static_cast<UINT>(m_ps->foamSecSlot) < kTableSrvs)
+                    src[m_ps->foamSecSlot] = waterFoamBubSrv->cpu;
             }
             if (s == kVS && m_vs && m_vs->waterFluidSlot >= 0 && static_cast<UINT>(m_vs->waterFluidSlot) < kTableSrvs)
             {
@@ -1522,11 +1625,9 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->postParamSlot)
                     src[i] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->pbrEmisSlot)
-                    src[i] = pbrEmisTex ? pbrEmisTex->cpu : g_nullSrv;
-                if (s == kPS && m_ps && static_cast<int>(i) == m_ps->pbrEmisMetaSlot)
-                    src[i] = pbrEmisMeta ? pbrEmisMeta->cpu : g_nullSrv;
-                if (s == kPS && m_ps && static_cast<int>(i) == m_ps->pbrParamSlot)
-                    src[i] = m_pbrParamSrv.ptr ? m_pbrParamSrv : g_nullSrv;
+                    src[i] = pbrEmisCpu;
+                if (s == kPS && m_ps && static_cast<int>(i) == m_ps->skinLutSlot)
+                    src[i] = m_skinLutSrv.ptr ? m_skinLutSrv : g_nullSrv;
                 if (s == kPS && m_ps && m_ps->vfogSlot >= 0 && (static_cast<int>(i) == m_ps->vfogSlot || static_cast<int>(i) == m_ps->vfogParamSlot))
                 {
                     const bool valid = m_vfogFrame == m_frame && m_rtv[0] && m_rtv[0]->info == m_vfogTarget && m_vfogParamSrv.ptr;
@@ -1563,6 +1664,10 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                                             m_rtv[0]->info == m_waterFluidTarget && m_waterFluidOutSrv.ptr;
                     src[i] = riverValid ? m_riverFluidOutSrv : (oceanValid ? m_waterFluidOutSrv : g_nullSrv);
                 }
+                if (waterFoamLaceSrv && static_cast<int>(i) == m_ps->foamSlot)
+                    src[i] = waterFoamLaceSrv->cpu;
+                if (waterFoamBubSrv && static_cast<int>(i) == m_ps->foamSecSlot)
+                    src[i] = waterFoamBubSrv->cpu;
             }
             const uint64_t epoch = g_srvCpuEpoch.load(std::memory_order_relaxed);
             if (g_giControl.cpuOpt.load(std::memory_order_relaxed) && st.srvTableValid && st.srvTableEpoch == epoch &&
@@ -1612,10 +1717,18 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     const int rfSampler = (rfActive && s == kPS && m_ps && m_ps->riverFluidSamplerSlot >= 0 &&
                            m_ps->riverFluidSamplerSlot < static_cast<int>(samplerEnd))
                               ? m_ps->riverFluidSamplerSlot : -1;
-    if (waterSampler >= 0 || wfSampler >= 0 || rfSampler >= 0)
+    const int foamSampler = (wfActive && s == kPS && m_ps && m_waterFoamLaceView &&
+                             m_ps->foamSamplerSlot >= 0 && m_ps->foamSamplerSlot < static_cast<int>(samplerEnd))
+                                ? m_ps->foamSamplerSlot : -1;
+    const int foamSecSampler = (wfActive && s == kPS && m_ps && m_waterFoamBubblesView &&
+                                m_ps->foamSecSamplerSlot >= 0 && m_ps->foamSecSamplerSlot < static_cast<int>(samplerEnd))
+                                   ? m_ps->foamSecSamplerSlot : -1;
+    if (s == kPS && m_ps && (m_ps->foamSamplerSlot >= 0 || m_ps->foamSecSamplerSlot >= 0))
+        st.samplerDirty = true;
+    if (waterSampler >= 0 || wfSampler >= 0 || rfSampler >= 0 || foamSampler >= 0 || foamSecSampler >= 0)
     {
         st.samplerDirty = true;
-        if (!m_trilinearClamp.ptr)
+        if ((waterSampler >= 0 || wfSampler >= 0 || rfSampler >= 0) && !m_trilinearClamp.ptr)
         {
             m_trilinearClamp = g_samplerCpu.Alloc();
             D3D12_SAMPLER_DESC sd{};
@@ -1625,6 +1738,17 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
             sd.MaxLOD = D3D12_FLOAT32_MAX;
             g.dev->CreateSampler(&sd, m_trilinearClamp);
+        }
+        if ((foamSampler >= 0 || foamSecSampler >= 0) && !m_trilinearWrap.ptr)
+        {
+            m_trilinearWrap = g_samplerCpu.Alloc();
+            D3D12_SAMPLER_DESC sd{};
+            sd.Filter = D3D12_FILTER_ANISOTROPIC;
+            sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+            sd.MaxAnisotropy = 8;
+            sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            sd.MaxLOD = D3D12_FLOAT32_MAX;
+            g.dev->CreateSampler(&sd, m_trilinearWrap);
         }
         if (wfSampler >= 0 && s == kVS)
         {
@@ -1662,6 +1786,10 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             key.ids[wfSampler] = 0xFFFFFFF0u; // m_trilinearClamp
         if (rfSampler >= 0)
             key.ids[rfSampler] = 0xFFFFFFF0u; // m_trilinearClamp
+        if (foamSampler >= 0)
+            key.ids[foamSampler] = 0xFFFFFFF1u; // m_trilinearWrap
+        if (foamSecSampler >= 0)
+            key.ids[foamSecSampler] = 0xFFFFFFF1u; // m_trilinearWrap
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         const auto found = m_samplerTables.find(key);
         if (found != m_samplerTables.end())
@@ -1686,6 +1814,12 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 src[waterSampler] = m_trilinearClamp;
             if (wfSampler >= 0)
                 src[wfSampler] = m_trilinearClamp;
+            if (rfSampler >= 0)
+                src[rfSampler] = m_trilinearClamp;
+            if (foamSampler >= 0)
+                src[foamSampler] = m_trilinearWrap;
+            if (foamSecSampler >= 0)
+                src[foamSecSampler] = m_trilinearWrap;
             const UINT count = samplerEnd;
             g.dev->CopyDescriptors(1, &cpu, &count, samplerEnd, src, nullptr, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
             m_samplerTables.emplace(key, gpu);
@@ -1693,7 +1827,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         }
         m_list->SetGraphicsRootDescriptorTable(kRootSampler[s], gpu);
         st.samplerApplied = samplerEnd;
-        st.samplerDirty = (waterSampler >= 0 || wfSampler >= 0);
+        st.samplerDirty = (waterSampler >= 0 || wfSampler >= 0 || rfSampler >= 0 || foamSampler >= 0 || foamSecSampler >= 0);
     }
 }
 

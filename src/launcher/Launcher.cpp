@@ -36,6 +36,8 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #ifndef DECLSPEC_XFGVIRT
 #define DECLSPEC_XFGVIRT(base, func)
@@ -228,12 +230,12 @@ std::wstring GameMsaa()
 // The game's state for the status bar: build, c1-launcher, the proxy, why CryMT stayed off last time.
 std::wstring Backslashes(std::wstring w);
 
-// A pak (a zip) has one of these files: its central directory, names compared in lower case with forward slashes.
-bool PakHasAny(const std::wstring& pak, const std::vector<std::string>& names, bool& anyShader)
+// Reads central directory entries of a pak (zip) as lower-case forward-slash path -> {crc32, uncompSize}.
+void PakScanDir(const std::wstring& pak, const std::function<bool(const std::string& name, uint32_t crc, uint32_t uncompSize)>& onEntry)
 {
     const HANDLE f = CreateFileW(pak.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
-        return false;
+        return;
     const auto readAt = [f](uint64_t at, std::string& out, size_t n) {
         out.resize(n);
         LARGE_INTEGER pos;
@@ -241,7 +243,6 @@ bool PakHasAny(const std::wstring& pak, const std::vector<std::string>& names, b
         DWORD got = 0;
         return SetFilePointerEx(f, pos, nullptr, FILE_BEGIN) && ReadFile(f, out.data(), static_cast<DWORD>(n), &got, nullptr) && got == n;
     };
-    bool found = false;
     LARGE_INTEGER size{};
     GetFileSizeEx(f, &size);
     const uint64_t total = static_cast<uint64_t>(size.QuadPart);
@@ -257,7 +258,7 @@ bool PakHasAny(const std::wstring& pak, const std::vector<std::string>& names, b
                 continue;
             const uint32_t dirSize = u32(tail, at + 12), dirAt = u32(tail, at + 16);
             if (dirAt + static_cast<uint64_t>(dirSize) <= total && dirSize < (64u << 20) && readAt(dirAt, dir, dirSize))
-                for (size_t e = 0; e + 46 <= dir.size() && u32(dir, e) == 0x02014B50 && !found;)
+                for (size_t e = 0; e + 46 <= dir.size() && u32(dir, e) == 0x02014B50;)
                 {
                     const size_t len = u16(dir, e + 28), extra = u16(dir, e + 30), comment = u16(dir, e + 32);
                     if (e + 46 + len > dir.size())
@@ -265,14 +266,81 @@ bool PakHasAny(const std::wstring& pak, const std::vector<std::string>& names, b
                     std::string name = dir.substr(e + 46, len);
                     for (char& c : name)
                         c = c == '\\' ? '/' : static_cast<char>(tolower(static_cast<unsigned char>(c)));
-                    anyShader = anyShader || name.rfind("shaders/", 0) == 0;
-                    found = std::find(names.begin(), names.end(), name) != names.end();
+                    if (!onEntry(name, u32(dir, e + 16), u32(dir, e + 24)))
+                        break;
                     e += 46 + len + extra + comment;
                 }
             break;
         }
     }
     CloseHandle(f);
+}
+
+using PakIndex = std::unordered_map<std::string, std::pair<uint32_t, uint32_t>>;
+
+PakIndex PakReadIndex(const std::wstring& pak)
+{
+    PakIndex idx;
+    PakScanDir(pak, [&](const std::string& name, uint32_t crc, uint32_t uncompSize) {
+        idx[name] = {crc, uncompSize};
+        return true;
+    });
+    return idx;
+}
+
+bool Crc32File(const std::wstring& path, uint32_t& crcOut, uint32_t& sizeOut)
+{
+    const HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(f, &size) || size.QuadPart < 0 || size.QuadPart > 64ll * 1024 * 1024)
+    {
+        CloseHandle(f);
+        return false;
+    }
+    static uint32_t table[256];
+    static bool ready = false;
+    if (!ready)
+    {
+        for (uint32_t i = 0; i < 256; i++)
+        {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++)
+                c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        ready = true;
+    }
+    uint32_t crc = 0xFFFFFFFFu;
+    uint8_t buf[16384];
+    DWORD got = 0;
+    while (ReadFile(f, buf, sizeof(buf), &got, nullptr) && got > 0)
+        for (DWORD i = 0; i < got; i++)
+            crc = table[(crc ^ buf[i]) & 0xFFu] ^ (crc >> 8);
+    CloseHandle(f);
+    crcOut = crc ^ 0xFFFFFFFFu;
+    sizeOut = static_cast<uint32_t>(size.QuadPart);
+    return true;
+}
+
+// A pak (a zip) has one of these files differing from the stock pak (or when stock is unavailable).
+bool PakHasAny(const std::wstring& pak, const std::vector<std::string>& names, const PakIndex& stock, bool& anyShader)
+{
+    bool found = false;
+    PakScanDir(pak, [&](const std::string& name, uint32_t crc, uint32_t uncompSize) {
+        anyShader = anyShader || name.rfind("shaders/", 0) == 0;
+        if (std::find(names.begin(), names.end(), name) != names.end())
+        {
+            const auto it = stock.find(name);
+            if (it == stock.end() || it->second.first != crc || it->second.second != uncompSize)
+            {
+                found = true;
+                return false;
+            }
+        }
+        return true;
+    });
     return found;
 }
 
@@ -282,9 +350,33 @@ bool PakHasAny(const std::wstring& pak, const std::vector<std::string>& names, b
 // this mod the GI would run on the mod's versions: the page starts it with -crymt-gi=0 then.
 std::wstring ModsJson()
 {
-    static const std::vector<std::string> giFiles = {"shaders/hwscripts/cryfx/fraglib.cfi", "shaders/hwscripts/cryfx/terrain.cfx",
-                                                     "shaders/hwscripts/cryfx/shadowmaskgen.cfx", "shaders/hwscripts/cryfx/commonzpass.cfi",
-                                                     "shaders/hwscripts/cryfx/particles.cfi"};
+    static const std::vector<std::string> giFiles = {
+        "shaders/hwscripts/cryfx/fraglib.cfi",
+        "shaders/hwscripts/cryfx/terrain.cfx",
+        "shaders/hwscripts/cryfx/shadowmaskgen.cfx",
+        "shaders/hwscripts/cryfx/commonzpass.cfi",
+        "shaders/hwscripts/cryfx/particles.cfi",
+        "shaders/hwscripts/cryfx/metal.cfx",
+        "shaders/hwscripts/cryfx/vegetation.cfx",
+        "shaders/hwscripts/cryfx/water.cfx",
+        "shaders/hwscripts/cryfx/watervols.cfx",
+        "shaders/hwscripts/cryfx/modificatorvt.cfi",
+        "shaders/hwscripts/cryfx/commonmotionblurpass.cfi",
+        "shaders/hwscripts/cryfx/postprocess.cfx",
+        "shaders/hwscripts/cryfx/humanskin.cfx",
+        "shaders/hwscripts/cryfx/eye.cfx",
+        "shaders/hwscripts/cryfx/watersurface.cfx",
+        "shaders/hwscripts/cryfx/shadelib.cfi",
+        "shaders/hwscripts/cryfx/illum.cfx",
+        "shaders/hwscripts/cryfx/cloth.cfx",
+        "shaders/hwscripts/cryfx/wetlayer.cfx",
+        "shaders/hwscripts/cryfx/commonrainpass.cfi",
+        "shaders/hwscripts/cryfx/ambientocclusion.cfx",
+        "shaders/hwscripts/cryfx/fogvolume.cfx",
+        "shaders/hwscripts/cryfx/watervolume.cfx",
+        "shaders/hwscripts/cryfx/commoncausticspass.cfi",
+    };
+    const PakIndex stock = PakReadIndex(g_game + L"Game\\Shaders.pak");
     std::vector<std::wstring> names;
     WIN32_FIND_DATAW f;
     const HANDLE h = FindFirstFileW((g_game + L"Mods\\*").c_str(), &f);
@@ -305,19 +397,46 @@ std::wstring ModsJson()
             continue;
         bool shaders = Exists(dir + L"Game\\Shaders"), gi = false;
         for (const std::string& file : giFiles)
-            gi = gi || Exists(dir + L"Game\\" + Backslashes(Utf16(file)));
+        {
+            const std::wstring path = dir + L"Game\\" + Backslashes(Utf16(file));
+            if (!Exists(path))
+                continue;
+            const auto it = stock.find(file);
+            uint32_t crc = 0, sz = 0;
+            if (it == stock.end() || !Crc32File(path, crc, sz) || it->second.first != crc || it->second.second != sz)
+            {
+                gi = true;
+                break;
+            }
+        }
         const HANDLE p = FindFirstFileW((dir + L"Game\\*.pak").c_str(), &f);
         if (p != INVALID_HANDLE_VALUE)
         {
             do
-                gi = PakHasAny(dir + L"Game\\" + f.cFileName, giFiles, shaders) || gi;
+            {
+                if (_wcsicmp(f.cFileName, L"zzCryMT_sdk.pak") == 0)
+                    continue;
+                gi = PakHasAny(dir + L"Game\\" + f.cFileName, giFiles, stock, shaders) || gi;
+            }
             while (FindNextFileW(p, &f));
             FindClose(p);
         }
+        const std::wstring manifest = dir + L"crymt_mod.ini";
+        const bool sdk = Exists(manifest) && GetPrivateProfileIntW(L"CryMTMod", L"ShaderAPI", 0, manifest.c_str()) >= 1;
+        std::wstring off;
+        if (Exists(manifest))
+        {
+            static const wchar_t* const kSubsystems[] = {L"GI", L"ContactShadows", L"WaterFluid", L"TruePBR", L"SkinPBR", L"VolumetricFog", L"MatSSR", L"ToneMap"};
+            for (const wchar_t* key : kSubsystems)
+                if (GetPrivateProfileIntW(L"CryMTMod", key, 1, manifest.c_str()) == 0)
+                    off += (off.empty() ? L"" : L",") + Json(key);
+        }
         const bool dll = Exists(dir + L"Bin64\\" + name + L".dll") || Exists(dir + L"Bin64\\CryGame.dll");
         const bool dll32 = Exists(dir + L"Bin32\\" + name + L".dll") || Exists(dir + L"Bin32\\CryGame.dll");
+        const bool conflict = gi;
         json += std::wstring(json.size() > 1 ? L"," : L"") + L"{\"name\":" + Json(name) + L",\"dll\":" + Bool(dll) + L",\"dll32\":" +
-                Bool(!dll && dll32) + L",\"shaders\":" + Bool(shaders || gi) + L",\"gi\":" + Bool(gi) + L"}";
+                Bool(!dll && dll32) + L",\"shaders\":" + Bool(shaders || conflict) + L",\"sdk\":" + Bool(sdk) +
+                L",\"shaderConflict\":" + Bool(conflict) + L",\"gi\":" + Bool(conflict && !sdk) + L",\"off\":[" + off + L"]}";
     }
     return json + L"]";
 }
@@ -1336,6 +1455,14 @@ void OnMessage(const std::wstring& m)
         SendState(L"load");
     else if (cmd == L"save")
         Save(rest);
+    else if (cmd == L"backup-ini")
+    {
+        const std::wstring ini = IniPath();
+        const std::wstring bak = g_dir + L"cache\\CryMT.ini.before_v22.bak";
+        CreateDirectoryW((g_dir + L"cache").c_str(), nullptr);
+        if (Exists(ini) && !Exists(bak))
+            CopyFileW(ini.c_str(), bak.c_str(), TRUE);
+    }
     else if (cmd == L"play")
     {
         std::vector<std::wstring> part;
@@ -1663,7 +1790,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
         }
         game = FolderPath(game);
         if (wcsstr(cmd, L"--gi-install"))
-            return CryMTInstallGiShaders(dir, game, PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN).empty() ? 0 : 1;
+        {
+            wchar_t langVal[16] = {};
+            GetPrivateProfileStringW(L"Launcher", L"Lang", L"", langVal, 16, (dir + L"CryMT.ini").c_str());
+            const bool ru = _wcsicmp(langVal, L"ru") == 0 ? true : _wcsicmp(langVal, L"en") == 0 ? false
+                                                                                                 : PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
+            return CryMTInstallGiShaders(dir, game, ru).empty() ? 0 : 1;
+        }
         CryMTRemoveGiShaders(dir, game);
         return 0;
     }

@@ -64,6 +64,7 @@ bool CryMTGetWaterTerrain(uint32_t& inOutSerial, int outOrigin[2], float* out128
 bool CryMTGetGiTerrain(uint32_t& inOutSerial, float outOriginWorld[2], float* out256x256, bool& outChanged);
 bool CryMTGetRiverField(uint32_t& inOutSerial, int outOrigin[2], float* out64x64x4, bool& outChanged);
 void CryMTGetRiverFieldStats(int& wetCells, int& physCells, int& slopeCells, float& avgSlopeSpd);
+ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb);
 GiControl g_giControl;
 
 namespace dx12
@@ -214,7 +215,11 @@ struct ResourceInfo
     uint64_t gpuWriteSerial = 0, gpuReadSerial = 0;            // staging: last main lists copying into / out of it
     uint8_t* stagingCpu = nullptr;
     bool envCube = false; // a material's environment cube map (see IsEnvCube)
-    std::atomic<ID3D10ShaderResourceView*> pbrView{nullptr}; // .pbr companion view (_ra.dds) for direct lookup
+    std::atomic<ID3D10ShaderResourceView*> pbrView{nullptr}; // .pbr companion view (_ra.dds) for direct lookup (Illum)
+    std::atomic<ID3D10ShaderResourceView*> pbrSkinView{nullptr}; // .pbr companion view for HumanSkin
+    std::atomic<float> pbrStockBrightness{0.5f};
+    std::atomic<float> pbrSkinStockBrightness{0.5f};
+    std::atomic<ID3D10ShaderResourceView*> pbrHqView{nullptr}; // optional BC7 hqAlbedo / hqSpecular override (sbx-pbr v2)
     struct PbrEmisBinding;
     std::atomic<const PbrEmisBinding*> pbrEmis{nullptr}; // .pbr emissive binding (_emis.dds / scalar + 1x1 metadata)
 };
@@ -245,36 +250,34 @@ const ResourceInfo* g_pbrPlaceholder;
 const void* g_texture2DVtable; // our ID3D10Texture2D's vtable (the placeholder's): what Dx12PbrRegister checks a pointer by
 std::mutex g_pbrLock;
 std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> g_pbrViews;
+std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> g_pbrSkinViews;
+std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> g_pbrHqViews;
 // Bumped under g_pbrLock when g_pbrViews changes: the stream thread copies the map then and looks up its copy without the
 // lock (a lock per new texture table cost ~0.8 ms a frame on miami, 2026-11-27).
 std::atomic<uint32_t> g_pbrSerial{0};
 ID3D10ShaderResourceView* g_pbrDebugView; // 4x4 RGBA8 (R 10 = roughness 0.04, G 0 = AO 0, A 255): pbrfiles 2
 std::atomic<int> g_pbrCount{0};
+std::atomic<int> g_pbrHqCount{0};
 uint64_t g_pbrBinds = 0; // draws that took a material's _ra.dds (stream thread)
 
 struct ResourceInfo::PbrEmisBinding
 {
-    ID3D10ShaderResourceView* texView = nullptr;  // _emis.dds (AddRef'd) or nullptr for scalar emissive
-    ID3D10ShaderResourceView* metaView = nullptr; // 1x1 R32G32B32A32_FLOAT (r*nits, g*nits, b*nits, 1 map / 2 scalar)
+    ID3D10ShaderResourceView* srcView = nullptr; // _emis.dds (AddRef'd) or nullptr for scalar emissive
+    float rawRgb[3] = {};                        // color[i] * intensity (nits)
+    float stockBrightness = 0.5f;                // .mtl Diffuse / Specular multiplier stored in .a
+    bool hasMap = false;
+    // Owned exclusively by the D3D12 command stream thread (Device::UpdatePbrParams).
+    ID3D12Resource* bakedRes = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE bakedSrv{};
+    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> bakedUavs;
+    D3D12_RESOURCE_STATES bakedState = D3D12_RESOURCE_STATE_COMMON;
+    float bakedScale = -1.0f;
 };
 using PbrEmisBinding = ResourceInfo::PbrEmisBinding;
-struct PbrEmisMetaKey
-{
-    uint32_t w[4];
-    bool operator==(const PbrEmisMetaKey& o) const { return memcmp(w, o.w, sizeof(w)) == 0; }
-};
-struct PbrEmisMetaHash
-{
-    size_t operator()(const PbrEmisMetaKey& k) const
-    {
-        return static_cast<size_t>(k.w[0] * 2654435761u) ^ (static_cast<size_t>(k.w[1]) << 7) ^
-               (static_cast<size_t>(k.w[2]) << 15) ^ (static_cast<size_t>(k.w[3]) << 23);
-    }
-};
 std::unordered_map<const ResourceInfo*, std::unique_ptr<PbrEmisBinding>> g_pbrEmisBindings;
 std::vector<std::unique_ptr<PbrEmisBinding>> g_pbrEmisRetired; // kept for session so lock-free stream readers never chase freed pointers
-std::unordered_map<PbrEmisMetaKey, ID3D10ShaderResourceView*, PbrEmisMetaHash> g_pbrEmisMetaCache;
 std::atomic<int> g_pbrEmisCount{0};
+std::atomic<uint32_t> g_pbrEmisSerial{0};
 uint64_t g_pbrEmisBinds = 0;
 
 // Called from Texture12::Destroy under g_pbrLock so freed texture addresses cannot retain stale views.
@@ -283,6 +286,8 @@ void UnregisterPbrTexture(ResourceInfo* key)
     if (!key)
         return;
     key->pbrView.store(nullptr, std::memory_order_release);
+    key->pbrSkinView.store(nullptr, std::memory_order_release);
+    key->pbrHqView.store(nullptr, std::memory_order_release);
     key->pbrEmis.store(nullptr, std::memory_order_release);
     std::lock_guard<std::mutex> guard(g_pbrLock);
     const auto it = g_pbrViews.find(key);
@@ -293,12 +298,26 @@ void UnregisterPbrTexture(ResourceInfo* key)
         g_pbrSerial.fetch_add(1, std::memory_order_release);
         g_pbrCount.store(static_cast<int>(g_pbrViews.size()));
     }
+    const auto sit = g_pbrSkinViews.find(key);
+    if (sit != g_pbrSkinViews.end())
+    {
+        sit->second->Release();
+        g_pbrSkinViews.erase(sit);
+    }
+    const auto hit = g_pbrHqViews.find(key);
+    if (hit != g_pbrHqViews.end())
+    {
+        hit->second->Release();
+        g_pbrHqViews.erase(hit);
+        g_pbrHqCount.store(static_cast<int>(g_pbrHqViews.size()));
+    }
     const auto eit = g_pbrEmisBindings.find(key);
     if (eit != g_pbrEmisBindings.end())
     {
         g_pbrEmisRetired.push_back(std::move(eit->second));
         g_pbrEmisBindings.erase(eit);
         g_pbrEmisCount.store(static_cast<int>(g_pbrEmisBindings.size()));
+        g_pbrEmisSerial.fetch_add(1, std::memory_order_release);
     }
 }
 const ResourceInfo* g_giPlaceholder; // Textures/CryMT/gi.dds, see IsGiPlaceholder
@@ -322,6 +341,14 @@ const ResourceInfo* g_vfogPlaceholder;     // Textures/CryMT/vfog.dds (PostProce
 // strength in) at level `lod`. Constants: the map's size, the level.
 const char* const kEnv2DShader =
 #include "shaders/env2d.hlsl"
+    ;
+
+const char* const kPbrEmisBakeShader =
+#include "shaders/pbr_emis_bake.hlsl"
+    ;
+
+const char* const kThumbDownscaleShader =
+#include "shaders/thumb.hlsl"
     ;
 
 // Volumetric fog, stage 1: the GI in the fog (Device::RunVfog, 2026-11-14). The engine's fog (PostProcess.cfx FogPass)
@@ -1266,16 +1293,30 @@ private:
     uint64_t m_reflFrame = ~0ull, m_matSsrTriedFrame = ~0ull, m_reflDraws = 0;
     ID3D12RootSignature* m_matSsrRoot = nullptr;
     ID3D12PipelineState* m_matSsrPso = nullptr;
-    ID3D12PipelineState* m_matSsrCs[2] = {}; // trace, resolve
-    TextureCore m_ssrHit[2]{};               // their results
+    ID3D12PipelineState* m_matSsrCs[3] = {}; // trace, resolve, temporal
+    TextureCore m_ssrHit[2]{};               // trace/resolve results
     D3D12_CPU_DESCRIPTOR_HANDLE m_ssrHitSrv[2]{}, m_ssrHitUav[2]{};
+    TextureCore m_ssrDist{};                 // normalized hit distance for contact hardening
+    D3D12_CPU_DESCRIPTOR_HANDLE m_ssrDistSrv{}, m_ssrDistUav{};
+    TextureCore m_ssrHitHist[2]{};           // temporal history (RGBA16F)
+    TextureCore m_ssrMetaHist[2]{};          // temporal metadata: wP, oct(R), hitDist
+    D3D12_CPU_DESCRIPTOR_HANDLE m_ssrHitHistSrv[2]{}, m_ssrHitHistUav[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_ssrMetaHistSrv[2]{}, m_ssrMetaHistUav[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_ssrNullUav{}, m_ssrNullDistUav{};
+    int m_ssrHistCur = 0;
+    uint64_t m_ssrHistFrame = ~0ull;
+    float m_ssrPrevTime = 0.0f;
+    bool m_ssrHavePrevTime = false;
+    float m_ssrFrameDt = 1.0f / 60.0f;
+    float m_ssrCamSpeed = 0.0f;
+    bool m_ssrCamCut = true;
     bool m_matSsrFailed = false;
     const void* m_reflScene = nullptr;   // the scene target the materials drew into with them (the passes draw there)
     uint64_t m_reflLateFrame = ~0ull, m_matSsrLateFrame = ~0ull; // materials drawn after the main pass (the weapon): its late pass
     // The previous frame's scene halved level by level (RunSsrBlur): rough reflections.
     static constexpr UINT kSsrBlurLevels = 6;
     TextureCore m_ssrBlur{};
-    D3D12_CPU_DESCRIPTOR_HANDLE m_ssrBlurSrv{}, m_ssrBlurUav[kSsrBlurLevels]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_ssrBlurSrv{}, m_ssrBlurMipSrv[kSsrBlurLevels]{}, m_ssrBlurUav[kSsrBlurLevels]{};
     ID3D12RootSignature* m_ssrBlurRoot = nullptr;
     ID3D12PipelineState* m_ssrBlurPso[3] = {};
     bool m_ssrBlurFailed = false;
@@ -1328,11 +1369,12 @@ private:
     // the deferred shadow pass in place of the sss placeholder) and its view; the pipeline; the frames they were tried and
     // made in; the sun's clip position with the frame's jitter and the far plane (UpdateFrameTexture); the z-prepass
     // target the frame's z-prepass draws wrote (BindFoliageMask).
-    TextureCore m_sss{};
-    D3D12_CPU_DESCRIPTOR_HANDLE m_sssSrv{};
+    TextureCore m_sss{}, m_sssTmp{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_sssSrv{}, m_sssTmpSrv{};
     ID3D12RootSignature* m_sssRoot = nullptr;
     ID3D12PipelineState* m_sssPso = nullptr;
     ID3D12PipelineState* m_sssPsoFirst = nullptr; // the first-person view's pass
+    ID3D12PipelineState* m_sssSkinBlurPso = nullptr; // 2-px cross-bilateral filter on skin pixels
     int m_sssCount[2] = {};                       // their samples
     bool m_sssFailed = false;
     uint64_t m_sssTriedFrame = ~0ull, m_sssFrame = ~0ull;
@@ -1374,10 +1416,35 @@ private:
     ID3D12Resource* m_postParam = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE m_postParamSrv{};
     float m_postParamLast[4] = {-1, -1, -1, -1};
-    // Illum's .pbr emissive parameters (UpdatePbrParams; Settings.cpp CryMT_PbrParam): 1x1 RGBA32F, x = scale (HDR per nit).
-    ID3D12Resource* m_pbrParam = nullptr;
-    D3D12_CPU_DESCRIPTOR_HANDLE m_pbrParamSrv{};
-    float m_pbrParamLast[4] = {-1, -1, -1, -1};
+    // Illum's .pbr emissive pre-baking state (UpdatePbrParams; Settings.cpp CryMT_PbrEmisTex).
+    float m_pbrEmisScaleLast = -1.0f;
+    uint32_t m_pbrEmisSerialLast = ~0u;
+    ID3D12RootSignature* m_pbrEmisRoot = nullptr;
+    ID3D12PipelineState* m_pbrEmisPso = nullptr;
+    bool m_pbrEmisFailed = false;
+    std::unordered_map<int, Srv12*> m_pbrStockBrSrvs; // 1x1 RGBA32F {0,0,0,stockBr} for .pbr materials without emissive
+    bool m_truePbrLast = true;
+    // Pre-integrated skin scattering 2D LUT (256x256 RGBA16F; Penner & Borshukov 2011).
+    Srv12* m_skinLutView = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE m_skinLutSrv{};
+    bool m_skinLutTried = false;
+    // Asynchronous savegame thumbnail capture (CRYMT_ASYNCSAVE_THUMB, default on).
+    static constexpr UINT kThumbW = 256, kThumbH = 144, kThumbRowPitch = 1024, kThumbBytes = kThumbRowPitch * kThumbH;
+    static constexpr int kThumbSlots = 3;
+    ID3D12RootSignature* m_thumbRoot = nullptr;
+    ID3D12PipelineState* m_thumbPso = nullptr;
+    bool m_thumbFailed = false;
+    ID3D12Resource* m_thumbTex = nullptr;
+    D3D12_RESOURCE_STATES m_thumbTexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    D3D12_CPU_DESCRIPTOR_HANDLE m_thumbUav{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_thumbBackSrv{};
+    ID3D12Resource* m_thumbReadback[kThumbSlots]{};
+    uint8_t* m_thumbCpu[kThumbSlots]{};
+    uint64_t m_thumbFence[kThumbSlots]{};
+    int m_thumbWriteSlot = -1;
+    int m_thumbReadySlot = -1;
+    uint64_t m_thumbReadyFence = 0;
+    SRWLOCK m_thumbLock = SRWLOCK_INIT;
     ID3D12RootSignature* m_vfogRoot = nullptr;
     ID3D12PipelineState* m_vfogPso = nullptr;
     bool m_vfogFailed = false;
@@ -1696,9 +1763,10 @@ private:
     // came; each face is decoded, turned to D3D's layout and mixed in when the engine has drawn it.
     TextureCore m_hdrCube{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_hdrCubeSrv{}, m_hdrCubeUav[12]{};
-    TextureCore m_rawPool{}, m_hdrPool{}, m_ldrPool{}, m_ldrPoolOwn{};
+    TextureCore m_rawPool{}, m_hdrPool{}, m_ldrPool{}, m_ldrPoolOwn{}, m_hdrPrefPool{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_hdrPoolSrv{}, m_hdrPoolUav[kEnvPoolSlots][12]{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_ldrPoolSrv{}, m_ldrPoolOwnSrv{}, m_ldrPoolUav[kEnvPoolSlots][12]{}, m_ldrPoolOwnUav[kEnvPoolSlots][12]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_hdrPrefPoolSrv{}, m_hdrPrefPoolUav[kEnvPoolSlots][12]{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_nullSrv2DArr{}, m_nullSrvCube{}, m_nullSrvCubeArr{};
     TextureCore m_cubeGi, m_cubeGiMean; // the cube faces' GI texture, the main view's mean GI (RunCubeGi)
     D3D12_CPU_DESCRIPTOR_HANDLE m_cubeGiSrv{};
@@ -1713,7 +1781,7 @@ private:
     ID3D12PipelineState* m_cubeDataPso = nullptr; // the box projection's data in the materials' cubes' last levels (RunCubeBoxData)
     // The materials' copies of it (cubePrefilter: GGX by level, encoded as the voxel cube, 1 - exp(-0.5 x)): every
     // material's (fragLib's CryMT_EnvSampler; the panel's "every material" scale) and their own maps' (its "own map" scale).
-    TextureCore m_ldrCube{}, m_ldrCubeOwn{};
+    TextureCore m_ldrCube{}, m_ldrCubeOwn{}, m_hdrPrefCube{};
     // The 2D environment map from the engine's cube (RunEnv2D, for the first-person weapons' Metal), 64x64 RGBA16F, its
     // views, the pipeline; ready once made from the materials' cube.
     TextureCore m_ldr2D{};
@@ -1722,8 +1790,11 @@ private:
     ID3D12PipelineState* m_env2DPso = nullptr;
     bool m_env2DFailed = false, m_ldr2DReady = false;
     D3D12_CPU_DESCRIPTOR_HANDLE m_ldrCubeSrv{}, m_ldrCubeUav[12]{}, m_ldrCubeOwnSrv{}, m_ldrCubeOwnUav[12]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_hdrPrefCubeSrv{}, m_hdrPrefCubeUav[12]{};
     bool m_ldrCubeReady = false;
     bool m_ldrPoolReady = false;
+    bool m_hdrPrefCubeReady = false;
+    bool m_hdrPrefPoolReady = false;
     EnvPoolPacket m_envPoolPkt{};
     uint32_t m_envPoolEpoch = 0;
     int m_activeFwdSlot = 0;
@@ -1741,6 +1812,10 @@ private:
     uint64_t m_hdrCubeRuns = 0;
     bool m_engineCubeDumpWanted = false;
     D3D12_CPU_DESCRIPTOR_HANDLE m_trilinearClamp{}; // the water's sampler for CryMT's cube
+    D3D12_CPU_DESCRIPTOR_HANDLE m_trilinearWrap{};  // trilinear wrap for runtime water foam textures
+    ID3D10ShaderResourceView* m_waterFoamLaceView = nullptr;
+    ID3D10ShaderResourceView* m_waterFoamBubblesView = nullptr;
+    bool m_waterFoamTried = false;
     bool m_engineCubePass = false; // between CryMT's "CryMT engine cube" marks (PassName), stream order
     int m_engineCubeFace = -1;     // the engine's face being drawn (the start mark's " f<n>"), -1 not told
     bool m_envReady = false, m_envFailed = false;
@@ -1808,7 +1883,356 @@ private:
     uint64_t m_stampedSerial = 0; // main lists up to this one are counted in gpuTicks
 
 public:
-    ~Device() { ReleaseRiverJfaAndResources(); }
+    ~Device()
+    {
+        if (m_waterFoamLaceView)
+        {
+            m_waterFoamLaceView->Release();
+            m_waterFoamLaceView = nullptr;
+        }
+        if (m_waterFoamBubblesView)
+        {
+            m_waterFoamBubblesView->Release();
+            m_waterFoamBubblesView = nullptr;
+        }
+        ReleaseRiverJfaAndResources();
+        ReleaseThumbResources();
+    }
+    static bool ThumbAsyncOn()
+    {
+        static const bool on = [] {
+            wchar_t v[8] = {};
+            return !(GetEnvironmentVariableW(L"CRYMT_ASYNCSAVE_THUMB", v, 8) && wcscmp(v, L"0") == 0);
+        }();
+        return on;
+    }
+    void ReleaseThumbResources()
+    {
+        AcquireSRWLockExclusive(&m_thumbLock);
+        m_thumbReadySlot = -1;
+        m_thumbReadyFence = 0;
+        for (int i = 0; i < kThumbSlots; i++)
+        {
+            if (m_thumbReadback[i])
+            {
+                if (m_thumbCpu[i])
+                {
+                    m_thumbReadback[i]->Unmap(0, nullptr);
+                    m_thumbCpu[i] = nullptr;
+                }
+                m_thumbReadback[i]->Release();
+                m_thumbReadback[i] = nullptr;
+            }
+            m_thumbFence[i] = 0;
+        }
+        ReleaseSRWLockExclusive(&m_thumbLock);
+        if (m_thumbTex)
+        {
+            m_thumbTex->Release();
+            m_thumbTex = nullptr;
+        }
+        if (m_thumbPso)
+        {
+            m_thumbPso->Release();
+            m_thumbPso = nullptr;
+        }
+        if (m_thumbRoot)
+        {
+            m_thumbRoot->Release();
+            m_thumbRoot = nullptr;
+        }
+    }
+    bool EnsureThumbResources()
+    {
+        if (m_thumbPso)
+            return true;
+        if (m_thumbFailed)
+            return false;
+        m_thumbFailed = true;
+        using CompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+        auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
+        ID3DBlob* code = nullptr;
+        ID3DBlob* errors = nullptr;
+        HRESULT hr = E_FAIL;
+        if (compile && g_serializeRoot &&
+            SUCCEEDED(compile(kThumbDownscaleShader, strlen(kThumbDownscaleShader), "CryMT_ThumbDownscale", nullptr, nullptr, "main", "cs_5_0", 1 << 15, 0,
+                              &code, &errors)))
+        {
+            D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+            D3D12_ROOT_PARAMETER params[2]{};
+            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            params[0].Constants.Num32BitValues = 8;
+            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[1].DescriptorTable = {2, ranges};
+            D3D12_STATIC_SAMPLER_DESC samp{};
+            samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+            samp.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            samp.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            samp.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            samp.MaxLOD = D3D12_FLOAT32_MAX;
+            samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            D3D12_ROOT_SIGNATURE_DESC rd{};
+            rd.NumParameters = 2;
+            rd.pParameters = params;
+            rd.NumStaticSamplers = 1;
+            rd.pStaticSamplers = &samp;
+            ID3DBlob* blob = nullptr;
+            hr = g_serializeRoot(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr);
+            if (SUCCEEDED(hr))
+                hr = g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                                reinterpret_cast<void**>(&m_thumbRoot));
+            if (blob)
+                blob->Release();
+            if (SUCCEEDED(hr))
+            {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+                pd.pRootSignature = m_thumbRoot;
+                pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+                hr = g.dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_thumbPso));
+            }
+            if (SUCCEEDED(hr))
+            {
+                D3D12_HEAP_PROPERTIES hp{};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC td{};
+                td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                td.Width = kThumbW;
+                td.Height = kThumbH;
+                td.DepthOrArraySize = 1;
+                td.MipLevels = 1;
+                td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                td.SampleDesc.Count = 1;
+                td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                    __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_thumbTex));
+                if (SUCCEEDED(hr))
+                {
+                    m_thumbTexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    m_thumbUav = g_srvCpu.Alloc();
+                    m_thumbBackSrv = g_srvCpu.Alloc();
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC ud{};
+                    ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                    g.dev->CreateUnorderedAccessView(m_thumbTex, nullptr, &ud, m_thumbUav);
+                }
+            }
+            for (int i = 0; i < kThumbSlots && SUCCEEDED(hr); i++)
+            {
+                m_thumbReadback[i] = CreateBufferResource(D3D12_HEAP_TYPE_READBACK, kThumbBytes, D3D12_RESOURCE_STATE_COPY_DEST);
+                if (!m_thumbReadback[i])
+                {
+                    hr = E_OUTOFMEMORY;
+                    break;
+                }
+                void* p = nullptr;
+                D3D12_RANGE readRange{0, kThumbBytes};
+                hr = m_thumbReadback[i]->Map(0, &readRange, &p);
+                if (SUCCEEDED(hr))
+                    m_thumbCpu[i] = static_cast<uint8_t*>(p);
+            }
+        }
+        if (code)
+            code->Release();
+        if (errors)
+        {
+            if (FAILED(hr))
+                Log("thumb shader: %s", static_cast<const char*>(errors->GetBufferPointer()));
+            errors->Release();
+        }
+        if (FAILED(hr))
+        {
+            Log("thumb resources failed: 0x%08x", static_cast<unsigned>(hr));
+            ReleaseThumbResources();
+            return false;
+        }
+        m_thumbFailed = false;
+        return true;
+    }
+    void PollThumbReadback()
+    {
+        if (!g.fence)
+            return;
+        const uint64_t done = g.fence->GetCompletedValue();
+        int bestSlot = -1;
+        uint64_t bestFence = m_thumbReadyFence;
+        for (int i = 0; i < kThumbSlots; i++)
+        {
+            if (m_thumbFence[i] && done >= m_thumbFence[i] && m_thumbFence[i] > bestFence)
+            {
+                bestFence = m_thumbFence[i];
+                bestSlot = i;
+            }
+        }
+        if (bestSlot >= 0)
+        {
+            AcquireSRWLockExclusive(&m_thumbLock);
+            if (bestFence > m_thumbReadyFence)
+            {
+                m_thumbReadySlot = bestSlot;
+                m_thumbReadyFence = bestFence;
+            }
+            ReleaseSRWLockExclusive(&m_thumbLock);
+        }
+    }
+    void RecordThumbCapture(TextureCore* backbuffer, bool captureBusy)
+    {
+        PollThumbReadback();
+        m_thumbWriteSlot = -1;
+        if (!ThumbAsyncOn() || captureBusy || !backbuffer || !backbuffer->res || backbuffer->width < 64 || backbuffer->height < 64)
+            return;
+        if (m_frame >= 16 && (m_frame & 3) != 0)
+            return;
+        const DXGI_FORMAT fmt = backbuffer->Desc12().Format;
+        DXGI_FORMAT srvFmt = DXGI_FORMAT_UNKNOWN;
+        if (fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS)
+            srvFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        else if (fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS)
+            srvFmt = DXGI_FORMAT_B8G8R8A8_UNORM;
+        else
+            return;
+
+        const uint64_t done = g.fence ? g.fence->GetCompletedValue() : 0;
+        int slot = -1;
+        for (int i = 0; i < kThumbSlots; i++)
+        {
+            if (i == m_thumbReadySlot)
+                continue;
+            if (m_thumbFence[i] == 0 || done >= m_thumbFence[i])
+            {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0 || !EnsureThumbResources())
+            return;
+
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu0{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu0{};
+        if (!m_srvRing.TryAlloc(2, cpu0, gpu0))
+            return;
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = srvFmt;
+        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.Texture2D.MipLevels = 1;
+        g.dev->CreateShaderResourceView(backbuffer->res, &sd, m_thumbBackSrv);
+        g.dev->CopyDescriptorsSimple(1, cpu0, m_thumbBackSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g.dev->CopyDescriptorsSimple(1, {cpu0.ptr + g.srvInc}, m_thumbUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+        Require(backbuffer, kSrvState);
+        if (m_thumbTexState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        {
+            m_barriers.push_back(Transition(m_thumbTex, m_thumbTexState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            m_thumbTexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        FlushBarriers();
+
+        ID3D12DescriptorHeap* heaps[] = {m_srvRing.heap, m_samplerHeap.heap};
+        m_list->SetDescriptorHeaps(2, heaps);
+        m_list->SetComputeRootSignature(m_thumbRoot);
+        m_list->SetPipelineState(m_thumbPso);
+        uint32_t cb[8] = {};
+        cb[0] = kThumbW;
+        cb[1] = kThumbH;
+        const float invW = 1.0f / static_cast<float>(kThumbW);
+        const float invH = 1.0f / static_cast<float>(kThumbH);
+        memcpy(cb + 2, &invW, 4);
+        memcpy(cb + 3, &invH, 4);
+        m_list->SetComputeRoot32BitConstants(0, 8, cb, 0);
+        m_list->SetComputeRootDescriptorTable(1, gpu0);
+        m_list->Dispatch(kThumbW / 8, kThumbH / 8, 1);
+
+        m_barriers.push_back(Transition(m_thumbTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        m_thumbTexState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        FlushBarriers();
+
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = m_thumbReadback[slot];
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Offset = 0;
+        dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, kThumbW, kThumbH, 1, kThumbRowPitch};
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = m_thumbTex;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        NoteCopy("thumb", dst, 0, 0, 0, src, nullptr);
+        m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+        m_barriers.push_back(Transition(m_thumbTex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        m_thumbTexState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        FlushBarriers();
+        RestoreListState();
+        m_thumbWriteSlot = slot;
+    }
+    bool ReadThumbnail(uint8_t* pDst, int stridePx, int dstW, int dstH, bool bRGBA)
+    {
+        if (!ThumbAsyncOn() || !pDst || stridePx <= 0 || dstW <= 0 || dstH <= 0 || dstW > stridePx)
+            return false;
+        AcquireSRWLockShared(&m_thumbLock);
+        const int slot = m_thumbReadySlot;
+        const uint8_t* const srcCpu = (slot >= 0 && slot < kThumbSlots) ? m_thumbCpu[slot] : nullptr;
+        if (!srcCpu)
+        {
+            ReleaseSRWLockShared(&m_thumbLock);
+            return false;
+        }
+        const int dstBpp = bRGBA ? 4 : 3;
+        const int dstRowBytes = stridePx * dstBpp;
+        if (dstW == static_cast<int>(kThumbW) && dstH == static_cast<int>(kThumbH))
+        {
+            for (int y = 0; y < static_cast<int>(kThumbH); y++)
+            {
+                const uint8_t* s = srcCpu + static_cast<size_t>(y) * kThumbRowPitch;
+                uint8_t* d = pDst + static_cast<size_t>(dstH - 1 - y) * dstRowBytes;
+                for (int x = 0; x < static_cast<int>(kThumbW); x++, s += 4, d += dstBpp)
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    if (bRGBA)
+                        d[3] = 0xFF;
+                }
+            }
+        }
+        else
+        {
+            for (int y = 0; y < dstH; y++)
+            {
+                const float fy = (static_cast<float>(y) + 0.5f) * static_cast<float>(kThumbH) / static_cast<float>(dstH) - 0.5f;
+                const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, static_cast<int>(kThumbH) - 1);
+                const int y1 = std::min(y0 + 1, static_cast<int>(kThumbH) - 1);
+                const float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+                const uint8_t* r0 = srcCpu + static_cast<size_t>(y0) * kThumbRowPitch;
+                const uint8_t* r1 = srcCpu + static_cast<size_t>(y1) * kThumbRowPitch;
+                uint8_t* d = pDst + static_cast<size_t>(dstH - 1 - y) * dstRowBytes;
+                for (int x = 0; x < dstW; x++, d += dstBpp)
+                {
+                    const float fx = (static_cast<float>(x) + 0.5f) * static_cast<float>(kThumbW) / static_cast<float>(dstW) - 0.5f;
+                    const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, static_cast<int>(kThumbW) - 1);
+                    const int x1 = std::min(x0 + 1, static_cast<int>(kThumbW) - 1);
+                    const float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+                    const uint8_t* p00 = r0 + x0 * 4;
+                    const uint8_t* p10 = r0 + x1 * 4;
+                    const uint8_t* p01 = r1 + x0 * 4;
+                    const uint8_t* p11 = r1 + x1 * 4;
+                    auto sample = [&](int c) -> uint8_t {
+                        const float v0 = static_cast<float>(p00[c]) * (1.0f - wx) + static_cast<float>(p10[c]) * wx;
+                        const float v1 = static_cast<float>(p01[c]) * (1.0f - wx) + static_cast<float>(p11[c]) * wx;
+                        return static_cast<uint8_t>(std::clamp(static_cast<int>(v0 * (1.0f - wy) + v1 * wy + 0.5f), 0, 255));
+                    };
+                    d[0] = sample(2);
+                    d[1] = sample(1);
+                    d[2] = sample(0);
+                    if (bRGBA)
+                        d[3] = 0xFF;
+                }
+            }
+        }
+        ReleaseSRWLockShared(&m_thumbLock);
+        return true;
+    }
     void ReleaseRiverJfaAndResources()
     {
         for (int i = 0; i < 2; i++)
@@ -2081,9 +2505,68 @@ ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb)
     return view;
 }
 
+// Constant 4x4 RGBA8 _ra view for .pbr materials specifying roughness {"value": r} without _ra.dds.
+ID3D10ShaderResourceView* Dx12PbrCreateConstRA(float rough, float ao)
+{
+    using namespace dx12;
+    if (!g_device)
+        return nullptr;
+    const uint32_t r = static_cast<uint32_t>(std::min(std::max(static_cast<int>(lroundf(rough * 255.0f)), 0), 255));
+    const uint32_t g = static_cast<uint32_t>(std::min(std::max(static_cast<int>(lroundf(ao * 255.0f)), 0), 255));
+    const uint32_t texel = 0xFF000000u | (g << 8) | r;
+    uint32_t texels[16];
+    for (uint32_t& t : texels)
+        t = texel;
+    D3D10_TEXTURE2D_DESC d{4, 4, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D10_USAGE_IMMUTABLE, D3D10_BIND_SHADER_RESOURCE, 0, 0};
+    D3D10_SUBRESOURCE_DATA init{texels, 16, 0};
+    ID3D10Texture2D* tex = nullptr;
+    ID3D10ShaderResourceView* view = nullptr;
+    if (FAILED(g_device->CreateTexture2D(&d, &init, &tex)) || !tex)
+        return nullptr;
+    g_device->CreateShaderResourceView(tex, nullptr, &view);
+    tex->Release();
+    return view;
+}
+
+// Optional BC7 hqAlbedo / hqSpecular override registered on an engine texture (sbx-pbr v2).
+bool Dx12PbrRegisterHq(ID3D10Resource* baseTex, ID3D10ShaderResourceView* hqView)
+{
+    using namespace dx12;
+    if (!baseTex || !g_texture2DVtable || *reinterpret_cast<void* const*>(baseTex) != g_texture2DVtable)
+        return false;
+    ResourceInfo* key = Info(baseTex);
+    if (!key)
+        return false;
+    if (!hqView)
+    {
+        key->pbrHqView.store(nullptr, std::memory_order_release);
+        std::lock_guard<std::mutex> guard(g_pbrLock);
+        const auto it = g_pbrHqViews.find(key);
+        if (it != g_pbrHqViews.end())
+        {
+            it->second->Release();
+            g_pbrHqViews.erase(it);
+            g_pbrHqCount.store(static_cast<int>(g_pbrHqViews.size()));
+        }
+        return true;
+    }
+    key->pbrHqView.store(hqView, std::memory_order_release);
+    std::lock_guard<std::mutex> guard(g_pbrLock);
+    auto& slot = g_pbrHqViews[key];
+    if (slot != hqView)
+    {
+        hqView->AddRef();
+        if (slot)
+            slot->Release();
+        slot = hqView;
+    }
+    g_pbrHqCount.store(static_cast<int>(g_pbrHqViews.size()));
+    return true;
+}
+
 // The engine's texture (a material's diffuse: its CTexture's device texture) draws with this .pbr view from now on. False
 // when the pointer is not one of this device's 2D textures (or before the placeholder came).
-bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view)
+bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view, bool isSkin, float stockBrightness)
 {
     using namespace dx12;
     if (!diffuse || !g_texture2DVtable || *reinterpret_cast<void* const*>(diffuse) != g_texture2DVtable)
@@ -2093,6 +2576,18 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view)
         return false;
     if (!view)
     {
+        if (isSkin)
+        {
+            key->pbrSkinView.store(nullptr, std::memory_order_release);
+            std::lock_guard<std::mutex> guard(g_pbrLock);
+            const auto sit = g_pbrSkinViews.find(key);
+            if (sit != g_pbrSkinViews.end())
+            {
+                sit->second->Release();
+                g_pbrSkinViews.erase(sit);
+            }
+            return true;
+        }
         key->pbrView.store(nullptr, std::memory_order_release);
         std::lock_guard<std::mutex> guard(g_pbrLock);
         const auto it = g_pbrViews.find(key);
@@ -2119,6 +2614,23 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view)
             tex->Release();
         }
     }
+    const float sb = std::min(std::max(stockBrightness, 0.05f), 2.0f);
+    if (isSkin)
+    {
+        key->pbrSkinStockBrightness.store(sb, std::memory_order_release);
+        key->pbrSkinView.store(view, std::memory_order_release);
+        std::lock_guard<std::mutex> guard(g_pbrLock);
+        auto& slot = g_pbrSkinViews[key];
+        if (slot != view)
+        {
+            view->AddRef();
+            if (slot)
+                slot->Release();
+            slot = view;
+        }
+        return true;
+    }
+    key->pbrStockBrightness.store(sb, std::memory_order_release);
     key->pbrView.store(view, std::memory_order_release);
     std::lock_guard<std::mutex> guard(g_pbrLock);
     auto& slot = g_pbrViews[key];
@@ -2135,8 +2647,8 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view)
     return true;
 }
 
-// Registers (or clears when color == null / intensity <= 0) the emissive map and tint*nits metadata for a diffuse texture.
-bool Dx12PbrRegisterEmissive(ID3D10Resource* diffuse, ID3D10ShaderResourceView* emisTex, const float color[3], float intensity, bool hasMap)
+// Registers (or clears when color == null / intensity <= 0) the emissive map and tint*nits for a diffuse texture.
+bool Dx12PbrRegisterEmissive(ID3D10Resource* diffuse, ID3D10ShaderResourceView* emisTex, const float color[3], float intensity, bool hasMap, float stockBrightness)
 {
     using namespace dx12;
     if (!diffuse || !g_texture2DVtable || *reinterpret_cast<void* const*>(diffuse) != g_texture2DVtable)
@@ -2154,58 +2666,31 @@ bool Dx12PbrRegisterEmissive(ID3D10Resource* diffuse, ID3D10ShaderResourceView* 
             g_pbrEmisRetired.push_back(std::move(it->second));
             g_pbrEmisBindings.erase(it);
             g_pbrEmisCount.store(static_cast<int>(g_pbrEmisBindings.size()));
+            g_pbrEmisSerial.fetch_add(1, std::memory_order_release);
         }
         return true;
     }
-    const float meta[4] = {color[0] * intensity, color[1] * intensity, color[2] * intensity, hasMap ? 1.0f : 2.0f};
-    PbrEmisMetaKey mkey{};
-    static_assert(sizeof(mkey) == sizeof(meta));
-    memcpy(mkey.w, meta, sizeof(meta));
-    ID3D10ShaderResourceView* metaView = nullptr;
-    {
-        std::lock_guard<std::mutex> guard(g_pbrLock);
-        const auto it = g_pbrEmisMetaCache.find(mkey);
-        if (it != g_pbrEmisMetaCache.end())
-            metaView = it->second;
-    }
-    if (!metaView && g_device)
-    {
-        D3D10_TEXTURE2D_DESC d{1, 1, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, {1, 0}, D3D10_USAGE_IMMUTABLE, D3D10_BIND_SHADER_RESOURCE, 0, 0};
-        D3D10_SUBRESOURCE_DATA init{meta, sizeof(meta), 0};
-        ID3D10Texture2D* tex = nullptr;
-        ID3D10ShaderResourceView* created = nullptr;
-        if (SUCCEEDED(g_device->CreateTexture2D(&d, &init, &tex)) && tex)
-        {
-            g_device->CreateShaderResourceView(tex, nullptr, &created);
-            tex->Release();
-        }
-        if (created)
-        {
-            std::lock_guard<std::mutex> guard(g_pbrLock);
-            auto [it, inserted] = g_pbrEmisMetaCache.emplace(mkey, created);
-            metaView = it->second;
-            if (!inserted)
-                created->Release();
-        }
-    }
-    if (!metaView)
-        return false;
-    ID3D10ShaderResourceView* texView = hasMap ? emisTex : nullptr;
+    const float rawRgb[3] = {color[0] * intensity, color[1] * intensity, color[2] * intensity};
+    const float sb = std::min(std::max(stockBrightness, 0.05f), 2.0f);
+    ID3D10ShaderResourceView* srcView = hasMap ? emisTex : nullptr;
     std::lock_guard<std::mutex> guard(g_pbrLock);
     const auto existing = g_pbrEmisBindings.find(key);
-    if (existing != g_pbrEmisBindings.end() && existing->second->texView == texView && existing->second->metaView == metaView)
+    if (existing != g_pbrEmisBindings.end() && existing->second->srcView == srcView && existing->second->hasMap == hasMap &&
+        existing->second->stockBrightness == sb && memcmp(existing->second->rawRgb, rawRgb, sizeof(rawRgb)) == 0)
         return true;
     auto bind = std::make_unique<PbrEmisBinding>();
-    bind->texView = texView;
-    bind->metaView = metaView;
-    if (texView)
-        texView->AddRef();
-    metaView->AddRef();
+    bind->srcView = srcView;
+    memcpy(bind->rawRgb, rawRgb, sizeof(rawRgb));
+    bind->stockBrightness = sb;
+    bind->hasMap = hasMap;
+    if (srcView)
+        srcView->AddRef();
     const PbrEmisBinding* raw = bind.get();
     if (existing != g_pbrEmisBindings.end())
         g_pbrEmisRetired.push_back(std::move(existing->second));
     g_pbrEmisBindings[key] = std::move(bind);
     g_pbrEmisCount.store(static_cast<int>(g_pbrEmisBindings.size()));
+    g_pbrEmisSerial.fetch_add(1, std::memory_order_release);
     key->pbrEmis.store(raw, std::memory_order_release);
     return true;
 }
@@ -2389,9 +2874,14 @@ int Dx12AaDefault()
     }();
     if (chosen >= 0 && Dx12AaAvailable(chosen))
         return chosen;
-    // SMAA T2x where DLSS did not start (the user, 2026-11-20: 1x alone is too weak; in the stock Editor.exe it never does); it
-    // is 1x in frames without motion vectors (menus).
-    return dlss::Active() ? kAaDlaa : !smaa ? kAaEdge : kAaSmaaT2x;
+    // Auto priority: DLAA (RTX) -> FSR Native AA -> TAA (SMAA T2x remains manual).
+    // Wait for the first handed-over scene before calling fsr::Available() (same rule as Dx12AaAvailable(kAaFsr)):
+    // returning kAaTaa before m_stats.scenes > 0 keeps AaTemporal() true for jitter/OMB without loading FidelityFX during startup.
+    if (dlss::Active())
+        return kAaDlaa;
+    if (!smaa)
+        return kAaEdge;
+    return Dx12AaAvailable(kAaFsr) ? kAaFsr : kAaTaa;
 }
 
 bool Dx12AaAvailable(int mode)
@@ -2418,6 +2908,11 @@ bool Dx12ScreenSize(uint32_t* width, uint32_t* height)
     *width = dx12::g_screenWidth.load();
     *height = dx12::g_screenHeight.load();
     return *width && *height;
+}
+
+bool Dx12ReadThumbnail(uint8_t* pDst, int stridePx, int dstW, int dstH, bool bRGBA)
+{
+    return dx12::g_device && dx12::g_device->ReadThumbnail(pDst, stridePx, dstW, dstH, bRGBA);
 }
 
 bool Dx12OwnsDevice(IUnknown* device)
@@ -2487,34 +2982,45 @@ HRESULT Dx12CreateSwapChain(IUnknown*, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChai
         queue->AddRef();
     }
     IDXGISwapChain1* sc1 = nullptr;
-    HRESULT hr = factory->CreateSwapChainForHwnd(queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
-    if (FAILED(hr) && !fs.Windowed)
-    {
-        Log("fullscreen swap chain failed %08lx, creating windowed", static_cast<unsigned long>(hr));
-        fs.Windowed = TRUE;
-        hr = factory->CreateSwapChainForHwnd(queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
-    }
-    queue->Release();
-    factory->Release();
-    if (FAILED(hr))
-    {
-        Log("CreateSwapChainForHwnd failed %08lx", static_cast<unsigned long>(hr));
-        return hr;
-    }
-    g.factory->MakeWindowAssociation(desc->OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+    HRESULT hr = S_OK;
     auto* s = new SwapChain12;
-    sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&s->chain));
-    sc1->Release();
-    s->desc = *desc;
-    s->flags = d1.Flags;
-    s->windowed = fs.Windowed != FALSE;
-    s->borderless = borderless;
-    if (borderless)
-        BorderlessSetFullscreen(desc->OutputWindow, !desc->Windowed);
-    if (!s->chain || !s->CreateBuffers())
     {
-        Log("swap chain buffers failed");
-        return E_FAIL;
+        ::D3DLayerExclusiveGuard excl;
+        if (g_device)
+            g_device->WaitIdle();
+        hr = factory->CreateSwapChainForHwnd(queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
+        if (FAILED(hr) && !fs.Windowed)
+        {
+            Log("fullscreen swap chain failed %08lx, creating windowed", static_cast<unsigned long>(hr));
+            fs.Windowed = TRUE;
+            hr = factory->CreateSwapChainForHwnd(queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
+        }
+        queue->Release();
+        factory->Release();
+        if (FAILED(hr))
+        {
+            delete s;
+            Log("CreateSwapChainForHwnd failed %08lx", static_cast<unsigned long>(hr));
+            return hr;
+        }
+        g.factory->MakeWindowAssociation(desc->OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+        sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&s->chain));
+        sc1->Release();
+        s->desc = *desc;
+        s->flags = d1.Flags;
+        s->windowed = fs.Windowed != FALSE;
+        s->borderless = borderless;
+        if (borderless)
+            BorderlessSetFullscreen(desc->OutputWindow, !desc->Windowed);
+        if (!s->chain || !s->CreateBuffers())
+        {
+            s->ReleaseBuffers();
+            if (s->chain)
+                s->chain->Release();
+            delete s;
+            Log("swap chain buffers failed");
+            return E_FAIL;
+        }
     }
     Log("swap chain: %ux%u fmt %d, %u buffers, windowed %d, flags 0x%x%s", s->desc.BufferDesc.Width, s->desc.BufferDesc.Height, d1.Format, kSwapBuffers,
         s->windowed, d1.Flags, bypassSl ? " (editor preview, native)" : "");

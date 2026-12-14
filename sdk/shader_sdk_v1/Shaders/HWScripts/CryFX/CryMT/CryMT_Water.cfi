@@ -1,0 +1,67 @@
+#include "CryMT/CryMT_API.cfi"
+
+#ifndef CRYMT_ACTIVE
+#ifndef CRYMT_WATER_FLUID_DECL
+#define CRYMT_WATER_FLUID_DECL
+struct CryMT_SwashEval
+{
+  float breakerZ, breakerSlope, breakerFront, breakerFoam, breakerCurl;
+  float swashThick, swashCover, swashMeshCover, behindFront, swashVel;
+  float swashEdgeFoam, swashTailFoam, swashCollide, obsSplashFoam, wetDark, wetSheen;
+};
+struct CryMT_WaveEval
+{
+  float3 disp;
+  float2 grad;
+  float  crest;
+  float  frontSlope;
+  float2 rippleGrad;
+};
+half4 CryMT_WaterFluid(float3 posFromEye, out half outDebugMode) { outDebugMode = 0; return 0; }
+half4 CryMT_WaterFluidFlow(float3 posFromEye, out half outTime) { outTime = 0; return 0; }
+half4 CryMT_WaterFluidAux(float3 posFromEye) { return 0; }
+half4 CryMT_WaterFluidSdf(float3 posFromEye) { return half4(0, 0, 24.0, 0); }
+void CryMT_WaterFluidSampleAll(float3 posFromEye, out half4 outTop, out half4 outFlow, out half4 outAux, out half4 outSdf,
+                               out half outDbg, out half outWind, out half outFade, out float outTime, out float2 outUv, out float outGridScale)
+{
+  outTop = 0; outFlow = 0; outAux = 0; outSdf = half4(0, 0, 24.0, 0);
+  outDbg = 0; outWind = 4.0; outFade = 0; outTime = 0; outUv = 0; outGridScale = 0;
+}
+void CryMT_WaterFluidSampleAtUv(float2 uv, half dbg, out half4 outTop, out half4 outFlow, out half4 outAux, out half4 outSdf, out half outFade)
+{
+  outTop = 0; outFlow = 0; outAux = 0; outSdf = half4(0, 0, 24.0, 0); outFade = 0;
+}
+half CryMT_SampleObsSdfAtUv(float2 uv) { return 24.0; }
+half4 CryMT_FoamStoch3(sampler2D smp, float2 uv, float2 dux, float2 duy) { return tex2Dgrad(smp, uv, dux, duy); }
+half CryMT_WaterWetNoise(float3 posFromEye) { return 0; }
+half CryMT_WaterWind() { return 4.0; }
+half CryMT_WaterFluidFade(float3 posFromEye) { return 0; }
+half CryMT_WaterWetFade(float3 posFromEye) { return 0; }
+float CryMT_WaterOceanRelZ(out half outActive) { outActive = 0; return 0; }
+float CryMT_WaterTime() { return 0; }
+float CryMT_WaterNearRelZ() { return 0; }
+float2 CryMT_WaterWorldXY(float3 posFromEye) { return posFromEye.xy; }
+void CryMT_BubbleLayerFast(float2 p, float t, float rad, out half outEdge, out half outHole, out half2 outNorm) { outEdge = 0; outHole = 0; outNorm = 0; }
+half4 CryMT_FoamBubbles(float2 uvWorld, float t) { return 0; }
+half CryMT_SandNoise(float2 p) { return 0; }
+half CryMT_EvalSandStreakPhase(float2 p, float2 backDir, float2 backPerp) { return 0; }
+half CryMT_SandBackStreaks(float3 posFromEye, half wetSmooth, half wetFade, float depth, half swashVel) { return 0; }
+float CryMT_SwashEnv(float u) { return 0; }
+CryMT_WaveEval CryMT_EvalOceanWaves(float2 worldXY, float t, float2 shoreVec, float shoreDist, float simFade, float distCam, half dbgMode) { return (CryMT_WaveEval)0; }
+half2 CryMT_ObjWetFactor(float3 posFromEye, float3 worldNormal) { return 0; }
+CryMT_SwashEval CryMT_EvalSwashCore(float3 posFromEye, float shoreDist, float obsSdf, float obsWindward, half dbgMode, bool evalWet) { return (CryMT_SwashEval)0; }
+CryMT_SwashEval CryMT_EvalSwash(float3 posFromEye, float shoreDist, float obsSdf, float obsWindward, half dbgMode) { return (CryMT_SwashEval)0; }
+#endif
+
+#ifndef CRYMT_WATER_SHADOW_DECL
+#define CRYMT_WATER_SHADOW_DECL
+half CryMT_WaterShadow(float3 posFromEye, out half outStr, out half outFloor) { outStr = 0; outFloor = 0.50; return 1; }
+half CryMT_WaterVolumeShadow(float3 surfRelEye, float3 rayDir, float volDepth, float fDens, float2 screenUV, out half outStr, out half outFloor) { outStr = 0; outFloor = 0.50; return 1; }
+#endif
+
+#ifndef CRYMT_WATER_ENV_DECL
+#define CRYMT_WATER_ENV_DECL
+half4 CryMT_WaterReflection(half4 planar, half3 viewVec, half3 normal, float4 screenProj, sampler2D sceneMap, sampler2D depthMap) { return planar; }
+half CryMT_WaterSunVis(float4 screenProj, half3 sunDir) { return 1; }
+#endif
+#endif

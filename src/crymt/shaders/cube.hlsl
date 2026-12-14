@@ -8,6 +8,7 @@ Texture2D<float4> probeAtlas : register(t3);
 SamplerState linearClamp : register(s0);
 RWTexture2DArray<float4> dst : register(u0);
 RWTexture2DArray<float4> dst2 : register(u1);
+RWTexture2DArray<float4> dstHdr : register(u2);
 cbuffer C : register(b0)
 {
   uint size;
@@ -142,6 +143,7 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
   // alpha (blend here): 1, or 2 where Illum takes its gloss map into the reflection's level (GlossEnv; fragLib reads it)
   dst[id] = float4(1 - exp(-0.5 * c * scaleAll), blend);
   dst2[id] = float4(1 - exp(-0.5 * c * scaleOwn), blend);
+  dstHdr[id] = float4(c * scaleAll, blend); // Linear HDR prefiltered cube for True PBR v2 (no tone compression)
 }
 
 // The GI the main view has on its surfaces on average (ldr: last frame's GI texture, face x size its size; 32 x 18 of its
@@ -278,6 +280,7 @@ void cubeData(uint3 id : SV_DispatchThreadID)
     return;
   dst[id] = float4(dst[id].rgb, v);
   dst2[id] = float4(dst2[id].rgb, v);
+  dstHdr[id] = float4(dstHdr[id].rgb, v);
 }
 
 [numthreads(8, 8, 1)]

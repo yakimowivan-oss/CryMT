@@ -1,0 +1,6 @@
+// CryMT Shader SDK v1 - Vanilla fallback stub (zero-cost when running without CryMT).
+// Overridden automatically by Game\zzCryMT.pak when CryMT is active (CRYMT_ACTIVE=1).
+#ifndef CRYMT_API_CFI
+#define CRYMT_API_CFI
+#define CRYMT_SHADER_API_VERSION 1
+#endif

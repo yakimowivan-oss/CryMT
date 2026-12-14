@@ -36,8 +36,8 @@
         float voxelSize = 0.25f; // CRYMT_GI_VOXELSIZE, metres (the finest level)
         float voxelView = 0;     // CRYMT_GI_VOXELVIEW: 1 wire faces over the frame + GI inset, 2 solid voxels (implies VOXELS)
         float voxelMix = 0;      // CRYMT_GI_VOXELS value: 1 the cones through the grid (the GI), 4 the grid without cones (cost)
-        float voxelStrength = 1.5f, voxelReach = 64.0f; // CRYMT_GI_VOXELSTRENGTH (bounce light of the cones), CRYMT_GI_VOXELREACH (m)
-        float voxelOcclusion = 0.6f; // CRYMT_GI_VOXELAO: how much of the flat ambient the cones' occlusion removes
+        float voxelStrength = 3.0f, voxelReach = 64.0f; // CRYMT_GI_VOXELSTRENGTH (bounce light of the cones), CRYMT_GI_VOXELREACH (m)
+        float voxelOcclusion = 1.2f; // CRYMT_GI_VOXELAO: how much of the flat ambient the cones' occlusion removes
         bool geometry = true;        // the z-prepass draws voxelized into level 0 (RunVoxelGeometry); CRYMT_GI_GEOMETRY=0 off
                                      // (default on since 2026-11-06, the user's choice: ~5-7 FPS)
         bool geometryFoliage = false; // CRYMT_GI_GEOMETRY=2: foliage too (mostly open cells)
@@ -79,6 +79,8 @@
         bool pbrEnergy = true;             // CRYMT_PBR_ENERGY=0: ... Illum's diffuse without energy conservation (2026-11-19)
         bool pbrSmith = true;              // CRYMT_PBR_SMITH=0: ... Illum's lights' highlight without Smith G and N.L
         bool pbrLightFresnel = true;       // CRYMT_PBR_LIGHTFRESNEL=0: ... the view's Fresnel on Illum's lights (not per light)
+        bool truePbr = true;               // CRYMT_TRUEPBR=0: True PBR v2 for .pbr materials off (legacy PBR-lite)
+        bool skinPbr = true;               // CRYMT_SKINPBR=0: HumanSkin Pre-Integrated SSS + Dual-Lobe GGX off (stock skin)
         int envShape = 100;                // CRYMT_PBR_ENV_STRENGTH: ... the environment BRDF's strength, percent (0 25 50 75 100)
         int suitEnv = 0;                   // CRYMT_SUIT_ENV (4 8 16 32): the nanosuit's reflection strength, as a level 0..3 (x4 .. x32);
                                            // default x8 (the user, 2026-11-18)
@@ -106,7 +108,7 @@
                                            // +-Z, ~220 MB more; default since 2026-11-25, the user: +0.9 ms GPU at QHD)
         int probes = 2;                    // CRYMT_GI_PROBES=0: cones only; 2: DDGI probes' bounce with the cones' occlusion (0..155 m)
         bool probeVisibility = true;       // CRYMT_GI_PROBEVIS=0: no visibility test (measures the light it keeps out)
-        float probeStrength = 1.5f;        // CRYMT_GI_PROBESTRENGTH: their bounce light's factor (the cones' is voxelStrength
+        float probeStrength = 3.0f;        // CRYMT_GI_PROBESTRENGTH: their bounce light's factor (the cones' is voxelStrength
                                            // 1.5: coarse mips lose light; the probes' thin rays see the cells' full light).
                                            // 1.0 until 2026-11-14 (at 1.5 the loop through the screen's colour once lit
                                            // closed rooms by itself, before the probes' fixes); 1.5: the user's +50%
@@ -137,9 +139,8 @@
         float sssFacet = 0.08f;            // CRYMT_SSS_FACET: no shadow on surfaces the sun grazes (its cosine to their geometry
                                            // under this, fading; 0: as Bend's)
         float sssNear = 0.0f;              // CRYMT_SSS_NEAR: metres; nearer pixels get none
-        int sssOldNear = 3;                // CRYMT_SSS_OLDNEAR: the old 12-step contact shadows in place of SSS on the first-person view
-                                           // (1) and on skin and eyes (2); 0 SSS everywhere (as until 2026-11-26: the user preferred the
-                                           // old ones on the weapon and hands, wanted them on faces)
+        int sssOldNear = 1;                // CRYMT_SSS_OLDNEAR: the old 12-step contact shadows in place of SSS on the first-person view
+                                           // (1) and on skin and eyes (2); 1 keeps old 12-step on 1P arms/weapon while Bend SSS shades world & NPCs
         float sssFacetFirst = 0.25f;       // CRYMT_SSS_FACETFIRST: the first-person view's SSS only on surfaces facing the sun by more
                                            // than this cosine (0 everywhere; the user 2026-11-26: a hard false band on the glove)
         // Tree crowns' GI under the DLAA / TAA jitter (the user, 2026-11-26: crowns boiled walking, only with the GI): a GI
@@ -290,6 +291,8 @@
             v.pbrEnergy = !(GetEnvironmentVariableW(L"CRYMT_PBR_ENERGY", text, 32) && wcscmp(text, L"0") == 0);
             v.pbrSmith = !(GetEnvironmentVariableW(L"CRYMT_PBR_SMITH", text, 32) && wcscmp(text, L"0") == 0);
             v.pbrLightFresnel = !(GetEnvironmentVariableW(L"CRYMT_PBR_LIGHTFRESNEL", text, 32) && wcscmp(text, L"0") == 0);
+            v.truePbr = !(GetEnvironmentVariableW(L"CRYMT_TRUEPBR", text, 32) && wcscmp(text, L"0") == 0);
+            v.skinPbr = !(GetEnvironmentVariableW(L"CRYMT_SKINPBR", text, 32) && wcscmp(text, L"0") == 0);
             if (GetEnvironmentVariableW(L"CRYMT_PBR_ENV_STRENGTH", text, 32))
                 v.envShape = std::min(std::max(_wtoi(text), 0), 100);
             if (GetEnvironmentVariableW(L"CRYMT_SUIT_ENV", text, 32))
@@ -523,6 +526,8 @@
         g.pbrEnergy = g_giControl.pbrEnergy >= 0 ? g_giControl.pbrEnergy != 0 : b.pbrEnergy;
         g.pbrSmith = g_giControl.pbrSmith >= 0 ? g_giControl.pbrSmith != 0 : b.pbrSmith;
         g.pbrLightFresnel = g_giControl.pbrLightFresnel >= 0 ? g_giControl.pbrLightFresnel != 0 : b.pbrLightFresnel;
+        g.truePbr = g_giControl.truePbr >= 0 ? g_giControl.truePbr != 0 : b.truePbr;
+        g.skinPbr = g_giControl.skinPbr >= 0 ? g_giControl.skinPbr != 0 : b.skinPbr;
         g.envShape = g_giControl.envShape >= 0 ? g_giControl.envShape.load() : b.envShape;
         g.suitEnv = g_giControl.suitEnv >= 0 ? std::min(g_giControl.suitEnv.load(), 3) : b.suitEnv;
         g.gtaoFull = g_giControl.gtaoFull >= 0 ? g_giControl.gtaoFull != 0 : b.gtaoFull;

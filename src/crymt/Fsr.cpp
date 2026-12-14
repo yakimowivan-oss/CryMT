@@ -6,8 +6,10 @@
 // convention, the projection moved by (2 jx / W, -2 jy / H)), plus a R32F copy of the depth (d3d12/fsr.inc).
 #include "Fsr.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -23,7 +25,9 @@ PfnFfxCreateContext g_create;
 PfnFfxDestroyContext g_destroy;
 PfnFfxQuery g_query;
 PfnFfxDispatch g_dispatch;
-int g_loaded = -1; // -1 not tried, 0 failed, 1 loaded
+std::atomic<int> g_loaded{-1}; // -1 not tried, 0 failed, 1 loaded
+SRWLOCK g_loadLock = SRWLOCK_INIT;
+char g_initMsg[256] = {};
 ffxContext g_ctx = nullptr;
 uint32_t g_ctxWidth, g_ctxHeight;
 bool g_ctxOwnExposure;
@@ -68,28 +72,56 @@ bool Resolve(HMODULE module, const char* name, T& out)
 
 void Init(void (*log)(const char*))
 {
+    AcquireSRWLockExclusive(&g_loadLock);
     g_log = log;
+    if (g_log && g_initMsg[0])
+    {
+        g_log(g_initMsg);
+        g_initMsg[0] = 0;
+    }
+    ReleaseSRWLockExclusive(&g_loadLock);
 }
 
 bool Available()
 {
-    if (g_loaded >= 0)
-        return g_loaded == 1;
-    g_loaded = 0;
+    int st = g_loaded.load(std::memory_order_acquire);
+    if (st >= 0)
+        return st == 1;
+    AcquireSRWLockExclusive(&g_loadLock);
+    st = g_loaded.load(std::memory_order_relaxed);
+    if (st >= 0)
+    {
+        ReleaseSRWLockExclusive(&g_loadLock);
+        return st == 1;
+    }
+    const auto note = [](const char* format, ...) {
+        char text[256];
+        va_list args;
+        va_start(args, format);
+        vsnprintf(text, sizeof(text), format, args);
+        va_end(args);
+        if (g_log)
+            g_log(text);
+        else
+            snprintf(g_initMsg, sizeof(g_initMsg), "%s", text);
+    };
     const std::wstring dir = CryMTDirW() + L"fidelityfx\\";
     HMODULE upscaler = LoadLibraryW((dir + L"amd_fidelityfx_upscaler_dx12.dll").c_str());
     HMODULE loader = upscaler ? LoadLibraryW((dir + L"amd_fidelityfx_loader_dx12.dll").c_str()) : nullptr;
+    bool ok = false;
     if (!loader)
     {
-        Logf("fsr: %s not loaded from CryMT\\fidelityfx (%lu): FSR unavailable", upscaler ? "the loader" : "the upscaler", GetLastError());
-        return false;
+        note("fsr: %s not loaded from CryMT\\fidelityfx (%lu): FSR unavailable", upscaler ? "the loader" : "the upscaler", GetLastError());
     }
-    if (!Resolve(loader, "ffxCreateContext", g_create) || !Resolve(loader, "ffxDestroyContext", g_destroy) || !Resolve(loader, "ffxQuery", g_query) ||
-        !Resolve(loader, "ffxDispatch", g_dispatch))
-        return false;
-    g_loaded = 1;
-    Logf("fsr: FidelityFX API loaded (SDK upscaler headers %d.%d.%d)", FFX_UPSCALER_VERSION_MAJOR, FFX_UPSCALER_VERSION_MINOR, FFX_UPSCALER_VERSION_PATCH);
-    return true;
+    else if (Resolve(loader, "ffxCreateContext", g_create) && Resolve(loader, "ffxDestroyContext", g_destroy) &&
+             Resolve(loader, "ffxQuery", g_query) && Resolve(loader, "ffxDispatch", g_dispatch))
+    {
+        ok = true;
+        note("fsr: FidelityFX API loaded (SDK upscaler headers %d.%d.%d)", FFX_UPSCALER_VERSION_MAJOR, FFX_UPSCALER_VERSION_MINOR, FFX_UPSCALER_VERSION_PATCH);
+    }
+    g_loaded.store(ok ? 1 : 0, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_loadLock);
+    return ok;
 }
 
 bool ContextFits(uint32_t width, uint32_t height, bool ownExposure)
@@ -227,9 +259,10 @@ bool Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* list, const Image
 
 void WriteStats(FILE* f)
 {
-    if (g_loaded < 0)
+    const int loaded = g_loaded.load(std::memory_order_relaxed);
+    if (loaded < 0)
         return;
-    fprintf(f, "  fsr: loaded %d, upscaler %s, contexts %llu, dispatches %llu, failures %llu, history resets %llu\n", g_loaded,
+    fprintf(f, "  fsr: loaded %d, upscaler %s, contexts %llu, dispatches %llu, failures %llu, history resets %llu\n", loaded,
             g_provider[0] ? g_provider : "-", static_cast<unsigned long long>(g_contexts), static_cast<unsigned long long>(g_dispatches),
             static_cast<unsigned long long>(g_failures), static_cast<unsigned long long>(g_resets));
 }

@@ -29,6 +29,7 @@ R"CRYMT(
 Texture2D<float> CryDepth : register(t0);   // the z-prepass's linear depth
 Texture2D<float> CryFoliage : register(t1); // the foliage mask (1 leaves, 0.6 grass)
 Texture2D<float> CryHwDepth : register(t2); // the scene's depth buffer: the first-person view lies under 0.1
+Texture2D<float> CrySkinHwDepth : register(t3); // CryMT: hardware depth in skinBlur (skip 1P skin < 0.1)
 RWTexture2D<unorm float> CryOut : register(u0);
 
 cbuffer CrySss : register(b0)
@@ -146,7 +147,7 @@ void ComputeWavefrontExtents(int3 inGroupID, uint inGroupThreadID, out float2 ou
 
 // The shadow test against the group's shared samples for one thickness window (Bend's main loop, unchanged): 1 lit,
 // 0 shadowed. depth_scale: the window's inverse size for the pixel (see main).
-float Visibility(float start_depth, float depth_scale, int sample_index)
+float Visibility(float start_depth, float depth_scale, int sample_index, bool isSkin)
 {
   int i;
   float4 shadow_value = 1;
@@ -158,8 +159,11 @@ float Visibility(float start_depth, float depth_scale, int sample_index)
   {
     float depth_delta = abs(start_depth - DepthData[sample_index + SAMPLE_AT(i)] * depth_scale);
 
-    // We want to find the distance of the sample that is closest to the reference depth
-    hard_shadow = min(hard_shadow, depth_delta);
+    // On skin avoid hard 1-pixel binary steps: accumulate into the 4-way average like main samples
+    if (isSkin)
+      shadow_value[i & 3] = min(shadow_value[i & 3], depth_delta);
+    else
+      hard_shadow = min(hard_shadow, depth_delta);
   }
 
   // Brute force go! The main shadow samples, averaged in to a set of 4 shadow values
@@ -185,8 +189,11 @@ float Visibility(float start_depth, float depth_scale, int sample_index)
 
   // Apply the contrast value. A value of 0 indicates a sample was exactly matched to the reference depth (and the result
   // is fully shadowed). We want some boost to this range, so samples don't have to exactly match to produce a full shadow.
-  shadow_value = saturate(shadow_value * ShadowContrast + (1 - ShadowContrast));
-  hard_shadow = saturate(hard_shadow * ShadowContrast + (1 - ShadowContrast));
+  const float contrast = isSkin ? min(ShadowContrast, 2.2) : ShadowContrast;
+  shadow_value = saturate(shadow_value * contrast + (1 - contrast));
+  if (isSkin)
+    return dot(shadow_value, 0.25);
+  hard_shadow = saturate(hard_shadow * contrast + (1 - contrast));
 
   // Take the average of 4 samples, this is useful to reduces aliasing noise in the source depth, especially with long
   // shadows. If the first samples are always producing a hard shadow, then compute this value separately.
@@ -217,7 +224,8 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 
   int i;
   const float2 write_xy = floor(pixel_xy);
-  const bool first = CryHwDepth.Load(int3((int2)write_xy, 0)) < 0.1 && all((int2)write_xy >= 0) && all((int2)write_xy < DepthSize);
+  const float hwDepth = CryHwDepth.Load(int3((int2)write_xy, 0));
+  const bool first = hwDepth > 0.0 && hwDepth < 0.1 && all((int2)write_xy >= 0) && all((int2)write_xy < DepthSize);
   bool work = true;
 #if FIRST_PERSON
   if (inGroupThreadID == 0)
@@ -316,19 +324,18 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   // Sync wavefronts now groupshared DepthData is written
   GroupMemoryBarrierWithGroupSync();
 
+  const float cryMark = CryFoliage.Load(int3((int2)write_xy, 0));
+  const bool isSkin = cryMark > 0.2 && cryMark < 0.4;
 #if FIRST_PERSON
   if (!first)
     return; // the world's: the first pass wrote it
 #else
   // CryMT: the old contact shadows on the first-person view (OldNear 1) and on skin and eyes (2): the user, 2026-11-26 - the
   // weapon's shadow on the hands looked right with them, wrong with these in Sandbox X; faces got none. The mark only.
+  if (((OldNear & 1) && first) || ((OldNear & 2) && isSkin))
   {
-    const float mark = CryFoliage.Load(int3((int2)write_xy, 0));
-    if (((OldNear & 1) && first) || ((OldNear & 2) && mark > 0.2 && mark < 0.4))
-    {
-      CryOut[(int2)write_xy] = kOldMark;
-      return;
-    }
+    CryOut[(int2)write_xy] = kOldMark;
+    return;
   }
   if (first && WeaponThickness > 8)
     return; // the second pass writes it
@@ -353,20 +360,24 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   // depth between the sample and the far clip - not a percentage of the full depth range. The min() function is to make
   // sure the window is a minimum width when very close to the light. The +direction term will bias the result so the
   // pixel at the very center of the light is either fully lit or shadowed
+  const bool softSkin = isSkin && !first;
   const float scale_base = sample_distance[0] / depth_thickness_scale[0];
-  float result = Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / SurfaceThickness) * scale_base, sample_index);
+  float result = Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / SurfaceThickness) * scale_base, sample_index, softSkin);
 
-  // CryMT: the first-person view (the hardware depth under 0.1) also with its own, thicker window, the darker result: a
-  // window takes occluders 0.25 to 2 thicknesses above the ray, so the world's (a few millimetres at half a metre) missed
-  // the weapon over the hands, and a thick one alone lost the small parts (the watch: shadows on the weapon fell 17%).
-  [branch] if (WeaponThickness != SurfaceThickness && first)
-    result = min(result, Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / WeaponThickness) * scale_base, sample_index));
+  // CryMT: near thickness window (< 6 m) strictly for NPC skin (caps, helmets, straps casting onto faces), never world geometry.
+  const float nearThick = lerp(max(SurfaceThickness * 7.0, 0.035), SurfaceThickness, saturate((start_meters - 2.0) / 4.0));
+  [branch] if (softSkin && start_meters < 6.0 && nearThick > SurfaceThickness * 1.15)
+    result = min(result, Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / nearThick) * scale_base, sample_index, softSkin));
+
+  // CryMT: the first-person view (the hardware depth under 0.1) also with its own thickness window, the darker result.
+  [branch] if (first && WeaponThickness != SurfaceThickness)
+    result = min(result, Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / WeaponThickness) * scale_base, sample_index, softSkin));
 
   // CryMT: a surface the sun grazes or that faces a little away from it by its geometry shadows itself: whole facets of
   // low-poly rocks and walls, their smooth normals lit, and stripes where the facet lies along the rays (the user, Outpost,
   // 2026-11-25: "the shadow's angle"). The light and the shadow maps decide there; a surface well turned away (over 12 .. 24
   // degrees) keeps its shadow. Not in the first-person view (no shadow maps there) and not on leaves and grass.
-  [branch] if (FacetFade > 0 && !first && result < 1 && !(CryFoliage.Load(int3((int2)write_xy, 0)) > 0.5))
+  [branch] if (FacetFade > 0 && !first && !isSkin && result < 1 && !(cryMark > 0.5))
   {
     const float cosine = SunCosine((int2)write_xy);
     result = lerp(1, result, max(smoothstep(0, FacetFade, cosine), smoothstep(0.2, 0.4, -cosine)));
@@ -377,16 +388,60 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   [branch] if (FacetFadeFirst > 0 && first && result < 1)
     result = lerp(1, result, smoothstep(0, FacetFadeFirst, SunCosine((int2)write_xy)));
 
-  // CryMT: skin (HumanSkin's z-prepass marks it 0.3 in the foliage mask) receives none for now (the user, 2026-11-15:
-  // to be reworked later); it still casts.
-  float cryMark = CryFoliage.Load(int3((int2)write_xy, 0));
-  if (cryMark > 0.2 && cryMark < 0.4)
-    result = 1;
+  // CryMT: soft skin screen-space shadows (fade near terminator + cap occlusion at 0.85 because SSS softens creases)
+  [branch] if (softSkin && result < 1)
+  {
+    const float cosine = SunCosine((int2)write_xy);
+    result = lerp(1.0, result, smoothstep(-0.05, 0.20, cosine));
+    result = max(result, 0.15);
+  }
 
   // CryMT: written as the occlusion, faded out over the reach's last quarter (never as kOldMark: 1 / 255 -> 0)
   float occlusion = (1 - result) * saturate((ReachMeters - start_meters) / (0.25 * ReachMeters));
   if (occlusion > 0.5 / 255 && occlusion < 1.5 / 255)
     occlusion = 0;
   CryOut[(int2)write_xy] = occlusion;
+}
+
+// CryMT: 2-px cross-bilateral filter strictly on skin pixels (0.2 < CryFoliage < 0.4) when Bend SSS shades skin directly.
+// CryHwDepth (t2) carries the copied raw SSS map in this pass.
+[numthreads(8, 8, 1)]
+void skinBlur(uint3 id : SV_DispatchThreadID)
+{
+  const int2 p = (int2)id.xy;
+  if (p.x >= DepthSize.x || p.y >= DepthSize.y)
+    return;
+  const float hw0 = CrySkinHwDepth.Load(int3(p, 0));
+  if (hw0 > 0.0 && hw0 < 0.1)
+    return;
+  const float mark0 = CryFoliage.Load(int3(p, 0));
+  if (mark0 <= 0.2 || mark0 >= 0.4)
+    return;
+  const float z0 = CryDepth.Load(int3(p, 0));
+  if (z0 <= 0)
+    return;
+  float sum = 0;
+  float wSum = 0;
+  [unroll] for (int dy = -2; dy <= 2; dy++)
+    [unroll] for (int dx = -2; dx <= 2; dx++)
+    {
+      const int2 q = clamp(p + int2(dx, dy), int2(0, 0), DepthSize - 1);
+      const float mq = CryFoliage.Load(int3(q, 0));
+      if (mq <= 0.2 || mq >= 0.4)
+        continue;
+      const float zq = CryDepth.Load(int3(q, 0));
+      const float occ = CryHwDepth.Load(int3(q, 0));
+      if (abs(occ - kOldMark) < 0.5 / 255)
+        continue;
+      const float w = exp(-0.35 * (dx * dx + dy * dy)) * exp(-abs(zq - z0) / (0.015 * z0 + 0.002));
+      sum += occ * w;
+      wSum += w;
+    }
+  if (wSum <= 1e-4)
+    return;
+  float outOcc = min(sum / wSum, 0.85);
+  if (outOcc > 0.5 / 255 && outOcc < 1.5 / 255)
+    outOcc = 0;
+  CryOut[p] = outOcc;
 }
 )CRYMT"

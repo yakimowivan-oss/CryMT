@@ -29,6 +29,8 @@ EDITS = [
     ('CryMT.cpp', 'is not the Crysis 1.2.1 64-bit build 6156 module', 'is not the Crysis Wars 64-bit build 6729 module', 1),
     ('engine/console_save.inc', 'stamp == 0x47D6DE82', 'stamp == 0x49D15892', 2),            # CryAction
     ('engine/console_save.inc', 'stamp == 0x47D6E17A', 'stamp == 0x49D15913', 1),            # CryInput
+    ('engine/console_save.inc', 'base + 0x370188', 'base + 0x36FA18', 1),                    # CXmlSaveGame vtable
+    ('engine/console_save.inc', 'base + 0x380C78', 'base + 0x3804E8', 1),                    # CXMLRichSaveGame vtable
     ('engine/console_save.inc', '[0x280 / 8]', '[0x290 / 8]', 1),                            # ISystem::GetViewCamera: +2 slots in Wars
     ('engine/console_save.inc', '(tod))[4])(tod)', '(tod))[5])(tod)', 1),                    # ITimeOfDay::GetTime (ResetVariables at 3)
     ('engine/console_save.inc', '(tod))[3])(tod, hours, force)', '(tod))[4])(tod, hours, force)', 1),  # ITimeOfDay::SetTime

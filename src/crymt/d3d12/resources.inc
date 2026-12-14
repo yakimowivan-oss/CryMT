@@ -579,7 +579,10 @@ protected:
 
     void Destroy() override
     {
-        if (TextureCore::pbrView.load(std::memory_order_relaxed))
+        if (TextureCore::pbrView.load(std::memory_order_relaxed) ||
+            TextureCore::pbrSkinView.load(std::memory_order_relaxed) ||
+            TextureCore::pbrEmis.load(std::memory_order_relaxed) ||
+            TextureCore::pbrHqView.load(std::memory_order_relaxed))
             UnregisterPbrTexture(static_cast<TextureCore*>(this));
         FreeMemory();
         Child<I>::Destroy();
@@ -690,7 +693,14 @@ protected:
 
     void Destroy() override
     {
-        heap->Free(cpu);
+        if (heap && cpu.ptr)
+        {
+            if (heap->type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
+            CpuDescriptors* h = heap;
+            D3D12_CPU_DESCRIPTOR_HANDLE c = cpu;
+            DeferCall([h, c] { h->Free(c); });
+        }
         resource->Release();
         Child<I>::Destroy();
     }
@@ -946,6 +956,7 @@ public:
     int diffuseSlot = -1; // the texture diffuseMapSampler (the z-prepass's alpha test reads its alpha), -1 none
     bool refractive = false; // water, glass, ice, liquids (no CryMT reflection): see IsRefractiveResource
     bool noEnv = false;      // eyes, hair, skin (Eye.cfx, Hair.cfx, HumanSkin.cfx by their own parameters): no CryMT reflection
+    bool isSkin = false;     // HumanSkin.cfx (gets its own .pbr view table and CryMT_SkinLutTex)
     int envCubeSlot = -1, env2DSlot = -1; // envMapSamplerCUBE ($EnvironmentCubeMap) / envMapSampler ($Env): the material's env map
     int waterEnvSamplerSlot = -1;         // Water.cfx's CryMT_WaterEnvSampler (its sampler state: the back end's trilinear clamp)
     bool water = false; // a vertex shader with the constant WaterLevel (WaterOcean.cfx, its z-prepass too): not voxel geometry
@@ -971,11 +982,14 @@ public:
     int waterFluidSamplerSlot = -1; // CryMT_WaterFluidSampler sampler slot (forced linear clamp in VS & PS)
     int riverFluidSlot = -1;  // CryMT_RiverFluidSampler (local 256x256 river/lake layer or ocean fallback)
     int riverFluidSamplerSlot = -1; // CryMT_RiverFluidSampler sampler slot (forced linear clamp in PS)
+    int foamSlot = -1;        // Water.cfx foamSampler (runtime-switched to lace foam when waterFluid > 0)
+    int foamSecSlot = -1;     // Water.cfx foamSamplerSec (runtime-switched to bubbles foam when waterFluid > 0)
+    int foamSamplerSlot = -1; // Water.cfx foamSampler sampler slot
+    int foamSecSamplerSlot = -1; // Water.cfx foamSamplerSec sampler slot
     int postParamSlot = -1; // the patched final HDR pass's CryMT_PostParamSampler slot (tone mapping: UpdatePostParams)
     int pbrSlot = -1;       // CryMT_PbrSampler (_ra.dds)
-    int pbrEmisSlot = -1;   // CryMT_PbrEmisTex (_emis.dds)
-    int pbrEmisMetaSlot = -1; // CryMT_PbrEmisMeta (1x1 float4: r*nits, g*nits, b*nits, 1 map / 2 scalar)
-    int pbrParamSlot = -1;  // CryMT_PbrParam (1x1 float4: live nits->HDR scale)
+    int pbrEmisSlot = -1;   // CryMT_PbrEmisTex (pre-scaled HDR emissive + .a = stockBrightness)
+    int skinLutSlot = -1;   // CryMT_SkinLutTex (pre-integrated skin scattering 2D LUT)
     bool reflOut = false;   // SV_Target3: the patched Illum / Metal / Cloth / wet layer with their reflection's data (BindReflTargets)
     bool wetLayer = false;  // SV_Target5 besides: the wet layer (a blended pass that writes them all the same)
     bool rainPass = false;  // binds rainEnvMap (used for automatic rain ripple detection on ocean water)
@@ -1095,6 +1109,14 @@ public:
                 riverFluidSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "CryMT_RiverFluidSampler") == 0)
                 riverFluidSamplerSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "foamSampler") == 0)
+                foamSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "foamSamplerSec") == 0)
+                foamSecSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "foamSampler") == 0)
+                foamSamplerSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "foamSamplerSec") == 0)
+                foamSecSamplerSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "rainEnvMap") == 0)
                 rainPass = true;
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PostParamSampler") == 0)
@@ -1103,10 +1125,11 @@ public:
                 pbrSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PbrEmisTex") == 0)
                 pbrEmisSlot = static_cast<int>(b.BindPoint);
-            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PbrEmisMeta") == 0)
-                pbrEmisMetaSlot = static_cast<int>(b.BindPoint);
-            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PbrParam") == 0)
-                pbrParamSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_SkinLutTex") == 0)
+            {
+                skinLutSlot = static_cast<int>(b.BindPoint);
+                isSkin = true;
+            }
             if (b.Type == D3D10_SIT_CBUFFER)
                 cbMask |= ((1u << b.BindCount) - 1) << b.BindPoint;
             else if (b.Type == D3D10_SIT_SAMPLER)
@@ -1117,6 +1140,7 @@ public:
         // Eyes, hair and skin keep their own look (the user, 2026-11-13): told by parameters only their shaders have.
         static const char* const kNoEnvParams[] = {"IrisColor", "CorneaOpacity", "IrisGlintMul", "HairColor", "PrimarySpecShift", "SecondarySpecShift",
                                                    "PrimarySpecColor", "Melanin", "SubsurfaceStrenght", "DiffusionAmount", "WrinklesBlend"};
+        static const char* const kSkinParams[] = {"Melanin", "SubsurfaceStrenght", "DiffusionAmount", "WrinklesBlend"};
         for (UINT i = 0; i < d.ConstantBuffers && !noEnv; i++)
             if (ID3D10ShaderReflectionConstantBuffer* cb = r->GetConstantBufferByIndex(i))
             {
@@ -1127,8 +1151,12 @@ public:
                         D3D10_SHADER_VARIABLE_DESC vd{};
                         ID3D10ShaderReflectionVariable* var = cb->GetVariableByIndex(j);
                         if (var && SUCCEEDED(var->GetDesc(&vd)) && vd.Name)
+                        {
                             for (const char* p : kNoEnvParams)
                                 noEnv = noEnv || strcmp(vd.Name, p) == 0;
+                            for (const char* p : kSkinParams)
+                                isSkin = isSkin || strcmp(vd.Name, p) == 0;
+                        }
                     }
             }
         for (UINT i = 0; i < d.ConstantBuffers && !water; i++)
@@ -1155,12 +1183,11 @@ public:
             if (logged++ < 6)
                 Log("fog pass shader with the GI in the fog: volume t%d, parameters t%d", vfogSlot, vfogParamSlot);
         }
-        if (pbrEmisSlot >= 0 || pbrEmisMetaSlot >= 0 || pbrParamSlot >= 0)
+        if (pbrEmisSlot >= 0)
         {
             static int logged;
             if (logged++ < 6)
-                Log("Illum shader with PBR emissive: ra t%d, emis t%d, meta t%d, param t%d (diffuse t%d)",
-                    pbrSlot, pbrEmisSlot, pbrEmisMetaSlot, pbrParamSlot, diffuseSlot);
+                Log("Illum shader with PBR emissive: ra t%d, emis t%d (diffuse t%d)", pbrSlot, pbrEmisSlot, diffuseSlot);
         }
         if (envCubeSlot >= 0 || env2DSlot >= 0)
         {

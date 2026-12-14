@@ -449,6 +449,7 @@ enum Slot : int
     kFlushTextMessages = 160,
     kClearBuffer = 165,      // 0x380DE420 (flags, const ColorF* or null, depth in xmm3); GRendererXRender::BeginSubmitMask
                              // clears the stencil (4, null) for every Flash mask
+    kReadFrameBuffer = 166,  // 0x380DBDB0 ReadFrameBuffer(pRGB, nImageX, nSizeX, nSizeY, eRBType, bRGBA, nScaledX, nScaledY)
     kSet2DMode = 171,
     // Scaleform (GFx) renderer calls of GRendererXRender (CrySystem), the HUD's Flash movies:
     kSfConfigMask = 183,     // 0x380FDCB0 (mask op, stencil ref): stencil state only
