@@ -687,7 +687,11 @@ float3 VoxProbeIrradiance(float3 P, float3 N)
     static const float2 kPDA = float2(4864, 2048);
     const float3 eye = float3(toWorldX.w, toWorldY.w, toWorldZ.w);
     const float2 oct = VoxOctEncode(N) * 0.5 + 0.5;
-    [unroll] for (int c = 0; c < 5; c++)
+    const bool hasVis = voxVisAreas[0].x > 0.5;
+    const bool cellInVis = hasVis && VoxInVisArea(P, 0.05);
+    const int3 gMin = (int3)gridMin.xyz;
+    const int nGrid = (int)gridMin.w;
+    [loop] for (int c = 0; c < 5; c++)
     {
         const float sp = 0.5 * (1 << c);
         const int3 origin = (int3)floor(eye / sp) - kPN / 2;
@@ -700,7 +704,7 @@ float3 VoxProbeIrradiance(float3 P, float3 N)
             const float3 f = g - base;
             float3 sum = 0;
             float weights = 0;
-            [unroll] for (int i = 0; i < 8; i++)
+            [loop] for (int i = 0; i < 8; i++)
             {
                 const int3 off = int3(i & 1, (i >> 1) & 1, i >> 2);
                 const int3 wc = origin + base + off;
@@ -724,6 +728,33 @@ float3 VoxProbeIrradiance(float3 P, float3 N)
                 const float over = max(dist - m.x, 0);
                 const float chebyshev = dist <= m.x ? 1 : variance / (variance + over * over);
                 w *= max(chebyshev * chebyshev * chebyshev, 0.001) * tri.x * tri.y * tri.z;
+                if (hasVis && VoxInVisArea(probePos, 0.0) != cellInVis)
+                    w *= 0.002;
+                if (c <= 1 && w > 0.01 && dot(probePos - P, N) < 0.35)
+                {
+                    const float3 segA = P + N * voxelSize;
+                    const float3 seg = probePos - segA;
+                    const float segLen = length(seg);
+                    if (segLen > voxelSize * 1.2)
+                    {
+                        const int steps = min((int)ceil(segLen / voxelSize), 4);
+                        float maxA = 0.0;
+                        [loop] for (int si = 1; si <= steps; si++)
+                        {
+                            const float ts = lerp(0.15, 0.85, (float)(si - 1) / max(steps - 1, 1));
+                            const int3 cQ = (int3)floor((segA + seg * ts) / voxelSize);
+                            if (all(cQ >= gMin) && all(cQ < gMin + nGrid))
+                                maxA = max(maxA, voxels[Wrap(cQ)].a);
+                        }
+                        if (maxA > 0.80)
+                        {
+                            if (dot(probePos - P, N) < -0.05)
+                                w = 0.0;
+                            else
+                                w *= 0.005;
+                        }
+                    }
+                }
                 const int2 lTile = int2(slot & 127, slot >> 7) * 8 + int2(1024 * c, 0);
                 sum += voxProbeTex.SampleLevel(linearClamp, (lTile + 1 + oct * 6) / kPA, 0).rgb * w;
                 weights += w;
@@ -1051,9 +1082,12 @@ void light(uint3 id : SV_DispatchThreadID)
             const float3 dirT = lt > 1e-5 ? side * (0.5 * Luma(sunPart) / lt) : 0;
             l1Grid[id] = float4(lerp(l1Grid[id].xyz, dirT, lightBlend), 0);
         }
-        if (voxFlags & 2) // six directions: the sun into the faces turned to the lit side, the rest into all
+        if (voxFlags & 2) // six directions: weight rest by N when !flat to prevent back-face sky/bounce leak
             [unroll] for (int f = 0; f < 6; f++)
-                SixStore(f, id, lerp(SixLoad(f, id), rest + sunPart * saturate(2 * dot(side, kSixAxis[f])), lightBlend));
+            {
+                const float restW = flat ? 1.0 : lerp(0.15, 1.0, saturate(dot(N, kSixAxis[f]) * 0.5 + 0.5));
+                SixStore(f, id, lerp(SixLoad(f, id), rest * restW + sunPart * saturate(2 * dot(side, kSixAxis[f])), lightBlend));
+            }
     }
     else
         v.rgb = lerp(v.rgb, sunPart + rest, lightBlend);

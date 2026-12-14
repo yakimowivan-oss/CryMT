@@ -35,9 +35,11 @@ def analyze_gistream(path, names=None):
         fps = (end - start - 1) / max(times[end - 1] - times[start], 1e-4)
         luma = x[..., :3] @ LUM
         dist = np.median(x[..., 4], axis=0)
+        dstd = x[..., 4].std(axis=0)
         mask = (dist > 1.2) & (dist < 30.0)
         if mask.sum() < 20:
             mask = (dist > 0.5) & (dist < 60.0)
+        smask = mask & (dstd < 0.01)
         t_std = luma.std(axis=0)[mask]
         mean_seq = luma[:, mask].mean(axis=1)
         m_start = float(mean_seq[:min(8, len(mean_seq))].mean())
@@ -54,28 +56,47 @@ def analyze_gistream(path, names=None):
             d4_max = float(d4.max())
         else:
             d4_p99 = d4_max = 0.0
+        if smask.sum() >= 10:
+            s_hp_p99 = float(np.percentile(hp.std(axis=0)[smask], 99))
+            s_hp_max = float(hp.std(axis=0)[smask].max())
+            if end - start > 4:
+                sd4 = np.abs(luma[4:] - luma[:-4])[:, smask]
+                s_d4_p99 = float(np.percentile(sd4, 99))
+                s_d4_max = float(sd4.max())
+            else:
+                s_d4_p99 = s_d4_max = 0.0
+        else:
+            s_hp_p99 = s_hp_max = s_d4_p99 = s_d4_max = 0.0
         nm = names[idx] if names and idx < len(names) else f"seg{idx}"
         res = {
             "name": nm,
             "frames": end - start,
             "fps": float(fps),
             "blocks": int(mask.sum()),
+            "static_blocks": int(smask.sum()),
             "std_med": float(np.median(t_std)),
             "std_p99": float(np.percentile(t_std, 99)),
             "std_max": float(t_std.max()),
             "hp_med": float(np.median(hp_std)),
             "hp_p99": float(np.percentile(hp_std, 99)),
             "hp_max": float(hp_std.max()),
+            "s_hp_p99": s_hp_p99,
+            "s_hp_max": s_hp_max,
             "m_start": m_start,
             "m_end": m_end,
             "d4_p99": d4_p99,
             "d4_max": d4_max,
+            "s_d4_p99": s_d4_p99,
+            "s_d4_max": s_d4_max,
         }
         out.append(res)
         print(
             f"  [{nm}] N={res['frames']} fps={res['fps']:.1f} mean={res['m_start']:.4f}->{res['m_end']:.4f} | "
             f"hp_std med={res['hp_med']:.5f} p99={res['hp_p99']:.5f} max={res['hp_max']:.5f} | "
-            f"raw_std p99={res['std_p99']:.5f} | |L(t)-L(t-4)| p99={res['d4_p99']:.5f} max={res['d4_max']:.5f}"
+            f"raw_std p99={res['std_p99']:.5f} | |L(t)-L(t-4)| p99={res['d4_p99']:.5f} max={res['d4_max']:.5f}\n"
+            f"    static(dstd<0.01, n={res['static_blocks']}/{res['blocks']}): "
+            f"hp_p99={res['s_hp_p99']:.5f} hp_max={res['s_hp_max']:.5f} "
+            f"d4_p99={res['s_d4_p99']:.5f} d4_max={res['s_d4_max']:.5f}"
         )
     return out
 
@@ -140,7 +161,12 @@ def analyze_shot(shots_dir, tag):
     if os.path.exists(gi_path):
         rgb, sh = load_f16(gi_path)
         luma = rgb @ LUM
-        line += f" gi_luma={luma.mean():.4f} gi_occ(sh)={sh.mean():.4f}"
+        green_excess = np.maximum(rgb[..., 1] - 0.5 * (rgb[..., 0] + rgb[..., 2]), 0.0)
+        mrgb = rgb.mean(axis=(0, 1))
+        line += (
+            f" gi_luma={luma.mean():.4f} gi_occ(sh)={sh.mean():.4f}"
+            f" rgb=({mrgb[0]:.4f},{mrgb[1]:.4f},{mrgb[2]:.4f}) green_ex={float(green_excess.mean()):.4f}"
+        )
         if "z260" in tag and os.path.exists(dist_path):
             dist = load_r32(dist_path)
             h, w = dist.shape

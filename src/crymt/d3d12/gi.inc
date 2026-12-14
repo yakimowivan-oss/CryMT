@@ -251,8 +251,41 @@
                 m_probeAtlasState[i] = want;
             }
         FlushBarriers();
+        // History reprojection & world eye computed early so ProbeOrigin hysteresis uses the exact same eye as the shader.
+        float toWorld[16], reproj[16];
+        RigidInverse(m_giView, toWorld);
+        const float probeEye[3] = {toWorld[12], toWorld[13], toWorld[14]};
+        if (!m_probeOriginValid || m_giReset)
+        {
+            for (int c = 0; c < kProbeCascades; c++)
+            {
+                const float sp = 0.5f * static_cast<float>(1 << c);
+                for (int a = 0; a < 3; a++)
+                {
+                    const int halfN = (a == 2) ? 8 : 16;
+                    m_probeOrigin[c][a] = static_cast<int>(floorf(probeEye[a] / sp)) - halfN;
+                }
+            }
+            m_probeOriginValid = true;
+        }
+        else
+        {
+            for (int c = 0; c < kProbeCascades; c++)
+            {
+                const float sp = 0.5f * static_cast<float>(1 << c);
+                for (int a = 0; a < 3; a++)
+                {
+                    const int halfN = (a == 2) ? 8 : 16;
+                    const float center = (static_cast<float>(m_probeOrigin[c][a] + halfN) + 0.5f) * sp;
+                    if (fabsf(probeEye[a] - center) > 0.70f * sp)
+                        m_probeOrigin[c][a] = static_cast<int>(floorf(probeEye[a] / sp)) - halfN;
+                }
+            }
+        }
         // The VisAreas near the camera for the trace (t11, VisInside): uploaded before the descriptors and any state.
-        constexpr UINT kVisFloat4s = 1 + 16 * 10 + 1; // the header, 16 areas, GI v2's options (kGiShader kProbeOptions)
+        constexpr UINT kProbeOptionsIdx = 1 + 16 * 10;     // [161]: GI v2's options (kGiShader kProbeOptions)
+        constexpr UINT kProbeOriginIdx = kProbeOptionsIdx + 1; // [162..166]: 5 cascades' probe origins
+        constexpr UINT kVisFloat4s = kProbeOriginIdx + 5;
         const UploadAlloc visUp = FrameUpload(kVisFloat4s * 16, 256);
         if (visUp.cpu)
         {
@@ -267,15 +300,18 @@
                             : 0.0f;
             for (uint32_t k = 0; k < m_giVisAreaCount; k++)
                 memcpy(f + 4 + k * 40, m_giVisAreas[k], sizeof(m_giVisAreas[k]));
-            f[(kVisFloat4s - 1) * 4 + 0] = (Gi().probeFast ? 1.0f : 0.0f) + (g_giControl.giTest & 1 ? 2.0f : 0.0f) + // [161].x: the probes'
-                                           (GiHistRange() ? 4.0f : 0.0f) + // + 4: the GI's history by the distances around (filter)
-                                           (g_giControl.giOpt != 0 ? 8.0f : 0.0f) + (m_probeWakeFrames > 0 ? 16.0f : 0.0f) +
-                                           32.0f * GiLeafTemporal() + 32768.0f * GiLeafLoose() + // + 32 x the leaves' history %, + 2^15 x
-                                           524288.0f * GtaoLeafLoose(); // the filter's tolerance among leaves, + 2^19 x GTAO blur's
-                                                                         // faster response (probes), + 2 frozen (diagnosis)
-            f[(kVisFloat4s - 1) * 4 + 1] = Gi().skyOcclusion ? 1.0f : 0.0f; // [161].y: the cones' occlusion from the sky only
-            f[(kVisFloat4s - 1) * 4 + 2] = Gi().cellAxes ? 1.0f : 0.0f;     // [161].z: the cones' surface test by the cell read
-            f[(kVisFloat4s - 1) * 4 + 3] = Gi().gtaoHistoryWeight;          // [161].w: GTAO's history weight (gtaoBlur)
+            f[kProbeOptionsIdx * 4 + 0] = (Gi().probeFast ? 1.0f : 0.0f) + (g_giControl.giTest & 1 ? 2.0f : 0.0f) + // [161].x: the probes'
+                                          (GiHistRange() ? 4.0f : 0.0f) + // + 4: the GI's history by the distances around (filter)
+                                          (g_giControl.giOpt != 0 ? 8.0f : 0.0f) + (m_probeWakeFrames > 0 ? 16.0f : 0.0f) +
+                                          32.0f * GiLeafTemporal() + 32768.0f * GiLeafLoose() + // + 32 x the leaves' history %, + 2^15 x
+                                          524288.0f * GtaoLeafLoose(); // the filter's tolerance among leaves, + 2^19 x GTAO blur's
+                                                                        // faster response (probes), + 2 frozen (diagnosis)
+            f[kProbeOptionsIdx * 4 + 1] = Gi().skyOcclusion ? 1.0f : 0.0f; // [161].y: the cones' occlusion from the sky only
+            f[kProbeOptionsIdx * 4 + 2] = Gi().cellAxes ? 1.0f : 0.0f;     // [161].z: the cones' surface test by the cell read
+            f[kProbeOptionsIdx * 4 + 3] = Gi().gtaoHistoryWeight;          // [161].w: GTAO's history weight (gtaoBlur)
+            for (int c = 0; c < kProbeCascades; c++)
+                for (int a = 0; a < 3; a++)
+                    f[(kProbeOriginIdx + c) * 4 + a] = static_cast<float>(m_probeOrigin[c][a]);
         }
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
@@ -463,9 +499,6 @@
             for (int i = 3; i < 6; i++)
                 g.dev->CreateUnorderedAccessView(env ? m_envAtlas[m_envCur] : m_giFull, nullptr, nullptr, at(b4 + i));
         }
-        // History reprojection: this view to the world, then the previous view and projection. A camera cut has none.
-        float toWorld[16], reproj[16];
-        RigidInverse(m_giView, toWorld);
         m_giEye[0] = toWorld[12];
         m_giEye[1] = toWorld[13];
         m_giEye[2] = toWorld[14];

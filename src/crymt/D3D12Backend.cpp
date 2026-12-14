@@ -1546,6 +1546,8 @@ private:
     int m_probeCur = 0;                             // the one written next
     bool m_probeFailed = false;
     int m_probeWakeFrames = 0;                      // frames to keep probes awake after a sun / time-of-day shift
+    int m_probeOrigin[5][3]{};
+    bool m_probeOriginValid = false;
     ID3D12RootSignature* m_probeViewRoot = nullptr;
     ID3D12PipelineState* m_probeViewPso = nullptr;
     ID3D12PipelineState* m_probeLinePso = nullptr;
