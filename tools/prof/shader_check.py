@@ -33,6 +33,8 @@ ALL = {
     'kThumbDownscaleShader': (['main'], 'cs_5_0'),
     'kDepthAlignShader': (['AlignDepth'], 'cs_5_0'),
     'kBendSssShader': (['main', 'skinBlur'], 'cs_5_0'),
+    'kNearSssShader': (['nearTrace', 'nearTemporal', 'nearAtrous'], 'cs_5_0'),
+    'kWeaponDofShader': (['main'], 'cs_5_0'),
     'kMatSsrShader': (['ps'], 'ps_5_0'),  # its vs: -t vs_5_0
     'kMatSsrShader ': (['trace', 'resolve', 'temporal'], 'cs_5_0'),
     'kSsrBlurShader': (['downFirst', 'downNext', 'copyScene'], 'cs_5_0'),

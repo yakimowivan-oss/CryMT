@@ -97,6 +97,19 @@ struct GiControl
     std::atomic<int> giLeafTemporal{-1}; // the GI filter's history weight on leaves, percent (0 the common one); -1 as set
     std::atomic<int> gtaoLeafLoose{-1};  // GTAO's blur and history among leaves: the distances' tolerance x this (0 as for all); -1 as set
     std::atomic<int> sssOldNear{-1};     // the old contact shadows on the first-person view 1, skin and eyes 2; -1 as set (CRYMT_SSS_OLDNEAR)
+    std::atomic<int> nearCs{-1};         // NearCS compute contact shadows: 0 old 12-step, 1 NearCS + denoiser, 2 NearCS raw
+    std::atomic<int> nearCsStr{-1};      // NearCS strength, percent (20..200)
+    std::atomic<int> nearCsRad{-1};      // NearCS radius, percent (40..200)
+    std::atomic<int> microShadow{-1};    // Jimenez 2016 analytical micro-shadowing: 0 off, 1 micro+GTAO, 2 1P GI wrap safe, 3 1P GI wrap raw
+    std::atomic<int> sssFoliage{-1};     // Soft grass/foliage profile in bend_sss.hlsl 1 / 0
+    std::atomic<int> rainPuddles{-1};    // Dynamic rain puddles with ripple rings 1 / 0
+    std::atomic<int> rainForce{-1};      // Force rain state for A/B testing 1 / 0
+    std::atomic<int> localCs{-1};        // NearCS contact shadows from flashlight + 1-2 bright lamps 1 / 0
+    std::atomic<int> deband{-1};         // Triangular PDF dithering for sky & dark gradients 1 / 0
+    std::atomic<int> floraVar{-1};       // World-space foliage color variation 1 / 0
+    std::atomic<int> floraWet{-1};       // Wet foliage sheen in rain 1 / 0
+    std::atomic<int> visorRain{-1};      // Raindrops on visor/screen under open sky 1 / 0
+    std::atomic<int> weaponDof{-1};      // Optional subtle 1P Weapon DOF (default OFF) 1 / 0
     std::atomic<int> giHistRange{-1}; // the GI filter's history by the distances around 1 / 0; -1 as set (CRYMT_GI_HISTRANGE)
     std::atomic<int> gtaoRange{1};    // GTAO's history kept where its distance is among those around (the jitter's edges) 1 / 0
     std::atomic<int> gtaoClamp{-1};   // GTAO's history clamp, the current's spread x 0.1 (crymt_gictl gtaoclamp; -1: 15)

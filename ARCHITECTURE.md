@@ -1,11 +1,12 @@
 # How CryMT works
 
-All addresses are for Crysis 1.2.1, 64-bit, build 6156. CryMT checks this build by time stamp, image size and load address of the four modules it patches: CrySystem, CryRenderD3D10, Cry3DEngine and CryAnimation. On anything else it switches itself off before patching and writes the reason to `CryMT\logs\mt\crymt_off.txt`.
+All addresses in `src/crymt` are for Crysis 1.2.1, 64-bit, build 6156. For Crysis Wars 1.5, 64-bit, build 6729, `tools/build_wars.py` maps addresses and generates `src/crymt_wars`, which builds into `CryMT_Wars.dll`. CryMT checks the build by time stamp, image size and load address of the four modules it patches: CrySystem, CryRenderD3D10, Cry3DEngine and CryAnimation. On anything else it switches itself off before patching and writes the reason to `CryMT\logs\mt\crymt_off.txt`.
 
 ## Loading
 
 - `Bin64\Crysis.exe` (c1-launcher v8) imports `dbghelp.dll`. That DLL is not a KnownDLL, so `Bin64\dbghelp.dll`, CryMT's proxy, loads before any engine module.
-- The proxy reads `CryMT\CryMT.ini`, sets the `CRYMT_*` environment and loads `CryMT.dll`. Every real dbghelp call is forwarded to the system copy.
+- The proxy reads `CryMT\CryMT.ini`, sets the `CRYMT_*` environment and loads `CryMT.dll` (or `CryMT_Wars.dll` on Crysis Wars). Every real dbghelp call is forwarded to the system copy.
+- When started as the host for Sandbox X / Mod SDK Editor (`CRYMT_EDITOR=1`), CryMT attaches D3D12, GI and DLAA to the editor's main viewport. An editor started outside the launcher runs without CryMT.
 - The 64-bit memory fix. The engine's node allocator stores pointers through 32-bit moves, and a block above 4 GB crashes the game: the stock game crashed while loading the island level.
   - The allocator takes 0x80000-byte blocks from `CryMalloc`. The engine modules look for `CryMalloc`/`CryFree`/… among the executable's exports first, then CrySystem's.
   - c1-launcher v8 exports them with a pool below 4 GB.
@@ -66,33 +67,37 @@ The engine merges only copies of one mesh chunk into a batch, so nearly every ob
 
 **Not yet ours:** shadow maps, reflections, transparent objects and post effects use the engine's own path.
 
-## DLAA
+## Anti-aliasing & motion vectors
 
-- Through NVIDIA Streamline, with manual hooking.
-- The camera jitter goes into the engine's projection, Halton(2,3) with 16 phases.
-- Camera motion comes from depth and the unjittered matrices.
-- DLAA runs before the first HDR post-processing list. Its result replaces the HDR target, and same-size copies the engine made earlier also get the anti-aliased image.
+- Selectable AA running on the HDR scene before tone mapping, bloom and the HUD (same-size copies made earlier also receive the anti-aliased image):
+  - **NVIDIA DLAA** through Streamline (manual hooking);
+  - **AMD FSR** through the FidelityFX API (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`);
+  - **TAA** (custom temporal anti-aliasing);
+  - **SMAA T2x** (compute SMAA 1x + temporal resolve).
+- Camera jitter goes into the engine's projection, Halton(2,3) with 16 phases.
+- Camera motion comes from depth and the unjittered matrices. Object motion vectors (`CommonMotionBlurPass.cfi` -> `gi.hlsl::motion`) separate 1P weapons from the world (`OUT.Motion.w`) and compensate for 1P FOV changes (ADS zoom).
 
-## Global illumination
+## Global illumination, shadows, PBR, water & fog
 
-`CryMTLauncher.exe --gi-install` patches the player's own shader sources from `Game\Shaders.pak` into `Game\zzCryMT.pak`: fragLib, Terrain, ShadowMaskGen, CommonZPass and Particles. Small placeholder textures in that pak are swapped by the back end for its own results:
+`CryMTLauncher.exe --gi-install` patches the player's own shader sources from `Game\Shaders.pak` into `Game\zzCryMT.pak` (with per-preset paks under `CryMT\paks\`: `zzCryMT.pak` for Full, `zzCryMT_dlaa.pak` for DLAA/AA-only modes; mods declaring `[CryMTMod]` in `crymt_mod.ini` keep GI enabled under CryMT Shader SDK v1). Small placeholder textures in that pak are swapped by the back end for its own results:
 
 - the GI term, sampled in the ambient;
-- a frame texture with the jitter, sun and camera;
-- a foliage mask written by the z-pass;
-- the particle light volume.
+- a frame texture with the jitter, sun, camera and PBR/feature flags;
+- a foliage/skin mask written by the z-pass (`CryFoliage`);
+- the particle light volume and volumetric fog resources.
 
 The back end runs:
-- voxel grids of 4 levels (0.25 to 2 m cells) around the camera, filled from the depth buffer and from the z-prepass geometry;
-- cone tracing through them for occlusion and bounced light;
-- visibility-bitmask screen-space GI;
-- GTAO in place of the engine's SSAO;
-- contact shadows;
-- two 64×64×32 light volumes for blended particles.
+- **GI v3:** voxel grids of 4 cascades (0.25 to 2 m cells) around the camera filled from the depth buffer and from the z-prepass geometry (with `ReplayHold` keeping vertex/index pages, including dedicated pages, alive until after the replay), DDGI-style probes and cone tracing for occlusion and bounced light, plus visibility-bitmask screen-space GI;
+- **GTAO & Micro-Shadowing:** GTAO in place of the engine's SSAO, plus analytical Micro-Shadowing (Jimenez, SIGGRAPH 2016) driven by `.pbr` AO, normal-map micro-occlusion and depth-aware local GTAO;
+- **Contact shadows:** Bend Studio Screen Space Shadows (with a dedicated soft foliage/grass profile) for mid/far geometry, paired with a full-resolution `NearCS` compute pass + denoiser (own 1P projection with non-linear march, faces, nearby objects < 6 m, flashlight and bright local lamps);
+- **Reflections & PBR:** unified SSR for water and materials (`MatSSR`, perceptual/Karis temporal stabilization), dynamic engine environment cube map with HDR prefiltering (`m_hdrPrefCube`) and VisArea box projection indoors, True PBR v2 (`.pbr` sidecars) and Skin PBR (`HumanSkin.cfx`, pre-integrated SSS + IBL sheen);
+- **Ocean & River Fluid:** interactive surf and foam fluid simulation;
+- **Volumetric fog & sun rays:** two 64×64×32 light volumes for blended particles/fog, plus half-res depth-aware sun rays for both global level fog (integrating stock fog constants) and local `FogVolume` entities (fully compatible with stock `.lua`/`.cry` levels);
+- **Post & flora:** triangular PDF debanding before 8-bit output, world-space flora color/wetness variation (rain puddles, visor rain drops and subtle weapon DOF are implemented as opt-in / off by default).
 
-## Launcher
+## Launcher v2
 
-`CryMTLauncher.exe` is a frameless WebView2 window. Its page (`src/launcher/ui`) does all settings work:
+`CryMTLauncher.exe` is a frameless WebView2 window (5 themes, launch arguments, mod selector and `crymt_mod.ini` Shader SDK v1 awareness). Its page (`src/launcher/ui`) does all settings work:
 
 - `options.js` describes every setting: its ini key, a codec that reads the value the way the DLL does, its hint, cost and hotkey.
 - `ini.js` merges values into `CryMT.ini`, changing only the lines whose values changed.
@@ -115,3 +120,5 @@ The window reads and writes files, starts the game, and installs updates:
 | `CRYMT_ZCYCLES` | cycle counts of the per-object path |
 | `*VERIFY` switches | run the engine's path next to CryMT's and compare results |
 | capture key and `CRYMT_CAPTURE_*` | frames as images; `=toggle` variants alternate CryMT's path and the engine's on odd and even frames |
+| `crymt_gictl <name> <val>` | live console command (also registered via `IConsole::AddCommand`) for A/B toggles of GI, NearCS, Micro-Shadowing, PBR, reflections, rain and fog |
+| `Num/` panel | 8-tab in-game debug overlay (RU/EN) |

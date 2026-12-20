@@ -169,6 +169,29 @@
     // Tree crowns' GI and GTAO across their leaves (GiSettings::leafLoose; the AO page's "Листва: GI по кроне").
     // The old contact shadows on the first-person view (1) and on skin and eyes (2) in place of SSS (GiSettings::sssOldNear).
     static int SssOldNear() { return g_giControl.sssOldNear >= 0 ? g_giControl.sssOldNear.load() : Gi().sssOldNear; }
+    static int NearCsMode() { return g_giControl.nearCs >= 0 ? std::min(std::max(g_giControl.nearCs.load(), 0), 2) : Gi().nearCs; }
+    static float NearCsStrength() { return static_cast<float>(g_giControl.nearCsStr >= 0 ? g_giControl.nearCsStr.load() : Gi().nearCsStr) * 0.01f; }
+    static float NearCsRadius() { return static_cast<float>(g_giControl.nearCsRad >= 0 ? g_giControl.nearCsRad.load() : Gi().nearCsRad) * 0.01f; }
+    static int MicroShadowMode() { return g_giControl.microShadow >= 0 ? g_giControl.microShadow.load() : Gi().microShadow; }
+static bool MicroShadowOn() { return MicroShadowMode() > 0; }
+    static bool SssFoliageOn() { return g_giControl.sssFoliage >= 0 ? g_giControl.sssFoliage != 0 : Gi().sssFoliage; }
+    static bool RainPuddlesOn() { return g_giControl.rainPuddles >= 0 ? g_giControl.rainPuddles != 0 : Gi().rainPuddles; }
+    static float RainForceLevel()
+    {
+        const int v = g_giControl.rainForce.load();
+        if (v < 0)
+            return Gi().rainForce ? 1.0f : 0.0f;
+        if (v == 0)
+            return 0.0f;
+        return v == 1 ? 1.0f : std::min(static_cast<float>(v) / 100.0f, 1.0f);
+    }
+    static bool RainForceOn() { return RainForceLevel() > 0.0f; }
+    static bool LocalCsOn() { return g_giControl.localCs >= 0 ? g_giControl.localCs != 0 : Gi().localCs; }
+    static bool DebandOn() { return g_giControl.deband >= 0 ? g_giControl.deband != 0 : Gi().deband; }
+    static bool FloraVarOn() { return g_giControl.floraVar >= 0 ? g_giControl.floraVar != 0 : Gi().floraVar; }
+    static bool FloraWetOn() { return g_giControl.floraWet >= 0 ? g_giControl.floraWet != 0 : Gi().floraWet; }
+    static bool VisorRainOn() { return g_giControl.visorRain >= 0 ? g_giControl.visorRain != 0 : Gi().visorRain; }
+    static bool WeaponDofOn() { return g_giControl.weaponDof >= 0 ? g_giControl.weaponDof != 0 : Gi().weaponDof; }
     static int GiLeafLoose() { return g_giControl.giLeafLoose >= 0 ? g_giControl.giLeafLoose.load() : Gi().leafLoose; }
     static int GiLeafTemporal() { return g_giControl.giLeafTemporal >= 0 ? g_giControl.giLeafTemporal.load() : Gi().leafTemporal; }
     static int GtaoLeafLoose() { return g_giControl.gtaoLeafLoose >= 0 ? g_giControl.gtaoLeafLoose.load() : Gi().gtaoLeafLoose; }
@@ -537,7 +560,8 @@
                                    (static_cast<uint32_t>(4 - std::min(std::max((s.envShape + 12) / 25, 0), 4)) << 16) |
                                    (static_cast<uint32_t>(s.suitEnv & 3) << 19) |
                                    (static_cast<uint32_t>((s.pbrEnergy ? 0 : 1) + (s.pbrSmith ? 0 : 2) + (s.pbrLightFresnel ? 0 : 4)) << 21) |
-                                   ((s.truePbr && EnvEngineOn() && m_hdrPrefCubeReady) ? (1u << 24) : 0u) | (s.skinPbr ? (1u << 25) : 0u);
+                                   ((s.truePbr && EnvEngineOn() && m_hdrPrefCubeReady) ? (1u << 24) : 0u) | (s.skinPbr ? (1u << 25) : 0u) |
+                                   (MicroShadowOn() ? (1u << 26) : 0u);
         const uint32_t optionBits = (s.fixedNoise ? 1u : 0u) | (s.nearest ? 2u : 0u) | (s.farProbes && s.probes > 0 ? 4u : 0u) |
                                     (s.narrowNormals ? 8u : 0u) | (cones && s.weaponGi && m_giCam && m_giPsoCamera ? 16u : 0u) |
                                     (s.pomOld ? 0u : 32u) | (s.mipOpacity >= 4 ? 64u : 0u) | (s.roofCells ? 128u : 0u) |
@@ -644,6 +668,27 @@
             m_list->SetPipelineState(m_giPsoCamera);
             m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + 18 * g.srvInc});
             m_list->Dispatch(1, 1, 1);
+            // Copy texel (7, 0) (eye roof / VisArea) into a 3-frame ring readback buffer (no GPU stall).
+            const int rbSlot = m_eyeRoofSlot;
+            if (!m_eyeRoofRb[rbSlot])
+                m_eyeRoofRb[rbSlot] = CreateBufferResource(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST);
+            if (m_eyeRoofRb[rbSlot])
+            {
+                D3D12_RESOURCE_BARRIER toSrc = Transition(m_giCam, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                m_list->ResourceBarrier(1, &toSrc);
+                D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+                dst.pResource = m_eyeRoofRb[rbSlot];
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R16G16B16A16_FLOAT, 1, 1, 1, 256};
+                src.pResource = m_giCam;
+                src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                D3D12_BOX box{7, 0, 0, 8, 1, 1};
+                m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+                D3D12_RESOURCE_BARRIER toUav = Transition(m_giCam, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                m_list->ResourceBarrier(1, &toUav);
+                m_eyeRoofReady[rbSlot] = true;
+                m_eyeRoofSlot = (rbSlot + 1) % 3;
+            }
         }
         GiStamp(1);
         // Environment maps from the grid, every 4th frame: the atlas into the cube's faces and the 2D map.
@@ -797,6 +842,28 @@
                 StreamAo(m_aoHist[aoCur], aoW, aoH);
             }
             StreamAo(m_giFull, m_giFullW, m_giFullH, 1); // CRYMT_CAPTURE_STREAM_GI (tests)
+            // Write dynamic rain & flora flags control texel (1, 0) into m_giFull (while still in UAV state).
+            {
+                const float rainFlags = static_cast<float>((RainPuddlesOn() ? 1 : 0) | (FloraVarOn() ? 2 : 0) | (FloraWetOn() ? 4 : 0) | ((MicroShadowMode() & 3) << 3));
+                const float rainPhase8 = static_cast<float>(std::fmod(m_rainTimeSec, 8.0) / 8.0);
+                const float rainVals[4] = {m_rainWet, rainPhase8, rainFlags, 1.0f};
+                D3D12_CPU_DESCRIPTOR_HANDLE rcpu{};
+                D3D12_GPU_DESCRIPTOR_HANDLE rgpu{};
+                if (m_srvRing.TryAlloc(1, rcpu, rgpu))
+                {
+                    const D3D12_CPU_DESCRIPTOR_HANDLE cpuUav = g_srvCpu.Alloc();
+                    g.dev->CreateUnorderedAccessView(m_giFull, nullptr, nullptr, cpuUav);
+                    g.dev->CreateUnorderedAccessView(m_giFull, nullptr, nullptr, rcpu);
+                    const D3D12_RECT rect1{1, 0, 2, 1};
+                    D3D12_RESOURCE_BARRIER uavB{};
+                    uavB.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                    uavB.UAV.pResource = m_giFull;
+                    m_list->ResourceBarrier(1, &uavB);
+                    m_list->ClearUnorderedAccessViewFloat(rgpu, cpuUav, m_giFull, rainVals, 1, &rect1);
+                    g_srvCpu.Free(cpuUav);
+                    memcpy(m_giRainCtrlLast, rainVals, sizeof(rainVals));
+                }
+            }
             if (m_giDumpWanted)
             {
                 if (m_shadowMaskRtv)
@@ -971,7 +1038,7 @@
         const uint32_t pbrLow = static_cast<uint32_t>((s.pbrLite ? 1 : 0) + (s.pbrEnv ? 0 : 2) + (s.specShadow ? 4 : 0) + (s.envSun ? 8 : 0) +
                                                       (EnvEngineOn() && m_ldrCubeReady && (!g_giControl.active || g_giControl.envAll) ? 16 : 0));
         const uint32_t pbrMid = static_cast<uint32_t>((s.pbrEnergy ? 0 : 1) + (s.pbrSmith ? 0 : 2) + (s.pbrLightFresnel ? 0 : 4));
-        const uint32_t pbrHi = (truePbrOn ? 1u : 0u) | (s.skinPbr ? 2u : 0u);
+        const uint32_t pbrHi = (truePbrOn ? 1u : 0u) | (s.skinPbr ? 2u : 0u) | (MicroShadowOn() ? 4u : 0u);
         const uint32_t pbrFlags = pbrLow | (pbrMid << 5) | (pbrHi << 8);
         const float ctrlVals[4] = {
             static_cast<float>(envShapeBits) * 0.25f + 2.0f * static_cast<float>(suitBits),
@@ -980,7 +1047,11 @@
             0.0f
         };
 
-        if (!m_giFullZeroed || memcmp(ctrlVals, m_giCtrlLast, sizeof(ctrlVals)) != 0)
+        const float rainFlags = static_cast<float>((RainPuddlesOn() ? 1 : 0) | (FloraVarOn() ? 2 : 0) | (FloraWetOn() ? 4 : 0) | ((MicroShadowMode() & 3) << 3));
+        const float rainPhase8 = m_rainWet > 0.005f ? static_cast<float>(std::fmod(m_rainTimeSec, 8.0) / 8.0) : 0.0f;
+        const float rainVals[4] = {m_rainWet, rainPhase8, rainFlags, 1.0f};
+        const bool needRainCtrl = !m_giFullZeroed || memcmp(rainVals, m_giRainCtrlLast, sizeof(rainVals)) != 0;
+        if (!m_giFullZeroed || memcmp(ctrlVals, m_giCtrlLast, sizeof(ctrlVals)) != 0 || needRainCtrl)
         {
             D3D12_CPU_DESCRIPTOR_HANDLE rcpu{};
             D3D12_GPU_DESCRIPTOR_HANDLE rgpu{};
@@ -1013,10 +1084,13 @@
             }
             const D3D12_RECT rect0{0, 0, 1, 1};
             m_list->ClearUnorderedAccessViewFloat(rgpu, cpu, tex, ctrlVals, 1, &rect0);
+            const D3D12_RECT rect1{1, 0, 2, 1};
+            m_list->ClearUnorderedAccessViewFloat(rgpu, cpu, tex, rainVals, 1, &rect1);
             g_srvCpu.Free(cpu);
             m_barriers.push_back(Transition(tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState));
             FlushBarriers();
             memcpy(m_giCtrlLast, ctrlVals, sizeof(ctrlVals));
+            memcpy(m_giRainCtrlLast, rainVals, sizeof(rainVals));
             m_stats.giCtrlUpdates++;
         }
 

@@ -1022,6 +1022,10 @@ void UpdateMainWaterSnapshot(uintptr_t renderer)
     ReleaseSRWLockExclusive(&g_mainWaterSnapLock);
 }
 
+static float g_weaponProj4[4] = {};
+static float g_weaponNearZ = 0.03f, g_weaponFarZ = 40.0f;
+static bool g_weaponProjValid = false;
+
 void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
 {
     uint32_t width, height;
@@ -1073,6 +1077,16 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
         (nearZ >= 0.1f && fov < 0.2f && std::fabs(fov - frameFov) > 0.002f))
         return;
     float* proj = **reinterpret_cast<float***>(renderer + kProjStackOffset);
+    if (nearZ < 0.1f && level <= 1)
+    {
+        g_weaponProj4[0] = proj[0];
+        g_weaponProj4[1] = proj[5];
+        g_weaponProj4[2] = proj[10];
+        g_weaponProj4[3] = proj[14];
+        g_weaponNearZ = nearZ;
+        g_weaponFarZ = *reinterpret_cast<const float*>(camera + kCamFar);
+        g_weaponProjValid = std::fabs(proj[0]) > 1e-4f && std::fabs(proj[5]) > 1e-4f;
+    }
     if (nearZ >= 0.1f) // the main camera, not the weapon's
     {
         memcpy(g_dlssScene.view, **reinterpret_cast<float***>(renderer + kModelViewStackOffset), sizeof(g_dlssScene.view));
@@ -1137,6 +1151,11 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
             g_waterSplashRead += take;
             ReleaseSRWLockExclusive(&g_waterSplashLock);
             g_dlssScene.waterSplashCount = take;
+            memcpy(g_dlssScene.weaponProj, g_weaponProj4, sizeof(g_weaponProj4));
+            g_dlssScene.weaponNearZ = g_weaponNearZ;
+            g_dlssScene.weaponFarZ = g_weaponFarZ;
+            g_dlssScene.weaponProjValid = g_weaponProjValid ? 1u : 0u;
+            g_dlssScene.padWeapon = 0;
             FillFPlusLamps(renderer, width, height);
             D3DLayerCamera(&g_dlssScene);
         }
@@ -1219,6 +1238,18 @@ void RejitterList(uintptr_t renderer)
         }
         if (offDiagZero && (sameScale || nearWeaponProj) && vpOk)
         {
+            if (nearWeaponProj)
+            {
+                g_weaponProj4[0] = p[0];
+                g_weaponProj4[1] = p[5];
+                g_weaponProj4[2] = p[10];
+                g_weaponProj4[3] = p[14];
+                const float nEst = (p[10] < -1.0001f) ? (p[14] / (p[10] - 1.0f)) : 0.03f;
+                const float fEst = (p[10] < -1.0001f) ? (p[14] / (p[10] + 1.0f)) : 40.0f;
+                g_weaponNearZ = (nEst > 0.005f && nEst < 0.2f) ? nEst : 0.03f;
+                g_weaponFarZ = (fEst > 1.0f && fEst < 200.0f) ? fEst : 40.0f;
+                g_weaponProjValid = true;
+            }
             p[8] = g_mainProjJittered[8];
             p[9] = g_mainProjJittered[9];
             reinterpret_cast<void (*)(uintptr_t)>(kViewProjUpdateFn)(renderer);

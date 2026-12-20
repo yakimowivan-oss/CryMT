@@ -1420,7 +1420,7 @@ float MotionBlurShutterF()
 // sub-millimeter precision to +camPos/-camPos round-trips at world coordinates of 1000-3000 m.
 // Layout verified in both Crysis 6156 (0x3803AFC0) and Wars 6729 (0x3803B020): r+0x50 View, r+0xD0 PrevView,
 // r+0xA78 obj, obj+0x14 MatCurr (3x4), obj+0x54 MatPrev (3x4); output is transposed (L[col][row]) 3x4.
-bool ComputeMotionBlurDataDouble(uintptr_t r, double f, float out12[12])
+bool ComputeMotionBlurDataDouble(uintptr_t r, double f, float out12[12], float* outRatio = nullptr)
 {
     const uintptr_t obj = *reinterpret_cast<const uintptr_t*>(r + kRdCurObject);
     if (!obj)
@@ -1446,6 +1446,50 @@ bool ComputeMotionBlurDataDouble(uintptr_t r, double f, float out12[12])
     double mvCurr[4][4], mvPrev[4][4];
     mulObjView(reinterpret_cast<const float*>(obj + 0x14), reinterpret_cast<const float*>(r + 0x50), camSpace, mvCurr);
     mulObjView(reinterpret_cast<const float*>(obj + 0x54), reinterpret_cast<const float*>(r + 0xD0), camSpace, mvPrev);
+    // Compensate FOV / projection zoom (e.g. ADS) by scaling mvPrev XY columns by prevProj / curProj while keeping
+    // current jitter (p[8], p[9]) identical in both HPosition and HPositionPrev so jitter cancels identically.
+    struct ProjHist { int frame = -1; double cur0 = 0.0, cur5 = 0.0, prev0 = 0.0, prev5 = 0.0; };
+    static ProjHist hist[2];
+    const float* curProj = **reinterpret_cast<float* const* const*>(r + kProjStackOffset);
+    const int frame = *reinterpret_cast<const int*>(r + kFrameIdAllOffset);
+    double rx = 1.0, ry = 1.0;
+    if (curProj && std::fabs(curProj[0]) > 1e-4 && std::fabs(curProj[5]) > 1e-4)
+    {
+        ProjHist& h = hist[camSpace ? 1 : 0];
+        if (frame != h.frame)
+        {
+            if (h.frame >= 0 && frame == h.frame + 1)
+            {
+                h.prev0 = h.cur0;
+                h.prev5 = h.cur5;
+            }
+            else
+            {
+                h.prev0 = curProj[0];
+                h.prev5 = curProj[5];
+            }
+            h.cur0 = curProj[0];
+            h.cur5 = curProj[5];
+            h.frame = frame;
+        }
+        const double candX = h.prev0 / h.cur0;
+        const double candY = h.prev5 / h.cur5;
+        if (candX > 0.5 && candX < 2.0 && candY > 0.5 && candY < 2.0)
+        {
+            rx = candX;
+            ry = candY;
+            for (int i = 0; i < 4; i++)
+            {
+                mvPrev[i][0] *= rx;
+                mvPrev[i][1] *= ry;
+            }
+        }
+    }
+    if (outRatio)
+    {
+        outRatio[0] = static_cast<float>(rx);
+        outRatio[1] = static_cast<float>(ry);
+    }
     const double w0 = 1.0 - f;
     const double w1 = f;
     for (int row = 0; row < 3; row++)
@@ -1492,10 +1536,13 @@ void WriteMotionBlurShutter(uintptr_t params, int count, void* dst, int stage, u
         {
             void* sys = *reinterpret_cast<void* const*>(kRenderSystemGlobal);
             const int ed = (sys && reinterpret_cast<bool(__fastcall*)(void*)>((*static_cast<void***>(sys))[0xC8 / 8])(sys)) ? 1 : 0;
+            const float* curProj = **reinterpret_cast<float* const* const*>(r + kProjStackOffset);
+            const float p0 = curProj ? curProj[0] : 0.0f, p5 = curProj ? curProj[5] : 0.0f;
+            const float jx = curProj ? curProj[8] : 0.0f, jy = curProj ? curProj[9] : 0.0f;
             // 3x4 rows from +0x14 (now) and +0x54 (previous): translation at +0x20, +0x30, +0x40 / +0x60, +0x70, +0x80
-            fprintf(log, "%d obj %p flags %08x cs=%d ed=%d now %.4f %.4f %.4f prev %.4f %.4f %.4f f %.4f fEff %.4f\n",
-                    frame, reinterpret_cast<void*>(obj), rtFlags, camSpace ? 1 : 0, ed, o[0x20 / 4], o[0x30 / 4], o[0x40 / 4],
-                    o[0x60 / 4], o[0x70 / 4], o[0x80 / 4], fRaw, fEff);
+            fprintf(log, "%d obj %p flags %08x cs=%d sk=%d ed=%d now %.4f %.4f %.4f prev %.4f %.4f %.4f p %.4f %.4f j %.5f %.5f f %.4f fEff %.4f\n",
+                    frame, reinterpret_cast<void*>(obj), rtFlags, camSpace ? 1 : 0, skinned ? 1 : 0, ed, o[0x20 / 4], o[0x30 / 4], o[0x40 / 4],
+                    o[0x60 / 4], o[0x70 / 4], o[0x80 / 4], p0, p5, jx, jy, fRaw, fEff);
             lines++;
             if (lines == 3000)
                 fclose(log), log = nullptr;

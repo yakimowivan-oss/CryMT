@@ -140,7 +140,20 @@
                                            // under this, fading; 0: as Bend's)
         float sssNear = 0.0f;              // CRYMT_SSS_NEAR: metres; nearer pixels get none
         int sssOldNear = 1;                // CRYMT_SSS_OLDNEAR: the old 12-step contact shadows in place of SSS on the first-person view
-                                           // (1) and on skin and eyes (2); 1 keeps old 12-step on 1P arms/weapon while Bend SSS shades world & NPCs
+                                           // (1) and on skin and eyes (2); 1 keeps old 12-step on 1P arms/weapon when nearCs=0
+        int nearCs = 1;                    // CRYMT_SSS_NEARCS: 0 old 12-step, 1 NearCS + denoiser, 2 NearCS raw (no denoiser)
+        int nearCsStr = 100;               // CRYMT_SSS_NEARCS_STR: NearCS intensity percent (20..200)
+        int nearCsRad = 100;               // CRYMT_SSS_NEARCS_RAD: NearCS ray radius percent (40..200)
+        int microShadow = 1;               // CRYMT_MICROSHADOW: 0 off, 1 micro+GTAO, 2 1P GI wrap safe, 3 1P GI wrap raw
+        bool sssFoliage = true;            // CRYMT_SSS_FOLIAGE: soft grass/foliage profile in bend_sss.hlsl
+        bool rainPuddles = false;          // CRYMT_RAIN_PUDDLES: rain puddles with animated drop ripples (opt-in until WetLayer rework)
+        bool rainForce = false;            // CRYMT_RAIN_FORCE: force rain active for A/B testing
+        bool localCs = true;               // CRYMT_NEARCS_LIGHTS: NearCS contact shadows from flashlight + bright lamps
+        bool deband = true;                // CRYMT_DEBAND: triangular PDF debanding before 8-bit output
+        bool floraVar = true;              // CRYMT_FLORA_VAR: world-space color variation on grass/leaves
+        bool floraWet = true;              // CRYMT_FLORA_WET: wet sheen on grass/leaves in rain
+        bool visorRain = false;            // CRYMT_VISOR_RAIN: raindrops on screen in rain (masked by m_voxRoof)
+        bool weaponDof = false;            // CRYMT_WEAPON_DOF: subtle near 1P weapon DOF (default off)
         float sssFacetFirst = 0.25f;       // CRYMT_SSS_FACETFIRST: the first-person view's SSS only on surfaces facing the sun by more
                                            // than this cosine (0 everywhere; the user 2026-11-26: a hard false band on the glove)
         // Tree crowns' GI under the DLAA / TAA jitter (the user, 2026-11-26: crowns boiled walking, only with the GI): a GI
@@ -352,6 +365,23 @@
             read(L"CRYMT_SSS_FACETFIRST", v.sssFacetFirst);
             if (GetEnvironmentVariableW(L"CRYMT_SSS_OLDNEAR", text, 32))
                 v.sssOldNear = std::min(std::max(_wtoi(text), 0), 3);
+            if (GetEnvironmentVariableW(L"CRYMT_SSS_NEARCS", text, 32))
+                v.nearCs = std::min(std::max(_wtoi(text), 0), 2);
+            if (GetEnvironmentVariableW(L"CRYMT_SSS_NEARCS_STR", text, 32))
+                v.nearCsStr = std::min(std::max(_wtoi(text), 20), 200);
+            if (GetEnvironmentVariableW(L"CRYMT_SSS_NEARCS_RAD", text, 32))
+                v.nearCsRad = std::min(std::max(_wtoi(text), 40), 200);
+            if (GetEnvironmentVariableW(L"CRYMT_MICROSHADOW", text, 32))
+                v.microShadow = std::min(std::max(_wtoi(text), 0), 3);
+            v.sssFoliage = !(GetEnvironmentVariableW(L"CRYMT_SSS_FOLIAGE", text, 32) && wcscmp(text, L"0") == 0);
+            v.rainPuddles = GetEnvironmentVariableW(L"CRYMT_RAIN_PUDDLES", text, 32) && wcscmp(text, L"0") != 0;
+            v.rainForce = GetEnvironmentVariableW(L"CRYMT_RAIN_FORCE", text, 32) && wcscmp(text, L"0") != 0;
+            v.localCs = !(GetEnvironmentVariableW(L"CRYMT_NEARCS_LIGHTS", text, 32) && wcscmp(text, L"0") == 0);
+            v.deband = !(GetEnvironmentVariableW(L"CRYMT_DEBAND", text, 32) && wcscmp(text, L"0") == 0);
+            v.floraVar = !(GetEnvironmentVariableW(L"CRYMT_FLORA_VAR", text, 32) && wcscmp(text, L"0") == 0);
+            v.floraWet = !(GetEnvironmentVariableW(L"CRYMT_FLORA_WET", text, 32) && wcscmp(text, L"0") == 0);
+            v.visorRain = GetEnvironmentVariableW(L"CRYMT_VISOR_RAIN", text, 32) && wcscmp(text, L"0") != 0;
+            v.weaponDof = GetEnvironmentVariableW(L"CRYMT_WEAPON_DOF", text, 32) && wcscmp(text, L"0") != 0;
             if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFLOOSE", text, 32))
                 v.leafLoose = std::min(std::max(_wtoi(text), 0), 15);
             if (GetEnvironmentVariableW(L"CRYMT_GI_LEAFTEMPORAL", text, 32))

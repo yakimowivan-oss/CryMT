@@ -43,7 +43,11 @@ const HIDDEN = new Set([
     'SUIT_ENV', 'TAA_STATIC', 'TONEMAP', 'TONEMAP_EXPOSURE', 'WATER_SSR_BLUR',
     // Stage 2 (2026-12-08): internal tuning knobs (main toggles VFOG_VOLUMES, SSMS, WATER_SHADOW, WATER_FLUID, TRUEPBR, SKINPBR are now in options.js)
     'SSMS_STRENGTH', 'SSMS_RADIUS', 'RAIN_SMOOTH', 'WATER_FLUID_STRENGTH', 'WATER_FLUID_FOAM', 'WATERFLUID_SURF', 'WATERFLUID_SEA', 'WATERFLUID_RANGE', 'WATERFLUID_VORT', 'WATERFLUID_DAMP', 'WATERFLUID_MESH', 'RIVER_STYLE',
-    'PANEL_DEBUG'
+    'PANEL_DEBUG',
+    // Stage 1 (2026-12-20): NearCS, Micro-Shadowing, soft grass SSS profile
+    'SSS_NEARCS', 'SSS_NEARCS_STR', 'SSS_NEARCS_RAD', 'MICROSHADOW', 'SSS_FOLIAGE',
+    // Stage 2 (2026-12-20): rain puddles, local lamp contact shadows, debanding, flora, visor rain, weapon DOF
+    'RAIN_PUDDLES', 'RAIN_FORCE', 'NEARCS_LIGHTS', 'DEBAND', 'FLORA_VAR', 'FLORA_WET', 'VISOR_RAIN', 'WEAPON_DOF'
 ].map(k => 'CRYMT_' + k));
 // Set by the proxy from [CryMT] Mode / GI / Borderless / PauseOnFocusLoss or [Launcher].
 const FROM_MODE = new Set(['CRYMT_MODE', 'CRYMT_LEVEL', 'CRYMT_FILL', 'CRYMT_TERRAINOWN', 'CRYMT_D3D12', 'CRYMT_D3DSTREAM', 'CRYMT_DLSS',

@@ -30,7 +30,7 @@ Texture2D<float> CryDepth : register(t0);   // the z-prepass's linear depth
 Texture2D<float> CryFoliage : register(t1); // the foliage mask (1 leaves, 0.6 grass)
 Texture2D<float> CryHwDepth : register(t2); // the scene's depth buffer: the first-person view lies under 0.1
 Texture2D<float> CrySkinHwDepth : register(t3); // CryMT: hardware depth in skinBlur (skip 1P skin < 0.1)
-RWTexture2D<unorm float> CryOut : register(u0);
+RWTexture2D<unorm float4> CryOut : register(u0);
 
 cbuffer CrySss : register(b0)
 {
@@ -58,6 +58,7 @@ cbuffer CrySss : register(b0)
 static const float kOldMark = 1.0 / 255;
 
 groupshared float DepthData[READ_COUNT * WAVE_SIZE];
+groupshared uint FoliageMask[READ_COUNT * WAVE_SIZE];
 groupshared uint AnyFirst; // FIRST_PERSON: a pixel of the group is the first-person view's
 
 // 1 / the linear depth (0: far, outside the texture).
@@ -147,7 +148,7 @@ void ComputeWavefrontExtents(int3 inGroupID, uint inGroupThreadID, out float2 ou
 
 // The shadow test against the group's shared samples for one thickness window (Bend's main loop, unchanged): 1 lit,
 // 0 shadowed. depth_scale: the window's inverse size for the pixel (see main).
-float Visibility(float start_depth, float depth_scale, int sample_index, bool isSkin)
+float Visibility(float start_depth, float depth_scale, int sample_index, bool isSkin, bool skipFoliage)
 {
   int i;
   float4 shadow_value = 1;
@@ -157,7 +158,9 @@ float Visibility(float start_depth, float depth_scale, int sample_index, bool is
   // The first number of hard shadow samples, a single pixel can produce a full shadow
   [unroll] for (i = 0; i < HARD_SHADOW_SAMPLES; i++)
   {
-    float depth_delta = abs(start_depth - DepthData[sample_index + SAMPLE_AT(i)] * depth_scale);
+    const int idx = sample_index + SAMPLE_AT(i);
+    float dVal = skipFoliage && FoliageMask[idx] != 0 ? 1e20 : DepthData[idx];
+    float depth_delta = abs(start_depth - dVal * depth_scale);
 
     // On skin avoid hard 1-pixel binary steps: accumulate into the 4-way average like main samples
     if (isSkin)
@@ -169,7 +172,9 @@ float Visibility(float start_depth, float depth_scale, int sample_index, bool is
   // Brute force go! The main shadow samples, averaged in to a set of 4 shadow values
   [unroll] for (i = HARD_SHADOW_SAMPLES; i < SAMPLE_COUNT - FADE_OUT_SAMPLES; i++)
   {
-    float depth_delta = abs(start_depth - DepthData[sample_index + SAMPLE_AT(i)] * depth_scale);
+    const int idx = sample_index + SAMPLE_AT(i);
+    float dVal = skipFoliage && FoliageMask[idx] != 0 ? 1e20 : DepthData[idx];
+    float depth_delta = abs(start_depth - dVal * depth_scale);
 
     // Do the same as the hard_shadow code above, but this will accumulate to 4 separate values. By using 4 values, the
     // average shadow can be taken, which can help soften single-pixel shadows.
@@ -179,7 +184,9 @@ float Visibility(float start_depth, float depth_scale, int sample_index, bool is
   // Final fade out samples
   [unroll] for (i = SAMPLE_COUNT - FADE_OUT_SAMPLES; i < SAMPLE_COUNT; i++)
   {
-    float depth_delta = abs(start_depth - DepthData[sample_index + SAMPLE_AT(i)] * depth_scale);
+    const int idx = sample_index + SAMPLE_AT(i);
+    float dVal = skipFoliage && FoliageMask[idx] != 0 ? 1e20 : DepthData[idx];
+    float depth_delta = abs(start_depth - dVal * depth_scale);
 
     // Add the fade value to these samples
     const float fade_out = (float)(i + 1 - (SAMPLE_COUNT - FADE_OUT_SAMPLES)) / (float)(FADE_OUT_SAMPLES + 1) * 0.75;
@@ -200,6 +207,31 @@ float Visibility(float start_depth, float depth_scale, int sample_index, bool is
   return min(hard_shadow, dot(shadow_value, 0.25));
 }
 
+// CryMT: soft foliage/grass profile (~1/3 ray length, no hard samples, smooth distance fade, capped at 0.50).
+float VisibilityFoliage(float start_depth, float depth_scale, int sample_index, bool onlyFoliageOccluders)
+{
+  const int folSteps = max(SAMPLE_COUNT / 3, 8);
+  float s0 = 1, s1 = 1, s2 = 1, s3 = 1;
+  start_depth = start_depth * depth_scale + 1;
+  [loop] for (int i = 0; i < folSteps; i++)
+  {
+    const int idx = sample_index + SAMPLE_AT(i);
+    if (onlyFoliageOccluders && FoliageMask[idx] == 0)
+      continue;
+    float depth_delta = abs(start_depth - DepthData[idx] * depth_scale);
+    float fade = smoothstep(0.25, 1.0, (float)(i + 1) / (float)folSteps) * 0.80;
+    float v = depth_delta + fade;
+    const uint lane = (uint)i & 3u;
+    if (lane == 0u) s0 = min(s0, v);
+    else if (lane == 1u) s1 = min(s1, v);
+    else if (lane == 2u) s2 = min(s2, v);
+    else s3 = min(s3, v);
+  }
+  const float contrast = min(ShadowContrast, 2.0);
+  float4 shadow_value = saturate(float4(s0, s1, s2, s3) * contrast + (1 - contrast));
+  return max(dot(shadow_value, 0.25), 0.50);
+}
+
 [numthreads(WAVE_SIZE, 1, 1)]
 void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 {
@@ -216,11 +248,14 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   // Read in the depth values
   float sampling_depth[READ_COUNT];
   float shadowing_depth[READ_COUNT];
+  uint sample_fol[READ_COUNT];
   float depth_thickness_scale[READ_COUNT];
   float sample_distance[READ_COUNT];
 
   const float direction = -LightCoordinate.w;
   const float z_sign = -1; // near (large 1 / depth) over far (0)
+  const bool foliageProfile = (OldNear & 4u) != 0u;
+  const bool nearCsHandles1P = (OldNear & 8u) != 0u;
 
   int i;
   const float2 write_xy = floor(pixel_xy);
@@ -288,8 +323,10 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
     shadowing_depth[i] = use_point_filter ? edge_depth : shadow_depth;
 #endif
 
-    // CryMT: grass and leaves cast nothing unless asked
-    [branch] if (FoliageCasts < 0.5 && CryFoliage.Load(int3(read_xy, 0)) > 0.5)
+    // CryMT: grass and leaves cast nothing unless asked (or soft profile is enabled)
+    const bool isFolSamp = CryFoliage.Load(int3(read_xy, 0)) > 0.5;
+    sample_fol[i] = isFolSamp ? 1u : 0u;
+    [branch] if (!foliageProfile && FoliageCasts < 0.5 && isFolSamp)
       shadowing_depth[i] = edge_skip;
 
     // Store for later
@@ -319,6 +356,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 
     // Store the depth values in groupshared
     DepthData[(i * WAVE_SIZE) + inGroupThreadID] = stored_depth;
+    FoliageMask[(i * WAVE_SIZE) + inGroupThreadID] = sample_fol[i];
   }
 
   // Sync wavefronts now groupshared DepthData is written
@@ -326,15 +364,21 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
 
   const float cryMark = CryFoliage.Load(int3((int2)write_xy, 0));
   const bool isSkin = cryMark > 0.2 && cryMark < 0.4;
+  const bool isFoliage = cryMark > 0.5;
 #if FIRST_PERSON
   if (!first)
     return; // the world's: the first pass wrote it
 #else
+  if (nearCsHandles1P && first)
+  {
+    CryOut[(int2)write_xy] = float4(0, 0, 0, 0);
+    return; // NearCS shades 1P weapon/hands directly
+  }
   // CryMT: the old contact shadows on the first-person view (OldNear 1) and on skin and eyes (2): the user, 2026-11-26 - the
   // weapon's shadow on the hands looked right with them, wrong with these in Sandbox X; faces got none. The mark only.
-  if (((OldNear & 1) && first) || ((OldNear & 2) && isSkin))
+  if (((OldNear & 1u) && first) || ((OldNear & 2u) && isSkin))
   {
-    CryOut[(int2)write_xy] = kOldMark;
+    CryOut[(int2)write_xy] = float4(kOldMark, 0, 0, 0);
     return;
   }
   if (first && WeaponThickness > 8)
@@ -343,7 +387,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   // If the starting depth isn't in depth bounds, then we don't need a shadow
   if (skip_pixel)
   {
-    CryOut[(int2)write_xy] = 0;
+    CryOut[(int2)write_xy] = float4(0, 0, 0, 0);
     return;
   }
 
@@ -361,17 +405,33 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   // sure the window is a minimum width when very close to the light. The +direction term will bias the result so the
   // pixel at the very center of the light is either fully lit or shadowed
   const bool softSkin = isSkin && !first;
+  const bool skipFolMain = foliageProfile && FoliageCasts < 0.5;
   const float scale_base = sample_distance[0] / depth_thickness_scale[0];
-  float result = Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / SurfaceThickness) * scale_base, sample_index, softSkin);
+  float result = 1.0;
+  [branch] if (foliageProfile && isFoliage && !first)
+  {
+    const float folThick = max(SurfaceThickness * 2.5, 0.018);
+    result = VisibilityFoliage(start_depth, min(sample_distance[0] + direction, 1.0 / folThick) * scale_base, sample_index, false);
+  }
+  else
+  {
+    result = Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / SurfaceThickness) * scale_base, sample_index, softSkin, skipFolMain);
+    [branch] if (foliageProfile && !first && !isSkin && !isFoliage)
+    {
+      const float folThick = max(SurfaceThickness * 2.5, 0.018);
+      const float folVis = VisibilityFoliage(start_depth, min(sample_distance[0] + direction, 1.0 / folThick) * scale_base, sample_index, true);
+      result = min(result, lerp(1.0, folVis, 0.40));
+    }
+  }
 
   // CryMT: near thickness window (< 6 m) strictly for NPC skin (caps, helmets, straps casting onto faces), never world geometry.
   const float nearThick = lerp(max(SurfaceThickness * 7.0, 0.035), SurfaceThickness, saturate((start_meters - 2.0) / 4.0));
   [branch] if (softSkin && start_meters < 6.0 && nearThick > SurfaceThickness * 1.15)
-    result = min(result, Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / nearThick) * scale_base, sample_index, softSkin));
+    result = min(result, Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / nearThick) * scale_base, sample_index, softSkin, skipFolMain));
 
   // CryMT: the first-person view (the hardware depth under 0.1) also with its own thickness window, the darker result.
   [branch] if (first && WeaponThickness != SurfaceThickness)
-    result = min(result, Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / WeaponThickness) * scale_base, sample_index, softSkin));
+    result = min(result, Visibility(start_depth, min(sample_distance[0] + direction, 1.0 / WeaponThickness) * scale_base, sample_index, softSkin, skipFolMain));
 
   // CryMT: a surface the sun grazes or that faces a little away from it by its geometry shadows itself: whole facets of
   // low-poly rocks and walls, their smooth normals lit, and stripes where the facet lies along the rays (the user, Outpost,
@@ -400,7 +460,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   float occlusion = (1 - result) * saturate((ReachMeters - start_meters) / (0.25 * ReachMeters));
   if (occlusion > 0.5 / 255 && occlusion < 1.5 / 255)
     occlusion = 0;
-  CryOut[(int2)write_xy] = occlusion;
+  CryOut[(int2)write_xy] = float4(occlusion, 0, 0, 0);
 }
 
 // CryMT: 2-px cross-bilateral filter strictly on skin pixels (0.2 < CryFoliage < 0.4) when Bend SSS shades skin directly.
@@ -442,6 +502,6 @@ void skinBlur(uint3 id : SV_DispatchThreadID)
   float outOcc = min(sum / wSum, 0.85);
   if (outOcc > 0.5 / 255 && outOcc < 1.5 / 255)
     outOcc = 0;
-  CryOut[p] = outOcc;
+  CryOut[p] = float4(outOcc, 0, 0, 0);
 }
 )CRYMT"

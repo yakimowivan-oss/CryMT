@@ -368,12 +368,12 @@
         }
         if (SUCCEEDED(hr))
         {
-            // The first-person view's GI value (pass camera): 7x1 (0: avg fallback, 1..6: +X,-X,+Y,-Y,+Z,-Z), unordered access but for the upsample.
+            // The first-person view's GI value (pass camera): 8x1 (0: avg fallback, 1..6: +X,-X,+Y,-Y,+Z,-Z, 7: eye roof/visarea), unordered access but for the upsample.
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC d{};
             d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            d.Width = 7;
+            d.Width = 8;
             d.Height = 1;
             d.DepthOrArraySize = 1;
             d.MipLevels = 1;

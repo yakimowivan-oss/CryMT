@@ -319,10 +319,15 @@ pixout_crymb CryMT_MotionBlurPassPS(vert2fragMotionBlur IN)
   pixout_crymb OUT;
   OUT.Color = c.Color;
   float2 cryNow = IN.vVelocity.xy / IN.vVelocity.w;
+#if %_RT_NEAREST
+  const float cryWOff = 2.0;
+#else
+  const float cryWOff = 0.0;
+#endif
   if (IN.vNormalWS.w > 1e-6)
-    OUT.Motion = float4(IN.vNormalWS.xy / IN.vNormalWS.w - cryNow, IN.baseTC.z, 1);
+    OUT.Motion = float4(IN.vNormalWS.xy / IN.vNormalWS.w - cryNow, IN.baseTC.z, 1.0 + cryWOff);
   else
-    OUT.Motion = float4(IN.vVelocityPrev.xy / IN.vVelocityPrev.w - cryNow, IN.baseTC.z, 0.5);
+    OUT.Motion = float4(IN.vVelocityPrev.xy / IN.vVelocityPrev.w - cryNow, IN.baseTC.z, 0.5 + cryWOff);
   return OUT;
 }
 #else
@@ -2601,6 +2606,24 @@ half CryMT_ContactShadow(float4 screenProj)
 {
   return tex2Dproj(CryMT_SSSSampler, screenProj).r;
 }
+
+half CryMT_LocalContactShadow(float4 screenProj)
+{
+  float4 s = tex2Dproj(CryMT_SSSSampler, screenProj);
+  return s.a > 0.5 ? s.g : 0;
+}
+
+half CryMT_RoofMask(float4 screenProj)
+{
+  float4 s = tex2Dproj(CryMT_SSSSampler, screenProj);
+  return s.a > 0.5 ? s.b : 0;
+}
+
+half CryMT_LocalGtao(float4 screenProj)
+{
+  float4 s = tex2Dproj(CryMT_SSSSampler, screenProj);
+  return s.a > 0.5 ? saturate((s.a - 0.5) * 2.0) : 1.0;
+}
 #else
 half CryMT_SunShadow(half mask, float4 screenProj)
 {
@@ -2610,6 +2633,21 @@ half CryMT_SunShadow(half mask, float4 screenProj)
 half CryMT_ContactShadow(float4 screenProj)
 {
   return 0;
+}
+
+half CryMT_LocalContactShadow(float4 screenProj)
+{
+  return 0;
+}
+
+half CryMT_RoofMask(float4 screenProj)
+{
+  return 0;
+}
+
+half CryMT_LocalGtao(float4 screenProj)
+{
+  return 1.0;
 }
 #endif
 #endif
@@ -3090,6 +3128,28 @@ bool CryMT_SkinPbrOn()
   return fmod(floor(CryMT_PBRFlags() / 512), 2) > 0.5;
 }
 
+// Analytical Micro-Shadowing mode (Jimenez, SIGGRAPH 2016): 0=OFF, 1=MICRO+GTAO, 2=1P GI WRAP SAFE, 3=1P GI WRAP RAW.
+// Encoded as bits 8|16 in texel (1,0).b of CryMT_GISampler (keeping texel (0,0).b within 11-bit fp16 exact integer range).
+int CryMT_MicroShadowMode()
+{
+  float2 invSz = 1.0 / max(PS_ScreenSize.xy, float2(1.0, 1.0));
+  float4 rc = tex2Dlod(CryMT_GISampler, float4(1.5 * invSz.x, 0.5 * invSz.y, 0, 0));
+  if (rc.a > 0.5)
+    return (int)fmod(floor(rc.b / 8.0 + 0.001), 4.0);
+  return fmod(floor(CryMT_PBRFlags() / 1024), 2) > 0.5 ? 1 : 0;
+}
+
+bool CryMT_MicroShadowOn()
+{
+  return CryMT_MicroShadowMode() > 0;
+}
+
+half CryMT_MicroShadow(half ao, half NdotL)
+{
+  half aperture = 2.0 * ao * ao;
+  return saturate(abs(NdotL) + aperture - 1.0);
+}
+
 bool CryMT_EnvMapActive()
 {
   return CryMT_EnvCubeFor2D() || CryMT_TruePbrOn() || !CryMT_PBRLiteOff() || CryMT_GIControl() > 0.5;
@@ -3154,6 +3214,21 @@ bool CryMT_TruePbrOn()
 bool CryMT_SkinPbrOn()
 {
   return false;
+}
+
+int CryMT_MicroShadowMode()
+{
+  return 0;
+}
+
+bool CryMT_MicroShadowOn()
+{
+  return false;
+}
+
+half CryMT_MicroShadow(half ao, half NdotL)
+{
+  return 1.0;
 }
 
 bool CryMT_EnvMapActive()
@@ -3927,7 +4002,7 @@ const char* const kPbrPreSetup = R"(
     float3 cryNg = pPass.mTangentToWS[2];
     float cryNgLen2 = dot(cryNg, cryNg);
     cryNg = cryNgLen2 > 1e-6 ? cryNg * rsqrt(cryNgLen2) : pPass.vNormal.xyz;
-    pPass.crymtSkinCurv = saturate(length(fwidth(cryNg)) / max(length(fwidth(pPass.IN.vView.xyz)), 1e-4) * 0.012);
+    pPass.crymtSkinCurv = clamp(length(fwidth(cryNg)) / max(length(fwidth(pPass.IN.vView.xyz)), 1e-4) * 0.020, 0.0, 0.85);
   }
   pPass.crymtLightPbr.xyz = CryMT_LightPbrFlags(pPass.crymtLightPbr.w);
 #endif
@@ -3976,10 +4051,10 @@ const char* const kPbrRoughness = R"(
     if (pPass.crymtLightPbr.x > 0.5)
     {
       half3 cryDiffSharp = tex2D(diffuseMapSampler, pPass.IN.baseTC.xy).xyz;
-      half3 cryDiffSoft = tex2Dbias(diffuseMapSampler, float4(pPass.IN.baseTC.xy, 0, 2.0)).xyz;
-      half3 crySubRatio = clamp(cryDiffSoft / max(cryDiffSharp, 0.02), 0.75, 1.35);
-      half crySkinSss = saturate(pPass.IN.baseTC.z * 0.5);
-      pPass.cDiffuseMap.xyz *= lerp(half3(1, 1, 1), crySubRatio, half3(0.18, 0.06, 0.0) * crySkinSss);
+      half3 cryDiffSoft = tex2Dbias(diffuseMapSampler, float4(pPass.IN.baseTC.xy, 0, 2.5)).xyz;
+      half3 crySubRatio = clamp(cryDiffSoft / max(cryDiffSharp, 0.02), 0.72, 1.40);
+      half crySkinSss = lerp(0.45, 1.0, saturate(pPass.IN.baseTC.z * 0.5));
+      pPass.cDiffuseMap.xyz *= lerp(half3(1, 1, 1), crySubRatio, half3(0.28, 0.08, 0.0) * crySkinSss);
     }
   }
 #endif
@@ -4048,6 +4123,139 @@ const char* const kClothEnvLevel = R"(
 )";
 // fragLib, after a shader's own composition (frag_custom_end): the functions and samplers are declared there, not where
 // Cloth's functions stand (as Metal's first try showed).
+// CryMT: the rain puddles, animated drop ripples, and flora variation/wetness helpers (0 extra samplers).
+const char* const kRainPuddleDecl = R"(#ifndef CRYMT_RAIN_PUDDLE_DECL
+#define CRYMT_RAIN_PUDDLE_DECL
+#if D3D10
+float4 CryMT_RainCtrl()
+{
+  float2 invSz = 1.0 / max(PS_ScreenSize.xy, float2(1.0, 1.0));
+  return tex2Dlod(CryMT_GISampler, float4(1.5 * invSz.x, 0.5 * invSz.y, 0, 0));
+}
+
+float CryMT_RainWet()
+{
+  float4 rc = CryMT_RainCtrl();
+  return rc.a > 0.5 ? saturate(rc.r) : 0;
+}
+
+float CryMT_RainPhase()
+{
+  return CryMT_RainCtrl().g;
+}
+
+bool CryMT_RainFlag(float bit)
+{
+  float4 rc = CryMT_RainCtrl();
+  return rc.a > 0.5 && fmod(floor(rc.b / bit + 0.001), 2.0) > 0.5;
+}
+
+float CryMT_PudHash21(float2 p)
+{
+  p = frac(p * float2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return frac(p.x * p.y);
+}
+
+float2 CryMT_PudHash22(float2 p)
+{
+  float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+float CryMT_PudNoise(float2 p)
+{
+  float2 i = floor(p);
+  float2 f = p - i;
+  f = f * f * (3.0 - 2.0 * f);
+  float a = CryMT_PudHash21(i);
+  float b = CryMT_PudHash21(i + float2(1, 0));
+  float c = CryMT_PudHash21(i + float2(0, 1));
+  float d = CryMT_PudHash21(i + float2(1, 1));
+  return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+float CryMT_PuddleFbm(float2 wp)
+{
+  return CryMT_PudNoise(wp * 0.14) * 0.55 +
+         CryMT_PudNoise(wp * 0.33 + 17.3) * 0.30 +
+         CryMT_PudNoise(wp * 0.72 - 9.1) * 0.15;
+}
+
+half2 CryMT_RippleLayer(float2 wp, float scale, float phase8, float seed)
+{
+  float2 uv = wp * scale;
+  float2 cell = floor(uv);
+  float2 f = uv - cell;
+  float2 rnd = CryMT_PudHash22(cell + seed);
+  float2 ctr = float2(0.25, 0.25) + rnd * 0.50;
+  float2 dv = f - ctr;
+  float d = length(dv);
+  float ph = frac(phase8 * 4.0 + rnd.x * 7.13 + rnd.y * 3.71);
+  float r = ph * 0.42;
+  float ring = d - r;
+  float env = exp(-abs(ring) * 20.0) * (1.0 - ph) * smoothstep(0.0, 0.08, ph) * smoothstep(0.48, 0.28, d);
+  float slope = cos(ring * 38.0) * env;
+  return d > 1e-4 ? (half2)((dv / d) * (slope * 0.16)) : half2(0, 0);
+}
+
+half2 CryMT_PuddleRipples(float2 wp, float phase8, float dist)
+{
+  half fade = smoothstep(22.0, 4.0, dist);
+  if (fade <= 0.005)
+    return half2(0, 0);
+  half2 n = CryMT_RippleLayer(wp, 5.5, phase8, 1.3) + CryMT_RippleLayer(wp + 0.41, 3.8, phase8, 7.9);
+  return n * fade;
+}
+
+void CryMT_EvalRainPuddle(float3 worldPos, float3 geoN, float4 screenProj, float dist,
+                          out half outPuddle, out half outWetRim, out half2 outRippleN)
+{
+  outPuddle = 0;
+  outWetRim = 0;
+  outRippleN = 0;
+  if (!CryMT_RainFlag(1.0) || geoN.z < 0.84)
+    return;
+  float wet = CryMT_RainWet();
+  if (wet <= 0.005)
+    return;
+  float distFade = smoothstep(95.0, 35.0, dist);
+  if (distFade <= 0.005)
+    return;
+  float openSky = saturate(1.0 - CryMT_RoofMask(screenProj) * 1.4);
+  if (openSky <= 0.01)
+    return;
+  float flat = smoothstep(0.86, 0.94, geoN.z);
+  float m = CryMT_PuddleFbm(worldPos.xy) * flat * openSky * wet;
+  outPuddle = smoothstep(0.42, 0.60, m) * distFade;
+  outWetRim = smoothstep(0.26, 0.46, m) * distFade;
+  if (outPuddle > 0.01)
+    outRippleN = CryMT_PuddleRipples(worldPos.xy, CryMT_RainPhase(), dist) * outPuddle * openSky * wet;
+}
+
+half3 CryMT_FloraVar(float2 wpXY)
+{
+  if (!CryMT_RainFlag(2.0))
+    return half3(1, 1, 1);
+  float n1 = CryMT_PudNoise(wpXY * 0.07) * 2.0 - 1.0;
+  float n2 = CryMT_PudNoise(wpXY * 0.23 + 11.7) * 2.0 - 1.0;
+  return half3(1.0 + n1 * 0.06 + n2 * 0.04, 1.0 + n1 * 0.055, 1.0 + n1 * 0.04 - n2 * 0.05);
+}
+#else
+float CryMT_RainWet() { return 0; }
+bool CryMT_RainFlag(float bit) { return false; }
+void CryMT_EvalRainPuddle(float3 worldPos, float3 geoN, float4 screenProj, float dist,
+                          out half outPuddle, out half outWetRim, out half2 outRippleN)
+{
+  outPuddle = 0; outWetRim = 0; outRippleN = 0;
+}
+half3 CryMT_FloraVar(float2 wpXY) { return half3(1, 1, 1); }
+#endif
+#endif
+
+)";
+
 const char* const kCustomEnv = R"(
 #if D3D10
   if (pPass.bCustomComposition && pPass.crymtReflDir.w < -0.5 && pPass.nReflectionMapping && pPass.nQuality > QUALITY_LOW)
@@ -4063,6 +4271,19 @@ const char* const kCustomEnv = R"(
     pPass.crymtReflDir = half4(normalize(pPass.vReflVec.xyz) * CryMT_ReflLight(pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz),
                                CryMT_ReflAbove(pPass.vReflVec.xyz, pPass.mTangentToWS[2], pPass.vNormal.xyz));
   }
+#if %_RT_AMBIENT
+  if (pPass.crymtPuddle > 0.005)
+  {
+    half3 crymtPR = normalize(reflect(-pPass.vView, pPass.vNormal));
+    crymtPR = normalize(half3(crymtPR.xy, max(crymtPR.z, 0.02)));
+    half3 crymtPBoxR = CryMT_BoxDir(CryMT_EnvSampler, crymtPR, pPass.IN.vView.xyz);
+    half3 crymtPCube = texCUBElod(CryMT_EnvSampler, float4(crymtPBoxR, 0.15)).rgb;
+    half crymtPF = (0.02 + 0.98 * pow(max(1.0 - saturate(dot(pPass.vView, pPass.vNormal)), 0.0), 5.0)) * pPass.crymtPuddle;
+    cOut.xyz = lerp(cOut.xyz, crymtPCube, crymtPF * 0.92);
+    pPass.crymtReflK = lerp(pPass.crymtReflK, half4(crymtPF.xxx * 0.92, 0.03), pPass.crymtPuddle);
+    pPass.crymtReflDir = half4(crymtPR, 1.0);
+  }
+#endif
 #endif
 )";
 
@@ -4464,10 +4685,10 @@ float3 CryMT_OverGameCurve(float3 x, bool agx, bool punchy)
   return pow(saturate(c), 1 / 2.2);
 }
 
-// p: x the operator (0 the engine's curve), y its exposure, z 1 the operator's own curve (0: the game's), w the mark.
+// p0: (tonemapMode, exposure, ownCurve, 4242); p1: (deband, visorWet, rainTime, 1); p2: (visorSpawn, frameSeed, invW, invH).
 half3 CryMT_Tonemap(half3 engine, half3 exposed)
 {
-  float4 p = tex2Dlod(CryMT_PostParamSampler, float4(0.5, 0.5, 0, 0));
+  float4 p = tex2Dlod(CryMT_PostParamSampler, float4(0.125, 0.5, 0, 0));
   if (abs(p.w - 4242) > 0.5 || p.x < 0.5)
     return engine;
   if (p.z < 0.5)
@@ -4476,10 +4697,91 @@ half3 CryMT_Tonemap(half3 engine, half3 exposed)
   float3 o = p.x < 1.5 ? CryMT_PbrNeutral(lin) : CryMT_AgX(lin, p.x > 2.5);
   return pow(saturate(o), 1 / 2.2);
 }
+
+float CryMT_PostIgn(float2 px, float seed)
+{
+  float2 p = px + 5.588238 * seed;
+  return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
+}
+
+float2 CryMT_VisorHash2(float2 p)
+{
+  float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return frac((p3.xx + p3.yz) * p3.zy);
+}
+
+float2 CryMT_VisorDropLayer(float2 uv, float t, float scale, float spawn, out float outHi)
+{
+  float2 sUv = uv * float2(scale, scale * 0.55);
+  float2 id = floor(sUv);
+  float2 gv = frac(sUv) - 0.5;
+  float2 rnd = CryMT_VisorHash2(id);
+  float yCycle = frac(t * (0.20 + 0.12 * rnd.x) + rnd.y * 6.31);
+  float active = spawn > 0.5 ? 1.0 : smoothstep(0.95, 0.25, yCycle);
+  float x = (rnd.x - 0.5) * 0.65 + sin((uv.y * 10.0 + rnd.y * 6.28) * 1.4) * 0.07;
+  float y = -0.42 + yCycle * 0.84;
+  float2 d = gv - float2(x, y);
+  d.y *= 1.7;
+  float mainDrop = smoothstep(0.16, 0.04, length(d));
+  float trail = smoothstep(0.08, 0.015, abs(gv.x - x)) * smoothstep(y - 0.38, y, gv.y) * smoothstep(y + 0.04, y - 0.02, gv.y) * smoothstep(-0.50, -0.42, gv.y);
+  float trailDrops = smoothstep(0.055, 0.012, length(float2(gv.x - x, frac(gv.y * 8.0) - 0.5) * float2(1.0, 0.6))) * trail;
+  float m = max(mainDrop, trailDrops * 0.7) * active;
+  outHi = saturate(mainDrop * smoothstep(0.0, 0.14, d.y)) * active;
+  return d * (m * 0.09);
+}
+
+void CryMT_VisorRain(float2 uv, out float2 outOffset, out half outHi)
+{
+  outOffset = 0;
+  outHi = 0;
+  float4 p0 = tex2Dlod(CryMT_PostParamSampler, float4(0.125, 0.5, 0, 0));
+  if (abs(p0.w - 4242) > 0.5)
+    return;
+  float4 p1 = tex2Dlod(CryMT_PostParamSampler, float4(0.375, 0.5, 0, 0));
+  float wet = p1.y;
+  if (wet <= 0.005)
+    return;
+  float4 p2 = tex2Dlod(CryMT_PostParamSampler, float4(0.625, 0.5, 0, 0));
+  float aspect = p2.w > 0 ? p2.w / max(p2.z, 1e-6) : 1.777;
+  float2 auv = float2(uv.x * aspect, uv.y);
+  float hi1 = 0, hi2 = 0;
+  float2 o1 = CryMT_VisorDropLayer(auv, p1.z, 6.0, p2.x, hi1);
+  float2 o2 = CryMT_VisorDropLayer(auv + 3.17, p1.z * 0.75 + 1.9, 11.5, p2.x, hi2) * 0.65;
+  outOffset = (o1 + o2) * (0.18 * wet);
+  outHi = (half)((hi1 + hi2 * 0.7) * 0.08 * wet);
+}
+
+half3 CryMT_Deband(float2 uv, half3 c)
+{
+  float4 p0 = tex2Dlod(CryMT_PostParamSampler, float4(0.125, 0.5, 0, 0));
+  if (abs(p0.w - 4242) > 0.5)
+    return c;
+  float4 p1 = tex2Dlod(CryMT_PostParamSampler, float4(0.375, 0.5, 0, 0));
+  if (p1.x < 0.5)
+    return c;
+  float4 p2 = tex2Dlod(CryMT_PostParamSampler, float4(0.625, 0.5, 0, 0));
+  float2 px = uv / max(p2.zw, float2(1e-6, 1e-6));
+  float s = p2.y;
+  float3 n0 = float3(CryMT_PostIgn(px, s), CryMT_PostIgn(px + 13.7, s), CryMT_PostIgn(px + 29.3, s));
+  float3 n1 = float3(CryMT_PostIgn(px + 41.1, s + 7.0), CryMT_PostIgn(px + 57.9, s + 7.0), CryMT_PostIgn(px + 73.5, s + 7.0));
+  float3 tri = (n0 - n1) * (0.75 / 255.0);
+  float peak = max(c.r, max(c.g, c.b));
+  float fade = smoothstep(0.0, 1.5 / 255.0, peak);
+  return (half3)saturate((float3)c + tri * fade);
+}
 #else
 half3 CryMT_Tonemap(half3 engine, half3 exposed)
 {
   return engine;
+}
+void CryMT_VisorRain(float2 uv, out float2 outOffset, out half outHi)
+{
+  outOffset = 0; outHi = 0;
+}
+half3 CryMT_Deband(float2 uv, half3 c)
+{
+  return c;
 }
 #endif
 
@@ -5154,6 +5456,9 @@ void AppendCryMtSdkHeaders(std::vector<std::pair<std::string, std::string>>& out
                          "bool CryMT_PBRLiteOff() { return true; }\r\n"
                          "bool CryMT_TruePbrOn() { return false; }\r\n"
                          "bool CryMT_SkinPbrOn() { return false; }\r\n"
+                         "int CryMT_MicroShadowMode() { return 0; }\r\n"
+                         "bool CryMT_MicroShadowOn() { return false; }\r\n"
+                         "half CryMT_MicroShadow(half ao, half NdotL) { return 1.0; }\r\n"
                          "bool CryMT_EnvMapActive() { return false; }\r\n"
                          "float CryMT_SpecAA(float specPow, float3 N) { return specPow; }\r\n"
                          "half3 CryMT_SpecFresnel(half3 spec, half3 acc, half NdotE, half specPow, half3 lightsAcc, half3 lightsW, half3 gloss, half perLight) { return spec; }\r\n"
@@ -5871,7 +6176,23 @@ std::wstring InstallGi()
                             "  half crymtWetDarkB = max(crymtOcDarkB, crymtRivDarkB);\n"
                             "  half3 crymtWetColB = pow(max(pPass.cDiffuseMap.xyz, half3(1e-4, 1e-4, 1e-4)), 1.42) * half3(0.80, 0.74, 0.66);\n"
                             "  pPass.cDiffuseMap.xyz = lerp(pPass.cDiffuseMap.xyz, crymtWetColB, crymtWetDarkB);\n"
-                            "  pPass.vNormal = normalize(lerp(pPass.vNormal, pPass.IN.vNormal.xyz, crymtWetDarkB * 0.18));\n") &&
+                            "  pPass.vNormal = normalize(lerp(pPass.vNormal, pPass.IN.vNormal.xyz, crymtWetDarkB * 0.18));\n"
+                            "#if D3D10\n"
+                            "  half crymtPudB = 0, crymtRimB = 0; half2 crymtRipNB = 0;\n"
+                            "  CryMT_EvalRainPuddle(vfViewPos.xyz + pPass.IN.vView.xyz, pPass.IN.vNormal.xyz, pPass.IN.screenProj, crymtDistB, crymtPudB, crymtRimB, crymtRipNB);\n"
+                            "  if (crymtRimB > 0.005)\n"
+                            "  {\n"
+                            "    pPass.cDiffuseMap.xyz *= lerp(1.0, 0.62, crymtRimB * (1.0 - 0.25 * crymtPudB));\n"
+                            "    pPass.fSpecPow = lerp(pPass.fSpecPow, max(pPass.fSpecPow, 80.0), crymtRimB * 0.7);\n"
+                            "  }\n"
+                            "  if (crymtPudB > 0.005)\n"
+                            "  {\n"
+                            "    pPass.vNormal = normalize(lerp(pPass.vNormal, normalize(half3(crymtRipNB.xy, 1.0)), crymtPudB * 0.95));\n"
+                            "    pPass.fSpecPow = lerp(pPass.fSpecPow, 2400.0, crymtPudB);\n"
+                            "    pPass.cGlossMap.xyz = lerp(pPass.cGlossMap.xyz, half3(1, 1, 1), crymtPudB);\n"
+                            "    pPass.crymtPuddle = crymtPudB;\n"
+                            "  }\n"
+                            "#endif\n") &&
                     Replace(terrain, "void frag_custom_end(inout fragPass pPass, inout half3 cFinal)\n{\n#if !%_RT_AMBIENT  \n  cFinal *= pPass.fAlpha;\n#endif\n}\n",
                             "void frag_custom_end(inout fragPass pPass, inout half3 cFinal)\n"
                             "{\n"
@@ -5935,6 +6256,10 @@ std::wstring InstallGi()
                             "  cFinal *= pPass.fAlpha;\n"
                             "#endif\n"
                             "}\n") &&
+                    Replace(terrain, "pixout TerrainPS(vert2fragTerrain IN)\n{\n  pixout OUT = (pixout)0;\n",
+                            "pixout CryMT_TerrainBody(vert2fragTerrain IN, out float4 crymtPudK, out float4 crymtPudDir)\n{\n  pixout OUT = (pixout)0;\n  crymtPudK = 0;\n  crymtPudDir = 0;\n") &&
+                    Replace(terrain, "#include \"TerrainValidations.cfi\"\n",
+                            std::string("#include \"TerrainValidations.cfi\"\n") + kEnvSamplerDecl + kGiCoreDecl + kSssCoreDecl + kEnvBoxDecl + kRainPuddleDecl) &&
                     Replace(terrain, "  half3 vColor = \n\t\tbaseColor.xyz * (\n",
                             "  half4 crymtWetAuxT = CryMT_WaterFluidAux(IN.crymtRelPos);\n"
                             "  half crymtWetActT = 0;\n"
@@ -5973,6 +6298,14 @@ std::wstring InstallGi()
                             "  half3 crymtWetColT = pow(max(baseColor.xyz, half3(1e-4, 1e-4, 1e-4)), 1.42) * half3(0.80, 0.74, 0.66);\n"
                             "  baseColor.xyz = lerp(baseColor.xyz, crymtWetColT, crymtWetDarkT);\n"
                             "  terrainNormal = normalize(lerp(terrainNormal, IN.vNormal.xyz, crymtWetDarkT * 0.18));\n"
+                            "  half crymtPudT = 0, crymtRimT = 0; half2 crymtRipNT = 0;\n"
+                            "#if D3D10\n"
+                            "  CryMT_EvalRainPuddle(vfViewPos.xyz + IN.crymtRelPos, IN.vNormal.xyz, IN.screenProj, crymtDistT, crymtPudT, crymtRimT, crymtRipNT);\n"
+                            "  if (crymtRimT > 0.005)\n"
+                            "    baseColor.xyz *= lerp(1.0, 0.62, crymtRimT * (1.0 - 0.25 * crymtPudT));\n"
+                            "  if (crymtPudT > 0.005)\n"
+                            "    terrainNormal = normalize(lerp(terrainNormal, normalize(half3(crymtRipNT.xy, 1.0)), crymtPudT * 0.95));\n"
+                            "#endif\n"
                             "  half crymtSimSheenT = smoothstep(0.50, 0.96, crymtWetAuxT.y);\n"
                             "  half crymtOcSheenT = saturate(lerp(crymtSwT.wetSheen, crymtSimSheenT, crymtWetFadeT)) * crymtDistFadeT * crymtSlopeT * smoothstep(0.20, -0.08, crymtDepthT);\n"
                             "  half crymtWetSheenT = max(crymtOcSheenT, crymtRivSheenT);\n"
@@ -6004,7 +6337,32 @@ std::wstring InstallGi()
                             "      }\n"
                             "    }\n"
                             "  }\n"
+                            "#if D3D10\n"
+                            "  if (crymtPudT > 0.005)\n"
+                            "  {\n"
+                            "    half3 crymtPTView = normalize(-IN.crymtRelPos);\n"
+                            "    half3 crymtPTR = normalize(reflect(-crymtPTView, terrainNormal));\n"
+                            "    crymtPTR = normalize(half3(crymtPTR.xy, max(crymtPTR.z, 0.02)));\n"
+                            "    half3 crymtPTEnv = texCUBElod(CryMT_EnvSampler, float4(CryMT_BoxDir(CryMT_EnvSampler, crymtPTR, IN.crymtRelPos), 0.15)).rgb;\n"
+                            "    half crymtPTF = (0.02 + 0.98 * pow(max(1.0 - saturate(dot(crymtPTView, terrainNormal)), 0.0), 5.0)) * crymtPudT;\n"
+                            "    vColor = lerp(vColor, crymtPTEnv, crymtPTF * 0.92);\n"
+                            "    crymtPudK = float4(crymtPTF.xxx * 0.92, 0.03);\n"
+                            "    crymtPudDir = float4(crymtPTR, 1.0);\n"
+                            "  }\n"
+                            "#endif\n"
                             "  ComputeGlobalFogPS(vColor.xyz, IN.vNormal.w);\n") &&
+                    Replace(terrain, "pixout TerrainLayerPS(vert2fragLayer IN)\n",
+                            "#if D3D10\n"
+                            "struct pixout_cryter\n{\n  float4 Color : COLOR0;\n  float4 ReflK : COLOR3;\n  float4 ReflDir : COLOR4;\n};\n"
+                            "pixout_cryter CryMT_TerrainPS(vert2fragTerrain IN)\n{\n"
+                            "  float4 k, d;\n  pixout c = CryMT_TerrainBody(IN, k, d);\n"
+                            "  pixout_cryter o;\n  o.Color = c.Color;\n  o.ReflK = k;\n  o.ReflDir = d;\n  return o;\n}\n"
+                            "#else\n"
+                            "pixout CryMT_TerrainPS(vert2fragTerrain IN)\n{\n  float4 k, d;\n  return CryMT_TerrainBody(IN, k, d);\n}\n"
+                            "#endif\n\n"
+                            "pixout TerrainLayerPS(vert2fragLayer IN)\n") &&
+                    Replace(terrain, "    PixelShader = compile ps_Auto TerrainPS() TerrainPS;\n",
+                            "    PixelShader = compile ps_Auto CryMT_TerrainPS() TerrainPS;\n") &&
                     // Rivers and lakes (WaterVols.cfx): reflection, 2-phase spline flow, obstacle deflection, Beer-Lambert + SSS,
                     // 3D porous foam + 256x256 local interactive layer (still keeps CryMT_WaterVolCore -> WaterSurfacePS bias mask).
                     Replace(waterVols, "\nsampler2D envMapSamplerRefl\n<\n",
@@ -6158,7 +6516,7 @@ std::wstring InstallGi()
                             "      pPass.cEnvironment = crymtOwn4.xyz;\n"
                             "      pPass.crymtGlossEnv = crymtOwn4.a;\n"
                             "      pPass.crymtEnvCube = half4(pPass.cEnvironment, sqrt(sqrt(2 / (pPass.fSpecPow + 2)))); // CryMT materials SSR") &&
-                    Replace(frag, "#include \"CommonRAM.cfi\"\n", std::string("#include \"CommonRAM.cfi\"\n") + kEnvSamplerDecl + kGiCoreDecl + kSssCoreDecl + kFPlusDecl + kPbrLite + kEnvBoxDecl) && // PBR-lite before frag_final_composition (its Fresnel)
+                    Replace(frag, "#include \"CommonRAM.cfi\"\n", std::string("#include \"CommonRAM.cfi\"\n") + kEnvSamplerDecl + kGiCoreDecl + kSssCoreDecl + kFPlusDecl + kPbrLite + kEnvBoxDecl + kRainPuddleDecl) && // PBR-lite before frag_final_composition (its Fresnel)
                     // The environment's lookup direction (box projection, kEnvBoxDecl): the plain reflection until a lookup projects it.
                     Replace(frag, "pPass.vReflVec = (2.0 * pPass.fNdotE * pPass.vNormal.xyz) - pPass.vView.xyz;",
                             "pPass.vReflVec = (2.0 * pPass.fNdotE * pPass.vNormal.xyz) - pPass.vView.xyz; pPass.crymtBoxDir = pPass.vReflVec.xyz; // CryMT") &&
@@ -6194,6 +6552,41 @@ std::wstring InstallGi()
                               "half4 GetTerrainColor(sampler2D s, float2 terrainTC, float fTerrNdotL, float shadowOccl, float fSkyBr, float SSAOVal, half3 crymtSky)") &&
                       Replace(vegetation, "g_PS_SkyColor.xyz * fSkyAccess); ", "crymtSky * fSkyAccess); // CryMT GI: the sky's light with the GI\n") &&
                       Replace(vegetation, "pPass.cShadowOcclMap.x, OutdoorAOFragInfo.r, pPass.cAOMapVal);", "pPass.cShadowOcclMap.x, OutdoorAOFragInfo.r, pPass.cAOMapVal, pPass.crymtSkyGi);"))) &&
+                    Replace(vegetation, "#include \"VegetationValidations.cfi\"\n",
+                            std::string("#include \"VegetationValidations.cfi\"\n") + kGiCoreDecl + kSssCoreDecl + kRainPuddleDecl) &&
+                    Replace(vegetation, "  if (pPass.nQuality != QUALITY_LOW)\n    pPass.cGlossMap = tex2D(glossMapSampler, pPass.IN.baseTC.xy);\n#endif  \n}",
+                            "  if (pPass.nQuality != QUALITY_LOW)\n    pPass.cGlossMap = tex2D(glossMapSampler, pPass.IN.baseTC.xy);\n#endif  \n"
+                            "#if D3D10\n"
+                            "  {\n"
+                            "    float2 cryWPxy = vfViewPos.xy + pPass.IN.vView.xy;\n"
+                            "    pPass.cDiffuseMap.rgb *= CryMT_FloraVar(cryWPxy);\n"
+                            "    if (CryMT_RainFlag(4.0))\n"
+                            "    {\n"
+                            "      half cryFWet = CryMT_RainWet() * saturate(1.0 - CryMT_RoofMask(pPass.IN.screenProj) * 1.4);\n"
+                            "      if (cryFWet > 0.005)\n"
+                            "      {\n"
+                            "        pPass.cDiffuseMap.rgb *= lerp(1.0, 0.85, cryFWet);\n"
+                            "        pPass.cGlossMap.rgb = lerp(pPass.cGlossMap.rgb, max(pPass.cGlossMap.rgb, half3(0.75, 0.75, 0.75)), cryFWet * 0.65);\n"
+                            "      }\n"
+                            "    }\n"
+                            "  }\n"
+                            "#endif\n}") &&
+                    Replace(vegetation, "  cFinal.xyz *= pPass.pCustom.cColor0.w; // apply vegetation brightnesss * AO\n",
+                            "#if D3D10\n"
+                            "  if (CryMT_RainFlag(4.0))\n"
+                            "  {\n"
+                            "    half cryFWetE = CryMT_RainWet() * saturate(1.0 - CryMT_RoofMask(pPass.IN.screenProj) * 1.4);\n"
+                            "    if (cryFWetE > 0.005)\n"
+                            "    {\n"
+                            "      half cryFNoV = saturate(dot(pPass.vView, pPass.vNormal));\n"
+                            "      half cryFFr = 0.03 + 0.97 * pow(max(1.0 - cryFNoV, 0.0), 4.5);\n"
+                            "      half cryFUp = saturate(pPass.vNormal.z * 0.5 + 0.5);\n"
+                            "      half3 cryFSky = min(g_PS_SkyColor.xyz, half3(1.1, 1.1, 1.1)) * (0.45 + 0.55 * fOccFactor);\n"
+                            "      cFinal.xyz += cryFSky * (cryFFr * cryFWetE * cryFUp * 0.22);\n"
+                            "    }\n"
+                            "  }\n"
+                            "#endif\n"
+                            "  cFinal.xyz *= pPass.pCustom.cColor0.w; // apply vegetation brightnesss * AO\n") &&
                     // Forward+ test: the single-pass light loop also takes CryMT's tile lamps (kFPlusDecl). With
                     // CRYMT_FPLUS_SHADERS=0 (tests) only the loop's light count is fixed.
                     (fplusLoop ? Replace(frag, dbLoop, kFPlusLoop) &&
@@ -6317,6 +6710,45 @@ std::wstring InstallGi()
                               "      fOcclShadow = saturate( 1 - dot(crymtMask, ShadowChanMask));                    // 1 alu\n"
                               "    half crymtSpecShadow = CryMT_SpecShadow(saturate(1 - dot(crymtMask, ShadowChanMask)), fOcclShadow); // CryMT PBR-lite\n") &&
                       Replace(frag, "      pLight.fOcclShadow = fOcclShadow;\n",
+                              "#if D3D10\n"
+                              "#if !%GRASS && !%LEAVES\n"
+                              "      int crymtMsMode = CryMT_MicroShadowMode();\n"
+                              "      if (crymtMsMode > 0 && fNdotL > 0)\n"
+                              "      {\n"
+                              "        half crymtMAo = pPass.crymtPbr.z > 0.5 ? pPass.crymtPbr.y : lerp(1.0, saturate(pPass.cBumpMap.z), 0.35);\n"
+                              "        if (crymtMsMode == 3)\n"
+                              "        {\n"
+                              "          half crymtGiOpen = saturate(1.0 - CryMT_GIShare(CryMT_GI(pPass.IN.screenProj).w));\n"
+                              "#if %_RT_NEAREST\n"
+                              "          crymtMAo *= lerp(1.0, crymtGiOpen, 0.85);\n"
+                              "#else\n"
+                              "          crymtMAo *= lerp(1.0, crymtGiOpen, 0.40);\n"
+                              "#endif\n"
+                              "        }\n"
+                              "        else\n"
+                              "        {\n"
+                              "          half crymtGtao = max(CryMT_LocalGtao(pPass.IN.screenProj), 0.20);\n"
+                              "#if %_RT_NEAREST\n"
+                              "          if (crymtMsMode == 2)\n"
+                              "          {\n"
+                              "            half crymtGiOpen = saturate(1.0 - CryMT_GIShare(CryMT_GI(pPass.IN.screenProj).w));\n"
+                              "            half crymtRoof = CryMT_RoofMask(pPass.IN.screenProj);\n"
+                              "            crymtMAo *= lerp(lerp(1.0, crymtGiOpen, 0.85), lerp(1.0, crymtGtao, 0.80), crymtRoof);\n"
+                              "          }\n"
+                              "          else\n"
+                              "          {\n"
+                              "            crymtMAo *= lerp(1.0, crymtGtao, 0.80);\n"
+                              "          }\n"
+                              "#else\n"
+                              "          crymtMAo *= lerp(1.0, crymtGtao, pPass.crymtPbr.z > 0.5 ? 0.55 : 0.75);\n"
+                              "#endif\n"
+                              "        }\n"
+                              "        fOcclShadow *= CryMT_MicroShadow(crymtMAo, fNdotL);\n"
+                              "      }\n"
+                              "#endif\n"
+                              "      if (nType != LT_DIRECTIONAL)\n"
+                              "        fOcclShadow *= (1.0 - CryMT_LocalContactShadow(pPass.IN.screenProj) * 0.85);\n"
+                              "#endif\n"
                               "      pLight.fOcclShadow = fOcclShadow;\n      pLight.cSpecular.xyz *= crymtSpecShadow; // CryMT PBR-lite: no highlight in shadow\n") &&
                       Replace(frag, "    if (pPass.bParallaxOcclusionMapping)\n    {\n      float3 light = mul(pPass.mTangentToWS, vLight.xyz);\n",
                               "    if (nType == LT_DIRECTIONAL) // CryMT PBR-lite: the sun in the environment hidden in its shadow\n"
@@ -6453,6 +6885,32 @@ std::wstring InstallGi()
                                           "    if (pPass.nQuality != QUALITY_LOW)\n"
                                           "      cDiffuse *= MatDifColor.xyz;\n"
                                           "    half3 cSpecular = pPass.crymtPbr.z > 0.5 ? pPass.cSpecularAcc.xyz : (pPass.cSpecularAcc.xyz * pPass.cGlossMap.xyz * (pPass.nQuality != QUALITY_LOW ? MatSpecColor.xyz : 1));\n"
+                                          "#if %_RT_AMBIENT\n"
+                                          "    {\n"
+                                          "      half skR1 = pPass.crymtTruePbr.x;\n"
+                                          "      half skR2 = max(skR1 * 0.35, 0.12);\n"
+                                          "      half skNoV = max(saturate(pPass.fNdotE), 1e-4);\n"
+                                          "      half3 skF0 = pPass.crymtPbr.z > 0.5 ? clamp(pPass.cGlossMap.xyz * MatSpecColor.xyz * pPass.crymtTruePbr.y, 0.02, 0.06) : half3(0.028, 0.028, 0.028);\n"
+                                          "      float2 skAB1 = CryMT_EnvBRDF_AB(skR1, skNoV);\n"
+                                          "      float2 skAB2 = CryMT_EnvBRDF_AB(skR2, skNoV);\n"
+                                          "      half3 skFibl = 0.85 * (skF0 * skAB1.x + skAB1.y) + 0.15 * (skF0 * skAB2.x + skAB2.y);\n"
+                                          "      float3 skNg = pPass.mTangentToWS[2];\n"
+                                          "      float skLng = dot(skNg, skNg);\n"
+                                          "      half skHoriz = 1.0;\n"
+                                          "      if (skLng > 1e-6)\n"
+                                          "      {\n"
+                                          "        skNg *= (dot(skNg, pPass.vNormal.xyz) < 0 ? -1 : 1) * rsqrt(skLng);\n"
+                                          "        half skH = saturate(1.0 + 1.3 * dot(normalize(pPass.vReflVec.xyz), skNg));\n"
+                                          "        skHoriz = skH * skH;\n"
+                                          "      }\n"
+                                          "      half skAo = saturate(lerp(1.0, pPass.crymtPbr.y, pPass.crymtPbr.z) * (1.0 - CryMT_GIShare(CryMT_GI(pPass.IN.screenProj).w)) * saturate(pPass.cAOMapVal));\n"
+                                          "      half skSpecOcc = saturate(pow(max(skNoV + skAo, 1e-4), exp2(-16.0 * skR1 - 1.0)) - 1.0 + skAo);\n"
+                                          "      float3 skDir = CryMT_BoxDir(CryMT_EnvSampler, pPass.vReflVec.xyz, pPass.IN.vView.xyz);\n"
+                                          "      half3 skEnv = 0.85 * texCUBElod(CryMT_EnvSampler, float4(skDir, 6.0 * skR1)).rgb + 0.15 * texCUBElod(CryMT_EnvSampler, float4(skDir, 6.0 * skR2)).rgb;\n"
+                                          "      half skGlossMask = pPass.crymtPbr.z > 0.5 ? 1.0 : saturate(dot(pPass.cGlossMap.rgb, half3(0.33, 0.34, 0.33)) * 1.4);\n"
+                                          "      cSpecular += skEnv * skFibl * skSpecOcc * skHoriz * skGlossMask * 0.75;\n"
+                                          "    }\n"
+                                          "#endif\n"
                                           "    cFinal.xyz += cDiffuse + cSpecular;\n"
                                           "    return;\n"
                                           "  }\n"
@@ -6557,6 +7015,8 @@ std::wstring InstallGi()
                             "    VertexShader = compile vs_Auto CryMT_MotionBlurPassVS() MotionBlurVS;\n") &&
                     Replace(motionBlur, "    PixelShader = compile ps_Auto Common_MotionBlurPassPS() MotionBlurPS;\n",
                             "    PixelShader = compile ps_Auto CryMT_MotionBlurPassPS() MotionBlurPS;\n") &&
+                    Replace(motionBlur, "    ZWriteEnable = true;\n",
+                            "    ZWriteEnable = false;\n") &&
                     // The GI in the fog (kVFogDecl): the fog pass's colour darkened by the back end's volume.
                     (!vfogShaders ||
                     (Replace(postProcess, "void FogPassCommon (in vert2fragFog IN, out half sceneDepth, out half4 localFogColor, out half3 worldPos, out half3 cameraToWorldPos)\n",
@@ -6570,9 +7030,22 @@ std::wstring InstallGi()
                     // The tone mapping to compare (kTonemapDecl): after the engine's curve, from the same exposed value.
                     (!tonemapShaders ||
                     (Replace(postProcess, "pixout HDRFinalScenePS(vert2frag IN)\n", std::string(kTonemapDecl) + "pixout CryMT_HDRFinalScenePS(vert2frag IN)\n") &&
+                    Replace(postProcess, "#ifndef %SEPARATE_FP16\n  half fAdaptedLum = tex2D(lumMap, float2(0.5f, 0.5f)).x;\n#else  \n  half fAdaptedLum = tex2D(lumMap, float2(0.5f, 0.5f)).x;\n#endif\n",
+                            "#ifndef %SEPARATE_FP16\n  half fAdaptedLum = tex2D(lumMap, float2(0.5f, 0.5f)).x;\n#else  \n  half fAdaptedLum = tex2D(lumMap, float2(0.5f, 0.5f)).x;\n#endif\n"
+                            "  half3 crymtNoise = tex2D(noiseMap, IN.baseTCRnd.xy).xyz;\n"
+                            "  float2 crymtRainOff = 0;\n  half crymtRainHi = 0;\n  CryMT_VisorRain(IN.baseTC.xy, crymtRainOff, crymtRainHi);\n"
+                            "  if (abs(crymtRainOff.x) + abs(crymtRainOff.y) > 1e-6)\n"
+                            "    vSample = tex2D(baseMap, saturate(IN.baseTC.xy + crymtRainOff));\n") &&
+                    Replace(postProcess, "(0.5+0.5*tex2D(noiseMap,IN.baseTCRnd.xy).xyz)", "(0.5+0.5*crymtNoise)") &&
+                    Replace(postProcess, "+ tex2D(noiseMap,IN.baseTCRnd.xy).xyz * fLum", "+ crymtNoise * fLum") &&
                     Replace(postProcess, "\t\tvSample.xyz = 1 - exp( -fAdaptedLumDest * vSample.xyz ); \n",
                             "\t\thalf3 cryPre = vSample.xyz; // CryMT\n\t\tvSample.xyz = 1 - exp( -fAdaptedLumDest * vSample.xyz ); \n"
                             "\t\tvSample.xyz = CryMT_Tonemap(vSample.xyz, cryPre * fAdaptedLumDest); // CryMT: the panel's tone mapping\n") &&
+                    Replace(postProcess, "  vSample.rgb = half3(\tdot(tmpSample, HDRColorMatrix[0]), dot(tmpSample, HDRColorMatrix[1]), dot(tmpSample, HDRColorMatrix[2]) );\n  \n  OUT.Color = vSample;\n",
+                            "  vSample.rgb = half3(\tdot(tmpSample, HDRColorMatrix[0]), dot(tmpSample, HDRColorMatrix[1]), dot(tmpSample, HDRColorMatrix[2]) );\n  \n"
+                            "  vSample.rgb = saturate(vSample.rgb + crymtRainHi);\n"
+                            "  vSample.rgb = CryMT_Deband(IN.baseTC.xy, vSample.rgb);\n"
+                            "  OUT.Color = vSample;\n") &&
                     Replace(postProcess, "    PixelShader = compile PROFILE_PS HDRFinalScenePS();\n", "    PixelShader = compile PROFILE_PS CryMT_HDRFinalScenePS();\n"))) &&
                     // Rivers (WaterSurface.cfx): engine cube/SSR reflection, 2-phase spline flow, obstacle deflection,
                     // Beer-Lambert + shallow SSS, 3D porous foam + 256x256 local interactive layer.
@@ -6731,12 +7204,13 @@ std::wstring InstallGi()
                               "#if D3D10\n"
                               "  if (pPass.crymtLightPbr.x > 0.5)\n"
                               "  {\n"
-                              "    half sssAmt = saturate(pPass.pCustom.fSubsurfaceMultiplier * 0.5);\n"
+                              "    half rawSss = saturate(pPass.pCustom.fSubsurfaceMultiplier * 0.5);\n"
+                              "    half sssAmt = max(lerp(0.45, 1.0, rawSss), saturate(DiffusionAmount) * 0.65);\n"
                               "    half3 skinNdetail = pPass.bDiffuseBump ? normalize(pPass.vNormalDiffuse.xyz) : pPass.vNormal.xyz;\n"
                               "    float3 skinNsRaw = pPass.mTangentToWS[2];\n"
                               "    float skinNsLen2 = dot(skinNsRaw, skinNsRaw);\n"
                               "    half3 skinNsmooth = skinNsLen2 > 1e-4 ? (half3)(skinNsRaw * rsqrt(skinNsLen2)) : skinNdetail;\n"
-                              "    half3 skinNr = normalize(lerp(skinNdetail, skinNsmooth, 0.55 * sssAmt));\n"
+                              "    half3 skinNr = normalize(lerp(skinNdetail, skinNsmooth, 0.62 * sssAmt));\n"
                               "    half3 skinNg = normalize(lerp(skinNdetail, skinNsmooth, 0.18 * sssAmt));\n"
                               "    half skinNdlR = dot(skinNr, pLight.vLight.xyz);\n"
                               "    half skinNdlG = dot(skinNg, pLight.vLight.xyz);\n"
@@ -6751,10 +7225,12 @@ std::wstring InstallGi()
                               "    half termBand = saturate(1.0 - abs(cryRawNdotL) * 2.5);\n"
                               "    skinDiff = lerp(half3(pLight.fNdotL, pLight.fNdotL, pLight.fNdotL), skinDiff, sssAmt);\n"
                               "    if (pPass.crymtPbr.z < 0.5)\n"
-                              "      skinDiff += pPass.pCustom.cSubsurfaceMap.rgb * (termBand * 0.25);\n"
+                              "      skinDiff += pPass.pCustom.cSubsurfaceMap.rgb * (termBand * 0.28) + half3(0.11, 0.028, 0.008) * (termBand * sssAmt * (1.0 - rawSss));\n"
+                              "    else\n"
+                              "      skinDiff += half3(0.14, 0.036, 0.010) * (termBand * sssAmt);\n"
                               "    half sh = pLight.fOcclShadow;\n"
                               "    half3 skinShadow = half3(smoothstep(0.0, 0.85, sh), smoothstep(0.06, 0.96, sh), smoothstep(0.12, 1.0, sh));\n"
-                              "    skinShadow = lerp(half3(sh, sh, sh), skinShadow, sssAmt * 0.85) * saturate(sh * 12.0);\n"
+                              "    skinShadow = lerp(half3(sh, sh, sh), skinShadow, sssAmt * 0.90) * saturate(sh * 10.0);\n"
                               "    half3 cDiffuse = saturate(skinDiff) * skinShadow * pLight.cDiffuse.xyz;\n"
                               "    half3 cRim = 0;\n"
                               "    if (pPass.nQuality == QUALITY_HIGH)\n"
@@ -6844,7 +7320,9 @@ std::wstring InstallGi()
                             "  fInShadow = (1-fInShadow) * saturate(fFadeF); //TODO: remove saturate\n  #if !%_RT_VARIANCE_SM\n    fInShadow = max(fInShadow, CryMT_ContactShadow(IN.WS_ViewVect, SceneDepth, IN.ScreenTC.xy, IN.WPos.xy)); // CryMT: contact shadows\n  #endif\n") &&
                     // Shoreline/river dynamic object wetting in Illum.cfx (0..0.60m wave band, rocks & pilings; +1.2m pier deck stays dry).
                     Replace(shadeLib, "  half3 cEnvironment;    // environment map\n",
-                            "  half3 cEnvironment;    // environment map\n  half2 crymtWet;        // CryMT: shoreline/river object wetting (dark, gloss)\n") &&
+                            "  half3 cEnvironment;    // environment map\n  half2 crymtWet;        // CryMT: shoreline/river object wetting (dark, gloss)\n  half crymtPuddle;      // CryMT: rain puddle mask (0..1)\n") &&
+                    Replace(illum, "#include \"LightmapCommon.cfi\"\n",
+                            std::string("#include \"LightmapCommon.cfi\"\n") + kGiCoreDecl + kSssCoreDecl + kRainPuddleDecl) &&
                     Replace(illum, "sampler2D diffuseMapSampler_Decal\n",
                             std::string("#if !%DECAL && !%CHARACTER_DECAL\n") + kRiverWetDecl + kWaterFluidDecl + "#endif\nsampler2D diffuseMapSampler_Decal\n") &&
                     Replace(illum, "  pPass.fAlpha = fAlpha;\n}\n",
@@ -6864,6 +7342,25 @@ std::wstring InstallGi()
                             "    half crymtWFr = 0.04 + 0.96 * pow(1.0 - saturate(pPass.fNdotE), 4.5);\n"
                             "    pPass.cEnvironment.rgb *= lerp(1.0, 1.0 + crymtWFr * 2.05, crymtGlossW);\n"
                             "  }\n"
+                            "#if !%_RT_NEAREST && !%_RT_SKINNING\n"
+                            "  {\n"
+                            "    half cryPud = 0, cryRim = 0; half2 cryRipN = 0;\n"
+                            "    float cryPDist = length(pPass.IN.vView.xyz);\n"
+                            "    CryMT_EvalRainPuddle(vfViewPos.xyz + pPass.IN.vView.xyz, pPass.mTangentToWS[2], pPass.IN.screenProj, cryPDist, cryPud, cryRim, cryRipN);\n"
+                            "    if (cryRim > 0.005)\n"
+                            "    {\n"
+                            "      pPass.cDiffuseMap.rgb *= lerp(1.0, 0.62, cryRim * (1.0 - 0.25 * cryPud));\n"
+                            "      pPass.fSpecPow = lerp(pPass.fSpecPow, max(pPass.fSpecPow, 80.0), cryRim * 0.7);\n"
+                            "    }\n"
+                            "    if (cryPud > 0.005)\n"
+                            "    {\n"
+                            "      pPass.vNormal = normalize(lerp(pPass.vNormal, normalize(half3(cryRipN.xy, 1.0)), cryPud * 0.95));\n"
+                            "      pPass.fSpecPow = lerp(pPass.fSpecPow, 2400.0, cryPud);\n"
+                            "      pPass.cGlossMap.rgb = lerp(pPass.cGlossMap.rgb, half3(1, 1, 1), cryPud);\n"
+                            "      pPass.crymtPuddle = cryPud;\n"
+                            "    }\n"
+                            "  }\n"
+                            "#endif\n"
                             "#endif\n"
                             "  pPass.fAlpha = fAlpha;\n}\n") &&
                     Replace(illum, "void frag_custom_end( inout fragPass pPass, inout half3 cFinal )\n{\n      \n}\n",

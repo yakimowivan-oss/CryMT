@@ -235,6 +235,24 @@
         m_sssFar = info->farZ;
         m_sssTan[0] = std::fabs(info->proj[0]) > 1e-6f ? 1.0f / std::fabs(info->proj[0]) : 1.0f;
         m_sssTan[1] = std::fabs(info->proj[5]) > 1e-6f ? 1.0f / std::fabs(info->proj[5]) : 1.0f;
+        if (info->weaponProjValid && std::fabs(info->weaponProj[0]) > 1e-4f && std::fabs(info->weaponProj[1]) > 1e-4f)
+        {
+            memcpy(m_sssWeaponProj, info->weaponProj, sizeof(m_sssWeaponProj));
+            m_sssWeaponProjValid = true;
+        }
+        else
+        {
+            m_sssWeaponProj[0] = info->proj[0];
+            m_sssWeaponProj[1] = info->proj[5];
+            m_sssWeaponProj[2] = -40.0f / 39.97f;
+            m_sssWeaponProj[3] = -1.2f / 39.97f;
+            m_sssWeaponProjValid = false;
+        }
+        m_sssShift[0] = info->shiftU;
+        m_sssShift[1] = info->shiftV;
+        memcpy(m_sssView, info->view, sizeof(m_sssView));
+        memcpy(m_sssProj, info->proj, sizeof(m_sssProj));
+        memcpy(m_sssCamPos, info->camPos, sizeof(m_sssCamPos));
         float toSun[3] = {info->sun[0], info->sun[1], info->sun[2]};
         if (g_giControl.sssTurn != 0 || g_giControl.sssLift != 0) // tests: the sun turned (azimuth) and lifted, degrees x 10
         {
@@ -244,6 +262,7 @@
             toSun[1] = std::sin(az) * std::cos(el);
             toSun[2] = std::sin(el);
         }
+        memcpy(m_sssSunWorld, toSun, sizeof(m_sssSunWorld));
         for (int c = 0; c < 4; c++)
             m_sssClip[c] = toSun[0] * data[8 + c * 4] + toSun[1] * data[9 + c * 4] + toSun[2] * data[10 + c * 4];
         m_sssClip[0] += 2 * info->shiftU * m_sssClip[3];
@@ -324,17 +343,77 @@
         return panel > 0 ? panel : TonemapExposureBase();
     }
 
-    // The final HDR pass's parameters (the back end fills its CryMT_PostParamSampler slot): made once, copied when they
-    // change.
+    void UpdateRainState()
+    {
+        LARGE_INTEGER now{}, freq{};
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&freq);
+        float dt = 0.0f;
+        if (m_rainLastTick.QuadPart && freq.QuadPart)
+            dt = std::min(std::max(static_cast<float>(now.QuadPart - m_rainLastTick.QuadPart) / static_cast<float>(freq.QuadPart), 0.0f), 0.1f);
+        m_rainLastTick = now;
+        m_rainTimeSec += static_cast<double>(dt);
+
+        // Poll completed eye-roof readback (2 frames behind).
+        float rbRoof = 0.0f;
+        const int readSlot = (m_eyeRoofSlot + 1) % 3;
+        if (m_eyeRoofReady[readSlot] && m_eyeRoofRb[readSlot])
+        {
+            void* p = nullptr;
+            if (SUCCEEDED(m_eyeRoofRb[readSlot]->Map(0, nullptr, &p)) && p)
+            {
+                const uint16_t* h4 = static_cast<const uint16_t*>(p);
+                rbRoof = std::min(std::max(std::max(HalfToFloat(h4[0]), HalfToFloat(h4[1])), 0.0f), 1.0f);
+                D3D12_RANGE wr{0, 0};
+                m_eyeRoofRb[readSlot]->Unmap(0, &wr);
+            }
+        }
+        bool inVisArea = false;
+        if (m_sssCamPos[3] > 0.5f)
+        {
+            const float ex = m_sssCamPos[0], ey = m_sssCamPos[1], ez = m_sssCamPos[2];
+            for (uint32_t i = 0; i < m_giVisAreaCount; i++)
+            {
+                const float* va = m_giVisAreas[i];
+                if (ex >= va[0] && ex <= va[1] && ey >= va[2] && ey <= va[3] && ez >= va[4] && ez <= va[5])
+                {
+                    inVisArea = true;
+                    break;
+                }
+            }
+        }
+        m_eyeUnderRoof = std::max(rbRoof, inVisArea ? 1.0f : 0.0f);
+
+        const float forceLvl = RainForceLevel();
+        const bool force = forceLvl > 0.0f;
+        const bool rainNow = force || (m_rainSeenFrame != ~0ull && m_frame <= m_rainSeenFrame + 8);
+        if (force)
+            m_rainWet = forceLvl;
+        else if (rainNow)
+            m_rainWet = std::min(1.0f, m_rainWet + dt * 0.6f);
+        else
+            m_rainWet = std::max(0.0f, m_rainWet - dt * 0.15f);
+
+        const bool eyeExposed = rainNow && (m_eyeUnderRoof < 0.35f);
+        const float visorTarget = eyeExposed ? (force ? forceLvl : 1.0f) : 0.0f;
+        m_visorSpawn = eyeExposed ? 1.0f : 0.0f;
+        if (m_visorWet < visorTarget)
+            m_visorWet = std::min(visorTarget, m_visorWet + dt * (force ? 2.0f : 0.5f));
+        else
+            m_visorWet = std::max(visorTarget, m_visorWet - dt * 0.25f);
+    }
+
+    // The final HDR pass's parameters (the back end fills its CryMT_PostParamSampler slot): 4x1 RGBA32F.
     void UpdatePostParams()
     {
+        UpdateRainState();
         if (!m_postParam)
         {
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC d{};
             d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            d.Width = 1;
+            d.Width = 4;
             d.Height = 1;
             d.DepthOrArraySize = 1;
             d.MipLevels = 1;
@@ -351,7 +430,15 @@
         }
         const int mode = TonemapMode();
         const bool own = TonemapCurve() == 1;
-        const float data[4] = {static_cast<float>(mode), (own ? TonemapScaleFor(mode) : 1.0f) * TonemapExposure() / 100.0f, own ? 1.0f : 0.0f, 4242.0f};
+        const bool deband = DebandOn();
+        const float visorWet = VisorRainOn() ? m_visorWet : 0.0f;
+        const float invW = m_giFullW > 0 ? 1.0f / static_cast<float>(m_giFullW) : (m_sss.width > 0 ? 1.0f / static_cast<float>(m_sss.width) : 1.0f / 1920.0f);
+        const float invH = m_giFullH > 0 ? 1.0f / static_cast<float>(m_giFullH) : (m_sss.height > 0 ? 1.0f / static_cast<float>(m_sss.height) : 1.0f / 1080.0f);
+        const float data[16] = {
+            static_cast<float>(mode), (own ? TonemapScaleFor(mode) : 1.0f) * TonemapExposure() / 100.0f, own ? 1.0f : 0.0f, 4242.0f,
+            deband ? 1.0f : 0.0f, visorWet, static_cast<float>(std::fmod(m_rainTimeSec, 64.0)), 1.0f,
+            m_visorSpawn, static_cast<float>(m_frame & 63u), invW, invH,
+            0.0f, 0.0f, 0.0f, 0.0f};
         if (!memcmp(data, m_postParamLast, sizeof(data)))
             return;
         const UploadAlloc up = FrameUpload(256, 512);
@@ -366,13 +453,17 @@
         src.pResource = up.res;
         src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         src.PlacedFootprint.Offset = up.offset;
-        src.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 1, 256};
+        src.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, 4, 1, 1, 256};
         NoteCopy("postparams", dst, 0, 0, 0, src, nullptr);
         m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         m_barriers.push_back(Transition(m_postParam, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
+        const bool modeChanged = data[0] != m_postParamLast[0] || data[1] != m_postParamLast[1] || data[2] != m_postParamLast[2];
         memcpy(m_postParamLast, data, sizeof(data));
-        static const char* const names[4] = {"the engine's", "PBR Neutral", "AgX", "AgX punchy"};
-        Log("tone mapping: %s (exposure scale %.3f)", names[mode], data[1]);
+        if (modeChanged)
+        {
+            static const char* const names[4] = {"the engine's", "PBR Neutral", "AgX", "AgX punchy"};
+            Log("tone mapping: %s (exposure scale %.3f)", names[mode], data[1]);
+        }
     }
 
     bool EnsurePbrEmisPipeline()

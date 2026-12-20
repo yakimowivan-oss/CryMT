@@ -206,3 +206,9 @@ inline DispatchList BuildDispatchList(float inLightProjection[4], int inViewport
 static const char* const kBendSssShader =
 #include "shaders/bend_sss.hlsl"
     ;
+static const char* const kNearSssShader =
+#include "shaders/near_sss.hlsl"
+    ;
+static const char* const kWeaponDofShader =
+#include "shaders/weapon_dof.hlsl"
+    ;

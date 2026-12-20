@@ -268,7 +268,7 @@ struct Stats
     double voxShadowMapCover[8];                        // their cover summed
     uint64_t giStampTicks[5], giStampRuns; // GI pass timers: trace, filter, upsample, voxel geometry, voxel update
     uint64_t giProbeRuns;                  // GI v2: the probes' pass runs
-    uint64_t sssRuns, sssDispatches, sssNoDepth; // RunSss: frames made, their dispatches, frames without the z-prepass target
+    uint64_t sssRuns, sssDispatches, sssNoDepth, nearSssRuns; // RunSss: frames made, their dispatches, frames without the z-prepass target, NearCS runs
     uint64_t engineCubeDraws, engineCubeFaces[6]; // draws into the engine's environment cube (Dx12EngineEnvCube), per face
     uint64_t engineCubeUnbinds;                   // its source let go as a render target (ReleaseOutput)
     uint64_t engineCubeHdrRuns;                   // faces taken into the HDR copy (RunCubeUpdate)

@@ -827,7 +827,7 @@ bool Device::ApplyOnce(bool indexed)
     if (m_ps && g_sssPlaceholder && m_sssTriedFrame != m_frame && m_zTargetFrame == m_frame && PsReads(g_sssPlaceholder))
     {
         m_sssTriedFrame = m_frame;
-        if (Gi().contactShadows && Gi().sss && m_sssSun)
+        if ((Gi().contactShadows && Gi().sss && m_sssSun) || LocalCsOn() || m_rainWet > 0.005f || RainForceOn() || MicroShadowOn())
         {
             PassName("CryMT SSS");
             RunSss();
@@ -899,6 +899,28 @@ bool Device::ApplyOnce(bool indexed)
             PassName("CryMT WaterShadow");
             RunWaterShadow();
             PassNameEnd();
+        }
+    }
+    if (m_ps && m_ps->postParamSlot >= 0 && m_ps->baseMapSlot >= 0 && m_ps->baseMapSlot < static_cast<int>(kTableSrvs) &&
+        m_ps->baseMapSlot != m_ps->postParamSlot && WeaponDofOn() && m_wpnDofFrame != m_frame && m_sssHwFrame == m_frame && m_sssHwTex &&
+        !m_engineCubePass)
+    {
+        Srv12* s0 = m_stage[kPS].srv[m_ps->baseMapSlot];
+        TextureCore* sceneSrc = s0 && s0->info && !s0->info->buffer ? static_cast<TextureCore*>(s0->info) : nullptr;
+        bool sceneIsOutput = false;
+        if (sceneSrc)
+        {
+            for (UINT i = 0; i < 8; i++)
+                if (m_rtv[i] && m_rtv[i]->info == sceneSrc)
+                    sceneIsOutput = true;
+        }
+        if (sceneSrc && !sceneIsOutput && sceneSrc->format == DXGI_FORMAT_R16G16B16A16_FLOAT && sceneSrc->width == m_sssHwTex->width &&
+            sceneSrc->height == m_sssHwTex->height)
+        {
+            PassName("CryMT WeaponDOF");
+            RunWeaponDof(sceneSrc, m_sssHwTex);
+            PassNameEnd();
+            m_stage[kPS].srvDirty = true;
         }
     }
     if (m_ps && m_ps->rainPass)
@@ -1265,9 +1287,9 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                              (m_giSrv || m_giRunFrame + 2 >= m_frame || m_giCtrlFrame + 2 >= m_frame);
     if (s == kPS && !st.srvDirty && st.truePbrHdrBound)
     {
-        const bool stillValid = m_ps && !m_ps->isSkin && !m_ps->refractive && !m_ps->noEnv &&
-                                Gi().truePbr && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) &&
-                                giCtrlBound && m_giCtrlTruePbr;
+        const bool stillValid = m_ps && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) && giCtrlBound &&
+                                (m_ps->isSkin ? Gi().skinPbr
+                                              : (!m_ps->refractive && !m_ps->noEnv && Gi().truePbr && m_giCtrlTruePbr));
         if (!stillValid)
         {
             st.srvDirty = true;
@@ -1324,10 +1346,14 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     }
     else
         pbrView = nullptr;
+    const bool useSkinHdrCube = s == kPS && m_ps && m_ps->isSkin &&
+                                Gi().skinPbr && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) &&
+                                giCtrlBound;
     const bool useTruePbrHdrCube = s == kPS && (st.srvDirty
-        ? ((pbrView != nullptr) && m_ps && !m_ps->isSkin && !m_ps->refractive && !m_ps->noEnv &&
-           Gi().truePbr && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) &&
-           giCtrlBound && m_giCtrlTruePbr)
+        ? (useSkinHdrCube ||
+           ((pbrView != nullptr) && m_ps && !m_ps->isSkin && !m_ps->refractive && !m_ps->noEnv &&
+            Gi().truePbr && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) &&
+            giCtrlBound && m_giCtrlTruePbr))
         : st.truePbrHdrBound);
     if (s == kPS && st.srvDirty)
         st.truePbrHdrBound = useTruePbrHdrCube;
@@ -1541,6 +1567,9 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         if (m_skinLutView && !isBoundOutput(m_skinLutView->info))
             Require(m_skinLutView->info, kSrvState);
     }
+    if (s == kPS && m_ps && m_ps->postParamSlot >= 0 && m_ps->baseMapSlot >= 0 && m_ps->baseMapSlot != m_ps->postParamSlot &&
+        WeaponDofOn() && m_wpnDofFrame == m_frame && m_wpnDofTex.res && !isBoundOutput(&m_wpnDofTex))
+        Require(&m_wpnDofTex, kSrvState);
     // The table always holds all bound views (and the GI slot), so a later shader reading further slots finds them.
     if (srvEnd && st.srvDirty)
     {
@@ -1621,6 +1650,10 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             {
                 if (static_cast<UINT>(m_ps->postParamSlot) < kTableSrvs)
                     src[m_ps->postParamSlot] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
+                if (m_ps->postParamSlot >= 0 && m_ps->baseMapSlot >= 0 && m_ps->baseMapSlot != m_ps->postParamSlot &&
+                    WeaponDofOn() && m_wpnDofFrame == m_frame && m_wpnDofSrv.ptr && st.srv[m_ps->baseMapSlot] &&
+                    st.srv[m_ps->baseMapSlot]->info == m_wpnDofSrc && !isBoundOutput(&m_wpnDofTex))
+                    src[m_ps->baseMapSlot] = m_wpnDofSrv;
                 if (static_cast<UINT>(m_ps->pbrEmisSlot) < kTableSrvs)
                     src[m_ps->pbrEmisSlot] = pbrEmisCpu;
                 if (static_cast<UINT>(m_ps->skinLutSlot) < kTableSrvs)
@@ -1777,6 +1810,10 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     src[i] = g_nullSrv;
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->postParamSlot)
                     src[i] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
+                if (s == kPS && m_ps && m_ps->postParamSlot >= 0 && m_ps->baseMapSlot >= 0 && m_ps->baseMapSlot != m_ps->postParamSlot &&
+                    static_cast<int>(i) == m_ps->baseMapSlot && WeaponDofOn() && m_wpnDofFrame == m_frame && m_wpnDofSrv.ptr &&
+                    st.srv[m_ps->baseMapSlot] && st.srv[m_ps->baseMapSlot]->info == m_wpnDofSrc && !isBoundOutput(&m_wpnDofTex))
+                    src[m_ps->baseMapSlot] = m_wpnDofSrv;
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->pbrEmisSlot)
                     src[i] = pbrEmisCpu;
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->skinLutSlot)

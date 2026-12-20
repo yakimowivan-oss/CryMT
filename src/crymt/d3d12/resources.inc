@@ -1002,6 +1002,7 @@ public:
     int foamSamplerSlot = -1; // Water.cfx foamSampler sampler slot
     int foamSecSamplerSlot = -1; // Water.cfx foamSamplerSec sampler slot
     int postParamSlot = -1; // the patched final HDR pass's CryMT_PostParamSampler slot (tone mapping: UpdatePostParams)
+    int baseMapSlot = -1;   // PostProcess.cfx baseMap texture slot (1P Weapon DOF input substitution)
     int pbrSlot = -1;       // CryMT_PbrSampler (_ra.dds)
     int pbrEmisSlot = -1;   // CryMT_PbrEmisTex (pre-scaled HDR emissive + .a = stockBrightness)
     int skinLutSlot = -1;   // CryMT_SkinLutTex (pre-integrated skin scattering 2D LUT)
@@ -1155,6 +1156,8 @@ public:
                 rainPass = true;
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PostParamSampler") == 0)
                 postParamSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "baseMap") == 0)
+                baseMapSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PbrSampler") == 0)
                 pbrSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PbrEmisTex") == 0)

@@ -1888,7 +1888,7 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
         uint control = mask | ((((uint)options >> 21) & 1u) << 5) | ((((uint)options >> 16) & 31u) << 6);
         outTex[id.xy] = float4((float)(((uint)frame >> 16) & 7) * 0.25 + 2 * (float)(((uint)frame >> 19) & 3),
                                (((uint)options & 32) ? 1 : 0) + 2 * (float)(((uint)frame >> 10) & 1),
-                               (float)((((uint)frame >> 11) & 31) | ((((uint)frame >> 21) & 7) << 5) | ((((uint)frame >> 24) & 3) << 8)),
+                               (float)((((uint)frame >> 11) & 31) | ((((uint)frame >> 21) & 7) << 5) | ((((uint)frame >> 24) & 7) << 8)),
                                2.0 * control);
         return;
     }
@@ -2101,6 +2101,7 @@ void camera(uint3 id : SV_DispatchThreadID)
         avg += blended;
     }
     outTex[uint2(0, 0)] = avg / 6.0;
+    outTex[uint2(7, 0)] = float4(roof, area >= 0 ? 1.0 : 0.0, 0.0, 0.0);
 }
 
 // Motion vectors for DLSS (full size, screen units, previous minus current, camera motion included): t0 depth, t1 object
@@ -2138,10 +2139,12 @@ void motion(uint3 id : SV_DispatchThreadID)
     if (motionParams.y > 1.5)
     {
         float4 o = srcTex[id.xy];
-        bool exact = o.w > 0.75;
+        bool obj1P = o.w > 1.75;
+        float ow = obj1P ? (o.w - 2.0) : o.w;
+        bool exact = ow > 0.75;
         float2 obj = exact ? o.xy : o.xy / max(radius, 1e-3);
         float dist = o.z * motionParams.x;
-        if ((exact || (o.w > 0.25 && radius > 0.05)) && (weapon || abs(dist - V.z) < 0.04 * V.z + 0.08) && all(abs(obj) < 0.45) && all(obj == obj))
+        if ((exact || (ow > 0.25 && radius > 0.05)) && (weapon ? obj1P : (!obj1P && abs(dist - V.z) < 0.04 * V.z + 0.08)) && all(abs(obj) < 0.45) && all(obj == obj))
         {
             mv = obj;
             object = true;
@@ -2599,7 +2602,7 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
     if (id.x >= (uint)fullSize.x || id.y >= (uint)fullSize.y)
         return;
     float d = depthTex.Load(int3(id.xy, 0));
-    if (d >= 0.99999 || d <= 0 || (id.x == 0 && id.y == 0)) // the top-left texel holds the shaders' control
+    if (d >= 0.99999 || d <= 0 || (id.y == 0 && id.x <= 1)) // texels (0,0) and (1,0) hold shader control & rain state
         return;
     if (d < kWeaponDepth)
     {

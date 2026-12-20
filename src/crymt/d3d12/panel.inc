@@ -121,6 +121,16 @@
         static const char* const glowAaModes[] = {"ВЫКЛ|OFF", "ТЕМПОРАЛЬНЫЙ (КЛАМП)|TEMPORAL (CLAMPED)", "ПРОСТРАНСТВЕННЫЙ (БЕЗ ШЛЕЙФОВ)|SPATIAL (NO TRAILS)"};
         static const char* const nearShadows[] = {"SSS ВЕЗДЕ|SSS EVERYWHERE", "1P СТАРЫЕ, МИР SSS|1P OLD, WORLD SSS",
                                                   "1P И ЛИЦА СТАРЫЕ|1P & FACES OLD"};
+        static const char* const nearCsModes[] = {"12 ШАГОВ (СТАРЫЕ)|OLD, 12 STEPS", "NEARCS + ДЕНОЙЗЕР|NEARCS + DENOISER",
+                                                  "NEARCS (БЕЗ ФИЛЬТРА)|NEARCS (RAW)"};
+        static const char* const microShadowModes[4] = {
+            "ВЫКЛ|OFF",
+            "МИКРО + GTAO|MICRO + GTAO",
+            "1P GI ОБЁРТКА (БЕЗОП.)|1P GI WRAP (SAFE)",
+            "1P GI ОБЁРТКА (ИСХ.)|1P GI WRAP (RAW)"
+        };
+        static const char* const nearCsStrs[] = {"50%", "75%", "100%", "125%", "150%"};
+        static const int nearCsStrVals[5] = {50, 75, 100, 125, 150};
         static const char* const ao[] = {"SSAO ИГРЫ|GAME'S SSAO", "GTAO"};
         static const char* const leafAo[] = {"GTAO, СЛАБЕЕ НА ЛИСТВЕ|GTAO, WEAKER ON LEAVES", "SSAO ИГРЫ|GAME'S SSAO", "GTAO ЦЕЛИКОМ НА ЛИСТВЕ|GTAO IN FULL ON LEAVES",
                                              "ТОЛЬКО GTAO (SSAO ВЫКЛ)|GTAO ALONE (SSAO OFF)"};
@@ -160,6 +170,7 @@
         static const char* const waterFluidFoamNames[] = {"0%", "50%", "100%", "150%", "200%"};
         static const int waterFluidFoamValues[5] = {0, 50, 100, 150, 200};
         static const char* const waterFluidDampNames[] = {"ДОЛГИЕ|LONG", "НОРМА|NORMAL", "БЫСТРЫЕ|FAST"};
+        static const char* const forceRainNames[] = {"ВЫКЛ|OFF", "50%", "100%"};
         static const char* const matSsr[] = {"ВЫКЛ|OFF", "ВКЛ|ON", "ОТЛАДКА (ПОПАДАНИЯ)|DEBUG (HITS)", "ОТЛАДКА ОРУЖИЯ|DEBUG (WEAPON)"};
         static const char* const matSsrRough[] = {"0.3", "0.4", "0.5", "0.6", "0.7", "0.8"};
         static const char* const matSsrEdge[] = {"5%", "10%", "15%", "20%", "25%"};
@@ -249,6 +260,22 @@
              [] { const int v = Gi().sssOldNear; return v == 0 ? 0 : (v == 1 ? 1 : 2); },
              [](int v) { g_giControl.sssOldNear = v == 0 ? 0 : (v == 1 ? 1 : 3); }, true,
              nullptr},
+            {1, "Ближние тени (NearCS)|Near shadows (NearCS)", 0, 2, 1, true, nearCsModes, 0, nullptr,
+             [] { return NearCsMode(); }, [] { return Gi().nearCs; },
+             [](int v) { g_giControl.nearCs = v; }, true, nullptr},
+            {1, "Сила ближних теней|Near shadows strength", 0, 4, 1, false, nearCsStrs, 0, nullptr,
+             [] { return PanelNearest(nearCsStrVals, 5, static_cast<int>(lroundf(NearCsStrength() * 100.0f))); },
+             [] { return PanelNearest(nearCsStrVals, 5, Gi().nearCsStr); },
+             [](int v) { g_giControl.nearCsStr = nearCsStrVals[v]; }, true, nullptr},
+            {1, "Микро-тени (Micro-Shadow)|Micro-shadowing", 0, 3, 1, true, microShadowModes, 0, nullptr,
+             [] { return MicroShadowMode(); }, [] { return Gi().microShadow; },
+             [](int v) { g_giControl.microShadow = v; }, true, nullptr},
+            {1, "Мягкие тени травы (SSS)|Soft grass shadows (SSS)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return SssFoliageOn() ? 1 : 0; }, [] { return Gi().sssFoliage ? 1 : 0; },
+             [](int v) { g_giControl.sssFoliage = v; }, true, nullptr},
+            {1, "Тени от фонарика и ламп|Flashlight & lamp contact shadows", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return LocalCsOn() ? 1 : 0; }, [] { return Gi().localCs ? 1 : 0; },
+             [](int v) { g_giControl.localCs = v; }, true, nullptr},
             // Leaves' occlusion as the engine's SSAO gives it, dark toward the trunk (CRYMT_GI_LEAFCROWN; the user, 2026-11-26:
             // GTAO shaded the crowns evenly, speckled), and its strength (CRYMT_GI_LEAFBOOST).
             {1, "Объём крон (как SSAO)|Crown depth (as the SSAO)", 0, 4, 1, false, crown, 0, nullptr,
@@ -673,6 +700,29 @@
             {5, "Затухание волн|Wave damping", 0, 2, 1, false, waterFluidDampNames, 0, nullptr,
              [] { const int v = g_giControl.waterFluidDamp; return v < 0 ? std::min(std::max(GiBase().waterFluidDamp, 0), 2) : std::min(std::max(v, 0), 2); },
              [] { return std::min(std::max(GiBase().waterFluidDamp, 0), 2); }, [](int v) { g_giControl.waterFluidDamp = v; }, true, nullptr},
+            {5, "Принудительный дождь|Force rain", 0, 2, 1, false, forceRainNames, 0, nullptr,
+             [] {
+                 const int v = g_giControl.rainForce.load();
+                 if (v < 0)
+                     return Gi().rainForce ? 2 : 0;
+                 if (v == 0)
+                     return 0;
+                 return (v == 1 || v >= 75) ? 2 : 1;
+             },
+             [] { return Gi().rainForce ? 2 : 0; },
+             [](int v) { g_giControl.rainForce = (v == 0) ? 0 : (v == 1 ? 50 : 100); }, true, nullptr},
+            {5, "Лужи в дождь|Rain puddles", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return RainPuddlesOn() ? 1 : 0; }, [] { return Gi().rainPuddles ? 1 : 0; },
+             [](int v) { g_giControl.rainPuddles = v; }, true, nullptr},
+            {5, "Капли на визоре|Visor raindrops", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return VisorRainOn() ? 1 : 0; }, [] { return Gi().visorRain ? 1 : 0; },
+             [](int v) { g_giControl.visorRain = v; }, true, nullptr},
+            {5, "Флора: вариация|Flora color variation", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return FloraVarOn() ? 1 : 0; }, [] { return Gi().floraVar ? 1 : 0; },
+             [](int v) { g_giControl.floraVar = v; }, true, nullptr},
+            {5, "Флора: влажность|Flora rain sheen", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return FloraWetOn() ? 1 : 0; }, [] { return Gi().floraWet ? 1 : 0; },
+             [](int v) { g_giControl.floraWet = v; }, true, nullptr},
             // Engine (Tab 6)
             // The anti-aliasing mode (GiControl.h kAa*): SMAA 1x (d3d12/smaa.inc), the game's edge blur (r_UseEdgeAA), DLAA
             // where DLSS started, FSR where its DLLs load (the jitter, DLSS and FSR stop in the other modes), SMAA's debug
@@ -714,6 +764,12 @@
              [] { return GlowAaBase(); }, [](int v) { g_giControl.glowAa = v; }, true, nullptr},
             {6, "TAA: тонкие линии в покое|TAA: thin still lines", 0, 1, 1, true, onOff, 0, nullptr, [] { return TaaStatic() > 0 ? 1 : 0; },
              [] { return TaaStaticBase() > 0 ? 1 : 0; }, [](int v) { g_giControl.taaStatic = v ? std::max(TaaStaticBase(), 5) : 0; }, true, nullptr},
+            {6, "Дебандинг (8-бит)|Sky & dark debanding", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return DebandOn() ? 1 : 0; }, [] { return Gi().deband ? 1 : 0; },
+             [](int v) { g_giControl.deband = v; }, true, nullptr},
+            {6, "Weapon DOF (1P)|Weapon DOF (1P)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return WeaponDofOn() ? 1 : 0; }, [] { return Gi().weaponDof ? 1 : 0; },
+             [](int v) { g_giControl.weaponDof = v; }, true, nullptr},
             // The last tone curve: the engine's, Khronos PBR Neutral, AgX, AgX punchy (kTonemapDecl), to compare; the
             // exposure against each one's own, matched to the engine's mid tones.
             {6, "Тонмаппинг|Tone mapping", 0, 3, 1, true, tonemap, 0, nullptr, [] { return TonemapMode(); },

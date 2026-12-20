@@ -61,4 +61,8 @@ struct DlssSceneInfo
     uint32_t nearWaterValid;   // 1 when a water volume/river exists near camera with |nearWaterZ - oceanLevel| > 1.0m
     float actorPos[3];         // world position of client actor (for 3rd-person wakes)
     uint32_t actorPosValid;    // 1 when actorPos is valid and within 12 m of camera
+    float weaponProj[4];       // unjittered 1P weapon projection: proj[0], proj[5], proj[10], proj[14]
+    float weaponNearZ, weaponFarZ;
+    uint32_t weaponProjValid;
+    uint32_t padWeapon;
 };

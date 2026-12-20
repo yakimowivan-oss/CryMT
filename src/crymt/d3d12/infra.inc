@@ -166,19 +166,25 @@ inline bool ReuseDone(uint64_t serial, uint64_t extra = 0)
     return SerialDone(serial + extra) && serial < g_replayHoldFrom.load(std::memory_order_acquire);
 }
 
-// The list being recorded has a draw that will be replayed (a hold begins, once until its replay).
-void ReplayHoldBegin()
+inline bool ReplayHoldEnabled()
 {
     static const bool off = [] { // CRYMT_REPLAYHOLD=0: the old margin alone (A/B)
         wchar_t v[8] = {};
         return GetEnvironmentVariableW(L"CRYMT_REPLAYHOLD", v, 8) && wcscmp(v, L"0") == 0;
     }();
-    if (off)
-        return;
+    return !off;
+}
+
+// The list being recorded has a draw that will be replayed (a hold begins, once until its replay).
+bool ReplayHoldBegin()
+{
+    if (!ReplayHoldEnabled())
+        return false;
     std::lock_guard<std::recursive_mutex> guard(g.lock);
     if (g_replayHolds.empty() || g_replayHolds.back().until != ~0ull)
         g_replayHolds.push_back({g_mainSerial, ~0ull, 0});
     ReplayHoldsChanged();
+    return true;
 }
 
 // The draws were replayed in the list being recorded, or dropped.

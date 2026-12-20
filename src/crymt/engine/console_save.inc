@@ -208,6 +208,361 @@ void RecordHotkeys()
     }
 }
 
+void ApplyGiCtlCommand(const char* name, float value)
+{
+    const int v = static_cast<int>(value);
+    bool known = true, keepGi = false, activateGi = true;
+    if (_stricmp(name, "gi") == 0)
+        g_giControl.enabled = v != 0;
+    else if (_stricmp(name, "foliagegi") == 0) // leaves: the GI's occlusion times this
+        g_giControl.foliageGi = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 399), keepGi = true;
+    else if (_stricmp(name, "foliagebounce") == 0) // ... its bounce light
+        g_giControl.foliageBounce = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 300), keepGi = true;
+    else if (_stricmp(name, "foliagescatter") == 0) // ... the light scattered among them
+        g_giControl.foliageScatter = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 95), keepGi = true;
+    else if (_stricmp(name, "leafao") == 0) // leaves' AO: 0 GTAO, 1 the engine's SSAO, 2 GTAO in full
+        g_giControl.leafAo = std::min(std::max(v, 0), 3), keepGi = true;
+    else if (_stricmp(name, "leafshade") == 0) // GTAO on leaves in the sun's shadow, percent
+        g_giControl.leafShade = std::min(std::max(v, 0), 100), keepGi = true;
+    else if (_stricmp(name, "leaffar") == 0) // ... far away, percent
+        g_giControl.leafFar = std::min(std::max(v, 0), 100), keepGi = true;
+    else if (_stricmp(name, "gtaofarfrom") == 0) // metres from which GTAO's far weakenings count
+        g_giControl.gtaoFarFrom = std::min(std::max(v, 0), 255), keepGi = true;
+    else if (_stricmp(name, "leafboost") == 0) // GTAO's occlusion on leaves, percent
+        g_giControl.leafBoost = std::min(std::max(v, 0), 250), keepGi = true;
+    else if (_stricmp(name, "gtaofull") == 0) // GTAO at full size 1 / half 0
+        g_giControl.gtaoFull = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "gtaohistory") == 0) // GTAO's own history: 0 off, 1 0.5, 2 0.7, 3 0.9 (the AO page's row)
+        g_giControl.gtaoHistory = std::min(std::max(v, 0), 4), keepGi = true; // 4: 0.95 (tests)
+    else if (_stricmp(name, "sssfacetfirst") == 0) // the first-person view's SSS only facing the sun, cosine x 1000 (0 off)
+        g_giControl.sssFacetFirst = std::min(std::max(v, 0), 1000), keepGi = true;
+    else if (_stricmp(name, "sssoldnear") == 0) // the old contact shadows: 1 the first-person view, 2 skin and eyes, 3 both
+        g_giControl.sssOldNear = std::min(std::max(v, 0), 3), keepGi = true;
+    else if (_stricmp(name, "nearcs") == 0) // NearCS compute contact shadows: 0 old 12-step, 1 NearCS+denoiser, 2 NearCS raw
+        g_giControl.nearCs = std::min(std::max(v, 0), 2), keepGi = true;
+    else if (_stricmp(name, "nearcsstr") == 0) // NearCS intensity percent (20..200)
+        g_giControl.nearCsStr = std::min(std::max(v, 20), 200), keepGi = true;
+    else if (_stricmp(name, "nearcsrad") == 0) // NearCS ray radius percent (40..200)
+        g_giControl.nearCsRad = std::min(std::max(v, 40), 200), keepGi = true;
+    else if (_stricmp(name, "microshadow") == 0) // 0 off, 1 micro+GTAO, 2 1P GI wrap safe, 3 1P GI wrap raw
+        g_giControl.microShadow = std::min(std::max(v, 0), 3), keepGi = true;
+    else if (_stricmp(name, "sssfoliage") == 0) // soft grass/foliage profile in bend_sss.hlsl 1 / 0
+        g_giControl.sssFoliage = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "rainpuddles") == 0) // dynamic rain puddles + ripples 1 / 0
+        g_giControl.rainPuddles = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "rainforce") == 0) // force rain level: 0 off, 1 or 100 = 100%, 0.5 or 50 = 50%
+        g_giControl.rainForce = value <= 0.0f ? 0 : (value <= 1.0f ? static_cast<int>(lroundf(value * 100.0f)) : std::min(v, 100)), keepGi = true;
+    else if (_stricmp(name, "localcs") == 0) // NearCS contact shadows from flashlight + lamps 1 / 0
+        g_giControl.localCs = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "deband") == 0) // triangular PDF debanding 1 / 0
+        g_giControl.deband = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "floravar") == 0) // world-space foliage color variation 1 / 0
+        g_giControl.floraVar = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "florawet") == 0) // wet foliage sheen in rain 1 / 0
+        g_giControl.floraWet = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "visorrain") == 0) // raindrops on visor in rain 1 / 0
+        g_giControl.visorRain = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "weapondof") == 0) // subtle near 1P weapon DOF 1 / 0
+        g_giControl.weaponDof = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "gileafloose") == 0) // the GI filter among leaves: the distances' tolerance x this (0 as for all)
+        g_giControl.giLeafLoose = std::min(std::max(v, 0), 15), keepGi = true;
+    else if (_stricmp(name, "gileaftemporal") == 0) // the GI history's weight on leaves, percent (0 the common one)
+        g_giControl.giLeafTemporal = std::min(std::max(v, 0), 99), keepGi = true;
+    else if (_stricmp(name, "gtaoleafloose") == 0) // GTAO's blur among leaves: the distances' tolerance x this (0 as for all)
+        g_giControl.gtaoLeafLoose = std::min(std::max(v, 0), 15), keepGi = true;
+    else if (_stricmp(name, "gihistrange") == 0) // the GI filter's history by the distances around 1 / 0
+        g_giControl.giHistRange = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "gtaorange") == 0) // GTAO's history by the distances around 1 / its own point's 0
+        g_giControl.gtaoRange = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "gtaoclamp") == 0) // GTAO's history clamp: the spread x 0.1
+        g_giControl.gtaoClamp = std::min(std::max(v, 1), 200), keepGi = true;
+    else if (_stricmp(name, "aopreset") == 0) // the vegetation's AO: 0 the defaults, 1 as 1a94729 (GiControl.h ApplyAoPreset)
+        ApplyAoPreset(v), keepGi = true;
+    else if (_stricmp(name, "leafcrown") == 0) // leaves' occlusion as the SSAO's: radius x 0.1 GTAO's, 0 GTAO's horizons
+        g_giControl.leafCrown = std::min(std::max(v, 0), 31), keepGi = true;
+    else if (_stricmp(name, "grassao") == 0) // grass occludes the ground in GTAO 1 / 0
+        g_giControl.grassAo = v == 1 ? 100 : std::min(std::max(v, 0), 100), keepGi = true; // percent (1 = 100)
+    else if (_stricmp(name, "gtaofarstr") == 0) // GTAO's strength in its far part, percent
+        g_giControl.gtaoFarStrength = std::min(std::max(v, 0), 100), keepGi = true;
+    else if (_stricmp(name, "gtaotod") == 0) // ... times the level's SSAO amount 1 / 0
+        g_giControl.gtaoTod = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "gtaofar") == 0) // GTAO's radius grows by itself every this many metres (0 not)
+        g_giControl.gtaoFar = std::min(std::max(v, 0), 1000), keepGi = true;
+    else if (_stricmp(name, "gtao") == 0)
+        g_giControl.gtao = v;
+    else if (_stricmp(name, "contact") == 0)
+        g_giControl.contact = v;
+    else if (_stricmp(name, "probes") == 0)
+        g_giControl.probes = v > 0 ? 2 : 0;
+    else if (_stricmp(name, "memcheck") == 0) // the replayed draws' memory looked at: 0 none, 1 every 8th draw, 2 all
+        g_giControl.memCheck = v, keepGi = true;
+    else if (_stricmp(name, "geometry") == 0)
+        g_giControl.geometry = v;
+    else if (_stricmp(name, "voxcull") == 0) // the voxel replays of objects outside a level: 1 left out, 0 all, -1 default
+        g_giControl.voxCull = v, keepGi = true;
+    else if (_stricmp(name, "holdkeep") == 0) // objects of recorded commands held across frames: 1, 0 no, -1 default
+        D3DLayerSetHoldKeep(v), keepGi = true;
+    else if (_stricmp(name, "submitdraws") == 0) // draws a command list: N, 0 automatic, -1 default
+        g_giControl.submitDraws = v, keepGi = true;
+    else if (_stricmp(name, "env") == 0)
+        g_giControl.env = v;
+    else if (_stricmp(name, "envall") == 0)
+        g_giControl.envAll = v != 0;
+    else if (_stricmp(name, "dirlight") == 0)
+        g_giControl.dirLight = v;
+    else if (_stricmp(name, "occlusion") == 0)
+        g_giControl.occlusionScale = value;
+    else if (_stricmp(name, "bounce") == 0)
+        g_giControl.bounceScale = value;
+    else if (_stricmp(name, "vfog") == 0) // the GI in the fog: 0 off, 1 on, 2 a zero volume (the engine's fog)
+        g_giControl.vfog = v;
+    else if (_stricmp(name, "vfoggi") == 0) // ... its strength (factor)
+        g_giControl.vfogGi = static_cast<int>(value * 100.0f + 0.5f);
+    else if (_stricmp(name, "vfogout") == 0) // ... its darkening outdoors (factor)
+        g_giControl.vfogOut = static_cast<int>(value * 100.0f + 0.5f);
+    else if (_stricmp(name, "vfogsun") == 0) // ... the sun's shadow maps in it (0..1)
+        g_giControl.vfogSun = static_cast<int>(value * 100.0f + 0.5f);
+    else if (_stricmp(name, "vfoghaze") == 0) // ... the near air's share of light taken (0..0.9)
+        g_giControl.vfogHaze = static_cast<int>(value * 100.0f + 0.5f);
+    else if (_stricmp(name, "vfogsamples") == 0) // ... the sun's shadow samples per cell (1, 4, 8)
+        g_giControl.vfogSamples = v;
+    else if (_stricmp(name, "vfogvolumes") == 0) // local FogVolumes volumetric GI & sun shadows (0..2)
+        g_giControl.vfogVolumes = v;
+    else if (_stricmp(name, "ssms") == 0) // Screen Space Multiple Scattering (1 / 0)
+        g_giControl.ssms = v;
+    else if (_stricmp(name, "ssmsstrength") == 0) // ... intensity factor
+        g_giControl.ssmsStrength = static_cast<int>(value * 100.0f + 0.5f);
+    else if (_stricmp(name, "ssmsradius") == 0) // ... blur radius blend factor (0.3..0.95)
+        g_giControl.ssmsRadius = static_cast<int>(value * 100.0f + 0.5f);
+    else if (_stricmp(name, "probefast") == 0) // GI v2's probes: the faster response (MSME) 1 / 0
+        g_giControl.probeFast = v;
+    else if (_stricmp(name, "farprobes") == 0) // ... the probes' occlusion past 32 m, no cones there 1 / 0
+        g_giControl.farProbes = v;
+    else if (_stricmp(name, "skyocc") == 0) // the cones' occlusion from the sky only 1 / 0
+        g_giControl.skyOcc = v;
+    else if (_stricmp(name, "cellaxes") == 0) // the cones' surface test by the cell read 1 / 0
+        g_giControl.cellAxes = v;
+    else if (_stricmp(name, "pomold") == 0) // the game's parallax occlusion mapping 1 / CryMT's 0
+        g_giControl.pomOld = v;
+    else if (_stricmp(name, "pbrlite") == 0) // PBR-lite's specular AA and Fresnel 1 / 0
+        g_giControl.pbrLite = v, keepGi = true;
+    else if (_stricmp(name, "pbrenv") == 0) // PBR-lite: the environment BRDF and horizon on the reflection 1 / 0
+        g_giControl.pbrEnv = v, keepGi = true;
+    else if (_stricmp(name, "specshadow") == 0) // ... no light's highlight in its shadow 1 / 0
+        g_giControl.specShadow = v, keepGi = true;
+    else if (_stricmp(name, "envsun") == 0) // ... the environment's sun hidden in the sun's shadow 1 / 0
+        g_giControl.envSun = v, keepGi = true;
+    else if (_stricmp(name, "pbrenergy") == 0) // ... Illum's energy conservation of the diffuse 1 / 0
+        g_giControl.pbrEnergy = v, keepGi = true;
+    else if (_stricmp(name, "pbrsmith") == 0) // ... Illum's lights: Smith G and N.L on the highlight 1 / 0
+        g_giControl.pbrSmith = v, keepGi = true;
+    else if (_stricmp(name, "pbrfresnel") == 0) // ... Illum's lights: the Fresnel per light 1 / 0
+        g_giControl.pbrLightFresnel = v, keepGi = true;
+    else if (_stricmp(name, "pbrfiles") == 0) // the .pbr companions' roughness and AO on Illum 1 / 0
+        g_giControl.pbrFiles = v, keepGi = true;
+    else if (_stricmp(name, "truepbr") == 0) // True PBR v2 for .pbr materials 1 / 0
+        g_giControl.truePbr = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "skinpbr") == 0) // Pre-integrated skin SSS + dual-lobe GGX 1 / 0
+        g_giControl.skinPbr = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "pbremis") == 0) // .pbr emissive (_emis.dds / scalar value) on Illum 1 / 0
+        g_giControl.pbrEmis = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "pbremisscale") == 0) // .pbr emissive nits->HDR scale percent (100 = 0.01 HDR/nit)
+        g_giControl.pbrEmisScale = std::min(std::max(v, 0), 2000), keepGi = true;
+    else if (_stricmp(name, "aa") == 0) // the anti-aliasing mode, GiControl.h kAa*: 0 none, 1 SMAA 1x, 2 the game's
+        SetAaMode(v), keepGi = true;      // edge blur, 3 both, 4 DLAA, 5 SMAA's edges, 6 SMAA on the left half
+    else if (_stricmp(name, "taafeedback") == 0) // TAA: the history's share, percent (90)
+        g_giControl.taaFeedback = v, keepGi = true;
+    else if (_stricmp(name, "taagamma") == 0) // TAA: the variance box's half width, percent of sigma (100)
+        g_giControl.taaGamma = v, keepGi = true;
+    else if (_stricmp(name, "aadebug") == 0) // the temporal AA's parts off: 1 jitter, 2 motion vectors, 3 depth cut-out, 4 all
+        g_giControl.aaDebug = v, keepGi = true;
+    else if (_stricmp(name, "taastatic") == 0) // TAA: this frame's share on still pixels, percent (5; 0 off)
+        g_giControl.taaStatic = v, keepGi = true;
+    else if (_stricmp(name, "decallog") == 0) // the next frame's blended draws to d3d12.txt
+        g_giControl.decalLog = true, keepGi = true;
+    else if (_stricmp(name, "fullopacity") == 0) // opacity under more than 4 lights kept 1 / the engine's 0
+        g_giControl.fullOpacity = v, keepGi = true;
+    else if (_stricmp(name, "cbufferveg") == 0) // e_cbuffer vs vegetation/sprites: 0 engine, 1 skip veg, 2 skip veg + octree pad, 3 skip nodes
+        g_giControl.cbufferVeg = std::min(std::max(v, 0), 3), keepGi = true;
+    else if (_stricmp(name, "lighthold") == 0) // lights lost at portals held 1 / 0
+        g_giControl.lightHold = v, keepGi = true;
+    else if (_stricmp(name, "lightpick") == 0) // more than 32 lights in view: the most important kept 1 / the engine's 0
+        g_giControl.lightPick = v, keepGi = true;
+    else if (_stricmp(name, "gitest") == 0) // diagnosis: GiControl::giTest
+        g_giControl.giTest = v, keepGi = true;
+    else if (_stricmp(name, "stream") == 0) // the frame / GI streams (CRYMT_CAPTURE_STREAM, CRYMT_GISTREAM) 1 / 0
+        g_giControl.stream = v, keepGi = true;
+    else if (_stricmp(name, "panel") == 0) // the panel shown 1 / 0 (tests hide it)
+        g_giControl.panel = v != 0, keepGi = true;
+    else if (_stricmp(name, "glowaa") == 0) // glow AA: 0 off, 1 temporal clamped, 2 spatial (no trails)
+        g_giControl.glowAa = std::min(std::max(v, 0), 2), keepGi = true;
+    else if (_stricmp(name, "taasharpen") == 0) // TAA: the output's sharpening 0..100 (50)
+        g_giControl.taaSharpen = v, keepGi = true;
+    else if (_stricmp(name, "smaa") == 0) // SMAA 1x 1 / no anti-aliasing 0
+        SetAaMode(v ? kAaSmaa : kAaOff), keepGi = true;
+    else if (_stricmp(name, "suitenv") == 0) // the nanosuit's reflection: x4 x8 x16 x32
+        g_giControl.suitEnv = v >= 32 ? 3 : v >= 16 ? 2 : v >= 8 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "envshape") == 0) // ... the environment BRDF's strength, percent (0 25 50 75 100)
+        g_giControl.envShape = std::min(std::max(v, 0), 100), keepGi = true;
+    else if (_stricmp(name, "cubeownlight") == 0) // the engine cube's light: 0 the main view's GI, 1 its mean, 2 the engine's own
+        g_giControl.envCubeOwnLight = std::max(v, 0), keepGi = true;
+    else if (_stricmp(name, "cubedown") == 0) // its -Z face in its turn 1 / 0
+        g_giControl.envCubeDown = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "envbox") == 0) // the materials' reflections projected on the camera's room 1 / 0
+        g_giControl.envBox = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "cuberoomdist") == 0) // the objects' view distance in the cube in a room, percent (10 = the engine's)
+        g_giControl.envCubeRoomDist = std::min(std::max(v, 1), 400), keepGi = true;
+    else if (_stricmp(name, "matssr") == 0) // SSR on the materials 0 off, 1 on, 2 debug
+        g_giControl.matSsr = v, keepGi = true;
+    else if (_stricmp(name, "matssrstrength") == 0) // ... its strength (0 .. 4)
+        g_giControl.matSsrStrength = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 400), keepGi = true;
+    else if (_stricmp(name, "matssredge") == 0) // ... the hits' fade at the screen's borders, percent (1..40)
+        g_giControl.matSsrEdge = std::min(std::max(v, 1), 40), keepGi = true;
+    else if (_stricmp(name, "matssrsmooth") == 0) // ... rough surfaces' hits smoothed 1 / 0
+        g_giControl.matSsrSmooth = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "matssrenc") == 0) // ... the scene as the cube holds it 1, as on the screen 0
+        g_giControl.matSsrEnc = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "matssrlight") == 0) // B: the materials' reflections without the engine's light factor 1 / 0
+        g_giControl.matSsrLightFree = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "matssrsky") == 0) // the materials' missed rays: the sky from the screen 1 / 0
+        g_giControl.matSsrSky = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "matssrtemp") == 0) // the materials' SSR temporal accumulation + GGX jitter 1 / 0
+        g_giControl.matSsrTemporal = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "matssrfirst") == 0) // the first-person view's stock materials: 0 screen, 1 cube, 2 B, 3 B lifted
+        g_giControl.matSsrFirst = std::min(std::max(v, 0), 3), keepGi = true;
+    else if (_stricmp(name, "glossenv") == 0) // A: Illum's gloss map in the reflection's level 1 / 0
+        g_giControl.glossEnv = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "gilamps") == 0) // tests: how many of the GI's lamps light the voxels
+        g_giControl.giLamps = std::min(std::max(v, 0), kGiLamps), keepGi = true;
+    else if (_stricmp(name, "lightareas") == 0) // lamps in VisAreas: the engine's frame tolerance (2 its own)
+        g_giControl.lightAreas = std::min(std::max(v, 2), 60), keepGi = true;
+    else if (_stricmp(name, "lightportal") == 0) // Test 2 portal-frustum bypass 0 / 1
+        g_giControl.lightPortal = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "lightage") == 0) // Test 3 DLF_THIS_AREA_ONLY age window 8..60
+        g_giControl.lightAge = std::min(std::max(v, 8), 60), keepGi = true;
+    else if (_stricmp(name, "lightcap") == 0) // the 3D engine's lights a frame (0: its own 128)
+        g_giControl.lightCap = std::min(std::max(v, 0), 4096), keepGi = true;
+    else if (_stricmp(name, "masksun") == 0) // tests: 0 the shadow mask's red taken as the sun's everywhere, as before
+        g_giControl.maskSun = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "sssfacet") == 0) // the screen-space shadows' fade on surfaces the sun grazes: the cosine (0: none)
+        g_giControl.sssFacet = std::min(std::max(static_cast<int>(value * 1000.0f + 0.5f), 0), 1000), keepGi = true;
+    else if (_stricmp(name, "sssfirst") == 0) // the screen-space shadows' longer pass for the first-person view 1 / 0
+        g_giControl.sssFirst = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "sssturn") == 0) // tests: their sun turned (azimuth), degrees
+        g_giControl.sssTurn = static_cast<int>(std::lround(value * 10.0f)), keepGi = true;
+    else if (_stricmp(name, "ssslift") == 0) // ... lifted (elevation), degrees
+        g_giControl.sssLift = static_cast<int>(std::lround(value * 10.0f)), keepGi = true;
+    else if (_stricmp(name, "sssplanar") == 0) // the screen-space shadows tell planes from edges 1 / 0 (A/B)
+        g_giControl.sssPlanar = v, keepGi = true;
+    else if (_stricmp(name, "watertest") == 0) // 1: the water's mirrored ray may go below the horizon (A/B)
+        g_giControl.waterTest = v, keepGi = true;
+    else if (_stricmp(name, "waterfarsky") == 0) // the far water's sky: 0 the screen's, 1 the cube's
+        g_giControl.waterFarSky = v, keepGi = true;
+    else if (_stricmp(name, "waterblur") == 0) // the water's SSR blur 0..3
+        g_giControl.waterBlur = std::min(std::max(v, 0), 3), keepGi = true;
+    else if (_stricmp(name, "watershadow") == 0) // sun shadows on water 0..2
+        g_giControl.waterShadow = std::min(std::max(v, 0), 2), keepGi = true;
+    else if (_stricmp(name, "waterfluid") == 0) // interactive ocean fluid 0..5
+        g_giControl.waterFluid = std::min(std::max(v, 0), 5), keepGi = true;
+    else if (_stricmp(name, "waterfluidstr") == 0) // water ripples strength percent 50..200
+        g_giControl.waterFluidStrength = std::min(std::max(v, 50), 200), keepGi = true;
+    else if (_stricmp(name, "waterfluidfoam") == 0) // dynamic wake/ripple foam percent 0..200
+        g_giControl.waterFluidFoam = std::min(std::max(v, 0), 200), keepGi = true;
+    else if (_stricmp(name, "waterfluidsurf") == 0) // shore surf / shoaling waves 0..3
+        g_giControl.waterFluidSurf = std::min(std::max(v, 0), 3), keepGi = true;
+    else if (_stricmp(name, "waterfluidsea") == 0) // sea state 0..3 (auto/calm/windy/storm)
+        g_giControl.waterFluidSea = std::min(std::max(v, 0), 3), keepGi = true;
+    else if (_stricmp(name, "waterfluidrange") == 0) // sim window range 0..4 (32/48/64/96/128 m)
+        g_giControl.waterFluidRange = std::min(std::max(v, 0), 4), keepGi = true;
+    else if (_stricmp(name, "waterfluidvort") == 0) // vorticity swirl percent 0..200
+        g_giControl.waterFluidVort = std::min(std::max(v, 0), 200), keepGi = true;
+    else if (_stricmp(name, "waterfluiddamp") == 0) // wave damping 0..2 (long/normal/fast)
+        g_giControl.waterFluidDamp = std::min(std::max(v, 0), 2), keepGi = true;
+    else if (_stricmp(name, "waterfluidmesh") == 0) // dense 448x640 radial ocean mesh 1/0
+        g_giControl.waterFluidMesh = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "riverstyle") == 0) // rivers & lakes style 0 vanilla, 1 balanced, 2 ocean
+        g_giControl.riverStyle = std::min(std::max(v, 0), 2), keepGi = true;
+    else if (_stricmp(name, "matssrweapon") == 0) // ... the weapon: 0 none, 1 exact, 2 the screen as a probe
+        g_giControl.matSsrWeapon = v, keepGi = true;
+    else if (_stricmp(name, "matssrrough") == 0) // ... the roughness it reaches to (0.1 .. 1)
+        g_giControl.matSsrRough = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 10), 100), keepGi = true;
+    else if (_stricmp(name, "tonemap") == 0) // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy
+        g_giControl.tonemap = v, keepGi = true;
+    else if (_stricmp(name, "tonemapcurve") == 0) // ... its curve: 0 the game's, 1 the operator's own
+        g_giControl.tonemapCurve = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "tonemapexp") == 0) // ... its exposure, times its own (0.25 .. 4)
+        g_giControl.tonemapExposure = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 25), 400), keepGi = true;
+    else if (_stricmp(name, "segmark") == 0) // A/B segment marker (tools/prof/ab_run.ps1): keep GI history and panel state
+        keepGi = true, activateGi = false;
+    else if (_stricmp(name, "cpuopt") == 0) // CPU hot-path + SRV table deduplication (1 default, 0 baseline)
+        g_giControl.cpuOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
+    else if (_stricmp(name, "cpuopt2") == 0) // CPU bundle 2 (1 default, 0 baseline over bundle 1)
+        g_giControl.cpuOpt2 = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
+    else if (_stricmp(name, "rtopt") == 0) // RT engine hot-paths (1 default, 0 baseline over bundles 1+2)
+        g_giControl.rtOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
+    else if (_stricmp(name, "giopt") == 0) // Full GI optimisation (occOnly cones + skip idle L1 with 6-dir): 1 / 0
+        g_giControl.giOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
+    else if (_stricmp(name, "todvox") == 0) // relight off-screen voxels on sun / time-of-day change: 1 / 0
+        g_giControl.todVox = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
+    else if (_stricmp(name, "probeview") == 0) // probe debug view: 0 off, 1..5 cascades 0..4, 6 cascade 0 distances
+        g_giControl.probeView = std::min(std::max(v, 0), 6), keepGi = true, activateGi = false;
+    else if (_stricmp(name, "voxsky") == 0) // voxel sky fill from g_PS_SkyColor 1 / sun*skyFill 0
+        g_giControl.voxSky = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "voxsun") == 0) // voxel sun shadow cascades + coarse march fallback 1 / single level 0
+        g_giControl.voxSun = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "probeleak") == 0) // probe anti-leak (Chebyshev 0.001 + VisArea + relocation reset) 1 / old 0
+        g_giControl.probeLeak = v != 0 ? 1 : 0;
+    else if (_stricmp(name, "voxbounce") == 0) // voxel 2nd bounce from DDGI probes (0..50% or 0..0.5; <0 resets to default)
+    {
+        if (v < 0)
+            g_giControl.voxBounce = -1;
+        else
+        {
+            const int pct = (value > 0.0f && value <= 1.0f) ? static_cast<int>(value * 100.0f + 0.5f) : v;
+            g_giControl.voxBounce = std::min(std::max(pct, 0), 50);
+        }
+        keepGi = true;
+    }
+    else if (_stricmp(name, "gibend") == 0) // giBendTex wind reprojection in gi.hlsl::filter() 1 / 0
+        g_giControl.giBend = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "gileafnorm") == 0) // stable foliage orientation in gi.hlsl::trace() 1 / 0
+        g_giControl.giLeafNorm = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "foliageopacity") == 0) // voxel foliage opacity (5..100% or 0.05..1.0)
+    {
+        const int pct = (value > 0.0f && value <= 1.0f) ? static_cast<int>(value * 100.0f + 0.5f) : v;
+        g_giControl.foliageOpacity = std::min(std::max(pct, 5), 100), keepGi = true;
+    }
+    else if (_stricmp(name, "voxinherit") == 0) // entered voxel cells inherit from level l+1 1 / zero 0
+        g_giControl.voxInherit = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "probeinit") == 0) // new (!valid) probes inherit from c+1 + 1-probe edge margin 1 / 0
+        g_giControl.probeInit = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "matssrspecocc") == 0) // Lagarde cubemap specular occlusion: 0 off, 1 on, 2 strong
+        g_giControl.matSsrSpecOcc = std::min(std::max(v, 0), 2), keepGi = true;
+    else if (_stricmp(name, "envpool") == 0) // LRU pool of VisArea room env probes 1 / cam cube 0
+        g_giControl.envPool = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "envroomgi") == 0) // local DDGI probe GI at fixed room probe center inside cube 1 / old 0
+        g_giControl.envRoomGi = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "envcontact") == 0) // BoxProject contact-hardening mip modulation 1 / off 0
+        g_giControl.envContact = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "voxnormals") == 0) // Stage 2B geometric voxel normals 1 / off 0
+        g_giControl.voxNormals = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "probehires0") == 0) // Stage 2B 14x14 cascade-0 DDGI depth tiles 1 / 8x8 0
+        g_giControl.probeHiRes0 = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "voxcascfix") == 0) // Adaptive cascade cone start/step/self-occ + L3 backfill/projection 1 / old 0
+        g_giControl.voxCascFix = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "ginormbilat") == 0) // Normal-aware bilateral GI filter & upsample 1 / off 0
+        g_giControl.giNormBilat = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "voxterrain") == 0) // CTerrain 256x256 heightmap injection into voxels 1 / off 0
+        g_giControl.voxTerrain = v != 0 ? 1 : 0, keepGi = true;
+    else
+        known = false;
+    if (activateGi)
+        g_giControl.active = true;
+    if (!keepGi) // the GI's history starts over (not for the picture's last steps)
+        g_giControl.resetSerial++;
+    FocusLog("frame %llu: crymt_gictl %s %.3f%s", static_cast<unsigned long long>(g_frame), name, value, known ? "" : " (unknown name)");
+}
+
 void RunTestCommands()
 {
     CommandQueue& q = g_startCommands.text[g_startCommands.next] ? g_startCommands : g_testCommands;
@@ -351,341 +706,13 @@ void RunTestCommands()
         FocusLog("frame %llu: water sky %.2f", static_cast<unsigned long long>(g_frame), g_giControl.waterSky.load());
         return;
     }
-    // crymt_gictl <name> <value> (tests that switch the GI's parts within one run, as the panel does): gi 0/1, gtao 0/1,
-    // contact 0/1/2, probes 0/1/2, geometry 0/1/2, env 0/1, envall 0/1, dirlight 0/1/2, occlusion / bounce (factors),
-    // vfog 0/1/2, vfoggi (factor).
+    // crymt_gictl <name> <value> (shared with IConsole registration below).
     if (_strnicmp(command, "crymt_gictl ", 12) == 0)
     {
         char name[32] = {};
         float value = 0;
         if (sscanf_s(command + 12, "%31s %f", name, static_cast<unsigned>(sizeof(name)), &value) == 2)
-        {
-            const int v = static_cast<int>(value);
-            bool known = true, keepGi = false, activateGi = true;
-            if (_stricmp(name, "gi") == 0)
-                g_giControl.enabled = v != 0;
-            else if (_stricmp(name, "foliagegi") == 0) // leaves: the GI's occlusion times this
-                g_giControl.foliageGi = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 399), keepGi = true;
-            else if (_stricmp(name, "foliagebounce") == 0) // ... its bounce light
-                g_giControl.foliageBounce = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 300), keepGi = true;
-            else if (_stricmp(name, "foliagescatter") == 0) // ... the light scattered among them
-                g_giControl.foliageScatter = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 95), keepGi = true;
-            else if (_stricmp(name, "leafao") == 0) // leaves' AO: 0 GTAO, 1 the engine's SSAO, 2 GTAO in full
-                g_giControl.leafAo = std::min(std::max(v, 0), 3), keepGi = true;
-            else if (_stricmp(name, "leafshade") == 0) // GTAO on leaves in the sun's shadow, percent
-                g_giControl.leafShade = std::min(std::max(v, 0), 100), keepGi = true;
-            else if (_stricmp(name, "leaffar") == 0) // ... far away, percent
-                g_giControl.leafFar = std::min(std::max(v, 0), 100), keepGi = true;
-            else if (_stricmp(name, "gtaofarfrom") == 0) // metres from which GTAO's far weakenings count
-                g_giControl.gtaoFarFrom = std::min(std::max(v, 0), 255), keepGi = true;
-            else if (_stricmp(name, "leafboost") == 0) // GTAO's occlusion on leaves, percent
-                g_giControl.leafBoost = std::min(std::max(v, 0), 250), keepGi = true;
-            else if (_stricmp(name, "gtaofull") == 0) // GTAO at full size 1 / half 0
-                g_giControl.gtaoFull = v ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "gtaohistory") == 0) // GTAO's own history: 0 off, 1 0.5, 2 0.7, 3 0.9 (the AO page's row)
-                g_giControl.gtaoHistory = std::min(std::max(v, 0), 4), keepGi = true; // 4: 0.95 (tests)
-            else if (_stricmp(name, "sssfacetfirst") == 0) // the first-person view's SSS only facing the sun, cosine x 1000 (0 off)
-                g_giControl.sssFacetFirst = std::min(std::max(v, 0), 1000), keepGi = true;
-            else if (_stricmp(name, "sssoldnear") == 0) // the old contact shadows: 1 the first-person view, 2 skin and eyes, 3 both
-                g_giControl.sssOldNear = std::min(std::max(v, 0), 3), keepGi = true;
-            else if (_stricmp(name, "gileafloose") == 0) // the GI filter among leaves: the distances' tolerance x this (0 as for all)
-                g_giControl.giLeafLoose = std::min(std::max(v, 0), 15), keepGi = true;
-            else if (_stricmp(name, "gileaftemporal") == 0) // the GI history's weight on leaves, percent (0 the common one)
-                g_giControl.giLeafTemporal = std::min(std::max(v, 0), 99), keepGi = true;
-            else if (_stricmp(name, "gtaoleafloose") == 0) // GTAO's blur among leaves: the distances' tolerance x this (0 as for all)
-                g_giControl.gtaoLeafLoose = std::min(std::max(v, 0), 15), keepGi = true;
-            else if (_stricmp(name, "gihistrange") == 0) // the GI filter's history by the distances around 1 / 0
-                g_giControl.giHistRange = v ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "gtaorange") == 0) // GTAO's history by the distances around 1 / its own point's 0
-                g_giControl.gtaoRange = v ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "gtaoclamp") == 0) // GTAO's history clamp: the spread x 0.1
-                g_giControl.gtaoClamp = std::min(std::max(v, 1), 200), keepGi = true;
-            else if (_stricmp(name, "aopreset") == 0) // the vegetation's AO: 0 the defaults, 1 as 1a94729 (GiControl.h ApplyAoPreset)
-                ApplyAoPreset(v), keepGi = true;
-            else if (_stricmp(name, "leafcrown") == 0) // leaves' occlusion as the SSAO's: radius x 0.1 GTAO's, 0 GTAO's horizons
-                g_giControl.leafCrown = std::min(std::max(v, 0), 31), keepGi = true;
-            else if (_stricmp(name, "grassao") == 0) // grass occludes the ground in GTAO 1 / 0
-                g_giControl.grassAo = v == 1 ? 100 : std::min(std::max(v, 0), 100), keepGi = true; // percent (1 = 100)
-            else if (_stricmp(name, "gtaofarstr") == 0) // GTAO's strength in its far part, percent
-                g_giControl.gtaoFarStrength = std::min(std::max(v, 0), 100), keepGi = true;
-            else if (_stricmp(name, "gtaotod") == 0) // ... times the level's SSAO amount 1 / 0
-                g_giControl.gtaoTod = v ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "gtaofar") == 0) // GTAO's radius grows by itself every this many metres (0 not)
-                g_giControl.gtaoFar = std::min(std::max(v, 0), 1000), keepGi = true;
-            else if (_stricmp(name, "gtao") == 0)
-                g_giControl.gtao = v;
-            else if (_stricmp(name, "contact") == 0)
-                g_giControl.contact = v;
-            else if (_stricmp(name, "probes") == 0)
-                g_giControl.probes = v > 0 ? 2 : 0;
-            else if (_stricmp(name, "memcheck") == 0) // the replayed draws' memory looked at: 0 none, 1 every 8th draw, 2 all
-                g_giControl.memCheck = v, keepGi = true;
-            else if (_stricmp(name, "geometry") == 0)
-                g_giControl.geometry = v;
-            else if (_stricmp(name, "voxcull") == 0) // the voxel replays of objects outside a level: 1 left out, 0 all, -1 default
-                g_giControl.voxCull = v, keepGi = true;
-            else if (_stricmp(name, "holdkeep") == 0) // objects of recorded commands held across frames: 1, 0 no, -1 default
-                D3DLayerSetHoldKeep(v), keepGi = true;
-            else if (_stricmp(name, "submitdraws") == 0) // draws a command list: N, 0 automatic, -1 default
-                g_giControl.submitDraws = v, keepGi = true;
-            else if (_stricmp(name, "env") == 0)
-                g_giControl.env = v;
-            else if (_stricmp(name, "envall") == 0)
-                g_giControl.envAll = v != 0;
-            else if (_stricmp(name, "dirlight") == 0)
-                g_giControl.dirLight = v;
-            else if (_stricmp(name, "occlusion") == 0)
-                g_giControl.occlusionScale = value;
-            else if (_stricmp(name, "bounce") == 0)
-                g_giControl.bounceScale = value;
-            else if (_stricmp(name, "vfog") == 0) // the GI in the fog: 0 off, 1 on, 2 a zero volume (the engine's fog)
-                g_giControl.vfog = v;
-            else if (_stricmp(name, "vfoggi") == 0) // ... its strength (factor)
-                g_giControl.vfogGi = static_cast<int>(value * 100.0f + 0.5f);
-            else if (_stricmp(name, "vfogout") == 0) // ... its darkening outdoors (factor)
-                g_giControl.vfogOut = static_cast<int>(value * 100.0f + 0.5f);
-            else if (_stricmp(name, "vfogsun") == 0) // ... the sun's shadow maps in it (0..1)
-                g_giControl.vfogSun = static_cast<int>(value * 100.0f + 0.5f);
-            else if (_stricmp(name, "vfoghaze") == 0) // ... the near air's share of light taken (0..0.9)
-                g_giControl.vfogHaze = static_cast<int>(value * 100.0f + 0.5f);
-            else if (_stricmp(name, "vfogsamples") == 0) // ... the sun's shadow samples per cell (1, 4, 8)
-                g_giControl.vfogSamples = v;
-            else if (_stricmp(name, "vfogvolumes") == 0) // local FogVolumes volumetric GI & sun shadows (0..2)
-                g_giControl.vfogVolumes = v;
-            else if (_stricmp(name, "ssms") == 0) // Screen Space Multiple Scattering (1 / 0)
-                g_giControl.ssms = v;
-            else if (_stricmp(name, "ssmsstrength") == 0) // ... intensity factor
-                g_giControl.ssmsStrength = static_cast<int>(value * 100.0f + 0.5f);
-            else if (_stricmp(name, "ssmsradius") == 0) // ... blur radius blend factor (0.3..0.95)
-                g_giControl.ssmsRadius = static_cast<int>(value * 100.0f + 0.5f);
-            else if (_stricmp(name, "probefast") == 0) // GI v2's probes: the faster response (MSME) 1 / 0
-                g_giControl.probeFast = v;
-            else if (_stricmp(name, "farprobes") == 0) // ... the probes' occlusion past 32 m, no cones there 1 / 0
-                g_giControl.farProbes = v;
-            else if (_stricmp(name, "skyocc") == 0) // the cones' occlusion from the sky only 1 / 0
-                g_giControl.skyOcc = v;
-            else if (_stricmp(name, "cellaxes") == 0) // the cones' surface test by the cell read 1 / 0
-                g_giControl.cellAxes = v;
-            else if (_stricmp(name, "pomold") == 0) // the game's parallax occlusion mapping 1 / CryMT's 0
-                g_giControl.pomOld = v;
-            else if (_stricmp(name, "pbrlite") == 0) // PBR-lite's specular AA and Fresnel 1 / 0
-                g_giControl.pbrLite = v, keepGi = true;
-            else if (_stricmp(name, "pbrenv") == 0) // PBR-lite: the environment BRDF and horizon on the reflection 1 / 0
-                g_giControl.pbrEnv = v, keepGi = true;
-            else if (_stricmp(name, "specshadow") == 0) // ... no light's highlight in its shadow 1 / 0
-                g_giControl.specShadow = v, keepGi = true;
-            else if (_stricmp(name, "envsun") == 0) // ... the environment's sun hidden in the sun's shadow 1 / 0
-                g_giControl.envSun = v, keepGi = true;
-            else if (_stricmp(name, "pbrenergy") == 0) // ... Illum's energy conservation of the diffuse 1 / 0
-                g_giControl.pbrEnergy = v, keepGi = true;
-            else if (_stricmp(name, "pbrsmith") == 0) // ... Illum's lights: Smith G and N.L on the highlight 1 / 0
-                g_giControl.pbrSmith = v, keepGi = true;
-            else if (_stricmp(name, "pbrfresnel") == 0) // ... Illum's lights: the Fresnel per light 1 / 0
-                g_giControl.pbrLightFresnel = v, keepGi = true;
-            else if (_stricmp(name, "pbrfiles") == 0) // the .pbr companions' roughness and AO on Illum 1 / 0
-                g_giControl.pbrFiles = v, keepGi = true;
-            else if (_stricmp(name, "truepbr") == 0) // True PBR v2 for .pbr materials 1 / 0
-                g_giControl.truePbr = v ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "skinpbr") == 0) // Pre-integrated skin SSS + dual-lobe GGX 1 / 0
-                g_giControl.skinPbr = v ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "pbremis") == 0) // .pbr emissive (_emis.dds / scalar value) on Illum 1 / 0
-                g_giControl.pbrEmis = v ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "pbremisscale") == 0) // .pbr emissive nits->HDR scale percent (100 = 0.01 HDR/nit)
-                g_giControl.pbrEmisScale = std::min(std::max(v, 0), 2000), keepGi = true;
-            else if (_stricmp(name, "aa") == 0) // the anti-aliasing mode, GiControl.h kAa*: 0 none, 1 SMAA 1x, 2 the game's
-                SetAaMode(v), keepGi = true;      // edge blur, 3 both, 4 DLAA, 5 SMAA's edges, 6 SMAA on the left half
-            else if (_stricmp(name, "taafeedback") == 0) // TAA: the history's share, percent (90)
-                g_giControl.taaFeedback = v, keepGi = true;
-            else if (_stricmp(name, "taagamma") == 0) // TAA: the variance box's half width, percent of sigma (100)
-                g_giControl.taaGamma = v, keepGi = true;
-            else if (_stricmp(name, "aadebug") == 0) // the temporal AA's parts off: 1 jitter, 2 motion vectors, 3 depth cut-out, 4 all
-                g_giControl.aaDebug = v, keepGi = true;
-            else if (_stricmp(name, "taastatic") == 0) // TAA: this frame's share on still pixels, percent (5; 0 off)
-                g_giControl.taaStatic = v, keepGi = true;
-            else if (_stricmp(name, "decallog") == 0) // the next frame's blended draws to d3d12.txt
-                g_giControl.decalLog = true, keepGi = true;
-            else if (_stricmp(name, "fullopacity") == 0) // opacity under more than 4 lights kept 1 / the engine's 0
-                g_giControl.fullOpacity = v, keepGi = true;
-            else if (_stricmp(name, "cbufferveg") == 0) // e_cbuffer vs vegetation/sprites: 0 engine, 1 skip veg, 2 skip veg + octree pad, 3 skip nodes
-                g_giControl.cbufferVeg = std::min(std::max(v, 0), 3), keepGi = true;
-            else if (_stricmp(name, "lighthold") == 0) // lights lost at portals held 1 / 0
-                g_giControl.lightHold = v, keepGi = true;
-            else if (_stricmp(name, "lightpick") == 0) // more than 32 lights in view: the most important kept 1 / the engine's 0
-                g_giControl.lightPick = v, keepGi = true;
-            else if (_stricmp(name, "gitest") == 0) // diagnosis: GiControl::giTest
-                g_giControl.giTest = v, keepGi = true;
-            else if (_stricmp(name, "stream") == 0) // the frame / GI streams (CRYMT_CAPTURE_STREAM, CRYMT_GISTREAM) 1 / 0
-                g_giControl.stream = v, keepGi = true;
-            else if (_stricmp(name, "panel") == 0) // the panel shown 1 / 0 (tests hide it)
-                g_giControl.panel = v != 0, keepGi = true;
-            else if (_stricmp(name, "glowaa") == 0) // glow AA: 0 off, 1 temporal clamped, 2 spatial (no trails)
-                g_giControl.glowAa = std::min(std::max(v, 0), 2), keepGi = true;
-            else if (_stricmp(name, "taasharpen") == 0) // TAA: the output's sharpening 0..100 (50)
-                g_giControl.taaSharpen = v, keepGi = true;
-            else if (_stricmp(name, "smaa") == 0) // SMAA 1x 1 / no anti-aliasing 0
-                SetAaMode(v ? kAaSmaa : kAaOff), keepGi = true;
-            else if (_stricmp(name, "suitenv") == 0) // the nanosuit's reflection: x4 x8 x16 x32
-                g_giControl.suitEnv = v >= 32 ? 3 : v >= 16 ? 2 : v >= 8 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "envshape") == 0) // ... the environment BRDF's strength, percent (0 25 50 75 100)
-                g_giControl.envShape = std::min(std::max(v, 0), 100), keepGi = true;
-            else if (_stricmp(name, "cubeownlight") == 0) // the engine cube's light: 0 the main view's GI, 1 its mean, 2 the engine's own
-                g_giControl.envCubeOwnLight = std::max(v, 0), keepGi = true;
-            else if (_stricmp(name, "cubedown") == 0) // its -Z face in its turn 1 / 0
-                g_giControl.envCubeDown = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "envbox") == 0) // the materials' reflections projected on the camera's room 1 / 0
-                g_giControl.envBox = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "cuberoomdist") == 0) // the objects' view distance in the cube in a room, percent (10 = the engine's)
-                g_giControl.envCubeRoomDist = std::min(std::max(v, 1), 400), keepGi = true;
-            else if (_stricmp(name, "matssr") == 0) // SSR on the materials 0 off, 1 on, 2 debug
-                g_giControl.matSsr = v, keepGi = true;
-            else if (_stricmp(name, "matssrstrength") == 0) // ... its strength (0 .. 4)
-                g_giControl.matSsrStrength = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 0), 400), keepGi = true;
-            else if (_stricmp(name, "matssredge") == 0) // ... the hits' fade at the screen's borders, percent (1..40)
-                g_giControl.matSsrEdge = std::min(std::max(v, 1), 40), keepGi = true;
-            else if (_stricmp(name, "matssrsmooth") == 0) // ... rough surfaces' hits smoothed 1 / 0
-                g_giControl.matSsrSmooth = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "matssrenc") == 0) // ... the scene as the cube holds it 1, as on the screen 0
-                g_giControl.matSsrEnc = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "matssrlight") == 0) // B: the materials' reflections without the engine's light factor 1 / 0
-                g_giControl.matSsrLightFree = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "matssrsky") == 0) // the materials' missed rays: the sky from the screen 1 / 0
-                g_giControl.matSsrSky = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "matssrtemp") == 0) // the materials' SSR temporal accumulation + GGX jitter 1 / 0
-                g_giControl.matSsrTemporal = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "matssrfirst") == 0) // the first-person view's stock materials: 0 screen, 1 cube, 2 B, 3 B lifted
-                g_giControl.matSsrFirst = std::min(std::max(v, 0), 3), keepGi = true;
-            else if (_stricmp(name, "glossenv") == 0) // A: Illum's gloss map in the reflection's level 1 / 0
-                g_giControl.glossEnv = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "gilamps") == 0) // tests: how many of the GI's lamps light the voxels
-                g_giControl.giLamps = std::min(std::max(v, 0), kGiLamps), keepGi = true;
-            else if (_stricmp(name, "lightareas") == 0) // lamps in VisAreas: the engine's frame tolerance (2 its own)
-                g_giControl.lightAreas = std::min(std::max(v, 2), 60), keepGi = true;
-            else if (_stricmp(name, "lightportal") == 0) // Test 2 portal-frustum bypass 0 / 1
-                g_giControl.lightPortal = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "lightage") == 0) // Test 3 DLF_THIS_AREA_ONLY age window 8..60
-                g_giControl.lightAge = std::min(std::max(v, 8), 60), keepGi = true;
-            else if (_stricmp(name, "lightcap") == 0) // the 3D engine's lights a frame (0: its own 128)
-                g_giControl.lightCap = std::min(std::max(v, 0), 4096), keepGi = true;
-            else if (_stricmp(name, "masksun") == 0) // tests: 0 the shadow mask's red taken as the sun's everywhere, as before
-                g_giControl.maskSun = v ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "sssfacet") == 0) // the screen-space shadows' fade on surfaces the sun grazes: the cosine (0: none)
-                g_giControl.sssFacet = std::min(std::max(static_cast<int>(value * 1000.0f + 0.5f), 0), 1000), keepGi = true;
-            else if (_stricmp(name, "sssfirst") == 0) // the screen-space shadows' longer pass for the first-person view 1 / 0
-                g_giControl.sssFirst = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "sssturn") == 0) // tests: their sun turned (azimuth), degrees
-                g_giControl.sssTurn = static_cast<int>(std::lround(value * 10.0f)), keepGi = true;
-            else if (_stricmp(name, "ssslift") == 0) // ... lifted (elevation), degrees
-                g_giControl.sssLift = static_cast<int>(std::lround(value * 10.0f)), keepGi = true;
-            else if (_stricmp(name, "sssplanar") == 0) // the screen-space shadows tell planes from edges 1 / 0 (A/B)
-                g_giControl.sssPlanar = v, keepGi = true;
-            else if (_stricmp(name, "watertest") == 0) // 1: the water's mirrored ray may go below the horizon (A/B)
-                g_giControl.waterTest = v, keepGi = true;
-            else if (_stricmp(name, "waterfarsky") == 0) // the far water's sky: 0 the screen's, 1 the cube's
-                g_giControl.waterFarSky = v, keepGi = true;
-            else if (_stricmp(name, "waterblur") == 0) // the water's SSR blur 0..3
-                g_giControl.waterBlur = std::min(std::max(v, 0), 3), keepGi = true;
-            else if (_stricmp(name, "watershadow") == 0) // sun shadows on water 0..2
-                g_giControl.waterShadow = std::min(std::max(v, 0), 2), keepGi = true;
-            else if (_stricmp(name, "waterfluid") == 0) // interactive ocean fluid 0..5
-                g_giControl.waterFluid = std::min(std::max(v, 0), 5), keepGi = true;
-            else if (_stricmp(name, "waterfluidstr") == 0) // water ripples strength percent 50..200
-                g_giControl.waterFluidStrength = std::min(std::max(v, 50), 200), keepGi = true;
-            else if (_stricmp(name, "waterfluidfoam") == 0) // dynamic wake/ripple foam percent 0..200
-                g_giControl.waterFluidFoam = std::min(std::max(v, 0), 200), keepGi = true;
-            else if (_stricmp(name, "waterfluidsurf") == 0) // shore surf / shoaling waves 0..3
-                g_giControl.waterFluidSurf = std::min(std::max(v, 0), 3), keepGi = true;
-            else if (_stricmp(name, "waterfluidsea") == 0) // sea state 0..3 (auto/calm/windy/storm)
-                g_giControl.waterFluidSea = std::min(std::max(v, 0), 3), keepGi = true;
-            else if (_stricmp(name, "waterfluidrange") == 0) // sim window range 0..4 (32/48/64/96/128 m)
-                g_giControl.waterFluidRange = std::min(std::max(v, 0), 4), keepGi = true;
-            else if (_stricmp(name, "waterfluidvort") == 0) // vorticity swirl percent 0..200
-                g_giControl.waterFluidVort = std::min(std::max(v, 0), 200), keepGi = true;
-            else if (_stricmp(name, "waterfluiddamp") == 0) // wave damping 0..2 (long/normal/fast)
-                g_giControl.waterFluidDamp = std::min(std::max(v, 0), 2), keepGi = true;
-            else if (_stricmp(name, "waterfluidmesh") == 0) // dense 448x640 radial ocean mesh 1/0
-                g_giControl.waterFluidMesh = v ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "riverstyle") == 0) // rivers & lakes style 0 vanilla, 1 balanced, 2 ocean
-                g_giControl.riverStyle = std::min(std::max(v, 0), 2), keepGi = true;
-            else if (_stricmp(name, "matssrweapon") == 0) // ... the weapon: 0 none, 1 exact, 2 the screen as a probe
-                g_giControl.matSsrWeapon = v, keepGi = true;
-            else if (_stricmp(name, "matssrrough") == 0) // ... the roughness it reaches to (0.1 .. 1)
-                g_giControl.matSsrRough = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 10), 100), keepGi = true;
-            else if (_stricmp(name, "tonemap") == 0) // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy
-                g_giControl.tonemap = v, keepGi = true;
-            else if (_stricmp(name, "tonemapcurve") == 0) // ... its curve: 0 the game's, 1 the operator's own
-                g_giControl.tonemapCurve = v ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "tonemapexp") == 0) // ... its exposure, times its own (0.25 .. 4)
-                g_giControl.tonemapExposure = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 25), 400), keepGi = true;
-            else if (_stricmp(name, "segmark") == 0) // A/B segment marker (tools/prof/ab_run.ps1): keep GI history and panel state
-                keepGi = true, activateGi = false;
-            else if (_stricmp(name, "cpuopt") == 0) // CPU hot-path + SRV table deduplication (1 default, 0 baseline)
-                g_giControl.cpuOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
-            else if (_stricmp(name, "cpuopt2") == 0) // CPU bundle 2 (1 default, 0 baseline over bundle 1)
-                g_giControl.cpuOpt2 = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
-            else if (_stricmp(name, "rtopt") == 0) // RT engine hot-paths (1 default, 0 baseline over bundles 1+2)
-                g_giControl.rtOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
-            else if (_stricmp(name, "giopt") == 0) // Full GI optimisation (occOnly cones + skip idle L1 with 6-dir): 1 / 0
-                g_giControl.giOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
-            else if (_stricmp(name, "todvox") == 0) // relight off-screen voxels on sun / time-of-day change: 1 / 0
-                g_giControl.todVox = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
-            else if (_stricmp(name, "probeview") == 0) // probe debug view: 0 off, 1..5 cascades 0..4, 6 cascade 0 distances
-                g_giControl.probeView = std::min(std::max(v, 0), 6), keepGi = true, activateGi = false;
-            else if (_stricmp(name, "voxsky") == 0) // voxel sky fill from g_PS_SkyColor 1 / sun*skyFill 0
-                g_giControl.voxSky = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "voxsun") == 0) // voxel sun shadow cascades + coarse march fallback 1 / single level 0
-                g_giControl.voxSun = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "probeleak") == 0) // probe anti-leak (Chebyshev 0.001 + VisArea + relocation reset) 1 / old 0
-                g_giControl.probeLeak = v != 0 ? 1 : 0;
-            else if (_stricmp(name, "voxbounce") == 0) // voxel 2nd bounce from DDGI probes (0..50% or 0..0.5; <0 resets to default)
-            {
-                if (v < 0)
-                    g_giControl.voxBounce = -1;
-                else
-                {
-                    const int pct = (value > 0.0f && value <= 1.0f) ? static_cast<int>(value * 100.0f + 0.5f) : v;
-                    g_giControl.voxBounce = std::min(std::max(pct, 0), 50);
-                }
-                keepGi = true;
-            }
-            else if (_stricmp(name, "gibend") == 0) // giBendTex wind reprojection in gi.hlsl::filter() 1 / 0
-                g_giControl.giBend = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "gileafnorm") == 0) // stable foliage orientation in gi.hlsl::trace() 1 / 0
-                g_giControl.giLeafNorm = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "foliageopacity") == 0) // voxel foliage opacity (5..100% or 0.05..1.0)
-            {
-                const int pct = (value > 0.0f && value <= 1.0f) ? static_cast<int>(value * 100.0f + 0.5f) : v;
-                g_giControl.foliageOpacity = std::min(std::max(pct, 5), 100), keepGi = true;
-            }
-            else if (_stricmp(name, "voxinherit") == 0) // entered voxel cells inherit from level l+1 1 / zero 0
-                g_giControl.voxInherit = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "probeinit") == 0) // new (!valid) probes inherit from c+1 + 1-probe edge margin 1 / 0
-                g_giControl.probeInit = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "matssrspecocc") == 0) // Lagarde cubemap specular occlusion: 0 off, 1 on, 2 strong
-                g_giControl.matSsrSpecOcc = std::min(std::max(v, 0), 2), keepGi = true;
-            else if (_stricmp(name, "envpool") == 0) // LRU pool of VisArea room env probes 1 / cam cube 0
-                g_giControl.envPool = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "envroomgi") == 0) // local DDGI probe GI at fixed room probe center inside cube 1 / old 0
-                g_giControl.envRoomGi = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "envcontact") == 0) // BoxProject contact-hardening mip modulation 1 / off 0
-                g_giControl.envContact = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "voxnormals") == 0) // Stage 2B geometric voxel normals 1 / off 0
-                g_giControl.voxNormals = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "probehires0") == 0) // Stage 2B 14x14 cascade-0 DDGI depth tiles 1 / 8x8 0
-                g_giControl.probeHiRes0 = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "voxcascfix") == 0) // Adaptive cascade cone start/step/self-occ + L3 backfill/projection 1 / old 0
-                g_giControl.voxCascFix = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "ginormbilat") == 0) // Normal-aware bilateral GI filter & upsample 1 / off 0
-                g_giControl.giNormBilat = v != 0 ? 1 : 0, keepGi = true;
-            else if (_stricmp(name, "voxterrain") == 0) // CTerrain 256x256 heightmap injection into voxels 1 / off 0
-                g_giControl.voxTerrain = v != 0 ? 1 : 0, keepGi = true;
-            else
-                known = false;
-            if (activateGi)
-                g_giControl.active = true;
-            if (!keepGi) // the GI's history starts over (not for the picture's last steps)
-                g_giControl.resetSerial++;
-            FocusLog("frame %llu: crymt_gictl %s %.3f%s", static_cast<unsigned long long>(g_frame), name, value, known ? "" : " (unknown name)");
-        }
+            ApplyGiCtlCommand(name, value);
         return;
     }
     if (_strnicmp(command, "crymt_envcubeclouds ", 20) == 0) // clouds in the engine cube 1 / 0
@@ -1084,6 +1111,26 @@ void CmdPbrScan(void*)
     FocusLog("console: crymt_pbrscan completed");
 }
 
+void CmdGiCtl(void* args)
+{
+    if (!args)
+        return;
+    void* const* const vtbl = *reinterpret_cast<void* const* const*>(args);
+    using GetArgCountFn = int (*)(const void*);
+    using GetArgFn = const char* (*)(const void*, int);
+    const int argc = reinterpret_cast<GetArgCountFn>(vtbl[0])(args);
+    if (argc < 3)
+    {
+        FocusLog("console: crymt_gictl expects <name> <value> (got %d args)", argc);
+        return;
+    }
+    const char* name = reinterpret_cast<GetArgFn>(vtbl[1])(args, 1);
+    const char* valStr = reinterpret_cast<GetArgFn>(vtbl[1])(args, 2);
+    if (!name || !name[0] || !valStr || !valStr[0])
+        return;
+    ApplyGiCtlCommand(name, strtof(valStr, nullptr));
+}
+
 // Register CryMT commands directly with IConsole (slot 29 = AddCommand in Mod SDK IConsole.h / CryAction.dll) so
 // both the game console and Sandbox X (CRYMT_EDITOR=1) recognize them interactively.
 void RegisterCryMTConsoleCommands()
@@ -1098,9 +1145,10 @@ void RegisterCryMTConsoleCommands()
     if (registered.exchange(true, std::memory_order_acq_rel))
         return;
     using AddCommandFn = void (*)(void*, const char*, void (*)(void*), int, const char*);
-    reinterpret_cast<AddCommandFn>((*reinterpret_cast<void* const* const*>(console))[29])(
-        console, "crymt_pbrscan", &CmdPbrScan, 0, "Rescan .pbr companion files (CryMT)");
-    FocusLog("console: registered crymt_pbrscan (console %p, editor=%d)", console, g_editor ? 1 : 0);
+    auto addCmd = reinterpret_cast<AddCommandFn>((*reinterpret_cast<void* const* const*>(console))[29]);
+    addCmd(console, "crymt_pbrscan", &CmdPbrScan, 0, "Rescan .pbr companion files (CryMT)");
+    addCmd(console, "crymt_gictl", &CmdGiCtl, 0, "CryMT live setting: crymt_gictl <name> <value>");
+    FocusLog("console: registered crymt_pbrscan, crymt_gictl (console %p, editor=%d)", console, g_editor ? 1 : 0);
 }
 
 bool PreUpdateTurn(void* framework, bool engineFocus, unsigned int flags)

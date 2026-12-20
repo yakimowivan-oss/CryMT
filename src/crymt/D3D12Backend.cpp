@@ -1384,6 +1384,25 @@ private:
     float m_sssFar = 0;
     bool m_sssSun = false;
     float m_sssTan[2] = {1, 1}; // the view's half angles' tangents
+    // NearCS (near_sss.hlsl): 1P weapon projection, temporal reprojection matrices & denoiser resources.
+    float m_sssWeaponProj[4] = {};
+    bool m_sssWeaponProjValid = false;
+    float m_sssShift[2] = {}, m_sssPrevShift[2] = {};
+    float m_sssSunWorld[3] = {};
+    float m_sssView[16] = {}, m_sssProj[16] = {}, m_sssCamPos[4] = {};
+    float m_sssPrevView[16] = {}, m_sssPrevProj[16] = {}, m_sssPrevCamPos[4] = {};
+    bool m_sssHavePrev = false;
+    ID3D12RootSignature* m_nearSssRoot = nullptr;
+    ID3D12PipelineState* m_nearTracePso = nullptr;
+    ID3D12PipelineState* m_nearTempPso = nullptr;
+    ID3D12PipelineState* m_nearAtrousPso = nullptr;
+    bool m_nearSssFailed = false;
+    TextureCore m_nearRaw{}, m_nearHist[2]{}, m_nearPing[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_nearRawSrv{}, m_nearRawUav{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_nearHistSrv[2]{}, m_nearHistUav[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_nearPingSrv[2]{}, m_nearPingUav[2]{};
+    int m_nearHistIdx = 0;
+    bool m_nearHistValid = false;
     TextureCore* m_zTarget = nullptr;
     uint64_t m_zTargetFrame = ~0ull;
     UINT m_zMaxW = 0, m_zMaxH = 0, m_zPrevW = 0, m_zPrevH = 0; // BindFoliageMask: this frame's largest z-prepass, the last one's
@@ -1433,11 +1452,31 @@ private:
     TextureCore m_vfogParam{}; // the fog pass's parameters (4x1 RGBA32F: the near air, fogVol strength, mark, sun), written by the pass
     D3D12_CPU_DESCRIPTOR_HANDLE m_vfogParamSrv{}, m_vfogParamUav{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_vfogNull3d{}; // a null 3D view: the volume's slot when there is none (reads zero)
-    // The final HDR pass's parameters (UpdatePostParams; the patched HDRFinalScenePS, Settings.cpp kTonemapDecl): 1x1
-    // RGBA32F x the tone mapping (0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy), y its exposure scale, w 4242.
+    // The final HDR pass's parameters (UpdatePostParams; the patched HDRFinalScenePS, Settings.cpp kTonemapDecl): 4x1
+    // RGBA32F: [0] tonemap (mode, exp, ownCurve, 4242), [1] (deband, visorWet, rainTime, 1), [2] (visorSpawn, frameSeed, invW, invH).
     ID3D12Resource* m_postParam = nullptr;
     D3D12_CPU_DESCRIPTOR_HANDLE m_postParamSrv{};
-    float m_postParamLast[4] = {-1, -1, -1, -1};
+    float m_postParamLast[16] = {-1};
+    // Stage 2: dynamic rain state, eye-under-roof readback, and optional 1P Weapon DOF resources.
+    ID3D12Resource* m_eyeRoofRb[3] = {};
+    int m_eyeRoofSlot = 0;
+    bool m_eyeRoofReady[3] = {};
+    float m_eyeUnderRoof = 0.0f;
+    float m_rainWet = 0.0f;
+    float m_visorWet = 0.0f;
+    float m_visorSpawn = 0.0f;
+    double m_rainTimeSec = 0.0;
+    LARGE_INTEGER m_rainLastTick{};
+    float m_giRainCtrlLast[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+    TextureCore* m_sssHwTex = nullptr;
+    uint64_t m_sssHwFrame = ~0ull;
+    TextureCore m_wpnDofTex{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_wpnDofSrv{}, m_wpnDofUav{};
+    ID3D12RootSignature* m_wpnDofRoot = nullptr;
+    ID3D12PipelineState* m_wpnDofPso = nullptr;
+    bool m_wpnDofFailed = false;
+    uint64_t m_wpnDofFrame = ~0ull;
+    TextureCore* m_wpnDofSrc = nullptr;
     // Illum's .pbr emissive pre-baking state (UpdatePbrParams; Settings.cpp CryMT_PbrEmisTex).
     float m_pbrEmisScaleLast = -1.0f;
     uint32_t m_pbrEmisSerialLast = ~0u;
@@ -2322,6 +2361,28 @@ public:
         }
         m_riverObsSdfValid = false;
         m_riverObsSdfAge = 0;
+        auto relObj = [](auto*& p) {
+            if (p)
+            {
+                p->Release();
+                p = nullptr;
+            }
+        };
+        relObj(m_nearRaw.res);
+        for (int i = 0; i < 2; i++)
+        {
+            relObj(m_nearHist[i].res);
+            relObj(m_nearPing[i].res);
+        }
+        relObj(m_nearTracePso);
+        relObj(m_nearTempPso);
+        relObj(m_nearAtrousPso);
+        relObj(m_nearSssRoot);
+        for (int i = 0; i < 3; i++)
+            relObj(m_eyeRoofRb[i]);
+        relObj(m_wpnDofTex.res);
+        relObj(m_wpnDofPso);
+        relObj(m_wpnDofRoot);
         if (m_giTerrain.res)
         {
             m_giTerrain.res->Release();
@@ -3236,9 +3297,9 @@ void Dx12WriteStats(FILE* f, double frames)
     fprintf(f, "  box projection: marks %llu (data written over %llu), written into the materials' cubes %llu, cubes without a free level %llu\n",
             static_cast<unsigned long long>(s.envBoxMarks), static_cast<unsigned long long>(s.envBoxLost),
             static_cast<unsigned long long>(s.envBoxWrites), static_cast<unsigned long long>(s.envBoxNoLevel));
-    fprintf(f, "  screen-space shadows (Bend): made in %llu frames, %.2f dispatches each; frames without the z-prepass target %llu\n",
+    fprintf(f, "  screen-space shadows (Bend): made in %llu frames, %.2f dispatches each; frames without the z-prepass target %llu; NearCS runs %llu\n",
             static_cast<unsigned long long>(s.sssRuns), s.sssRuns ? static_cast<double>(s.sssDispatches) / s.sssRuns : 0.0,
-            static_cast<unsigned long long>(s.sssNoDepth));
+            static_cast<unsigned long long>(s.sssNoDepth), static_cast<unsigned long long>(s.nearSssRuns));
     fprintf(f, "  GI geometry: first-person draws (weapon, hands) left out %.1f per frame\n", s.voxGeomWeapon / frames);
     if (s.voxInjectRuns || s.voxInjectSkipped)
         fprintf(f, "  GI cells from the engine cube's faces (inject): faces %llu (%.2f per frame), skipped (depth and colour sizes differ) %llu\n",

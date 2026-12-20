@@ -3,7 +3,7 @@ Third-party components in the CryMT package
 
 CryMT itself: GNU GPL 3.0 (CryMT-GPL-3.0.txt), with the additional permission described in the
 README of https://github.com/yakimowivan-oss/CryMT. That permission allows combining CryMT with
-the game's binaries, NVIDIA Streamline/DLSS and Microsoft WebView2.
+the game's binaries, NVIDIA Streamline/DLSS, AMD FidelityFX SDK and Microsoft WebView2.
 
 NVIDIA Streamline 2.14.16
   Files:   streamline\sl.interposer.dll, sl.common.dll, sl.dlss.dll

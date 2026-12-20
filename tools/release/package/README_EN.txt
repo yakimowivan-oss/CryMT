@@ -1,29 +1,35 @@
-CryMT v22 for Crysis (2007): multithreaded rendering, DirectX 12, anti-aliasing of your choice, global illumination, water & PBR
-=================================================================================================================================
+CryMT v23 for Crysis (2007): multithreaded rendering, DirectX 12, selectable AA, GI v3, NearCS, PBR & volumetric fog
+====================================================================================================================
 
 What it is
 ----------
-CryMT is a runtime modification of Crysis 1.2.1 (64-bit). It was made by reverse engineering
-the shipped game binaries, without engine source code.
+CryMT is a runtime modification of Crysis 1.2.1 (64-bit, build 6156) and Crysis Wars 1.5
+(64-bit, build 6729). It was made by reverse engineering the shipped game binaries, without
+engine source code.
 
-Bin64\dbghelp.dll loads CryMT.dll whenever Bin64\Crysis.exe starts, and CryMT then changes how
-the engine works, in memory only. No game file is replaced. The exception is the DirectX 12
-modes: they add a Game\zzCryMT.pak with edits to the game's shaders (a small pak without GI,
-the full one with GI).
+Bin64\dbghelp.dll loads CryMT.dll (or CryMT_Wars.dll on Crysis Wars) whenever the game starts,
+and CryMT then changes how the engine works, in memory only. No game file is replaced. The
+exception is the DirectX 12 modes: they add a Game\zzCryMT.pak with edits to the game's
+shaders (a small pak without GI, the full one with GI).
 
   * Multithreading: the renderer runs on its own thread while the main thread builds the next frame.
   * DirectX 12: its own back end instead of D3D10, with pipeline states created ahead of time
     (no first-use stutter).
-  * Anti-aliasing of your choice: NVIDIA DLAA (needs an RTX card), AMD FSR, TAA or SMAA T2x.
-  * Global illumination: bounced light and occlusion from the surroundings (voxels and probes
-    around the camera), GTAO, contact shadows (Bend SSS), lit smoke and dust.
-  * Reflections & PBR: SSR on water and materials, a dynamic environment cube map from the
-    engine (fitted to the room indoors), True PBR v2 (.pbr materials and Skin PBR).
-  * Water & fog: interactive surf and foam simulation (Water Fluid), volumetric fog with GI
-    and sun shadows.
-  * Launcher: ready-made modes, 5 themes, launch arguments, every setting with an explanation,
-    updates, and CryMT Shader SDK v1 support for mods (crymt_mod.ini).
-  * In-game debug menu: press Num/ for 8 tabs of live settings (matches the launcher language).
+  * Anti-aliasing of your choice: NVIDIA DLAA (needs an RTX card), AMD FSR, TAA or SMAA T2x,
+    with separate 1P weapon and world motion vectors (including ADS FOV compensation).
+  * Global illumination (GI v3): bounced light and occlusion from the surroundings (voxels and
+    probes around the camera), GTAO, Micro-Shadowing, contact shadows (Bend SSS with a soft
+    foliage profile and NearCS + denoiser for 1P weapon, faces, flashlight and bright lamps),
+    lit smoke and dust.
+  * Reflections & PBR: unified SSR on water and materials, a dynamic environment cube map with
+    HDR prefiltering (fitted to the room indoors), True PBR v2 (.pbr materials) and Skin PBR.
+  * Water, fog & flora: interactive surf and foam simulation (Ocean & River Fluid), volumetric
+    fog with GI and half-res sun rays (global level fog and FogVolume), debanding for the sky
+    and dark gradients, world-space flora color and wetness variation.
+  * Launcher v2: ready-made modes, 5 themes, launch arguments, every setting with an explanation,
+    updates, CryMT Shader SDK v1 support for mods (crymt_mod.ini), and Sandbox X support.
+  * In-game debug menu: press Num/ for 8 tabs of live settings (matches the launcher language);
+    the crymt_gictl console command is also available.
 
 Requirements
 ------------

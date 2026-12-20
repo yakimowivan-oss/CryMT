@@ -392,10 +392,11 @@
         const VS12* vs;                   // its outputs (the material pixel shader's input)
         int texture;                      // the z-prepass PS's first 2D texture slot, -1 none
         D3D12_GPU_DESCRIPTOR_HANDLE psSrv; // that PS's texture table as applied
-        // The shared default-heap pages of its vertex and index buffers: the replay moves them to GENERIC_READ like a
-        // normal draw (MarkPageRead). Bound without that, a page was promoted implicitly and a later copy into it in
-        // the same list assumed COMMON; or the replay drew from a page left in COPY_DEST (D3D12 debug layer, 2026-11-11).
-        // Dedicated pages are skipped: they are deleted with their buffer, which may happen before the replay.
+        // Default-heap pages of its vertex and index buffers: the replay moves them to GENERIC_READ like a normal
+        // draw (MarkPageRead). Bound without that, a page was promoted implicitly and a later copy into it in the
+        // same list assumed COMMON; or the replay drew from a page left in COPY_DEST (D3D12 debug layer, 2026-11-11,
+        // [538] on dedicated VBs). While ReplayHold is active, Buffer12::Destroy defers freeing dedicated pages until
+        // after the replay, so they are recorded here too; with CRYMT_REPLAYHOLD=0 those draws are skipped.
         BufferPage* pages[17];
         UINT pageCount;
         // The main list it was recorded in. Its constants, dynamic vertices and texture table live in rings that free a
@@ -728,10 +729,17 @@
         memcpy(d.vb, m_vbApplied, d.vbCount * sizeof(D3D12_VERTEX_BUFFER_VIEW));
         d.ib = m_ibApplied;
         d.indexed = indexed;
-        auto notePage = [&d](Buffer12* b) {
+        const bool holdEnabled = ReplayHoldEnabled();
+        bool hasDedicated = false;
+        auto notePage = [&d, holdEnabled, &hasDedicated](Buffer12* b) {
             BufferPage* p = b ? b->Page() : nullptr;
-            if (!p || p->dedicated)
+            if (!p)
                 return;
+            if (p->dedicated && !holdEnabled)
+            {
+                hasDedicated = true;
+                return;
+            }
             for (UINT k = 0; k < d.pageCount; k++)
                 if (d.pages[k] == p)
                     return;
@@ -742,6 +750,11 @@
             notePage(m_vb[i].buffer);
         if (indexed)
             notePage(m_ib);
+        if (hasDedicated)
+        {
+            m_stats.voxGeomSkipped++;
+            return;
+        }
         d.count = count;
         d.instances = instances;
         d.start = start;
@@ -871,11 +884,8 @@
         }
         if (cube && m_cubeDraws.empty())
             RigidInverse(m_passMv, m_cubeToWorld); // the face's eye and axes (its grid and camera-relative positions)
-        if (!m_voxHold)
-        {
+        if (!m_voxHold && ReplayHoldBegin())
             m_voxHold = true;
-            ReplayHoldBegin();
-        }
         (shadow ? m_shadowDraws : cube ? m_cubeDraws : m_voxDraws).push_back(d);
         if (shadow)
             m_stats.voxShadowRecorded++;
