@@ -27,7 +27,51 @@ void CryMTSetupLog(const char* text); // CryMT.cpp
 
 namespace
 {
-// A small JSON reader: objects, arrays, strings (\uXXXX kept as '?'), numbers, true / false / null.
+// A small JSON reader: objects, arrays, strings (UTF-8 \uXXXX and surrogate pairs decoded), numbers, true / false / null.
+inline bool ParseHex4(const char* q, uint32_t& out)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        const unsigned char c = static_cast<unsigned char>(q[i]);
+        v <<= 4;
+        if (c >= '0' && c <= '9')
+            v |= c - '0';
+        else if (c >= 'a' && c <= 'f')
+            v |= c - 'a' + 10;
+        else if (c >= 'A' && c <= 'F')
+            v |= c - 'A' + 10;
+        else
+            return false;
+    }
+    out = v;
+    return true;
+}
+
+inline void AppendUtf8(std::string& s, uint32_t cp)
+{
+    if (cp <= 0x7Fu)
+        s += static_cast<char>(cp);
+    else if (cp <= 0x7FFu)
+    {
+        s += static_cast<char>(0xC0u | (cp >> 6));
+        s += static_cast<char>(0x80u | (cp & 0x3Fu));
+    }
+    else if (cp <= 0xFFFFu)
+    {
+        s += static_cast<char>(0xE0u | (cp >> 12));
+        s += static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        s += static_cast<char>(0x80u | (cp & 0x3Fu));
+    }
+    else if (cp <= 0x10FFFFu)
+    {
+        s += static_cast<char>(0xF0u | (cp >> 18));
+        s += static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+        s += static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+        s += static_cast<char>(0x80u | (cp & 0x3Fu));
+    }
+}
+
 struct Json
 {
     enum Kind { kNull, kBool, kNumber, kString, kArray, kObject } kind = kNull;
@@ -91,12 +135,34 @@ struct JsonReader
             if (c == '\\' && p < end)
             {
                 const char e = *p++;
-                c = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == 'b' ? '\b' : e == 'f' ? '\f' : e;
                 if (e == 'u')
                 {
-                    p = std::min(p + 4, end);
-                    c = '?';
+                    uint32_t hi = 0;
+                    if (end - p < 4 || !ParseHex4(p, hi))
+                    {
+                        ok = false;
+                        break;
+                    }
+                    p += 4;
+                    uint32_t cp = hi;
+                    if (hi >= 0xD800u && hi <= 0xDBFFu)
+                    {
+                        uint32_t lo = 0;
+                        if (end - p >= 6 && p[0] == '\\' && p[1] == 'u' && ParseHex4(p + 2, lo) && lo >= 0xDC00u && lo <= 0xDFFFu)
+                        {
+                            p += 6;
+                            cp = 0x10000u + ((hi - 0xD800u) << 10) + (lo - 0xDC00u);
+                        }
+                        else
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    AppendUtf8(s, cp);
+                    continue;
                 }
+                c = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == 'b' ? '\b' : e == 'f' ? '\f' : e;
             }
             s += c;
         }
@@ -195,8 +261,7 @@ std::string PathKey(const char* path)
 
 using PbrTableKey = std::pair<std::string, bool>; // (albedoKey, isSkin)
 using PbrTable = std::map<PbrTableKey, PbrMaterial>;
-std::shared_ptr<const PbrTable> g_table;
-std::vector<std::shared_ptr<const PbrTable>> g_oldTables; // kept: PbrForTexture's pointers outlive a rescan
+std::shared_ptr<const PbrTable> g_table; // replaced atomically under g_tableLock; old tables free once snapshots drop
 std::mutex g_tableLock;
 std::atomic<bool> g_scanned{false};
 std::atomic<int> g_scanSerial{0};
@@ -294,26 +359,64 @@ std::string MapOf(const Json* j)
 
 void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& materials, int& skipped, int& nonIllum, std::string& firstError)
 {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return;
-    std::string text;
-    DWORD size = GetFileSize(h, nullptr), got = 0;
-    if (size > 0 && size < (4u << 20))
-    {
-        text.resize(size);
-        if (!ReadFile(h, &text[0], size, &got, nullptr) || got != size)
-            text.clear();
-    }
-    CloseHandle(h);
     char file[MAX_PATH] = {};
     WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, file, MAX_PATH, nullptr, nullptr);
-    JsonReader r{text.data(), text.data() + text.size()};
-    const Json root = r.Value();
-    if (!r.ok || root.kind != Json::kObject || root.Str("format") != "sbx-pbr" || root.Num("version", 0) < 1)
+    std::string text;
+    Json root;
+    bool parsedOk = false;
+    bool openFailed = false;
+    for (int attempt = 0; attempt < 3; attempt++)
+    {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            if (GetLastError() == ERROR_SHARING_VIOLATION && attempt < 2)
+            {
+                Sleep(15);
+                continue;
+            }
+            openFailed = true;
+            break;
+        }
+        text.clear();
+        const DWORD size = GetFileSize(h, nullptr);
+        DWORD got = 0;
+        if (size > 0 && size < (4u << 20))
+        {
+            text.resize(size);
+            if (!ReadFile(h, &text[0], size, &got, nullptr) || got != size)
+                text.clear();
+        }
+        CloseHandle(h);
+        if (text.empty())
+        {
+            if (attempt < 2)
+            {
+                Sleep(15);
+                continue;
+            }
+            break;
+        }
+        JsonReader r{text.data(), text.data() + text.size()};
+        root = r.Value();
+        if (r.ok && root.kind == Json::kObject)
+        {
+            parsedOk = true;
+            break;
+        }
+        if (attempt < 2)
+            Sleep(15);
+    }
+    if (openFailed)
     {
         if (firstError.empty())
-            firstError = std::string(file) + (r.ok ? ": not an sbx-pbr file" : ": JSON error");
+            firstError = std::string(file) + ": cannot open";
+        return;
+    }
+    if (!parsedOk || root.Str("format") != "sbx-pbr" || root.Num("version", 0) < 1)
+    {
+        if (firstError.empty())
+            firstError = std::string(file) + (parsedOk ? ": not an sbx-pbr file" : ": JSON error");
         return;
     }
     files++;
@@ -435,8 +538,6 @@ void PbrScan()
     }
     {
         std::lock_guard<std::mutex> guard(g_tableLock);
-        if (g_table)
-            g_oldTables.push_back(g_table);
         g_table = std::move(table);
     }
     g_scanned = true;
@@ -449,21 +550,13 @@ void PbrScan()
     CryMTSetupLog(line);
 }
 
-const PbrMaterial* PbrForTexture(const char* name, bool skin)
+const PbrMaterial* PbrSnapshot::Find(const char* name, bool skin) const
 {
-    if (!name || !*name)
+    if (!owner || !name || !*name)
         return nullptr;
-    if (!g_scanned.load())
-        PbrScan();
-    std::shared_ptr<const PbrTable> table;
-    {
-        std::lock_guard<std::mutex> guard(g_tableLock);
-        table = g_table;
-    }
-    if (!table || table->empty())
-        return nullptr;
+    const auto* table = static_cast<const PbrTable*>(owner.get());
     const auto it = table->find(PbrTableKey{PathKey(name), skin});
-    return it == table->end() ? nullptr : &it->second; // the table is never freed (g_oldTables)
+    return it == table->end() ? nullptr : &it->second;
 }
 
 size_t PbrMaterialCount()
@@ -472,25 +565,47 @@ size_t PbrMaterialCount()
     return g_table ? g_table->size() : 0;
 }
 
-std::vector<const PbrMaterial*> PbrMaterialList(int* serial)
+PbrSnapshot PbrGetSnapshot()
 {
     if (!g_scanned.load())
         PbrScan();
-    std::vector<const PbrMaterial*> list;
-    std::lock_guard<std::mutex> guard(g_tableLock);
-    if (serial)
-        *serial = g_scanSerial.load();
-    if (g_table)
-        for (const auto& kv : *g_table)
-            list.push_back(&kv.second);
-    return list;
+    PbrSnapshot snap;
+    std::shared_ptr<const PbrTable> table;
+    {
+        std::lock_guard<std::mutex> guard(g_tableLock);
+        snap.serial = g_scanSerial.load();
+        table = g_table;
+    }
+    if (table)
+    {
+        snap.list.reserve(table->size());
+        for (const auto& kv : *table)
+            snap.list.push_back(&kv.second);
+        snap.owner = std::move(table);
+    }
+    return snap;
 }
 
 std::wstring PbrFilePath(const std::string& gamePath)
 {
+    if (gamePath.empty())
+        return std::wstring();
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, gamePath.data(), static_cast<int>(gamePath.size()), nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (wlen <= 0)
+    {
+        cp = CP_ACP;
+        wlen = MultiByteToWideChar(cp, 0, gamePath.data(), static_cast<int>(gamePath.size()), nullptr, 0);
+    }
     std::wstring rel;
-    for (char c : gamePath)
-        rel += c == '/' ? L'\\' : static_cast<wchar_t>(static_cast<unsigned char>(c));
+    if (wlen > 0)
+    {
+        rel.resize(static_cast<size_t>(wlen));
+        MultiByteToWideChar(cp, 0, gamePath.data(), static_cast<int>(gamePath.size()), &rel[0], wlen);
+        for (wchar_t& c : rel)
+            if (c == L'/')
+                c = L'\\';
+    }
     std::wstring game, mod;
     {
         std::lock_guard<std::mutex> guard(g_tableLock);

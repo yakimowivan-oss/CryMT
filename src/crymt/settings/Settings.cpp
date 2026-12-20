@@ -2,6 +2,7 @@
 // Patches fragLib.cfi and Terrain.cfx (plus Water/Particles/ShadowMask/MotionBlur/ZPass) from the game's
 // Game\Shaders.pak into Game\zzCryMT.pak and CryMT\paks\*, with small placeholder Textures\CryMT\*.dds.
 #include "ShaderPatcher.h"
+#include "../PakVersion.h"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -319,11 +320,7 @@ pixout_crymb CryMT_MotionBlurPassPS(vert2fragMotionBlur IN)
   pixout_crymb OUT;
   OUT.Color = c.Color;
   float2 cryNow = IN.vVelocity.xy / IN.vVelocity.w;
-#if %_RT_NEAREST
-  const float cryWOff = 2.0;
-#else
-  const float cryWOff = 0.0;
-#endif
+  const float cryWOff = (IN.baseTC.w < -0.5) ? 2.0 : 0.0;
   if (IN.vNormalWS.w > 1e-6)
     OUT.Motion = float4(IN.vNormalWS.xy / IN.vNormalWS.w - cryNow, IN.baseTC.z, 1.0 + cryWOff);
   else
@@ -2458,6 +2455,28 @@ sampler2D CryMT_GISampler = sampler_state
   AddressV = Clamp;
 };
 
+// 16x1 RGBA32F structured runtime flags/parameters (0 sampler slots, no fp16 bit-packing).
+// slot 0: (active, pbrLite, pbrEnvOff, specShadowOn)
+// slot 1: (envSunOn, envCubeFor2D, pbrEnergyOff, pbrSmithOff)
+// slot 2: (pbrLightFresnelOff, truePbrOn, skinPbrOn, microShadowMode)
+// slot 3: (envShapeWeak, suitScale, pomOff, leafAoKeepSsao)
+// slot 4: (rainPuddlesOn, floraVarOn, floraWetOn, rainWet)
+// slot 5: (rainPhase8, giControlMask, giControlStartM, 0)
+Texture2D CryMT_ParamsTex = sampler_state
+{
+  Texture = Textures/CryMT/params.dds;
+  MinFilter = POINT;
+  MagFilter = POINT;
+  MipFilter = POINT;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
+float4 CryMT_Param(int slot)
+{
+  return CryMT_ParamsTex.Load(int3(slot, 0, 0));
+}
+
 // a = share + 2 where CryMT's GI is in effect. Which of the engine's terms it replaces: the top-left texel's a / 2
 // (bits: 1 SSAO, 2 the objects' RAM, 4 their sky amount, 8 TerrainAO, 16 the terrain's vertex AO; its rgb 0). The
 // placeholder (no GI) is 0: everything as the engine has it.
@@ -2495,21 +2514,25 @@ half CryMT_GISpecular(float4 screenProj)
 // Particles.cfi) plus 64 x half the distance (metres) from which the engine's TerrainAO takes over from the GI again.
 float CryMT_GIControl()
 {
-  return floor(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).w * 0.5);
+  float4 p0 = CryMT_Param(0);
+  return p0.x > 0.5 ? CryMT_Param(5).y : 0;
 }
 
 // Whether the GI replaces the engine's term `bit` at this pixel.
 bool CryMT_GIReplaces(float4 screenProj, half bit)
 {
-  float mask = fmod(CryMT_GIControl(), 64);
+  if (CryMT_Param(0).x < 0.5)
+    return false;
+  float mask = CryMT_Param(5).y;
   return CryMT_GIFlags(CryMT_GI(screenProj).w) > 0.5 && fmod(floor(mask / bit), 2) > 0.5;
 }
 
-// How much of a baked term the GI hands back at this distance: none up to the distance in the top-left texel (64 x half
-// of it, metres), all from 2.5 x that on (the GI fades out over the same window). 0: the GI replaces it everywhere.
+// How much of a baked term the GI hands back at this distance (metres in slot 5.z): none up to `start`, all from 2.5 x `start`.
 half CryMT_GIBakedShare(float4 screenProj)
 {
-  float start = floor(CryMT_GIControl() / 64) * 2;
+  if (CryMT_Param(0).x < 0.5)
+    return 0;
+  float start = CryMT_Param(5).z;
   return start > 0 ? saturate((screenProj.w - start) / (1.5 * start)) : 0;
 }
 
@@ -2528,11 +2551,10 @@ half CryMT_GISSAOMix(float4 screenProj, half ssao)
   return CryMT_GIReplaces(screenProj, 1) ? 1 : ssao;
 }
 
-// Leaves keep the engine's SSAO (the top-left texel's green + 2; the panel's "Затенение листвы", default: GTAO left out on
-// them, the user 2026-11-26: flat in leaves against the SSAO).
+// Leaves keep the engine's SSAO (slot 3.w == 1; the panel's "Затенение листвы").
 half CryMT_LeavesSSAOMix(float4 screenProj, half ssao)
 {
-  return tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).g > 1.5 ? ssao : CryMT_GISSAOMix(screenProj, ssao);
+  return (CryMT_Param(0).x > 0.5 && CryMT_Param(3).w > 0.5) ? ssao : CryMT_GISSAOMix(screenProj, ssao);
 }
 
 // A baked occlusion factor (bit: 2 RAM, 4 sky amount, 8 TerrainAO, 16 the terrain's vertex AO), or 1 where the GI
@@ -3099,44 +3121,35 @@ const char* const kPbrLite = R"(// CryMT PBR-lite for the game's own materials, 
 #ifndef CRYMT_PBRLITE_DECL
 #define CRYMT_PBRLITE_DECL
 #if D3D10
-float CryMT_PBRFlags()
-{
-  return floor(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).b + 0.5);
-}
-
+// Structured RGBA32F parameters read directly from CryMT_ParamsTex (no fp16 bit-packing).
 bool CryMT_PBRLiteOff()
 {
-  return fmod(CryMT_PBRFlags(), 2) < 0.5;
+  float4 p0 = CryMT_Param(0);
+  return p0.x < 0.5 || p0.y < 0.5;
 }
 
-// 2D environment maps (sphere-mapped: the weapons) take the engine's cube in their place: the right directions (the 2D
-// map made from the cube mixes up and down), and the materials' SSR can take its part.
+// 2D environment maps (sphere-mapped: the weapons) take the engine's cube in their place.
 bool CryMT_EnvCubeFor2D()
 {
-  return fmod(floor(CryMT_PBRFlags() / 16), 2) > 0.5;
+  return CryMT_Param(0).x > 0.5 && CryMT_Param(1).y > 0.5;
 }
 
-// Whether True PBR v2 (linear HDR IBL + multi-scatter GGX + Burley) is active for .pbr materials (bit 256, crymt_gictl truepbr).
+// Whether True PBR v2 (linear HDR IBL + multi-scatter GGX + Burley) is active for .pbr materials.
 bool CryMT_TruePbrOn()
 {
-  return fmod(floor(CryMT_PBRFlags() / 256), 2) > 0.5;
+  return CryMT_Param(0).x > 0.5 && CryMT_Param(2).y > 0.5;
 }
 
-// Whether Pre-Integrated Skin SSS + Dual-Lobe GGX is active on HumanSkin (bit 512, crymt_gictl skinpbr).
+// Whether Pre-Integrated Skin SSS + Dual-Lobe GGX is active on HumanSkin.
 bool CryMT_SkinPbrOn()
 {
-  return fmod(floor(CryMT_PBRFlags() / 512), 2) > 0.5;
+  return CryMT_Param(0).x > 0.5 && CryMT_Param(2).z > 0.5;
 }
 
 // Analytical Micro-Shadowing mode (Jimenez, SIGGRAPH 2016): 0=OFF, 1=MICRO+GTAO, 2=1P GI WRAP SAFE, 3=1P GI WRAP RAW.
-// Encoded as bits 8|16 in texel (1,0).b of CryMT_GISampler (keeping texel (0,0).b within 11-bit fp16 exact integer range).
 int CryMT_MicroShadowMode()
 {
-  float2 invSz = 1.0 / max(PS_ScreenSize.xy, float2(1.0, 1.0));
-  float4 rc = tex2Dlod(CryMT_GISampler, float4(1.5 * invSz.x, 0.5 * invSz.y, 0, 0));
-  if (rc.a > 0.5)
-    return (int)fmod(floor(rc.b / 8.0 + 0.001), 4.0);
-  return fmod(floor(CryMT_PBRFlags() / 1024), 2) > 0.5 ? 1 : 0;
+  return CryMT_Param(0).x > 0.5 ? (int)(CryMT_Param(2).w + 0.5) : 0;
 }
 
 bool CryMT_MicroShadowOn()
@@ -3155,30 +3168,32 @@ bool CryMT_EnvMapActive()
   return CryMT_EnvCubeFor2D() || CryMT_TruePbrOn() || !CryMT_PBRLiteOff() || CryMT_GIControl() > 0.5;
 }
 
-// Whether a part is off: 2 (the environment's shape) and 32, 64, 128 (Illum's lights) also with all of PBR-lite off; 4
-// and 8 (the specular in shadow, the sun in shade: fixes of the game's look, not PBR) ON only by their own flag
-// (2026-11-18, the user: the MT presets keep the game's look; without the GI's texture every flag reads 0 = the game's).
+// Whether a PBR/fix part is off (bit values kept for call-site compatibility):
+// 2 env shape off, 4 spec in shadow ON, 8 sun env in shadow ON, 32 energy off, 64 Smith off, 128 light Fresnel off.
 bool CryMT_PBROff(float part)
 {
-  float f = CryMT_PBRFlags();
-  bool bit = fmod(floor(f / part), 2) > 0.5;
-  return (part < 3 || part > 31) ? (fmod(f, 2) < 0.5 || bit) : !bit;
+  float4 p0 = CryMT_Param(0);
+  if (p0.x < 0.5)
+    return true;
+  bool pbrOff = p0.y < 0.5;
+  if (part < 2.5) return pbrOff || p0.z > 0.5;
+  if (part < 4.5) return p0.w < 0.5;
+  if (part < 8.5) return CryMT_Param(1).x < 0.5;
+  if (part < 32.5) return pbrOff || CryMT_Param(1).z > 0.5;
+  if (part < 64.5) return pbrOff || CryMT_Param(1).w > 0.5;
+  return pbrOff || CryMT_Param(2).x > 0.5;
 }
 
-// The control texel's red: the environment BRDF's share taken back (0 .. 1: the panel's "Форма отражения" 100 .. 0 %)
-// plus 2 x the nanosuit's reflection level (0 x4, the default: the user, 2026-11-25; 1 x8, 2 x16, 3 x32).
+// The environment BRDF's share taken back (0 .. 1: the panel's "Форма отражения" 100 .. 0 %).
 float CryMT_EnvShapeWeak()
 {
-  float r = tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).r;
-  return saturate(r - 2 * floor(r / 2));
+  return CryMT_Param(0).x > 0.5 ? saturate(CryMT_Param(3).x) : 1.0;
 }
 
-// The nanosuit's reflection strength (the panel's "Отражение нанокостюма": x4 x8 x16 x32, default x4 (the user, x8 until 2026-11-25);
-// the every-material base is 0.04 x 0.35 of the cube at normal view: at x8 the first-person arms gained +1.4 levels on average).
+// The nanosuit's reflection strength (4, 8, 16, 32).
 float CryMT_SuitScale()
 {
-  float bits = floor(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).r / 2);
-  return exp2(fmod(bits, 4) + 2);
+  return CryMT_Param(0).x > 0.5 ? max(CryMT_Param(3).y, 1.0) : 1.0;
 }
 #else
 float CryMT_EnvShapeWeak()
@@ -3565,7 +3580,7 @@ const char* const kPom = R"(// CryMT: parallax occlusion mapping for the terrain
 #if D3D10
 bool CryMT_POMOld()
 {
-  return fmod(tex2Dlod(CryMT_GISampler, float4(0, 0, 0, 0)).g, 2) < 0.5;
+  return CryMT_Param(0).x < 0.5 || CryMT_Param(3).z > 0.5;
 }
 
 
@@ -4127,27 +4142,24 @@ const char* const kClothEnvLevel = R"(
 const char* const kRainPuddleDecl = R"(#ifndef CRYMT_RAIN_PUDDLE_DECL
 #define CRYMT_RAIN_PUDDLE_DECL
 #if D3D10
-float4 CryMT_RainCtrl()
-{
-  float2 invSz = 1.0 / max(PS_ScreenSize.xy, float2(1.0, 1.0));
-  return tex2Dlod(CryMT_GISampler, float4(1.5 * invSz.x, 0.5 * invSz.y, 0, 0));
-}
-
 float CryMT_RainWet()
 {
-  float4 rc = CryMT_RainCtrl();
-  return rc.a > 0.5 ? saturate(rc.r) : 0;
+  return CryMT_Param(0).x > 0.5 ? saturate(CryMT_Param(4).w) : 0;
 }
 
 float CryMT_RainPhase()
 {
-  return CryMT_RainCtrl().g;
+  return CryMT_Param(5).x;
 }
 
 bool CryMT_RainFlag(float bit)
 {
-  float4 rc = CryMT_RainCtrl();
-  return rc.a > 0.5 && fmod(floor(rc.b / bit + 0.001), 2.0) > 0.5;
+  if (CryMT_Param(0).x < 0.5)
+    return false;
+  float4 r = CryMT_Param(4);
+  if (bit < 1.5) return r.x > 0.5;
+  if (bit < 2.5) return r.y > 0.5;
+  return r.z > 0.5;
 }
 
 float CryMT_PudHash21(float2 p)
@@ -6997,6 +7009,8 @@ std::wstring InstallGi()
                             "  float cryF = AvgFogVolumeContrib.x;\n"
                             "  if (AvgFogVolumeContrib.y == -777 && cryF > 0.05)\n"
                             "    OUT.vNormalWS = (OUT.vVelocityPrev - (1 - cryF) * cryVelBase) / cryF;\n"
+                            "  if (AvgFogVolumeContrib.y == -777 && AvgFogVolumeContrib.z > 0.5)\n"
+                            "    OUT.baseTC.w = -abs(OUT.baseTC.w) - 1.0;\n"
                             " #endif\n"
                             "#endif\n"
                             "  return OUT;            \n}\n") &&
@@ -7436,6 +7450,9 @@ std::wstring InstallGi()
     // second 53535353 (the mark); the back end binds a material's _ra.dds in its place.
     std::string pbr = foliage;
     memset(&pbr[132], 0x53, 4);
+    // The RGBA32F structured runtime flags/params placeholder (CryMT_ParamsTex): 2x1, first texel zero (active=0), second 59595959.
+    std::string params = foliage;
+    memset(&params[132], 0x59, 4);
     // Pre-integrated skin LUT placeholder: 2x1, first texel zero, second 7A7A7A7A.
     std::string skinLut = foliage;
     memset(&skinLut[132], 0x7A, 4);
@@ -7503,10 +7520,12 @@ std::wstring InstallGi()
         {"Textures/CryMT/fplus.dds", fplus},
         {"Textures/CryMT/sss.dds", sss},
         {"Textures/CryMT/pbr.dds", pbr},
+        {"Textures/CryMT/params.dds", params},
         {"Textures/CryMT/skinlut.dds", skinLut},
         {"Textures/CryMT/water_foam_lace.dds", foamLace},
         {"Textures/CryMT/water_foam_bubbles.dds", foamBubbles}};
     AppendCryMtSdkHeaders(fullEntries, true);
+    fullEntries.push_back({kCrymtPakManifestName, CrymtFormatPakManifest("full", CrymtHashPakEntries(fullEntries))});
     if (!WriteStoredZip(pak, fullEntries))
         return T(L"не удалось записать Game\\zzCryMT.pak", L"could not write Game\\zzCryMT.pak");
     // The presets' paks (the user, 2026-11-18: the presets other than Full keep the game's own shaders); the loader
@@ -7545,6 +7564,7 @@ std::wstring InstallGi()
         {"Textures/CryMT/foliage.dds", foliage},
         {"Textures/CryMT/sss.dds", sss}};
     AppendCryMtSdkHeaders(liteEntries, false);
+    liteEntries.push_back({kCrymtPakManifestName, CrymtFormatPakManifest("dlaa", CrymtHashPakEntries(liteEntries))});
     if (!liteOk || !WriteStoredZip(paks + L"\\zzCryMT_dlaa.pak", liteEntries))
         DeleteFileW((paks + L"\\zzCryMT_dlaa.pak").c_str()); // the loader then gives DLAA the whole pak
     std::vector<std::pair<std::string, std::string>> sdkEntries;
@@ -7560,12 +7580,15 @@ std::wstring InstallGi()
     return {};
 }
 
-void RemoveGi()
+void RemoveGi(bool removePaksCache)
 {
-    // The presets' paks the loader takes from (DbgHelpProxy PlacePak).
-    DeleteFileW((g_dir + L"paks\\" + kPak).c_str());
-    DeleteFileW((g_dir + L"paks\\zzCryMT_dlaa.pak").c_str());
-    DeleteFileW((g_dir + L"paks\\zzCryMT_sdk.pak").c_str());
+    if (removePaksCache)
+    {
+        // The presets' paks the loader takes from (DbgHelpProxy PlacePak).
+        DeleteFileW((g_dir + L"paks\\" + kPak).c_str());
+        DeleteFileW((g_dir + L"paks\\zzCryMT_dlaa.pak").c_str());
+        DeleteFileW((g_dir + L"paks\\zzCryMT_sdk.pak").c_str());
+    }
     if (!Exists(g_game + L"Game\\" + kPlaceholder) && !Exists(g_game + L"Game\\" + kPak))
         return;
     DeleteFileW((g_game + L"Game\\" + kPak).c_str());
@@ -7593,10 +7616,10 @@ std::wstring CryMTInstallGiShaders(const std::wstring& dir, const std::wstring& 
     return err;
 }
 
-void CryMTRemoveGiShaders(const std::wstring& dir, const std::wstring& game)
+void CryMTRemoveGiShaders(const std::wstring& dir, const std::wstring& game, bool removePaksCache)
 {
     std::lock_guard<std::mutex> lock(g_shaderMutex);
     g_dir = dir;
     g_game = game;
-    RemoveGi();
+    RemoveGi(removePaksCache);
 }

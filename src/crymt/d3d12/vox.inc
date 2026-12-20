@@ -397,7 +397,7 @@
         // same list assumed COMMON; or the replay drew from a page left in COPY_DEST (D3D12 debug layer, 2026-11-11,
         // [538] on dedicated VBs). While ReplayHold is active, Buffer12::Destroy defers freeing dedicated pages until
         // after the replay, so they are recorded here too; with CRYMT_REPLAYHOLD=0 those draws are skipped.
-        BufferPage* pages[17];
+        BufferPage* pages[32];
         UINT pageCount;
         // The main list it was recorded in. Its constants, dynamic vertices and texture table live in rings that free a
         // list's part once the GPU finished that list; a ring running full submits, waits and frees mid-frame. The replay
@@ -750,6 +750,11 @@
             notePage(m_vb[i].buffer);
         if (indexed)
             notePage(m_ib);
+        const StageState& st = m_stage[kVS];
+        memcpy(d.cb, st.cbApplied, sizeof(d.cb));
+        for (UINT i = 0; i < kRootCbSlots[kVS]; i++)
+            if (d.cb[i] && st.cb[i])
+                notePage(st.cb[i]);
         if (hasDedicated)
         {
             m_stats.voxGeomSkipped++;
@@ -779,8 +784,6 @@
         // The material's colour from its diffuse map (the dissolve variant reads only its noise texture: none then).
         d.texture = m_ps && m_ps->diffuseSlot >= 0 && m_stage[kPS].srvTable.ptr ? m_ps->diffuseSlot : -1;
         d.psSrv = m_stage[kPS].srvTable;
-        const StageState& st = m_stage[kVS];
-        memcpy(d.cb, st.cbApplied, sizeof(d.cb));
         if (MemLook())
         {
             for (UINT i = 0; i < d.vbCount; i++)
@@ -1670,8 +1673,10 @@
         {
             D3D12_VERTEX_BUFFER_VIEW zeroVb[16]{};
             m_list->IASetVertexBuffers(0, appliedVbCount, zeroVb);
-            m_vbAppliedEnd = 0;
         }
+        memset(m_vbApplied, 0, sizeof(m_vbApplied));
+        m_vbAppliedEnd = 0;
+        m_ibApplied = {};
         m_psoApplied = nullptr; // RunGi ends with RestoreListState (the cube's face: its "end" mark calls it)
     }
 

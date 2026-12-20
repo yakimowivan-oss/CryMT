@@ -1,5 +1,6 @@
 // PBR companions (.pbr, Sandbox X's importer): see Pbr.cpp.
 #pragma once
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -38,14 +39,20 @@ inline bool PbrHasEmissive(const PbrMaterial& m)
 // Canonical lookup key for a game texture path (lower case, '/' slashes, no leading "./" or '/', no extension).
 std::string PbrTextureKey(const char* name);
 
+// RAII snapshot of the current .pbr table; keeps the backing table alive until destroyed (no unbounded g_oldTables leak).
+struct PbrSnapshot
+{
+    std::shared_ptr<const void> owner;
+    std::vector<const PbrMaterial*> list;
+    int serial = 0;
+    const PbrMaterial* Find(const char* name, bool skin = false) const;
+};
+
 // Finds the .pbr files under Game\Objects and the active mod's Game\Objects and replaces the table. Called at a level load
 // and by crymt_pbrscan (an editor import while it runs); the first lookup scans when nothing has.
 void PbrScan();
-// The .pbr material whose albedo map is this texture (a game path in any case, slashes and extension), or null. The
-// pointer stays valid for the run (replaced tables are kept).
-const PbrMaterial* PbrForTexture(const char* name, bool skin = false);
 size_t PbrMaterialCount();
-// Every material of the current table (pointers valid for the run), and a serial that changes at each scan.
-std::vector<const PbrMaterial*> PbrMaterialList(int* serial);
+// Returns a thread-safe snapshot of the current table and a serial that changes at each scan.
+PbrSnapshot PbrGetSnapshot();
 // A game path of a .pbr (its maps) as a file: the active mod's Game folder first, then the game's; empty when neither has it.
 std::wstring PbrFilePath(const std::string& gamePath);

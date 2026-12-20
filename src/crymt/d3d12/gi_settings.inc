@@ -502,20 +502,21 @@
         {
             m_giResetSerial = g_giControl.resetSerial;
             m_giReset = true;
+            m_paramsFrame = ~0ull;
         }
         g.on = b.on && g_giControl.enabled;
         if (g.on && !wasOn)
         {
             m_giReset = true; // the history is from before
             m_giFullZeroed = false;
+            m_paramsFrame = ~0ull;
         }
         if (wasOn && !g.on && !m_giSrv)
         {
-            m_giCpu = {}; // shaders see the placeholder until RunGiControlOnly binds the zeroed control texel
+            m_giCpu = {}; // shaders see the placeholder until GI turns back on
             m_giFullZeroed = false;
-            m_giCtrlTruePbr = false;
-            m_giCtrlFrame = ~0ull;
-            m_giCtrlLast[0] = -1.0f;
+            m_paramsFrame = ~0ull;
+            m_paramsTruePbr = false;
         }
         g.occStrength = b.occStrength * occlusion; // Num4 / Num7: where there is cover above (Strengthen), not everywhere
         g.voxelStrength = b.voxelStrength * bounce;
@@ -672,6 +673,9 @@
         TextureCore* color = colorOverride ? colorOverride : (m_rtv[0] && m_rtv[0]->info && !m_rtv[0]->info->buffer ? static_cast<TextureCore*>(m_rtv[0]->info) : nullptr);
         TextureCore* depth = depthOverride ? depthOverride : (m_dsv && m_dsv->info && !m_dsv->info->buffer ? static_cast<TextureCore*>(m_dsv->info) : nullptr);
         if (!Gi().on || !GiSolidFill() || !info || !info->valid || !color || !depth)
+            return;
+        if (::CryMTIsEditor() && g_screenWidth.load() >= 640 && g_screenHeight.load() >= 360 &&
+            (color->width < 640 || color->height < 360))
             return;
         if (depth->width < color->width || depth->height < color->height || color->samples != 1 || depth->samples != 1 ||
             !EnsureGi(color->width, color->height, color->format))

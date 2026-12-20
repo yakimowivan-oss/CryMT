@@ -48,6 +48,13 @@ std::vector<uint8_t> g_out;      // block number -> handed out (under g_lock)
 SRWLOCK g_lock = SRWLOCK_INIT;
 bool g_active;
 std::atomic<int64_t> g_inUse, g_peak, g_allocs, g_frees, g_missed, g_commitFailed;
+std::atomic<int64_t> g_soundAllocs, g_soundFrees;
+using StdMallocFn = void*(__cdecl*)(size_t);
+using StdFreeFn = void(__cdecl*)(void*);
+using StdReallocFn = void*(__cdecl*)(void*, size_t);
+StdMallocFn g_soundOrigMalloc;
+StdFreeFn g_soundOrigFree;
+StdReallocFn g_soundOrigRealloc;
 
 using MallocFn = void*(__cdecl*)(size_t, size_t&);
 using ReallocFn = void*(__cdecl*)(void*, size_t, size_t&);
@@ -173,12 +180,12 @@ void Give(ptrdiff_t index)
 }
 } // namespace
 
-bool Init()
+bool Init(size_t defaultMb)
 {
     if (g_active)
         return !g_blocks.empty();
     wchar_t text[16] = {};
-    size_t want = GetEnvironmentVariableW(L"CRYMT_SAFEPOOL_MB", text, 16) ? static_cast<size_t>(_wtoi(text)) : 2048;
+    size_t want = GetEnvironmentVariableW(L"CRYMT_SAFEPOOL_MB", text, 16) ? static_cast<size_t>(_wtoi(text)) : defaultMb;
     want = std::min<size_t>(want, 3 * 1024) << 20;
     for (uintptr_t at = 0x40000000; at + kPiece <= 0x100000000ull && want; at += kPiece)
     {
@@ -355,6 +362,129 @@ bool ExportFromExe()
     return reinterpret_cast<uint8_t*>(GetProcAddress(reinterpret_cast<HMODULE>(base), "CryMalloc")) == region;
 }
 
+void* __cdecl SoundMalloc(size_t size)
+{
+    if (size == kBlock)
+        if (void* p = Take())
+        {
+            g_soundAllocs++;
+            return p;
+        }
+    return g_soundOrigMalloc(size);
+}
+
+void __cdecl SoundFree(void* p)
+{
+    if (p)
+    {
+        const ptrdiff_t i = OurBlock(p);
+        if (i >= 0)
+        {
+            Give(i);
+            g_soundFrees++;
+            return;
+        }
+    }
+    g_soundOrigFree(p);
+}
+
+void* __cdecl SoundRealloc(void* p, size_t size)
+{
+    if (!p && size == kBlock)
+        return SoundMalloc(size);
+    if (p)
+    {
+        const ptrdiff_t i = OurBlock(p);
+        if (i >= 0)
+        {
+            if (size == 0)
+            {
+                Give(i);
+                g_soundFrees++;
+                return nullptr;
+            }
+            if (size == kBlock)
+                return p;
+            void* n = g_soundOrigMalloc(size);
+            if (n)
+            {
+                memcpy(n, p, std::min(size, kBlock));
+                Give(i);
+                g_soundFrees++;
+            }
+            return n;
+        }
+    }
+    return g_soundOrigRealloc(p, size);
+}
+
+// Wars 6729 CrySoundSystem.dll (TimeDateStamp 0x49D158CD) calls MSVCR80!malloc(0x80000) directly at RVA +0x250D
+// bypassing CryMalloc and truncating the slab pointer to 32 bits (crash at +0x3934 when allocated above 4 GB).
+int HookSoundSystemIat(uintptr_t base)
+{
+    wchar_t v[8] = {};
+    if (!base || (GetEnvironmentVariableW(L"CRYMT_MEMFIX", v, 8) && wcscmp(v, L"0") == 0))
+        return 0;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+        return 0;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.TimeDateStamp != 0x49D158CD)
+        return 0;
+    if (!g_active)
+        Init(256);
+    if (g_blocks.empty())
+        return 0;
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress)
+        return 0;
+    int hooked = 0;
+    for (auto* imp = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress); imp->Name; imp++)
+    {
+        if (_stricmp(reinterpret_cast<const char*>(base + imp->Name), "MSVCR80.dll") != 0 || !imp->OriginalFirstThunk)
+            continue;
+        const auto* names = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + imp->OriginalFirstThunk);
+        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + imp->FirstThunk);
+        for (; names->u1.AddressOfData; names++, iat++)
+        {
+            if (IMAGE_SNAP_BY_ORDINAL64(names->u1.Ordinal))
+                continue;
+            const auto* byName = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + names->u1.AddressOfData);
+            const char* fn = reinterpret_cast<const char*>(byName->Name);
+            ULONGLONG replacement = 0;
+            if (strcmp(fn, "malloc") == 0)
+            {
+                if (!g_soundOrigMalloc)
+                    g_soundOrigMalloc = reinterpret_cast<StdMallocFn>(iat->u1.Function);
+                replacement = reinterpret_cast<ULONGLONG>(&SoundMalloc);
+            }
+            else if (strcmp(fn, "free") == 0)
+            {
+                if (!g_soundOrigFree)
+                    g_soundOrigFree = reinterpret_cast<StdFreeFn>(iat->u1.Function);
+                replacement = reinterpret_cast<ULONGLONG>(&SoundFree);
+            }
+            else if (strcmp(fn, "realloc") == 0)
+            {
+                if (!g_soundOrigRealloc)
+                    g_soundOrigRealloc = reinterpret_cast<StdReallocFn>(iat->u1.Function);
+                replacement = reinterpret_cast<ULONGLONG>(&SoundRealloc);
+            }
+            if (!replacement)
+                continue;
+            if (iat->u1.Function != replacement)
+            {
+                DWORD old = 0;
+                VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), PAGE_READWRITE, &old);
+                iat->u1.Function = replacement;
+                VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), old, &old);
+            }
+            hooked++;
+        }
+    }
+    return hooked;
+}
+
 void WriteStats(FILE* f)
 {
     if (!g_active)
@@ -369,5 +499,8 @@ void WriteStats(FILE* f)
                "handed out %lld, returned %lld, missed the pool %lld, commit failed %lld\n",
             g_blocks.size() * kBlock >> 20, g_ranges.size(), static_cast<unsigned long long>(g_ranges.front().base), g_inUse.load(), g_peak.load(),
             g_allocs.load(), g_frees.load(), g_missed.load(), g_commitFailed.load());
+    if (g_soundAllocs.load() > 0)
+        fprintf(f, "  CrySoundSystem (Wars 6729) 0x80000 blocks: allocs %lld, frees %lld\n",
+                g_soundAllocs.load(), g_soundFrees.load());
 }
 } // namespace memfix

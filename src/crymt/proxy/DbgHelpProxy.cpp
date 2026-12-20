@@ -11,6 +11,7 @@
 
 #include "Background.h"
 #include "DbgHelpExports.h"
+#include "../PakVersion.h"
 
 extern "C" {
 void* g_dbghelp[kDbgHelpExports];
@@ -163,8 +164,9 @@ void PlacePak(const std::wstring& root, PakWant want, const std::wstring& modNam
             DeleteFileW(modLive.c_str());
     };
     const bool hasLive = FileExists(live);
-    // A whole pak in Game\ without its copy here (installed by an older CryMTSettings): it becomes the copy.
-    if (hasLive && !FileExists(full) && !(FileExists(dlaa) && SameFile(live, dlaa)))
+    // A valid whole pak in Game\ without its copy here (installed by an older CryMTSettings): it becomes the copy.
+    if (hasLive && !FileExists(full) && !(FileExists(dlaa) && SameFile(live, dlaa)) &&
+        CrymtCheckStoredZipPak(live, "full").ok)
     {
         CreateDirectoryW(dir.c_str(), nullptr);
         CopyFileW(live.c_str(), full.c_str(), TRUE);
@@ -307,7 +309,8 @@ void LoadCryMT(HMODULE self)
     const std::wstring tool = FileExists(dir + L"CryMTLauncher.exe") ? (dir + L"CryMTLauncher.exe")
                             : FileExists(dir + L"CryMTSettings.exe") ? (dir + L"CryMTSettings.exe")
                                                                      : std::wstring();
-    const bool needLivePak = pakWanted && !FileExists(root + L"Game\\zzCryMT.pak");
+    const char* wantKind = pakWant == kPakFull ? "full" : pakWant == kPakDlaa ? "dlaa" : "";
+    const bool needLivePak = pakWanted && !CrymtCheckStoredZipPak(root + L"Game\\zzCryMT.pak", wantKind).ok;
     const bool needSdkPak = pakWant == kPakFull && modSdk && !FileExists(root + L"CryMT\\paks\\zzCryMT_sdk.pak");
     if ((needLivePak || needSdkPak) &&
         !(GetEnvironmentVariableW(L"CRYMT_PAK_RESTORE", restore, 8) && wcscmp(restore, L"0") == 0) &&
@@ -327,7 +330,7 @@ void LoadCryMT(HMODULE self)
         }
         if (placePak)
             PlacePak(root, pakWant, modName, modSdk); // the install leaves the whole pak in Game\: DLAA takes its own
-        const bool back = GetFileAttributesW((root + L"Game\\zzCryMT.pak").c_str()) != INVALID_FILE_ATTRIBUTES;
+        const bool back = !pakWanted || CrymtCheckStoredZipPak(root + L"Game\\zzCryMT.pak", wantKind).ok;
         SetEnvironmentVariableW(L"CRYMT_PAK_RESTORED", back ? L"1" : L"0");
     }
     // The Full preset's quality switches (the launcher's card, 2026-11-14): [CryMT] GIQuality high = the probes' light

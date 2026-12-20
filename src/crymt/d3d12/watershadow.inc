@@ -73,7 +73,7 @@
     void RunWaterShadow()
     {
         const auto* rt = m_rtv[0] ? static_cast<const TextureCore*>(m_rtv[0]->info) : nullptr;
-        if (!rt || rt->width != m_giFullW || rt->height != m_giFullH || !SceneColourLike(m_rtv[0]->info))
+        if (!SyncMainSceneForEffect(rt))
             return;
         m_waterShadowTriedFrame = m_frame;
         const GiSettings& s = Gi();

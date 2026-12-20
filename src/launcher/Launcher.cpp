@@ -45,6 +45,7 @@
 #include "WebView2.h"
 #include "UpdateKey.h"
 #include "ShaderPatcher.h"
+#include "../crymt/PakVersion.h"
 
 namespace
 {
@@ -707,12 +708,78 @@ DWORD RunWait(std::wstring cmd)
     return code;
 }
 
-// Shaders (in-process GI pak install/remove; an unchanged pak is not rewritten), then the game.
-void Play(bool gi, const std::wstring& args, const std::wstring& after)
+bool SamePakBytes(const std::wstring& a, const std::wstring& b)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa{}, fb{};
+    if (!GetFileAttributesExW(a.c_str(), GetFileExInfoStandard, &fa) || !GetFileAttributesExW(b.c_str(), GetFileExInfoStandard, &fb) ||
+        fa.nFileSizeLow != fb.nFileSizeLow || fa.nFileSizeHigh != fb.nFileSizeHigh || fa.nFileSizeHigh)
+        return false;
+    return ReadAll(a) == ReadAll(b);
+}
+
+// pakMode: 0 = stock shaders (keep CryMT\paks\* cache intact), 1 = full GI pak, 2 = small AA pak (DLAA/FSR/TAA/SMAA T2x).
+std::wstring EnsureShadersForMode(int pakMode, bool ru)
+{
+    if (pakMode == 0)
+    {
+        CryMTRemoveGiShaders(g_dir, g_game, false);
+        return {};
+    }
+    const std::wstring paksDir = g_dir + L"paks\\";
+    const std::wstring fullPak = paksDir + L"zzCryMT.pak";
+    const std::wstring dlaaPak = paksDir + L"zzCryMT_dlaa.pak";
+    const std::wstring livePak = g_game + L"Game\\zzCryMT.pak";
+    if (pakMode == 2)
+    {
+        if (!CrymtCheckStoredZipPak(dlaaPak, "dlaa").ok)
+        {
+            const std::wstring err = CryMTInstallGiShaders(g_dir, g_game, ru);
+            if (!err.empty())
+                return err;
+        }
+        const std::wstring& src = Exists(dlaaPak) ? dlaaPak : fullPak;
+        if (Exists(src) && (!Exists(livePak) || !SamePakBytes(livePak, src)))
+        {
+            if (!CopyFileW(src.c_str(), livePak.c_str(), FALSE))
+                return T(L"не удалось скопировать ", L"could not copy ") + livePak;
+        }
+        return {};
+    }
+    return CryMTInstallGiShaders(g_dir, g_game, ru);
+}
+
+void RebuildPaksAfterUpdate(bool launcherChanged)
+{
+    const std::wstring livePak = g_game + L"Game\\zzCryMT.pak";
+    const std::wstring paksDir = g_dir + L"paks\\";
+    const std::wstring fullPak = paksDir + L"zzCryMT.pak";
+    const std::wstring dlaaPak = paksDir + L"zzCryMT_dlaa.pak";
+    const std::wstring sdkPak = paksDir + L"zzCryMT_sdk.pak";
+    const bool hadLive = Exists(livePak);
+    const bool hadDlaaLive = hadLive && strcmp(CrymtCheckStoredZipPak(livePak, "dlaa").foundKind, "dlaa") == 0;
+    const bool hadAny = hadLive || Exists(fullPak) || Exists(dlaaPak) || Exists(sdkPak);
+    if (!hadAny)
+        return;
+    DeleteFileW(livePak.c_str());
+    DeleteFileW(fullPak.c_str());
+    DeleteFileW(dlaaPak.c_str());
+    DeleteFileW(sdkPak.c_str());
+    if (launcherChanged)
+        RunWait(L"\"" + g_dir + L"CryMTLauncher.exe\" --gi-install");
+    else
+        CryMTInstallGiShaders(g_dir, g_game, !g_en);
+    if (!hadLive)
+        DeleteFileW(livePak.c_str());
+    else if (hadDlaaLive && Exists(dlaaPak))
+        CopyFileW(dlaaPak.c_str(), livePak.c_str(), FALSE);
+}
+
+// Shaders (in-process GI/AA pak install or live removal preserving cache; unchanged pak is not rewritten), then the game.
+void Play(int pakMode, const std::wstring& args, const std::wstring& after)
 {
     const bool ru = !g_en;
-    std::thread([gi, ru, args, after] {
-        std::wstring error = gi ? CryMTInstallGiShaders(g_dir, g_game, ru) : (CryMTRemoveGiShaders(g_dir, g_game), std::wstring{});
+    std::thread([pakMode, ru, args, after] {
+        std::wstring error = EnsureShadersForMode(pakMode, ru);
         if (error.empty())
         {
             const std::wstring bin = g_game + L"Bin64";
@@ -786,10 +853,10 @@ bool LoadInto(HANDLE process, const std::wstring& path, std::wstring& error)
 // game, then the editor starts suspended with CRYMT_EDITOR=1 in its environment and gets Bin64\dbghelp.dll loaded
 // before it runs (EditorLauncher does not load it from Bin64 itself); the loader then starts CryMT with the editor's
 // settings (no pause on focus loss, no save hooks, no borderless window). Ordinary starts of the editor stay stock.
-void Editor(bool gi, bool crymt, const std::wstring& args, const std::wstring& after)
+void Editor(int pakMode, bool crymt, const std::wstring& args, const std::wstring& after)
 {
     const bool ru = !g_en;
-    std::thread([gi, ru, crymt, args, after] {
+    std::thread([pakMode, ru, crymt, args, after] {
         std::wstring error;
         const std::wstring bin = g_game + L"Bin64";
         const std::wstring exe = bin + (Exists(bin + L"\\EditorLauncher.exe") ? L"\\EditorLauncher.exe" : L"\\Editor.exe");
@@ -797,10 +864,8 @@ void Editor(bool gi, bool crymt, const std::wstring& args, const std::wstring& a
             error = T(L"нет Bin64\\Editor.exe (редактор ставится с Crysis Mod SDK)", L"no Bin64\\Editor.exe (the editor comes with the Crysis Mod SDK)");
         else if (crymt && !Exists(bin + L"\\dbghelp.dll"))
             error = T(L"нет Bin64\\dbghelp.dll (загрузчик CryMT)", L"no Bin64\\dbghelp.dll (the CryMT loader)");
-        else if (gi)
-            error = CryMTInstallGiShaders(g_dir, g_game, ru);
         else
-            CryMTRemoveGiShaders(g_dir, g_game);
+            error = EnsureShadersForMode(crymt ? pakMode : 0, ru);
         if (error.empty())
         {
             if (!crymt)
@@ -1304,6 +1369,7 @@ void Install(const std::wstring& zipUrl)
         }
         WriteAll(g_dir + L"version.txt", text);
         RemoveTree(stage);
+        RebuildPaksAfterUpdate(restart);
         done(true);
     });
 }
@@ -1374,6 +1440,7 @@ void Rollback()
         else
             DeleteFileW((g_dir + L"version.txt").c_str());
         RemoveTree(backup);
+        RebuildPaksAfterUpdate(restart);
         done(true);
     });
 }
@@ -1475,11 +1542,12 @@ void OnMessage(const std::wstring& m)
             at = end + 1;
         }
         part.resize(3);
-        Play(part[0] == L"1", part[1], part[2]);
+        const int pakMode = part[0] == L"1" ? 1 : part[0] == L"2" ? 2 : 0;
+        Play(pakMode, part[1], part[2]);
     }
     else if (cmd == L"editor")
     {
-        std::vector<std::wstring> part; // gi, crymt, arguments, after
+        std::vector<std::wstring> part; // pakMode, crymt, arguments, after
         for (size_t at = 0;;)
         {
             const size_t nl2 = rest.find(L'\n', at);
@@ -1489,7 +1557,8 @@ void OnMessage(const std::wstring& m)
             at = nl2 + 1;
         }
         part.resize(4);
-        Editor(part[0] == L"1", part[1] == L"1", part[2], part[3].empty() ? L"stay" : part[3]);
+        const int pakMode = part[0] == L"1" ? 1 : part[0] == L"2" ? 2 : 0;
+        Editor(pakMode, part[1] == L"1", part[2], part[3].empty() ? L"stay" : part[3]);
     }
     else if (cmd == L"fetch")
     {
@@ -1797,7 +1866,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show)
                                                                                                  : PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
             return CryMTInstallGiShaders(dir, game, ru).empty() ? 0 : 1;
         }
-        CryMTRemoveGiShaders(dir, game);
+        CryMTRemoveGiShaders(dir, game, true);
         return 0;
     }
     // One launcher at a time: a second start brings the first one forward.

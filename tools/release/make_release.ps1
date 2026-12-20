@@ -18,6 +18,10 @@ if (-not (Test-Path $notes)) { throw "release notes missing: $notes" }
 if (-not (Test-Path $Key)) { throw "signing key missing: $Key" }
 
 if (-not $NoBuild) {
+    $py = "$root\tools\venv\Scripts\python.exe"
+    if (-not (Test-Path $py)) { $py = 'python' }
+    & $py "$root\tools\build_wars.py"
+    if ($LASTEXITCODE) { throw 'build_wars.py failed' }
     & powershell -NoProfile -ExecutionPolicy Bypass -File "$root\build.ps1" -Out $build
     if ($LASTEXITCODE) { throw 'build failed' }
 }

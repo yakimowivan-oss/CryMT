@@ -193,7 +193,8 @@ void Device::PassName(const char* text)
                 m_ldrCubeReady = false;
                 m_hdrPrefPoolReady = false;
                 m_hdrPrefCubeReady = false;
-                m_giCtrlTruePbr = false;
+                m_paramsFrame = ~0ull;
+                m_paramsTruePbr = false;
                 m_stage[kPS].srvDirty = true;
                 m_stage[kPS].truePbrHdrBound = false;
                 m_activeFwdSlot = 0;
@@ -765,24 +766,40 @@ bool Device::ApplyOnce(bool indexed)
     // Also only with the scene's depth buffer (the one bound when the last scene was handed over): passes before the
     // scene that read it too (the water reflection renders the scene from a mirrored camera, not every frame) would
     // run it with their own depth, and the scene would get that GI (zero or garbage: GI flickering from frame to frame).
-    if (Gi().on && GiSolidFill() && m_giHist[0] && m_giLastRun != m_giFrame && m_ps && PsUsesGiPlaceholder())
+    if (Gi().on && GiSolidFill() && m_giLastRun != m_giFrame && m_ps && PsUsesGiPlaceholder())
     {
         if (!m_giInScene)
             m_stats.giLateReads++;
-        else if (m_giSceneDepth && (!m_dsv || m_dsv->info != m_giSceneDepth || !m_rtv[0] || !SceneColourLike(m_rtv[0]->info)))
-            m_stats.giOtherDepth++;
         else
         {
-            PassName("CryMT GI");
-            RunGi();
-            PassNameEnd();
+            auto* rt = m_rtv[0] && m_rtv[0]->info && !m_rtv[0]->info->buffer ? static_cast<TextureCore*>(m_rtv[0]->info) : nullptr;
+            auto* ds = m_dsv && m_dsv->info && !m_dsv->info->buffer ? static_cast<TextureCore*>(m_dsv->info) : nullptr;
+            if (rt && ds && (!m_giHist[0] || rt->width != m_giFullW || rt->height != m_giFullH || !SceneColourLike(rt) || ds != m_giSceneDepth) &&
+                !(::CryMTIsEditor() && g_screenWidth.load() >= 640 && g_screenHeight.load() >= 360 && (rt->width < 640 || rt->height < 360)) &&
+                IsMainSceneHdrTarget(rt, ds, m_sceneExpectW, m_sceneExpectH))
+            {
+                if (EnsureGi(rt->width, rt->height, rt->format))
+                {
+                    m_giSceneDepth = ds;
+                    if (rt != m_giSceneColor)
+                    {
+                        m_giSceneColorPrev = m_giSceneColor;
+                        m_giSceneColor = rt;
+                    }
+                }
+            }
+            if (!m_giHist[0] || (m_giSceneDepth && (!m_dsv || m_dsv->info != m_giSceneDepth || !m_rtv[0] || !SceneColourLike(m_rtv[0]->info))))
+                m_stats.giOtherDepth++;
+            else
+            {
+                PassName("CryMT GI");
+                RunGi();
+                PassNameEnd();
+            }
         }
     }
-    else if (!Gi().on && !m_giSrv && m_ps && PsUsesGiPlaceholder() && m_giCtrlFrame != m_frame &&
-             !m_engineCubePass && m_rtv[0] && SceneColourLike(m_rtv[0]->info))
-    {
-        RunGiControlOnly();
-    }
+    if (!m_engineCubePass && (m_paramsFrame != m_frame || !m_paramsValid))
+        UpdateParamsTexture();
     // Bend's screen-space shadows: made once a frame, before the first draw reading them after the frame's z-prepass
     // (the deferred shadow pass). fragLib's materials read them too, some before the z-prepass (they get none): the
     // first such draw took the frame's turn and found no depth (0 frames made).
@@ -1283,13 +1300,12 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         }
     }
     // Check True PBR HDR cube cache validity BEFORE resolving pbrView so invalidation re-resolves _ra.dds on the same draw.
-    const bool giCtrlBound = !m_engineCubePass && m_giCpu.ptr &&
-                             (m_giSrv || m_giRunFrame + 2 >= m_frame || m_giCtrlFrame + 2 >= m_frame);
+    const bool paramsBound = !m_engineCubePass && m_paramsCpu.ptr != 0;
     if (s == kPS && !st.srvDirty && st.truePbrHdrBound)
     {
-        const bool stillValid = m_ps && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) && giCtrlBound &&
+        const bool stillValid = m_ps && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) && paramsBound &&
                                 (m_ps->isSkin ? Gi().skinPbr
-                                              : (!m_ps->refractive && !m_ps->noEnv && Gi().truePbr && m_giCtrlTruePbr));
+                                              : (!m_ps->refractive && !m_ps->noEnv && Gi().truePbr && m_paramsTruePbr));
         if (!stillValid)
         {
             st.srvDirty = true;
@@ -1348,12 +1364,12 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         pbrView = nullptr;
     const bool useSkinHdrCube = s == kPS && m_ps && m_ps->isSkin &&
                                 Gi().skinPbr && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) &&
-                                giCtrlBound;
+                                paramsBound;
     const bool useTruePbrHdrCube = s == kPS && (st.srvDirty
         ? (useSkinHdrCube ||
            ((pbrView != nullptr) && m_ps && !m_ps->isSkin && !m_ps->refractive && !m_ps->noEnv &&
             Gi().truePbr && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) &&
-            giCtrlBound && m_giCtrlTruePbr))
+            paramsBound && m_paramsTruePbr))
         : st.truePbrHdrBound);
     if (s == kPS && st.srvDirty)
         st.truePbrHdrBound = useTruePbrHdrCube;
@@ -1584,11 +1600,13 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             }
             else if (s == kPS && m_giCpu.ptr && v->info == g_giPlaceholder)
             {
-                if (m_giSrv || m_giRunFrame + 2 >= m_frame || m_giCtrlFrame + 2 >= m_frame)
+                if (m_giSrv || m_giRunFrame + 2 >= m_frame)
                     h = m_giCpu; // not a pass of long ago (frames without a main camera: the binoculars' frozen GTAO)
                 else
                     m_giBindStale++; // the GI log (2026-11-21: never in Sandbox X's pulsing GI)
             }
+            if (s == kPS && !m_engineCubePass && m_paramsCpu.ptr && v->info == g_paramsPlaceholder)
+                h = m_paramsCpu;
             if (s == kPS && m_jitterCpu.ptr && v->info == g_jitterPlaceholder)
                 h = m_jitterCpu;
             if (s == kPS && m_fplusCpu.ptr && v->info == g_fplusPlaceholder)

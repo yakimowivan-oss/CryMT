@@ -374,7 +374,7 @@
     void RunWaterFluid()
     {
         const auto* rt = m_rtv[0] ? static_cast<const TextureCore*>(m_rtv[0]->info) : nullptr;
-        if (!rt || rt->width != m_giFullW || rt->height != m_giFullH || !SceneColourLike(m_rtv[0]->info))
+        if (!SyncMainSceneForEffect(rt))
             return;
         const GiSettings& s = Gi();
         g_giControl.waterTerrainWanted.store(s.on && s.waterFluid > 0, std::memory_order_relaxed);
@@ -1454,7 +1454,7 @@
     void RunRiverFluid()
     {
         const auto* rt = m_rtv[0] ? static_cast<const TextureCore*>(m_rtv[0]->info) : nullptr;
-        if (!rt || rt->width != m_giFullW || rt->height != m_giFullH || !SceneColourLike(m_rtv[0]->info))
+        if (!SyncMainSceneForEffect(rt))
             return;
         const GiSettings& s = Gi();
         if (!s.on || s.waterFluid <= 0 || !m_giHaveCamera || !m_giNearWaterValid || m_riverFluidFailed ||

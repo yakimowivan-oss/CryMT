@@ -1564,7 +1564,8 @@ void WriteMotionBlurShutter(uintptr_t params, int count, void* dst, int stage, u
         const int type = static_cast<int>(*reinterpret_cast<const uint32_t*>(p + 0x18) & 0xFF);
         if (type == g_tFogContrib && g_tFogContrib >= 0)
         {
-            alignas(16) const float v[4] = {fEff, -777.0f, 0.0f, 0.0f};
+            const bool camSpace = (*reinterpret_cast<const uint32_t*>(r + kRdObjFlagsB) & 0x400u) != 0;
+            alignas(16) const float v[4] = {fEff, -777.0f, camSpace ? 1.0f : 0.0f, 0.0f};
             if (dst)
             {
                 if (count != 1)

@@ -378,7 +378,8 @@
             m_ldrCubeReady = false;
             m_hdrPrefPoolReady = false;
             m_hdrPrefCubeReady = false;
-            m_giCtrlTruePbr = false;
+            m_paramsFrame = ~0ull;
+            m_paramsTruePbr = false;
             m_stage[kPS].srvDirty = true;
             m_stage[kPS].truePbrHdrBound = false;
         }
@@ -593,7 +594,8 @@
         else if (&t == &m_hdrPrefCube)
         {
             m_hdrPrefCubeReady = false;
-            m_giCtrlTruePbr = false;
+            m_paramsFrame = ~0ull;
+            m_paramsTruePbr = false;
             m_stage[kPS].srvDirty = true;
             m_stage[kPS].truePbrHdrBound = false;
         }
@@ -720,7 +722,8 @@
             memset(m_hdrPrefSlotValid, 0, sizeof(m_hdrPrefSlotValid));
             m_hdrPrefPoolReady = false;
             m_hdrPrefCubeReady = false;
-            m_giCtrlTruePbr = false;
+            m_paramsFrame = ~0ull;
+            m_paramsTruePbr = false;
             m_stage[kPS].srvDirty = true;
             m_stage[kPS].truePbrHdrBound = false;
         }

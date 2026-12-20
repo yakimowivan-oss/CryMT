@@ -288,6 +288,104 @@
         memcpy(m_frameLast, data, sizeof(data));
     }
 
+    // 16x1 RGBA32F structured runtime flags/parameters (CryMT_ParamsTex, 0 sampler slots, no fp16 bit-packing).
+    void UpdateParamsTexture()
+    {
+        if (!m_paramsTex)
+        {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = 16;
+            d.Height = 1;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            d.SampleDesc.Count = 1;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSrvState, nullptr, __uuidof(ID3D12Resource),
+                                                      reinterpret_cast<void**>(&m_paramsTex))))
+            {
+                m_paramsTex = nullptr;
+                return;
+            }
+            if (!m_paramsCpu.ptr)
+                m_paramsCpu = g_srvCpu.Alloc();
+            g.dev->CreateShaderResourceView(m_paramsTex, nullptr, m_paramsCpu);
+            g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
+            m_paramsValid = false;
+        }
+        const GiSettings& s = Gi();
+        const bool truePbrOn = s.truePbr && EnvEngineOn() && m_hdrPrefCubeReady;
+        const bool envCube2D = EnvEngineOn() && m_ldrCubeReady && (!g_giControl.active || g_giControl.envAll);
+        const float envShapeWeak = static_cast<float>(4 - std::min(std::max((s.envShape + 12) / 25, 0), 4)) * 0.25f;
+        const float suitScale = static_cast<float>(4 << (s.suitEnv & 3));
+        const uint32_t giMask = s.on ? (((s.replaceSsao ? 1u : 0u) | static_cast<uint32_t>(s.bakedOff & 30)) | (s.particlesGi ? 32u : 0u)) : 0u;
+        const float giStartM = s.on ? static_cast<float>(2 * std::min(31, std::max(0, static_cast<int>(s.terrainAoNear * 0.5f + 0.5f)))) : 0.0f;
+        const float rainPhase8 = m_rainWet > 0.005f ? static_cast<float>(std::fmod(m_rainTimeSec, 8.0) / 8.0) : 0.0f;
+
+        float data[64] = {};
+        // slot 0: active, pbrLite, pbrEnvOff, specShadowOn
+        data[0] = 1.0f;
+        data[1] = s.pbrLite ? 1.0f : 0.0f;
+        data[2] = s.pbrEnv ? 0.0f : 1.0f;
+        data[3] = s.specShadow ? 1.0f : 0.0f;
+        // slot 1: envSunOn, envCubeFor2D, pbrEnergyOff, pbrSmithOff
+        data[4] = s.envSun ? 1.0f : 0.0f;
+        data[5] = envCube2D ? 1.0f : 0.0f;
+        data[6] = s.pbrEnergy ? 0.0f : 1.0f;
+        data[7] = s.pbrSmith ? 0.0f : 1.0f;
+        // slot 2: pbrLightFresnelOff, truePbrOn, skinPbrOn, microShadowMode (0..3)
+        data[8] = s.pbrLightFresnel ? 0.0f : 1.0f;
+        data[9] = truePbrOn ? 1.0f : 0.0f;
+        data[10] = s.skinPbr ? 1.0f : 0.0f;
+        data[11] = static_cast<float>(MicroShadowMode());
+        // slot 3: envShapeWeak, suitScale, pomOld, leafAoKeepSsao
+        data[12] = envShapeWeak;
+        data[13] = suitScale;
+        data[14] = s.pomOld ? 1.0f : 0.0f;
+        data[15] = LeafAo() == 1 ? 1.0f : 0.0f;
+        // slot 4: rainPuddlesOn, floraVarOn, floraWetOn, rainWet
+        data[16] = RainPuddlesOn() ? 1.0f : 0.0f;
+        data[17] = FloraVarOn() ? 1.0f : 0.0f;
+        data[18] = FloraWetOn() ? 1.0f : 0.0f;
+        data[19] = m_rainWet;
+        // slot 5: rainPhase8, giControlMask, giControlStartM, 0
+        data[20] = rainPhase8;
+        data[21] = static_cast<float>(giMask);
+        data[22] = giStartM;
+        data[23] = 0.0f;
+
+        if (!m_paramsValid || memcmp(data, m_paramsLast, sizeof(data)) != 0)
+        {
+            const UploadAlloc up = FrameUpload(256, 512);
+            if (!up.cpu)
+                return;
+            memcpy(up.cpu, data, sizeof(data));
+            m_barriers.push_back(Transition(m_paramsTex, kSrvState, D3D12_RESOURCE_STATE_COPY_DEST));
+            FlushBarriers();
+            D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+            dst.pResource = m_paramsTex;
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            src.pResource = up.res;
+            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src.PlacedFootprint.Offset = up.offset;
+            src.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT, 16, 1, 1, 256};
+            NoteCopy("params", dst, 0, 0, 0, src, nullptr);
+            m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            m_barriers.push_back(Transition(m_paramsTex, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
+            memcpy(m_paramsLast, data, sizeof(data));
+            m_paramsValid = true;
+            m_stats.giCtrlUpdates++;
+        }
+        if (m_paramsTruePbr != truePbrOn)
+        {
+            m_paramsTruePbr = truePbrOn;
+            m_stage[kPS].srvDirty = true;
+        }
+        m_paramsFrame = m_frame;
+    }
+
     // The tone mapping (the engine page's "Тонмаппинг", CRYMT_TONEMAP 0..3; Settings.cpp kTonemapDecl): 0 the engine's
     // curve, 1 Khronos PBR Neutral, 2 AgX, 3 AgX with the punchy look.
     static int TonemapBase()

@@ -906,6 +906,8 @@
         };
         std::vector<Line> lines;
         const int tab = std::min(std::max(g_giControl.tab.load(), 0), kPanelTabs - 1);
+        if (g_giControl.pakMismatch.load(std::memory_order_acquire))
+            lines.push_back({Wide(std::string("WARNING: ") + g_giControl.pakWarning), L"", warn, warn, false});
         if (g_giControl.numLockOff)
             lines.push_back({Wide(ru ? "NumLock выключен: включите его" : "NumLock is off: turn it on"), L"", warn, warn, false});
         // The tabs: the current one in brackets.

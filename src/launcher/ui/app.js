@@ -155,6 +155,7 @@
 
     const shadersNeeded = vals => featureOn('gi', vals);
     const aaTemporal = vals => MODES.dx12Mode(vals) && ['auto', 'dlaa', 'fsr', 'taa', 'smaat2x'].includes(vals.aaMode);
+    const pakMode = vals => shadersNeeded(vals) ? '1' : aaTemporal(vals) ? '2' : '0';
 
     function launchArgs(vals) {
         const m = modOf(vals);
@@ -210,13 +211,13 @@
             host.save();
             S.busy = true;
             syncFooter();
-            send('play\n' + (shadersNeeded(S.values) ? '1' : '0') + '\n' + launchArgs(S.values) + '\n' + S.values.afterStart);
+            send('play\n' + pakMode(S.values) + '\n' + launchArgs(S.values) + '\n' + S.values.afterStart);
         },
         editor: () => {
             host.save();
             S.busy = true;
             syncFooter();
-            send('editor\n' + (editorCryMT(S.values) && shadersNeeded(S.values) ? '1' : '0') + '\n' + (editorCryMT(S.values) ? '1' : '0') + '\n' +
+            send('editor\n' + (editorCryMT(S.values) ? pakMode(S.values) : '0') + '\n' + (editorCryMT(S.values) ? '1' : '0') + '\n' +
                  editorArgs(S.values) + '\n' + S.values.afterStart);
         },
         drag: () => send('drag'),

@@ -1883,15 +1883,6 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
     float d = depthTex.Load(int3(id.xy, 0));
     uint mask = (((uint)options & 512) ? 1u : 0u) | (((uint)options >> 10) & 30u);
     float flags = mask ? 2.0 : 0.0;
-    if (id.x == 0 && id.y == 0)
-    {
-        uint control = mask | ((((uint)options >> 21) & 1u) << 5) | ((((uint)options >> 16) & 31u) << 6);
-        outTex[id.xy] = float4((float)(((uint)frame >> 16) & 7) * 0.25 + 2 * (float)(((uint)frame >> 19) & 3),
-                               (((uint)options & 32) ? 1 : 0) + 2 * (float)(((uint)frame >> 10) & 1),
-                               (float)((((uint)frame >> 11) & 31) | ((((uint)frame >> 21) & 7) << 5) | ((((uint)frame >> 24) & 7) << 8)),
-                               2.0 * control);
-        return;
-    }
     if (d < kWeaponDepth)
     {
         if (((uint)options & 16) == 0 || d <= 0)

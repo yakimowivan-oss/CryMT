@@ -1694,7 +1694,7 @@ extern "C" uintptr_t GateC(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
         }
     if (idx == kDownloadToVideoMemory && g_fillOn && DeferTextureUpdate(idx, f, rbp))
         return kHandled;
-    if (idx == kReadFrameBuffer && D3DLayerPacketsAvailable() && f->rdx)
+    if (!g_editor && idx == kReadFrameBuffer && D3DLayerPacketsAvailable() && f->rdx)
     {
         auto* const pRGB = reinterpret_cast<uint8_t*>(f->rdx);
         const int nImageX = static_cast<int>(f->r8);
@@ -2448,10 +2448,106 @@ void MotionBlurGates()
                 }
             }
         }
+        // Static CGF attachments (Cry3DEngine CStatObj::RenderObjectInternal): bypass the 0.001f matrix delta threshold
+        // when FOB_CAMERA_SPACE (0x400) is set, so 1P weapon attachments always copy pPrevMatrix -> obj+0x54 and set obj+0x89=0x80.
+        const auto eng = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"Cry3DEngine.dll"));
+        bool statObj1PPatched = false;
+        if (eng)
+        {
+            struct EngSite
+            {
+                uintptr_t siteRva, targetRva, resumeRva, epsRva;
+                uint8_t expect[13];
+            };
+            static const EngSite kEngSites[] = {
+                {0x30338u, 0x3049Fu, 0x30345u, 0x1CB984u, {0xF3, 0x0F, 0x10, 0x43, 0x14, 0xF3, 0x0F, 0x10, 0x1D, 0x3F, 0xB6, 0x19, 0x00}}, // Crysis 6156
+                {0x2F8D8u, 0x2FA3Fu, 0x2F8E5u, 0x1CB994u, {0xF3, 0x0F, 0x10, 0x43, 0x14, 0xF3, 0x0F, 0x10, 0x1D, 0xAF, 0xC0, 0x19, 0x00}}, // Wars 6729
+            };
+            for (const EngSite& es : kEngSites)
+            {
+                auto* site = reinterpret_cast<uint8_t*>(eng + es.siteRva);
+                if (memcmp(site, es.expect, 13) != 0)
+                    continue;
+                const uintptr_t siteAddr = eng + es.siteRva;
+                const uintptr_t targetAddr = eng + es.targetRva;
+                const uintptr_t resumeAddr = eng + es.resumeRva;
+                const uintptr_t epsAddr = eng + es.epsRva;
+                uint8_t* epage = nullptr;
+                for (uintptr_t off = 0x10000; off < 0x40000000 && !epage; off += 0x10000)
+                {
+                    for (int dir = 0; dir < 2 && !epage; dir++)
+                    {
+                        const uintptr_t cand = dir == 0 ? (siteAddr + off) : (siteAddr > off ? siteAddr - off : 0);
+                        if (!cand)
+                            continue;
+                        if (!inRel32(static_cast<int64_t>(cand) - static_cast<int64_t>(siteAddr + 5)) ||
+                            !inRel32(static_cast<int64_t>(targetAddr) - static_cast<int64_t>(cand + 13)) ||
+                            !inRel32(static_cast<int64_t>(epsAddr) - static_cast<int64_t>(cand + 26)) ||
+                            !inRel32(static_cast<int64_t>(resumeAddr) - static_cast<int64_t>(cand + 31)))
+                            continue;
+                        epage = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+                        if (epage)
+                        {
+                            const uintptr_t ea = reinterpret_cast<uintptr_t>(epage);
+                            if (!inRel32(static_cast<int64_t>(ea) - static_cast<int64_t>(siteAddr + 5)) ||
+                                !inRel32(static_cast<int64_t>(targetAddr) - static_cast<int64_t>(ea + 13)) ||
+                                !inRel32(static_cast<int64_t>(epsAddr) - static_cast<int64_t>(ea + 26)) ||
+                                !inRel32(static_cast<int64_t>(resumeAddr) - static_cast<int64_t>(ea + 31)))
+                            {
+                                VirtualFree(epage, 0, MEM_RELEASE);
+                                epage = nullptr;
+                            }
+                        }
+                    }
+                }
+                if (epage)
+                {
+                    const uintptr_t ea = reinterpret_cast<uintptr_t>(epage);
+                    // test dword ptr [rbx + 0x10], 0x400 (7 bytes)
+                    static const uint8_t kTest[7] = {0xF7, 0x43, 0x10, 0x00, 0x04, 0x00, 0x00};
+                    memcpy(epage, kTest, 7);
+                    // jnz target (6 bytes, end ea+13)
+                    epage[7] = 0x0F;
+                    epage[8] = 0x85;
+                    const int32_t relTgt = static_cast<int32_t>(static_cast<int64_t>(targetAddr) - static_cast<int64_t>(ea + 13));
+                    memcpy(epage + 9, &relTgt, 4);
+                    // movss xmm0, dword ptr [rbx + 0x14] (5 bytes, ea+13..18)
+                    static const uint8_t kMov0[5] = {0xF3, 0x0F, 0x10, 0x43, 0x14};
+                    memcpy(epage + 13, kMov0, 5);
+                    // movss xmm3, dword ptr [rip + rel32] (8 bytes, ea+18..26 -> epsAddr)
+                    static const uint8_t kMov3[4] = {0xF3, 0x0F, 0x10, 0x1D};
+                    memcpy(epage + 18, kMov3, 4);
+                    const int32_t relEps = static_cast<int32_t>(static_cast<int64_t>(epsAddr) - static_cast<int64_t>(ea + 26));
+                    memcpy(epage + 22, &relEps, 4);
+                    // jmp resume (5 bytes, ea+26..31 -> resumeAddr)
+                    epage[26] = 0xE9;
+                    const int32_t relRes = static_cast<int32_t>(static_cast<int64_t>(resumeAddr) - static_cast<int64_t>(ea + 31));
+                    memcpy(epage + 27, &relRes, 4);
+                    DWORD eold = 0;
+                    VirtualProtect(epage, 4096, PAGE_EXECUTE_READ, &eold);
+                    FlushInstructionCache(GetCurrentProcess(), epage, 31);
+                    uint8_t jmpSite[13];
+                    memset(jmpSite, 0x90, sizeof(jmpSite));
+                    jmpSite[0] = 0xE9;
+                    const int32_t relStub = static_cast<int32_t>(static_cast<int64_t>(ea) - static_cast<int64_t>(siteAddr + 5));
+                    memcpy(jmpSite + 1, &relStub, 4);
+                    if (VirtualProtect(site, 13, PAGE_EXECUTE_READWRITE, &eold))
+                    {
+                        memcpy(site, jmpSite, 13);
+                        VirtualProtect(site, 13, eold, &eold);
+                        FlushInstructionCache(GetCurrentProcess(), site, 13);
+                        statObj1PPatched = true;
+                    }
+                }
+                break;
+            }
+        }
         FocusLog("object motion at any preset: the motion blur pass's tests read CryMT's value (value 5 when temporal AA is on) (page %p); "
-                 "visual blur gated at %p -> epilogue %p; entities flagged at any value: %s; characters flagged at any value: %s (%d/2)",
+                 "visual blur gated at %p -> epilogue %p; entities flagged at any value: %s; characters flagged at any value: %s (%d/2); "
+                 "statObj 1P motion blur patched: %s",
                  page, reinterpret_cast<void*>(kPostSite), reinterpret_cast<void*>(kPostEpilogue),
-                 entPatched ? "yes" : "no (unexpected bytes)", animPatched == 2 ? "yes" : "partial/no", animPatched);
+                 entPatched ? "yes" : "no (unexpected bytes)", animPatched == 2 ? "yes" : "partial/no", animPatched,
+                 statObj1PPatched ? "yes" : "no");
     }
     if (!g_mbGateOn)
         return;

@@ -247,6 +247,7 @@ bool IsRefractiveResource(const char* name)
 // a material's _ra.dds; the draws whose diffuse texture is registered here get that view in its place (Illum's
 // CryMT_PbrSampler). The views are ID3D10ShaderResourceView* made by Dx12PbrLoadDds (Srv12 underneath).
 const ResourceInfo* g_pbrPlaceholder;
+const ResourceInfo* g_paramsPlaceholder; // Textures/CryMT/params.dds, see IsParamsPlaceholder
 const void* g_texture2DVtable; // our ID3D10Texture2D's vtable (the placeholder's): what Dx12PbrRegister checks a pointer by
 std::mutex g_pbrLock;
 std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> g_pbrViews;
@@ -551,6 +552,7 @@ const char* const kVoxMaterialBody3 = R"();
 
 constexpr int kQuerySlots = 4096;
 constexpr int kFramesInFlight = 3;
+std::atomic<uint32_t> g_screenWidth, g_screenHeight; // the back buffer, for the camera jitter
 
 class SwapChain12;
 
@@ -560,6 +562,11 @@ public:
     explicit Device(UINT flags) : m_creationFlags(flags) {}
 
     bool Init();
+    void OnMainResize(UINT width, UINT height)
+    {
+        if (width != m_giFullW || height != m_giFullH)
+            m_giReset = true;
+    }
 
     // ---- IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override
@@ -1467,7 +1474,12 @@ private:
     float m_visorSpawn = 0.0f;
     double m_rainTimeSec = 0.0;
     LARGE_INTEGER m_rainLastTick{};
-    float m_giRainCtrlLast[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+    ID3D12Resource* m_paramsTex = nullptr;   // 16x1 RGBA32F structured runtime flags/params (UpdateParamsTexture)
+    D3D12_CPU_DESCRIPTOR_HANDLE m_paramsCpu{};
+    float m_paramsLast[64] = {};
+    bool m_paramsValid = false;
+    bool m_paramsTruePbr = false;
+    uint64_t m_paramsFrame = ~0ull;
     TextureCore* m_sssHwTex = nullptr;
     uint64_t m_sssHwFrame = ~0ull;
     TextureCore m_wpnDofTex{};
@@ -1779,13 +1791,7 @@ private:
     bool m_voxGeomFailed = false;
     ID3D12Resource* m_giFull = nullptr;           // full-size GI the engine's shaders read
     D3D12_CPU_DESCRIPTOR_HANDLE m_giFullSrv{};
-    ID3D12Resource* m_giCtrl = nullptr;           // control-only fallback RGBA16F texture when GI=0 before EnsureGi()
-    D3D12_CPU_DESCRIPTOR_HANDLE m_giCtrlSrv{};
-    UINT m_giCtrlW = 0, m_giCtrlH = 0;
     bool m_giFullZeroed = false;
-    bool m_giCtrlTruePbr = false;
-    uint64_t m_giCtrlFrame = ~0ull;
-    float m_giCtrlLast[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
     DXGI_FORMAT m_giColorFormat = DXGI_FORMAT_UNKNOWN;
     UINT m_giW = 0, m_giH = 0, m_giFullW = 0, m_giFullH = 0;
     int m_giCur = 0;
@@ -1919,6 +1925,31 @@ private:
     {
         return info && (info == m_giSceneColor || info == m_giSceneColorPrev);
     }
+    bool SyncMainSceneForEffect(const TextureCore* rt)
+    {
+        if (!rt || rt->buffer || rt->samples != 1 || m_engineCubePass)
+            return false;
+        if (rt->width == m_giFullW && rt->height == m_giFullH && SceneColourLike(rt))
+            return true;
+        if (::CryMTIsEditor() && g_screenWidth.load() >= 640 && g_screenHeight.load() >= 360 &&
+            (rt->width < 640 || rt->height < 360))
+            return false;
+        auto* ds = m_dsv && m_dsv->info && !m_dsv->info->buffer ? static_cast<TextureCore*>(m_dsv->info) : nullptr;
+        if (Gi().on && GiSolidFill() && ds && IsMainSceneHdrTarget(rt, ds, m_sceneExpectW, m_sceneExpectH))
+        {
+            if (EnsureGi(rt->width, rt->height, rt->format))
+            {
+                m_giSceneDepth = ds;
+                if (rt != m_giSceneColor)
+                {
+                    m_giSceneColorPrev = m_giSceneColor;
+                    m_giSceneColor = rt;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
     bool m_giReset = true, m_giFailed = false;
     UINT m_drawsSinceSubmit = 0;
 
@@ -1972,10 +2003,10 @@ public:
             m_waterFoamBubblesView->Release();
             m_waterFoamBubblesView = nullptr;
         }
-        if (m_giCtrl)
+        if (m_paramsTex)
         {
-            m_giCtrl->Release();
-            m_giCtrl = nullptr;
+            m_paramsTex->Release();
+            m_paramsTex = nullptr;
         }
         ReleaseRiverJfaAndResources();
         ReleaseThumbResources();
@@ -1997,6 +2028,8 @@ public:
     }
     static bool ThumbAsyncOn()
     {
+        if (::CryMTIsEditor())
+            return false;
         static const bool on = [] {
             wchar_t v[8] = {};
             return !(GetEnvironmentVariableW(L"CRYMT_ASYNCSAVE_THUMB", v, 8) && wcscmp(v, L"0") == 0);
@@ -3132,6 +3165,8 @@ HRESULT Dx12CreateSwapChain(IUnknown*, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChai
         s->flags = d1.Flags;
         s->windowed = fs.Windowed != FALSE;
         s->borderless = borderless;
+        s->bypassSl = bypassSl;
+        s->fsDesc = fs;
         if (borderless)
             BorderlessSetFullscreen(desc->OutputWindow, !desc->Windowed);
         if (!s->chain || !s->CreateBuffers())

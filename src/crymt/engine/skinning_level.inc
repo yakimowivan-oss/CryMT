@@ -147,8 +147,9 @@ void PbrRegisterTick()
     static size_t cursor;
     if (g_levelChange || (frames++ & 7) != 0)
         return;
-    int serial = 0;
-    const auto list = PbrMaterialList(&serial);
+    const PbrSnapshot snap = PbrGetSnapshot();
+    const int serial = snap.serial;
+    const auto& list = snap.list;
     if (list.empty())
         return;
     if (!EngineEnv() || !*reinterpret_cast<const uintptr_t*>(EngineEnv() + 0x18)) // gEnv->pRenderer
@@ -161,7 +162,7 @@ void PbrRegisterTick()
         {
             if (!kv.second.deviceTexture)
                 continue;
-            const PbrMaterial* cur = PbrForTexture(kv.first.first.c_str(), kv.first.second);
+            const PbrMaterial* cur = snap.Find(kv.first.first.c_str(), kv.first.second);
             if ((!cur || !PbrHasSurface(*cur)) && kv.second.raRegistered)
             {
                 Dx12PbrRegister(kv.second.deviceTexture, nullptr, kv.first.second, 0.5f);
@@ -441,6 +442,7 @@ struct PoseEntry
     void* quats[4];
     void* remap;
     float shape[32];
+    bool hit;
 };
 struct PrevPoseData
 {
@@ -466,6 +468,7 @@ std::vector<uintptr_t> g_rtFrameObjects;
 uint64_t g_poseHits;
 uint64_t g_poseMisses;
 uint64_t g_poseMissesLate;
+uint64_t g_poseMissesLatePost;
 uint64_t g_posePrepared;
 uint64_t g_prevPoseHits, g_prevPoseMisses, g_prevPoseDiff;
 uint64_t g_skinChunkCalls, g_skinChunkGe75;
@@ -664,9 +667,10 @@ uint32_t __fastcall HookGetPose(void* skin, int lod, const void* matrix, void** 
                         g_skinChunkGe75++;
                 }
             }
-    for (const PoseEntry& e : g_poseCache)
+    for (PoseEntry& e : g_poseCache)
         if (e.skin == skin && e.lod == lod && e.matrix == matrix)
         {
+            e.hit = true;
             g_poseHits++;
             return ReturnPose(e, l, s, mbl, mbs, shape, morph, remap);
         }
@@ -681,6 +685,7 @@ uint32_t __fastcall HookGetPose(void* skin, int lod, const void* matrix, void** 
         e.matrix = matrix;
         if (CapturePose(e, RtPoseAlloc))
         {
+            e.hit = true;
             g_poseCache.push_back(e);
             return ReturnPose(e, l, s, mbl, mbs, shape, morph, remap);
         }
@@ -689,15 +694,24 @@ uint32_t __fastcall HookGetPose(void* skin, int lod, const void* matrix, void** 
     {
         // Main is running: another render object of a character already taken this frame gets the same
         // bone arrays (they belong to the skeleton; lod and matrix only steer CPU-side deformation).
-        for (const PoseEntry& e : g_poseCache)
+        for (PoseEntry& e : g_poseCache)
             if (e.skin == skin)
             {
+                e.hit = true;
                 g_poseHits++;
                 return ReturnPose(e, l, s, mbl, mbs, shape, morph, remap);
             }
-        if (g_poseMissesLate < kLateMissLog)
+        const bool postWarmup = g_frame >= g_warmupFrames;
+        if (postWarmup)
+        {
+            if (g_poseMissesLatePost < kLateMissLog)
+                g_lateMiss[g_poseMissesLatePost] = {*static_cast<uintptr_t*>(skin), reinterpret_cast<uintptr_t>(__builtin_return_address(0)),
+                                                    reinterpret_cast<uintptr_t>(matrix) - 0x14, g_frame, lod};
+            g_poseMissesLatePost++;
+        }
+        else if (g_poseMissesLate < kLateMissLog)
             g_lateMiss[g_poseMissesLate] = {*static_cast<uintptr_t*>(skin), reinterpret_cast<uintptr_t>(__builtin_return_address(0)),
-                                            reinterpret_cast<uintptr_t>(matrix) - 0x14, lod};
+                                            reinterpret_cast<uintptr_t>(matrix) - 0x14, g_frame, lod};
         g_poseMissesLate++;
         if (g_rtEarly && g_async) // main is running its frame: no live pose (CaptureCasterCharacters took the casters' ones)
         {
@@ -723,7 +737,27 @@ uint32_t __fastcall HookGetPose(void* skin, int lod, const void* matrix, void** 
     return OriginalGetPose(skin)(skin, lod, matrix, l, s, mbl, mbs, shape, morph, remap);
 }
 
-// Takes the poses of the characters on the given render objects that are not cached yet.
+// Takes the poses of the characters (and their attached child characters / skin attachments) on the given render
+// objects that are not cached yet.
+void CaptureCharacterTree(void* ci, const float* matrix, int depth, void* (*alloc)(size_t) = MainPoseAlloc, int lod = 0, bool fromCaster = false);
+
+bool IsReadableMemory(const void* ptr, size_t bytes)
+{
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
+    if (!addr || (addr & 7u) != 0)
+        return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT)
+        return false;
+    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))
+        return false;
+    constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (!(mbi.Protect & kReadable))
+        return false;
+    const auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    return addr + bytes >= addr && addr + bytes <= base + mbi.RegionSize;
+}
+
 void CaptureObjectPoses(std::vector<uintptr_t>& objects, void* (*alloc)(size_t))
 {
     for (uintptr_t obj : objects)
@@ -735,20 +769,9 @@ void CaptureObjectPoses(std::vector<uintptr_t>& objects, void* (*alloc)(size_t))
         void* skin = *reinterpret_cast<void**>(obj + kObjCharInstance);
         if (!skin)
             continue;
-        PoseEntry e{};
-        e.skin = skin;
-        e.lod = *reinterpret_cast<uint8_t*>(obj + kObjLod);
-        e.matrix = reinterpret_cast<const void*>(obj + kObjMatrix);
-        bool seen = false;
-        for (const PoseEntry& c : g_poseCache)
-            if (c.skin == e.skin && c.lod == e.lod && c.matrix == e.matrix)
-                seen = true;
-        if (seen)
-            continue;
-        if (!CapturePose(e, alloc))
-            break;
-        g_poseCache.push_back(e);
-        g_posePrepared++;
+        const int lod = *reinterpret_cast<uint8_t*>(obj + kObjLod);
+        const float* matrix = reinterpret_cast<const float*>(obj + kObjMatrix);
+        CaptureCharacterTree(skin, matrix, 0, alloc, lod);
     }
     objects.clear();
 }
@@ -756,6 +779,13 @@ void CaptureObjectPoses(std::vector<uintptr_t>& objects, void* (*alloc)(size_t))
 // Main, render thread idle: the shadow-only characters the last flushes listed, unless the main view has them.
 void CaptureShadowSkins()
 {
+    // Never hold raw character pointers across frames unless early barrier and destructor hooks are both active.
+    if (!g_rtEarly || !g_charDeletingDtor || !g_skinDeletingDtor)
+    {
+        g_rtShadowSkins.clear();
+        g_shadowSkins.clear();
+        return;
+    }
     for (const ShadowSkin& s : g_rtShadowSkins)
     {
         bool known = false;
@@ -773,22 +803,38 @@ void CaptureShadowSkins()
     for (size_t i = 0; i < g_shadowSkins.size();)
     {
         const ShadowSkin& s = g_shadowSkins[i];
-        if (g_frame - s.seen > 300) // not drawn in shadows for ~5 s
+        if (g_frame > s.seen + 2) // short TTL: drop quickly without dereferencing s.skin
         {
             g_shadowSkins[i] = g_shadowSkins.back();
             g_shadowSkins.pop_back();
             continue;
         }
-        i++;
         bool cached = false;
         for (const PoseEntry& e : g_poseCache)
             cached = cached || e.skin == s.skin;
         if (cached)
+        {
+            i++;
             continue;
+        }
+        if (!IsReadableMemory(s.skin, 0xF0))
+        {
+            g_shadowSkins[i] = g_shadowSkins.back();
+            g_shadowSkins.pop_back();
+            g_shadowSkinForgotten++;
+            continue;
+        }
         const auto vt = *static_cast<const uintptr_t*>(s.skin);
-        if ((vt != kCharInstanceVtable && vt != kSkinInstanceVtable) ||
-            (vt == kSkinInstanceVtable && !*reinterpret_cast<void* const*>(static_cast<uint8_t*>(s.skin) + 0xE8)))
-            continue; // detached (or not a character any more)
+        if (vt != kCharInstanceVtable && vt != kSkinInstanceVtable)
+        {
+            g_shadowSkins[i] = g_shadowSkins.back();
+            g_shadowSkins.pop_back();
+            g_shadowSkinForgotten++;
+            continue;
+        }
+        i++;
+        if (vt == kSkinInstanceVtable && !*reinterpret_cast<void* const*>(static_cast<uint8_t*>(s.skin) + 0xE8))
+            continue; // detached skin attachment
         PoseEntry e{};
         e.skin = s.skin;
         e.lod = s.lod;
@@ -822,7 +868,7 @@ uintptr_t RenderProxyNodeVtable()
 uint64_t g_casterCharPoses, g_casterCharSeen, g_casterAttachments, g_casterNodes;
 ptrdiff_t g_charManagerOffset = -1; // CCharInstance -> its embedded CAttachmentManager
 
-void CaptureCharacter(void* ci, const float* matrix)
+void CaptureCharacter(void* ci, const float* matrix, void* (*alloc)(size_t) = MainPoseAlloc, int lod = 0, bool fromCaster = false)
 {
     const auto vt = *static_cast<const uintptr_t*>(ci);
     if (vt != kCharInstanceVtable && vt != kSkinInstanceVtable)
@@ -831,22 +877,26 @@ void CaptureCharacter(void* ci, const float* matrix)
         return; // a detached skin attachment: nothing to draw
     g_casterCharSeen++;
     for (const PoseEntry& e : g_poseCache)
-        if (e.skin == ci)
+        if (e.skin == ci && (alloc == RtPoseAlloc || fromCaster ||
+                             (e.lod == lod && (e.matrix == matrix || (e.matrix && matrix && memcmp(e.matrix, matrix, 48) == 0)))))
             return;
     PoseEntry e{};
     e.skin = ci;
-    e.lod = 0;
+    e.lod = lod;
     e.matrix = matrix;
-    if (CapturePose(e, MainPoseAlloc))
+    if (CapturePose(e, alloc))
     {
+        if (fromCaster)
+            e.matrix = nullptr; // caster matrix lives on caller stack; HookGetPose matches casters via e.skin fallback
         g_poseCache.push_back(e);
         g_casterCharPoses++;
+        g_posePrepared++;
     }
 }
 
-void CaptureCharacterTree(void* ci, const float* matrix, int depth)
+void CaptureCharacterTree(void* ci, const float* matrix, int depth, void* (*alloc)(size_t), int lod, bool fromCaster)
 {
-    CaptureCharacter(ci, matrix);
+    CaptureCharacter(ci, matrix, alloc, lod, fromCaster);
     if (depth > 3 || *static_cast<const uintptr_t*>(ci) != kCharInstanceVtable)
         return;
     auto* base = static_cast<uint8_t*>(ci);
@@ -873,7 +923,7 @@ void CaptureCharacterTree(void* ci, const float* matrix, int depth)
         if (child)
         {
             g_casterAttachments++;
-            CaptureCharacterTree(child, matrix, depth + 1);
+            CaptureCharacterTree(child, matrix, depth + 1, alloc, 0, fromCaster);
         }
     }
 }
@@ -918,13 +968,11 @@ void CaptureCasterCharacters(uint8_t* renderer)
                     if (!slotsBegin[s] || !*reinterpret_cast<void* const*>(slotsBegin[s] + 0x78))
                         continue;
                     // IRenderNode slot 3 (GetEntityCharacter): the character and the slot's world matrix.
-                    float* m = static_cast<float*>(MainPoseAlloc(48));
-                    if (!m)
-                        return;
+                    float m[12] = {};
                     using GetCharFn = void*(__fastcall*)(void*, int, float*, bool);
                     void* ch = reinterpret_cast<GetCharFn>((*reinterpret_cast<void***>(node))[3])(node, s, m, false);
                     if (ch)
-                        CaptureCharacterTree(ch, m, 0);
+                        CaptureCharacterTree(ch, m, 0, MainPoseAlloc, 0, true);
                 }
             }
         }
@@ -938,6 +986,10 @@ void PrepareSkinning(uintptr_t renderer)
         return;
     for (const PoseEntry& e : g_poseCache)
     {
+        if (e.hit)
+            for (ShadowSkin& s : g_shadowSkins)
+                if (s.skin == e.skin)
+                    s.seen = g_frame;
         if (!e.skin || !e.bones || e.arrayBones == 0)
             continue;
         const size_t bytes = static_cast<size_t>(e.arrayBones) * kQuatTSSize;
@@ -1034,6 +1086,8 @@ void BeginLevelChange()
     RunPendingGc();
     RunPendingMaterialDeletes();
     ClearPrevPoses();
+    g_shadowSkins.clear();
+    g_rtShadowSkins.clear();
     g_poseCache.clear();
     g_rtPoseUsed = 0;
     g_mainPoseUsed = 0;

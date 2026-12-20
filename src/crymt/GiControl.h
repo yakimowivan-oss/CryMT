@@ -277,6 +277,8 @@ struct GiControl
     std::atomic<int> voxCascFix{1};    // Adaptive cone start/step/self-occ per cascade + L3 L2-projection & thin backfill 1 / old 0
     std::atomic<int> giNormBilat{1};   // Normal-aware bilateral weights in GI filter() & upsample() (off on foliage) 1 / 0
     std::atomic<int> voxTerrain{1};    // CTerrain 256x256 heightmap injection into voxels L0-L3 1 / 0
+    std::atomic<bool> pakMismatch{false}; // Game\zzCryMT.pak version/kind/hash mismatch detected at startup
+    char pakWarning[256] = {};
 };
 extern GiControl g_giControl;
 

@@ -744,7 +744,6 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
 }
 
 constexpr UINT kSwapBuffers = 3;
-std::atomic<uint32_t> g_screenWidth, g_screenHeight; // the back buffer, for the camera jitter
 
 DXGI_FORMAT SwapFormat(DXGI_FORMAT f)
 {
@@ -772,6 +771,8 @@ public:
     UINT flags = 0;              // the real swap chain's flags
     bool windowed = true;
     bool borderless = false;     // fullscreen requests go to the borderless window (Window.h); the chain stays windowed
+    bool bypassSl = false;       // true for small editor preview swap chains created on the native queue
+    DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsDesc{};
     ID3D12Resource* buffers[kSwapBuffers] = {};
     Texture2D12* backbuffer = nullptr;
 
@@ -950,11 +951,96 @@ public:
         ReleaseBuffers();
         if (format != DXGI_FORMAT_UNKNOWN)
             desc.BufferDesc.Format = format;
-        const HRESULT hr = chain->ResizeBuffers(kSwapBuffers, width, height, format != DXGI_FORMAT_UNKNOWN ? SwapFormat(format) : DXGI_FORMAT_UNKNOWN, flags);
+        UINT effW = width, effH = height;
+        if ((!effW || !effH) && desc.OutputWindow)
+        {
+            RECT rc{};
+            if (GetClientRect(desc.OutputWindow, &rc))
+            {
+                if (!effW && rc.right > rc.left)
+                    effW = static_cast<UINT>(rc.right - rc.left);
+                if (!effH && rc.bottom > rc.top)
+                    effH = static_cast<UINT>(rc.bottom - rc.top);
+            }
+        }
+        const bool wantPreview = ::CryMTIsEditor() && effW > 0 && effH > 0 && (effW < 640 || effH < 360);
+        const bool wantBypass = wantPreview && dlss::Active();
+        HRESULT hr = S_OK;
+        if (bypassSl != wantBypass && desc.OutputWindow)
+        {
+            if (chain)
+            {
+                g_device->ForgetChain(chain);
+                if (!windowed)
+                    chain->SetFullscreenState(FALSE, nullptr);
+                chain->Release();
+                chain = nullptr;
+            }
+            DXGI_SWAP_CHAIN_DESC1 d1{};
+            d1.Width = width;
+            d1.Height = height;
+            d1.Format = SwapFormat(desc.BufferDesc.Format);
+            d1.SampleDesc = {1, 0};
+            d1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            d1.BufferCount = kSwapBuffers;
+            d1.Scaling = DXGI_SCALING_STRETCH;
+            d1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            d1.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
+            d1.Flags = flags;
+            DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs = fsDesc;
+            fs.Windowed = windowed ? TRUE : FALSE;
+            IDXGIFactory4* factory = nullptr;
+            ID3D12CommandQueue* queue = nullptr;
+            bool actualBypass = false;
+            if (wantBypass)
+            {
+                ID3D12CommandQueue* nativeQueue = dlss::NativeQueue(g.queue);
+                if (nativeQueue && nativeQueue != g.queue)
+                {
+                    queue = nativeQueue;
+                    factory = g.factory;
+                    factory->AddRef();
+                    actualBypass = true;
+                }
+                else if (nativeQueue)
+                    nativeQueue->Release();
+            }
+            if (!factory)
+            {
+                factory = dlss::ProxyFactory(g.factory);
+                queue = g.queue;
+                queue->AddRef();
+            }
+            IDXGISwapChain1* sc1 = nullptr;
+            hr = factory->CreateSwapChainForHwnd(queue, desc.OutputWindow, &d1, &fs, nullptr, &sc1);
+            queue->Release();
+            factory->Release();
+            if (SUCCEEDED(hr) && sc1)
+            {
+                g.factory->MakeWindowAssociation(desc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+                sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&chain));
+                sc1->Release();
+                bypassSl = actualBypass;
+                if (!chain || !CreateBuffers())
+                    Log("ResizeBuffers: buffers not recreated");
+                else if (!::CryMTIsEditor() || (desc.BufferDesc.Width >= 640 && desc.BufferDesc.Height >= 360))
+                    g_device->OnMainResize(desc.BufferDesc.Width, desc.BufferDesc.Height);
+                if (!bypassSl && dlss::Active())
+                    dlss::ForgetHistory();
+                Log("ResizeBuffers %ux%u fmt %d: recreated swap chain (%s), now %ux%u", width, height, format,
+                    bypassSl ? "editor preview, native" : "proxied", desc.BufferDesc.Width, desc.BufferDesc.Height);
+            }
+            else
+                Log("ResizeBuffers recreate failed %08lx", static_cast<unsigned long>(hr));
+            return hr;
+        }
+        hr = chain->ResizeBuffers(kSwapBuffers, width, height, format != DXGI_FORMAT_UNKNOWN ? SwapFormat(format) : DXGI_FORMAT_UNKNOWN, flags);
         if (SUCCEEDED(hr))
         {
             if (!CreateBuffers())
                 Log("ResizeBuffers: buffers not recreated");
+            else if (!::CryMTIsEditor() || (desc.BufferDesc.Width >= 640 && desc.BufferDesc.Height >= 360))
+                g_device->OnMainResize(desc.BufferDesc.Width, desc.BufferDesc.Height);
         }
         else
             Log("ResizeBuffers failed %08lx", static_cast<unsigned long>(hr));

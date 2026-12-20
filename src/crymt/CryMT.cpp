@@ -33,6 +33,7 @@
 #include "GiControl.h"
 #include "MemoryFix.h"
 #include "Paths.h"
+#include "PakVersion.h"
 #include "Pbr.h"
 #include "RenderDocCapture.h"
 #include "RenderLevelSites.h"
@@ -79,9 +80,11 @@ extern uint32_t g_skinChunkMaxBones;
 extern uint64_t g_poseHits;
 extern uint64_t g_poseMisses;
 extern uint64_t g_poseMissesLate;
+extern uint64_t g_poseMissesLatePost;
 struct LateMiss
 {
     uintptr_t vtable, ret, obj;
+    uint64_t frame;
     int lod;
 };
 constexpr uint64_t kLateMissLog = 16;
@@ -1567,16 +1570,18 @@ void WriteStats()
         for (int i = 0; i < 8 && g_innerFlagCount[i]; i++)
             fprintf(f, " %x x%llu", g_innerFlagValue[i], static_cast<unsigned long long>(g_innerFlagCount[i]));
         fprintf(f, "\n");
-        fprintf(f, "freesDeferred=%llu posesPrepared=%llu poseHits=%llu poseMisses=%llu (after main released %llu) prevPoseHits=%llu prevPoseMisses=%llu prevPoseDiff=%llu skinChunks=%llu maxChunkBones=%u ge75=%llu\n",
+        fprintf(f, "freesDeferred=%llu posesPrepared=%llu poseHits=%llu poseMisses=%llu (after main released %llu, post-warmup %llu) prevPoseHits=%llu prevPoseMisses=%llu prevPoseDiff=%llu skinChunks=%llu maxChunkBones=%u ge75=%llu\n",
                 static_cast<unsigned long long>(g_freesDeferred), static_cast<unsigned long long>(g_posePrepared),
                 static_cast<unsigned long long>(g_poseHits), static_cast<unsigned long long>(g_poseMisses),
-                static_cast<unsigned long long>(g_poseMissesLate), static_cast<unsigned long long>(g_prevPoseHits),
+                static_cast<unsigned long long>(g_poseMissesLate), static_cast<unsigned long long>(g_poseMissesLatePost),
+                static_cast<unsigned long long>(g_prevPoseHits),
                 static_cast<unsigned long long>(g_prevPoseMisses), static_cast<unsigned long long>(g_prevPoseDiff),
                 static_cast<unsigned long long>(g_skinChunkCalls), g_skinChunkMaxBones,
                 static_cast<unsigned long long>(g_skinChunkGe75));
         PrintShadowSkins(f);
-        for (uint64_t i = 0; i < std::min(g_poseMissesLate, kLateMissLog); i++)
-            fprintf(f, "  late pose miss: skin vtable %llx caller %llx object %llx lod %d\n",
+        for (uint64_t i = 0; i < std::min(g_poseMissesLatePost ? g_poseMissesLatePost : g_poseMissesLate, kLateMissLog); i++)
+            fprintf(f, "  late pose miss: frame %llu skin vtable %llx caller %llx object %llx lod %d\n",
+                    static_cast<unsigned long long>(g_lateMiss[i].frame),
                     static_cast<unsigned long long>(g_lateMiss[i].vtable), static_cast<unsigned long long>(g_lateMiss[i].ret),
                     static_cast<unsigned long long>(g_lateMiss[i].obj), g_lateMiss[i].lod);
         fprintf(f, "after BeginFrame changed: viewport=%llu camera=%llu modelview=%llu projection=%llu\n",
@@ -2100,6 +2105,11 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         const int hooked = HookGameSpyLookups(reinterpret_cast<uintptr_t>(data->base));
         SetupLog(hooked ? "GameSpy name lookups: at most 1 s each (CryNetwork's gethostbyname)" : "GameSpy name lookups: CryNetwork's gethostbyname not hooked");
     }
+    if (NameIs(n, L"CrySoundSystem.dll"))
+    {
+        if (memfix::HookSoundSystemIat(reinterpret_cast<uintptr_t>(data->base)) > 0)
+            SetupLog("CrySoundSystem (Wars 6729): IAT malloc/free/realloc routed to <4GB pool");
+    }
     if (NameIs(n, L"CryRenderD3D9.dll"))
     {
         TurnOff("CryMT off: the game runs the DX9 renderer (start it with -dx10)");
@@ -2274,8 +2284,38 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         g_shadowBarrier = g_editor || !(GetEnvironmentVariableW(L"CRYMT_EARLYBARRIER", mask, 16) && wcscmp(mask, L"1") == 0);
         g_casterCensus = GetEnvironmentVariableW(L"CRYMT_CASTERCENSUS", nullptr, 0) != 0;
         if (GetEnvironmentVariableW(L"CRYMT_PAK_RESTORED", mask, 16))
-            SetupLog(wcscmp(mask, L"1") == 0 ? "GI: Game\\zzCryMT.pak was missing, the loader put it back (CryMTLauncher.exe --gi-install)"
-                                             : "GI: Game\\zzCryMT.pak is missing and could not be put back: no GI");
+            SetupLog(wcscmp(mask, L"1") == 0 ? "GI: Game\\zzCryMT.pak was missing or outdated, the loader put it back (CryMTLauncher.exe --gi-install)"
+                                             : "GI: Game\\zzCryMT.pak is missing or outdated and could not be put back: no GI");
+        {
+            wchar_t giVal[16] = {}, dlssVal[16] = {}, aaVal[32] = {}, d3d12Val[16] = {};
+            const bool giOn = GetEnvironmentVariableW(L"CRYMT_GI", giVal, 16) && wcscmp(giVal, L"0") != 0;
+            const bool d3d12On = GetEnvironmentVariableW(L"CRYMT_D3D12", d3d12Val, 16) && wcscmp(d3d12Val, L"0") != 0;
+            const bool dlssOn = GetEnvironmentVariableW(L"CRYMT_DLSS", dlssVal, 16) && wcscmp(dlssVal, L"0") != 0;
+            const bool aaHas = GetEnvironmentVariableW(L"CRYMT_AA", aaVal, 32) > 0;
+            const bool aaAuto = !aaHas || !aaVal[0] || _wcsicmp(aaVal, L"auto") == 0;
+            const bool aaTemp = aaAuto || _wcsicmp(aaVal, L"dlaa") == 0 || _wcsicmp(aaVal, L"fsr") == 0 ||
+                                _wcsicmp(aaVal, L"taa") == 0 || _wcsicmp(aaVal, L"smaat2x") == 0 || _wcsicmp(aaVal, L"t2x") == 0;
+            const std::wstring pakPath = CryMTDirW() + L"..\\Game\\zzCryMT.pak";
+            const bool pakExists = GetFileAttributesW(pakPath.c_str()) != INVALID_FILE_ATTRIBUTES;
+            const char* wantKind = (d3d12On && giOn) ? "full" : (d3d12On && (dlssOn || aaTemp)) ? "dlaa" : nullptr;
+            if (wantKind || pakExists)
+            {
+                const PakCheckResult pr = CrymtCheckStoredZipPak(pakPath, wantKind ? wantKind : "");
+                char line[340];
+                if (pr.ok)
+                {
+                    snprintf(line, sizeof(line), "shader pak: Game\\zzCryMT.pak %s", pr.message);
+                    SetupLog(line);
+                }
+                else if (wantKind || !pr.missing)
+                {
+                    g_giControl.pakMismatch.store(true, std::memory_order_release);
+                    strncpy_s(g_giControl.pakWarning, pr.message, _TRUNCATE);
+                    snprintf(line, sizeof(line), "WARNING: shader pak: %s", pr.message);
+                    SetupLog(line);
+                }
+            }
+        }
         wchar_t modMan[256] = {};
         if (GetEnvironmentVariableW(L"CRYMT_MOD_MANIFEST", modMan, 256))
         {
@@ -2571,6 +2611,9 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
             reg(0, reinterpret_cast<void*>(&OnDll), nullptr, &cookie);
         if (const HMODULE physics = GetModuleHandleW(L"CryPhysics.dll"); physics && !g_off)
             PatchPhysicsRelocation(reinterpret_cast<uintptr_t>(physics));
+        if (const HMODULE sound = GetModuleHandleW(L"CrySoundSystem.dll"); sound && !g_off)
+            if (memfix::HookSoundSystemIat(reinterpret_cast<uintptr_t>(sound)) > 0)
+                SetupLog("CrySoundSystem (Wars 6729): IAT malloc/free/realloc routed to <4GB pool");
     }
     else if (reason == DLL_PROCESS_DETACH)
     {
