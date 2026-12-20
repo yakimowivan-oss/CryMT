@@ -830,6 +830,10 @@
         }
         m_giHistState[cur] = kSrvState;
         m_giCur = cur;
+        m_giFullZeroed = false;
+        m_giCtrlFrame = m_frame;
+        m_giCtrlTruePbr = (m_giCpu.ptr == m_giFullSrv.ptr) && s.truePbr && EnvEngineOn() && m_hdrPrefCubeReady;
+        m_giCtrlLast[0] = -1.0f;
         GiStamp(3);
         if (cones && (s.particlesGi || s.vfog) && m_pvol && m_pvolPso)
         {
@@ -907,4 +911,116 @@
         m_giReset = false;
         m_stats.giPasses++;
         RestoreListState();
+    }
+
+    void RunGiControlOnly()
+    {
+        if (m_giSrv || !m_rtv[0] || !m_rtv[0]->info || m_rtv[0]->info->buffer)
+            return;
+        ID3D12Resource* tex = nullptr;
+        D3D12_CPU_DESCRIPTOR_HANDLE srv{};
+        if (m_giFull && m_giFullSrv.ptr)
+        {
+            tex = m_giFull;
+            srv = m_giFullSrv;
+        }
+        else
+        {
+            const auto* rt = static_cast<const TextureCore*>(m_rtv[0]->info);
+            if (!SceneColourLike(m_rtv[0]->info) || rt->width < 64 || rt->height < 64)
+                return;
+            if (!m_giCtrl || m_giCtrlW != rt->width || m_giCtrlH != rt->height)
+            {
+                DeferRelease(m_giCtrl);
+                m_giCtrl = nullptr;
+                D3D12_HEAP_PROPERTIES hp{};
+                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                D3D12_RESOURCE_DESC d{};
+                d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                d.Width = rt->width;
+                d.Height = rt->height;
+                d.DepthOrArraySize = 1;
+                d.MipLevels = 1;
+                d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                d.SampleDesc.Count = 1;
+                d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kSrvState, nullptr,
+                                                          __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_giCtrl))))
+                {
+                    m_giCtrl = nullptr;
+                    m_giCtrlW = m_giCtrlH = 0;
+                    return;
+                }
+                if (!m_giCtrlSrv.ptr)
+                    m_giCtrlSrv = g_srvCpu.Alloc();
+                g.dev->CreateShaderResourceView(m_giCtrl, nullptr, m_giCtrlSrv);
+                g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
+                m_giCtrlW = rt->width;
+                m_giCtrlH = rt->height;
+                m_giFullZeroed = false;
+                m_giCtrlLast[0] = -1.0f;
+            }
+            tex = m_giCtrl;
+            srv = m_giCtrlSrv;
+        }
+
+        const GiSettings& s = Gi();
+        const bool truePbrOn = s.truePbr && EnvEngineOn() && m_hdrPrefCubeReady;
+        const uint32_t envShapeBits = static_cast<uint32_t>(4 - std::min(std::max((s.envShape + 12) / 25, 0), 4));
+        const uint32_t suitBits = static_cast<uint32_t>(s.suitEnv & 3);
+        const uint32_t pbrLow = static_cast<uint32_t>((s.pbrLite ? 1 : 0) + (s.pbrEnv ? 0 : 2) + (s.specShadow ? 4 : 0) + (s.envSun ? 8 : 0) +
+                                                      (EnvEngineOn() && m_ldrCubeReady && (!g_giControl.active || g_giControl.envAll) ? 16 : 0));
+        const uint32_t pbrMid = static_cast<uint32_t>((s.pbrEnergy ? 0 : 1) + (s.pbrSmith ? 0 : 2) + (s.pbrLightFresnel ? 0 : 4));
+        const uint32_t pbrHi = (truePbrOn ? 1u : 0u) | (s.skinPbr ? 2u : 0u);
+        const uint32_t pbrFlags = pbrLow | (pbrMid << 5) | (pbrHi << 8);
+        const float ctrlVals[4] = {
+            static_cast<float>(envShapeBits) * 0.25f + 2.0f * static_cast<float>(suitBits),
+            (s.pomOld ? 0.0f : 1.0f) + 2.0f * (LeafAo() == 1 ? 1.0f : 0.0f),
+            static_cast<float>(pbrFlags),
+            0.0f
+        };
+
+        if (!m_giFullZeroed || memcmp(ctrlVals, m_giCtrlLast, sizeof(ctrlVals)) != 0)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE rcpu{};
+            D3D12_GPU_DESCRIPTOR_HANDLE rgpu{};
+            if (!m_srvRing.TryAlloc(1, rcpu, rgpu))
+            {
+                PollFence();
+                m_srvRing.Reclaim();
+                while (!m_srvRing.TryAlloc(1, rcpu, rgpu))
+                {
+                    Submit();
+                    WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+                    PollFence();
+                    m_srvRing.Reclaim();
+                }
+            }
+            m_barriers.push_back(Transition(tex, kSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            FlushBarriers();
+            const D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_srvCpu.Alloc();
+            g.dev->CreateUnorderedAccessView(tex, nullptr, nullptr, cpu);
+            g.dev->CreateUnorderedAccessView(tex, nullptr, nullptr, rcpu);
+            if (!m_giFullZeroed)
+            {
+                const FLOAT zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                m_list->ClearUnorderedAccessViewFloat(rgpu, cpu, tex, zero, 0, nullptr);
+                D3D12_RESOURCE_BARRIER uav{};
+                uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                uav.UAV.pResource = tex;
+                m_list->ResourceBarrier(1, &uav);
+                m_giFullZeroed = true;
+            }
+            const D3D12_RECT rect0{0, 0, 1, 1};
+            m_list->ClearUnorderedAccessViewFloat(rgpu, cpu, tex, ctrlVals, 1, &rect0);
+            g_srvCpu.Free(cpu);
+            m_barriers.push_back(Transition(tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState));
+            FlushBarriers();
+            memcpy(m_giCtrlLast, ctrlVals, sizeof(ctrlVals));
+            m_stats.giCtrlUpdates++;
+        }
+
+        m_giCpu = srv;
+        m_giCtrlFrame = m_frame;
+        m_giCtrlTruePbr = truePbrOn;
     }

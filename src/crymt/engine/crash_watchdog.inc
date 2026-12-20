@@ -37,6 +37,13 @@ void PatchPreprocessCall()
     VirtualProtect(site, 5, old, &old);
     FlushInstructionCache(GetCurrentProcess(), site, 5);
     SetupLog("preprocess call patched");
+    if (!g_renderNearPage)
+        g_renderNearPage = AllocNearRendererPage();
+    {
+        char nearMsg[64];
+        snprintf(nearMsg, sizeof(nearMsg), "near-renderer patch page: %p", static_cast<void*>(g_renderNearPage));
+        SetupLog(nearMsg);
+    }
     g_shadowTls = TlsAlloc();
     SetupLog(RedirectCall(kShadowPrepCall, kShadowPrepFn, reinterpret_cast<const void*>(&ShadowThunk))
                  ? "shadow prep call patched"

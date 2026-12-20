@@ -2261,6 +2261,8 @@ void MotionBlurGates()
         };
         if (match)
         {
+            if (g_renderNearPage && inDisp32(reinterpret_cast<uintptr_t>(g_renderNearPage + 0x100)))
+                page = g_renderNearPage + 0x100;
             // Scan the full RIP-relative disp32 (+-2 GB) range around kRenderBase via VirtualQuery
             // (hosts like SandboxX.exe fill the low [+2 MB..+1 GB] window right after the renderer).
             const uintptr_t hi = kRenderBase + 0x7FF00000ull;

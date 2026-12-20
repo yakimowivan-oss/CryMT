@@ -2018,6 +2018,62 @@ uint64_t g_censusFrames;
 namespace
 {
 void GiHotkeysFallback();
+// Shared page within RIP-relative disp32 (+-2 GB) of CryRenderD3D10.dll, preallocated at startup before heavy levels
+// (e.g. miami in Sandbox X) exhaust the low 4 GB address space: +0x00..+0xFF for env_cube near/FOV constants,
+// +0x100..+0x2FF for OmbAnyPreset gate & visual-blur trampoline.
+uint8_t* g_renderNearPage = nullptr;
+uint8_t* AllocNearRendererPage()
+{
+    uint8_t* page = nullptr;
+    const uintptr_t hi = kRenderBase + 0x7FF00000ull;
+    for (uintptr_t cur = kRenderBase + kRenderSize; cur < hi && !page;)
+    {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)))
+            break;
+        const uintptr_t regEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (mbi.State == MEM_FREE)
+        {
+            uintptr_t cand = (cur + 0xFFFFull) & ~0xFFFFull;
+            while (cand + 4096 <= regEnd && cand < hi && !page)
+            {
+                page = static_cast<uint8_t*>(
+                    VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+                cand += 0x10000ull;
+            }
+        }
+        if (regEnd <= cur)
+            break;
+        cur = regEnd;
+    }
+    const uintptr_t lo = kRenderBase > 0x7FF00000ull ? (kRenderBase - 0x7FF00000ull) : 0x00100000ull;
+    for (uintptr_t cur = (kRenderBase - 0x10000ull) & ~0xFFFFull; !page && cur >= lo;)
+    {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)))
+            break;
+        const uintptr_t regBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t regEnd = regBase + mbi.RegionSize;
+        if (mbi.State == MEM_FREE && regEnd >= regBase + 0x10000ull)
+        {
+            const uintptr_t lastAligned = (regEnd - 0x10000ull) & ~0xFFFFull;
+            uintptr_t cand = std::min(cur, lastAligned);
+            while (cand >= regBase && cand >= lo && !page)
+            {
+                if (cand + 4096 <= regEnd)
+                    page = static_cast<uint8_t*>(
+                        VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+                if (cand < 0x10000ull)
+                    break;
+                cand -= 0x10000ull;
+            }
+        }
+        if (regBase <= lo + 0x10000ull)
+            break;
+        cur = (regBase - 0x10000ull) & ~0xFFFFull;
+    }
+    return page;
+}
 }
 #include "engine/render_thread.inc"
 #include "engine/env_cube.inc"

@@ -373,10 +373,14 @@
             memset(m_poolFaceValid, 0, sizeof(m_poolFaceValid));
             memset(m_poolSlotReady, 0, sizeof(m_poolSlotReady));
             memset(m_hdrFaceValid, 0, sizeof(m_hdrFaceValid));
+            memset(m_hdrPrefSlotValid, 0, sizeof(m_hdrPrefSlotValid));
             m_ldrPoolReady = false;
             m_ldrCubeReady = false;
             m_hdrPrefPoolReady = false;
             m_hdrPrefCubeReady = false;
+            m_giCtrlTruePbr = false;
+            m_stage[kPS].srvDirty = true;
+            m_stage[kPS].truePbrHdrBound = false;
         }
         if (!EnsureCubePoolTex(m_hdrPool, m_hdrPoolSrv, m_hdrPoolUav, size, mips, "engine cube HDR pool"))
         {
@@ -436,6 +440,7 @@
             memset(m_poolFaceValid, 0, sizeof(m_poolFaceValid));
             memset(m_poolSlotReady, 0, sizeof(m_poolSlotReady));
             memset(m_hdrFaceValid, 0, sizeof(m_hdrFaceValid));
+            memset(m_hdrPrefSlotValid, 0, sizeof(m_hdrPrefSlotValid));
             Log("engine cube in HDR: %ux%u, %u levels", size, size, mips);
         }
         if (m_cubeDrawInfo.slotGen != 0 && m_poolSlotGen[slot] != m_cubeDrawInfo.slotGen)
@@ -444,6 +449,7 @@
             m_rawFaceMask[slot] = 0;
             memset(m_poolFaceValid[slot], 0, sizeof(m_poolFaceValid[slot]));
             m_poolSlotReady[slot] = false;
+            m_hdrPrefSlotValid[slot] = false;
         }
         // Isolate freshly rendered raw face into slot's raw pool slice before decoding wide FOV seams.
         Require(srcInfo, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -569,7 +575,7 @@
         else
             FlushBarriers();
         if (EnvEngineOn())
-            EncodeMaterialsCube(size, mips, slot);
+            EncodeMaterialsCube(size, mips, slot, effFresh);
         RestoreListState();
         m_hdrCubeRuns++;
         m_stats.engineCubeHdrRuns++;
@@ -585,7 +591,12 @@
         if (&t == &m_ldrCube || &t == &m_ldrCubeOwn)
             m_ldrCubeReady = false;
         else if (&t == &m_hdrPrefCube)
+        {
             m_hdrPrefCubeReady = false;
+            m_giCtrlTruePbr = false;
+            m_stage[kPS].srvDirty = true;
+            m_stage[kPS].truePbrHdrBound = false;
+        }
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC d{};
@@ -693,7 +704,7 @@
     }
 
     // The materials' copies (every material, own maps) from HDR pool slot `slot` into LDR pool slot `slot`.
-    void EncodeMaterialsCube(UINT size, UINT mips, int slot)
+    void EncodeMaterialsCube(UINT size, UINT mips, int slot, bool fresh = false)
     {
         if (!m_cubeEncodePso ||
             !EnsureCubePoolTex(m_ldrPool, m_ldrPoolSrv, m_ldrPoolUav, size, mips, "engine cube LDR pool (all)") ||
@@ -701,8 +712,18 @@
             !EnsureMaterialsCube(m_ldrCube, m_ldrCubeSrv, m_ldrCubeUav, size, mips) ||
             !EnsureMaterialsCube(m_ldrCubeOwn, m_ldrCubeOwnSrv, m_ldrCubeOwnUav, size, mips))
             return;
+        const bool hdrPoolWasSame = m_hdrPrefPool.res && m_hdrPrefPool.width == size && m_hdrPrefPool.mips == mips;
         const bool hdrPrefOk = EnsureCubePoolTex(m_hdrPrefPool, m_hdrPrefPoolSrv, m_hdrPrefPoolUav, size, mips, "engine cube HDR prefilter pool") &&
                                EnsureMaterialsCube(m_hdrPrefCube, m_hdrPrefCubeSrv, m_hdrPrefCubeUav, size, mips);
+        if (hdrPrefOk && !hdrPoolWasSame)
+        {
+            memset(m_hdrPrefSlotValid, 0, sizeof(m_hdrPrefSlotValid));
+            m_hdrPrefPoolReady = false;
+            m_hdrPrefCubeReady = false;
+            m_giCtrlTruePbr = false;
+            m_stage[kPS].srvDirty = true;
+            m_stage[kPS].truePbrHdrBound = false;
+        }
         D3D12_CPU_DESCRIPTOR_HANDLE cpu0;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu0;
         while (!m_srvRing.TryAlloc(7 * mips, cpu0, gpu0))
@@ -742,7 +763,9 @@
             memcpy(&k[5], &scaleAll, sizeof(float));
             memcpy(&k[6], &scaleOwn, sizeof(float));
             const float fSlot = static_cast<float>(slot);
+            const float hdrBlend = (!m_hdrPrefSlotValid[slot] || fresh) ? 1.0f : std::min(EngineCubeBlend(), 0.20f);
             memcpy(&k[28], &fSlot, sizeof(float));
+            memcpy(&k[29], &hdrBlend, sizeof(float));
             m_list->SetComputeRoot32BitConstants(0, 32, k, 0);
             m_list->SetComputeRootDescriptorTable(1, gpu);
             m_list->Dispatch((dsize + 7) / 8, (dsize + 7) / 8, 6);
@@ -752,6 +775,7 @@
         if (hdrPrefOk)
         {
             Require(&m_hdrPrefPool, kSrvState);
+            m_hdrPrefSlotValid[slot] = true;
             m_hdrPrefPoolReady = true;
         }
         FlushBarriers();

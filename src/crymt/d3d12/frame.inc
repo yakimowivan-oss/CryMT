@@ -35,7 +35,7 @@
         memcpy(m_ssrCurCamPos, info->camPos, sizeof(m_ssrCurCamPos));
         m_ssrCurShift[0] = info->shiftU;
         m_ssrCurShift[1] = info->shiftV;
-        const bool prevCamera = m_ssrPrevCamFrame + 1 == m_frame;
+        const bool prevCamera = m_ssrPrevCamFrame != ~0ull && m_frame > m_ssrPrevCamFrame && (m_frame - m_ssrPrevCamFrame) <= 4;
         const double camJump = prevCamera ? CameraJump(info->view, info->camPos, m_ssrPrevView, m_ssrPrevCamPos) : 1e9;
         const double turnCos = prevCamera ? ViewTurnCos(info->view, m_ssrPrevView) : 0.0;
         m_ssrCamCut = info->reset != 0 || !prevCamera || camJump > 10.0 || turnCos < 0.7071;
@@ -45,7 +45,9 @@
             wchar_t v[8] = {};
             return !(GetEnvironmentVariableW(L"CRYMT_SSR_PREV", v, 8) && wcscmp(v, L"0") == 0);
         }();
-        ID3D12Resource* const prevScene = m_giColorFrame + 1 == m_frame ? m_giColor : m_sceneCopyFrame + 1 == m_frame ? m_sceneCopy : nullptr;
+        ID3D12Resource* const prevScene = prevCamera && m_giColor && m_giColorFrame == m_ssrPrevCamFrame ? m_giColor
+                                        : prevCamera && m_sceneCopy && m_sceneCopyFrame == m_ssrPrevCamFrame ? m_sceneCopy
+                                        : nullptr;
         m_ssrPrevOn = allowed && WaterSsrOn() && !m_hizFailed && prevScene && prevCamera && !info->reset;
         static uint64_t logged, loggedFrame = ~0ull;
         if (logged < 3 && (m_frame % 600) == 599 && loggedFrame != m_frame)
@@ -999,7 +1001,7 @@
         if (info->valid && g_fplusPlaceholder)
             UpdateFPlus(info);
         g_wantPassMatrices.store(Gi().on && ((Gi().geometry && (Gi().shadowGeometry || Gi().cubeGeometry || Gi().cubeInject)) ||
-                                             (Gi().vfog && Gi().vfogSun > 0)),
+                                             ((Gi().vfog || Gi().vfogVolumes) && Gi().vfogSun > 0)),
                                  std::memory_order_relaxed);
         if (info->reset) // the sun's maps of another place or level (the fog's shadows): their textures may be gone
             for (SunMap& s : m_sunMaps)

@@ -141,19 +141,33 @@ D3D12_BLEND_DESC Blend12From(const D3D10_BLEND_DESC1& d)
     D3D12_BLEND_DESC b{};
     b.AlphaToCoverageEnable = d.AlphaToCoverageEnable;
     b.IndependentBlendEnable = TRUE;
+    const auto blendOr = [](UINT v, D3D12_BLEND def) { return v ? static_cast<D3D12_BLEND>(v) : def; };
+    const auto opOr = [](UINT v, D3D12_BLEND_OP def) { return v ? static_cast<D3D12_BLEND_OP>(v) : def; };
     for (int i = 0; i < 8; i++)
     {
         const D3D10_RENDER_TARGET_BLEND_DESC1& s = d.RenderTarget[d.IndependentBlendEnable ? i : 0];
         D3D12_RENDER_TARGET_BLEND_DESC& t = b.RenderTarget[i];
-        t.BlendEnable = d.IndependentBlendEnable ? s.BlendEnable : d.RenderTarget[i].BlendEnable;
-        t.SrcBlend = static_cast<D3D12_BLEND>(s.SrcBlend);
-        t.DestBlend = static_cast<D3D12_BLEND>(s.DestBlend);
-        t.BlendOp = static_cast<D3D12_BLEND_OP>(s.BlendOp);
-        t.SrcBlendAlpha = static_cast<D3D12_BLEND>(s.SrcBlendAlpha);
-        t.DestBlendAlpha = static_cast<D3D12_BLEND>(s.DestBlendAlpha);
-        t.BlendOpAlpha = static_cast<D3D12_BLEND_OP>(s.BlendOpAlpha);
+        t.BlendEnable = s.BlendEnable;
+        if (!t.BlendEnable)
+        {
+            t.SrcBlend = D3D12_BLEND_ONE;
+            t.DestBlend = D3D12_BLEND_ZERO;
+            t.BlendOp = D3D12_BLEND_OP_ADD;
+            t.SrcBlendAlpha = D3D12_BLEND_ONE;
+            t.DestBlendAlpha = D3D12_BLEND_ZERO;
+            t.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        }
+        else
+        {
+            t.SrcBlend = blendOr(s.SrcBlend, D3D12_BLEND_ONE);
+            t.DestBlend = blendOr(s.DestBlend, D3D12_BLEND_ZERO);
+            t.BlendOp = opOr(s.BlendOp, D3D12_BLEND_OP_ADD);
+            t.SrcBlendAlpha = blendOr(s.SrcBlendAlpha, D3D12_BLEND_ONE);
+            t.DestBlendAlpha = blendOr(s.DestBlendAlpha, D3D12_BLEND_ZERO);
+            t.BlendOpAlpha = opOr(s.BlendOpAlpha, D3D12_BLEND_OP_ADD);
+        }
         t.LogicOp = D3D12_LOGIC_OP_NOOP;
-        t.RenderTargetWriteMask = d.IndependentBlendEnable ? s.RenderTargetWriteMask : d.RenderTarget[i].RenderTargetWriteMask;
+        t.RenderTargetWriteMask = s.RenderTargetWriteMask;
     }
     return b;
 }
@@ -174,13 +188,16 @@ D3D12_DEPTH_STENCIL_DESC Depth12From(const D3D10_DEPTH_STENCIL_DESC& d)
     D3D12_DEPTH_STENCIL_DESC r{};
     r.DepthEnable = d.DepthEnable;
     r.DepthWriteMask = static_cast<D3D12_DEPTH_WRITE_MASK>(d.DepthWriteMask);
-    r.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(d.DepthFunc);
+    r.DepthFunc = d.DepthFunc ? static_cast<D3D12_COMPARISON_FUNC>(d.DepthFunc) : D3D12_COMPARISON_FUNC_LESS;
     r.StencilEnable = d.StencilEnable;
     r.StencilReadMask = d.StencilReadMask;
     r.StencilWriteMask = d.StencilWriteMask;
     auto face = [](const D3D10_DEPTH_STENCILOP_DESC& f) {
-        return D3D12_DEPTH_STENCILOP_DESC{static_cast<D3D12_STENCIL_OP>(f.StencilFailOp), static_cast<D3D12_STENCIL_OP>(f.StencilDepthFailOp),
-                                          static_cast<D3D12_STENCIL_OP>(f.StencilPassOp), static_cast<D3D12_COMPARISON_FUNC>(f.StencilFunc)};
+        return D3D12_DEPTH_STENCILOP_DESC{
+            f.StencilFailOp ? static_cast<D3D12_STENCIL_OP>(f.StencilFailOp) : D3D12_STENCIL_OP_KEEP,
+            f.StencilDepthFailOp ? static_cast<D3D12_STENCIL_OP>(f.StencilDepthFailOp) : D3D12_STENCIL_OP_KEEP,
+            f.StencilPassOp ? static_cast<D3D12_STENCIL_OP>(f.StencilPassOp) : D3D12_STENCIL_OP_KEEP,
+            f.StencilFunc ? static_cast<D3D12_COMPARISON_FUNC>(f.StencilFunc) : D3D12_COMPARISON_FUNC_ALWAYS};
     };
     r.FrontFace = face(d.FrontFace);
     r.BackFace = face(d.BackFace);
@@ -190,8 +207,8 @@ D3D12_DEPTH_STENCIL_DESC Depth12From(const D3D10_DEPTH_STENCIL_DESC& d)
 D3D12_RASTERIZER_DESC Raster12From(const D3D10_RASTERIZER_DESC& d)
 {
     D3D12_RASTERIZER_DESC r{};
-    r.FillMode = static_cast<D3D12_FILL_MODE>(d.FillMode);
-    r.CullMode = static_cast<D3D12_CULL_MODE>(d.CullMode);
+    r.FillMode = d.FillMode >= 2 ? static_cast<D3D12_FILL_MODE>(d.FillMode) : D3D12_FILL_MODE_SOLID;
+    r.CullMode = d.CullMode >= 1 ? static_cast<D3D12_CULL_MODE>(d.CullMode) : D3D12_CULL_MODE_BACK;
     r.FrontCounterClockwise = d.FrontCounterClockwise;
     r.DepthBias = d.DepthBias;
     r.DepthBiasClamp = d.DepthBiasClamp;
@@ -255,18 +272,21 @@ struct Stats
     uint64_t engineCubeDraws, engineCubeFaces[6]; // draws into the engine's environment cube (Dx12EngineEnvCube), per face
     uint64_t engineCubeUnbinds;                   // its source let go as a render target (ReleaseOutput)
     uint64_t engineCubeHdrRuns;                   // faces taken into the HDR copy (RunCubeUpdate)
+    uint64_t truePbrHdrCubeDraws;                 // PS draws that bound m_hdrPrefCube (True PBR v2)
     uint64_t envBoxMarks, envBoxLost, envBoxWrites, envBoxNoLevel; // box projection: marks, their data written over, written into
                                                                    // the materials' cubes, encodes whose cube had no free level
     uint64_t hizRuns; // RunHiz: frames whose depth pyramid was built (the water's SSR)
     uint64_t matSsrRuns, matSsrSkipped; // RunMatSsr: passes, frames it could not run (no cube, previous frame, pyramid)
+    uint64_t matSsrSkipNoPrev, matSsrSkipNoCube, matSsrSkipNoHiz, matSsrSkipNoRefl;
     uint64_t reflLateDraws, matSsrLateRuns; // ... draws writing its targets after the main pass (the weapon), late passes
     // RunVfog: frames whose fog volume was made; fog passes left as the engine's: no GI volumes this frame, the fog's
     // constants not found in its buffers, another target than the scene's (reflections, cube faces)
     uint64_t vfogRuns, vfogNoVolume, vfogNoConstants, vfogOtherTarget;
     uint64_t vfogCascadeFrames, vfogCascadeSum; // stage 2: frames with the sun's cascades in the fog, their count summed
-    uint64_t vfogVolDraws, vfogLocalRuns, ssmsRuns; // local FogVolume draws, local-only vfog runs, SSMS runs
+    uint64_t vfogVolDraws, vfogLocalRuns, fogRaysRuns, globalFogRaysRuns, ssmsRuns; // local FogVolume draws, local-only vfog runs, half-res ray runs, SSMS runs
     uint64_t waterShadowDraws, waterShadowRuns;     // water shadow draws, atlas dispatch runs
     uint64_t waterFluidDraws, waterFluidRuns;       // water fluid draws, simulation runs
+    uint64_t giCtrlUpdates, waterFluidEarlyZ, waterFluidNullBinds, waterFluidSrvWaits, waterFluidResets, waterFluidSoftPauses;
     uint64_t aaSkipNoBind, aaSkipSize, aaSkipInvalid, aaSkipEvalFail, aaFallbackTarget, aaTargetResets, aaDepthVpFix;
 };
 

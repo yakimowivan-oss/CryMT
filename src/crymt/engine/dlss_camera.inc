@@ -1070,7 +1070,7 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
     // the frame's own (the binoculars' second zoom, fov 0.13, had no main camera: no DLAA, the GI of the frame before;
     // letting every narrow camera through made objects flicker - some other camera of the screen's aspect took over).
     if (g_jitterSuspended || std::fabs(aspect - static_cast<float>(width) / static_cast<float>(height)) > 0.02f ||
-        (fov < 0.2f && std::fabs(fov - frameFov) > 0.002f))
+        (nearZ >= 0.1f && fov < 0.2f && std::fabs(fov - frameFov) > 0.002f))
         return;
     float* proj = **reinterpret_cast<float***>(renderer + kProjStackOffset);
     if (nearZ >= 0.1f) // the main camera, not the weapon's
@@ -1206,6 +1206,9 @@ void RejitterList(uintptr_t renderer)
                                  std::fabs(p[12]) < 1e-5f && std::fabs(p[13]) < 1e-5f;
         const bool sameScale = std::fabs(p[0] - g_mainProjPlain[0]) <= 1e-3f * std::fabs(g_mainProjPlain[0]) + 1e-5f &&
                                std::fabs(p[5] - g_mainProjPlain[5]) <= 1e-3f * std::fabs(g_mainProjPlain[5]) + 1e-5f;
+        const bool nearWeaponProj = p[0] > 0.1f && p[5] > 0.1f && p[14] < 0.0f && p[14] > -0.2f &&
+                                    p[10] < -0.99f && p[10] > -1.2f &&
+                                    std::fabs((p[5] / p[0]) - (g_mainProjPlain[5] / g_mainProjPlain[0])) <= 0.02f;
         bool vpOk = true;
         const int* vp = reinterpret_cast<const int*>(renderer + kViewportOffset);
         if (g_editor)
@@ -1214,7 +1217,7 @@ void RejitterList(uintptr_t renderer)
             vpOk = (mainViewport && ValidViewportRect(vp) && PackViewportRect(vp) == mainViewport) ||
                    (vp[2] == static_cast<int>(g_mainProjWidth) && vp[3] == static_cast<int>(g_mainProjHeight));
         }
-        if (offDiagZero && sameScale && vpOk)
+        if (offDiagZero && (sameScale || nearWeaponProj) && vpOk)
         {
             p[8] = g_mainProjJittered[8];
             p[9] = g_mainProjJittered[9];

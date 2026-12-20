@@ -120,9 +120,9 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
     float texelSa = 4 * 3.14159265 / (6.0 * size0 * size0);
     float3 sum = 0;
     float weight = 0;
-    for (uint i = 0; i < 32; i++)
+    for (uint i = 0; i < 64; i++)
     {
-      float2 xi = float2((i + 0.5) / 32, RadicalInverse(i));
+      float2 xi = float2((i + 0.5) / 64.0, RadicalInverse(i));
       float phi = 6.2831853 * xi.x;
       float cosT = sqrt((1 - xi.y) / (1 + (a2 - 1) * xi.y));
       float sinT = sqrt(1 - cosT * cosT);
@@ -133,8 +133,13 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
       {
         float d = cosT * cosT * (a2 - 1) + 1;
         float pdf = a2 / (3.14159265 * d * d) / 4; // D(h) n.h / (4 v.h), v = n
-        float lod = max(0.5 * log2(1 / (32 * pdf + 1e-4) / texelSa) + 1, 0);
-        sum += prevArr.SampleLevel(linearClamp, float4(l, cubeSlot), lod).rgb * nl;
+        float lod = max(0.5 * log2(1 / (64 * pdf + 1e-4) / texelSa) + 1.5, 0);
+        float3 sCol = prevArr.SampleLevel(linearClamp, float4(l, cubeSlot), lod).rgb;
+        float sMax = max(sCol.r, max(sCol.g, sCol.b));
+        float sCap = lerp(24.0, 6.0, saturate(alpha * 2.0));
+        if (sMax > sCap)
+          sCol *= (sCap + sCap * (sMax - sCap) / max(sMax, 1e-4)) / sMax;
+        sum += sCol * nl;
         weight += nl;
       }
     }
@@ -143,7 +148,15 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
   // alpha (blend here): 1, or 2 where Illum takes its gloss map into the reflection's level (GlossEnv; fragLib reads it)
   dst[id] = float4(1 - exp(-0.5 * c * scaleAll), blend);
   dst2[id] = float4(1 - exp(-0.5 * c * scaleOwn), blend);
-  dstHdr[id] = float4(c * scaleAll, blend); // Linear HDR prefiltered cube for True PBR v2 (no tone compression)
+  float3 hdrOut = c * scaleAll;
+  float hdrBlend = box[5].y;
+  if (hdrBlend > 0.0 && hdrBlend < 0.999)
+  {
+    float3 oldHdr = dstHdr[id].rgb;
+    if (all(isfinite(oldHdr)) && all(oldHdr >= 0.0))
+      hdrOut = lerp(oldHdr, hdrOut, hdrBlend);
+  }
+  dstHdr[id] = float4(hdrOut, blend); // Linear HDR prefiltered cube for True PBR v2 (temporally smoothed)
 }
 
 // The GI the main view has on its surfaces on average (ldr: last frame's GI texture, face x size its size; 32 x 18 of its

@@ -2141,7 +2141,7 @@ void motion(uint3 id : SV_DispatchThreadID)
         bool exact = o.w > 0.75;
         float2 obj = exact ? o.xy : o.xy / max(radius, 1e-3);
         float dist = o.z * motionParams.x;
-        if ((exact || (o.w > 0.25 && radius > 1e-3)) && (weapon || abs(dist - V.z) < 0.04 * V.z + 0.08) && all(abs(obj) < 0.45) && all(obj == obj))
+        if ((exact || (o.w > 0.25 && radius > 0.05)) && (weapon || abs(dist - V.z) < 0.04 * V.z + 0.08) && all(abs(obj) < 0.45) && all(obj == obj))
         {
             mv = obj;
             object = true;

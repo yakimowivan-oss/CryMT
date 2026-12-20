@@ -225,16 +225,33 @@ float3 GeoNormalFromHiZ(float2 uv, float nearZ)
     return n;
 }
 
-float3 SoftCompress(float3 c, float rough)
+float SsrLuma(float3 c)
+{
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 SsrToKaris(float3 c)
+{
+    return c / (1.0 + max(SsrLuma(c), 0.0));
+}
+
+float3 SsrFromKaris(float3 c)
+{
+    return c / max(1.0 - max(SsrLuma(c), 0.0), 0.02);
+}
+
+float3 SoftCompress(float3 c, float rough, bool truePbr)
 {
     const float m = max(c.r, max(c.g, c.b));
-    const float knee = lerp(12.0, 2.5, saturate(rough * 2.0));
+    const float r2 = saturate(rough * 2.0);
+    const float knee = truePbr ? lerp(6.0, 1.5, r2) : lerp(12.0, 2.5, r2);
+    const float cap = truePbr ? lerp(16.0, 4.0, r2) : 64.0;
     if (m > knee)
     {
         const float ex = m - knee;
         c *= (knee + knee * ex / (ex + knee)) / m;
     }
-    return min(c, 64.0);
+    return min(c, cap);
 }
 
 // FFX_SSSR_ValidateHit (as the water's), with stricter thickness behind foreground objects & back-face rejection.
@@ -312,8 +329,8 @@ float4 Trace(int3 p, out float outDist)
     const float4 f0 = F(0), c0 = F(2), c1 = F(3), c3 = F(5);
     const float zP = nearest ? 0.0 : hiz.Load(p);
     const float wP = (!nearest && zP > 0) ? (nearZ / zP) : 0.0;
-    // Moderate truncated GGX cone jitter when temporal accumulation is enabled (smooth rough reflections without rings).
-    if (!nearest && zP > 0 && wP <= maxDistance && kr.a > 0.08 && ssrExtra.y > 0.5)
+    // Moderate truncated GGX cone jitter when temporal accumulation is enabled (disabled for True PBR v2 to prevent 1-spp HDR boiling; uses blurScene mips + resolve).
+    if (!truePbr && !nearest && zP > 0 && wP <= maxDistance && kr.a > 0.08 && ssrExtra.y > 0.5)
     {
         const float3 pCam = ReconstructPos(uvP, wP);
         const float3 V = normalize(-pCam);
@@ -473,7 +490,10 @@ float4 Trace(int3 p, out float outDist)
     // No NaN, infinite or negative values; bright specular spikes softly compressed to prevent flickering.
     if (any(!(seen >= 0 && seen < 65504)))
         return 0;
-    seen = SoftCompress(seen, kr.a);
+    seen = SoftCompress(seen, kr.a, truePbr);
+    // True PBR v2 resolves and accumulates in Karis-compressed space so bright neon/lamp spikes cannot blow up 3x3 variance clamp.
+    if (truePbr)
+        seen = SsrToKaris(seen);
     // The first-person view by its own setting (ps: its materials' low reflectance; the user, 2026-11-25).
     if (!truePbr && (nearest ? abs(firstMode - 1) < 0.5 && !(physical && lightFree > 0.5) : encWorld > 0.5 && lightFree < 0.5))
         seen = 1 - exp(-0.5 * encScale * seen);
@@ -500,7 +520,8 @@ void resolve(uint3 id : SV_DispatchThreadID)
         return;
     const int3 p = int3(id.xy, 0);
     const float4 h0 = hitTex.Load(p);
-    const float4 kr = LoadK(p);
+    bool physical, truePbr;
+    const float4 kr = LoadK(p, physical, truePbr);
     const int2 last = int2(screenSize) - 1;
     float hitDist = distTex.Load(p);
     if (h0.a <= 0)
@@ -531,7 +552,7 @@ void resolve(uint3 id : SV_DispatchThreadID)
     const float nearZ = F(7).z;
     const bool nearest0 = rd0.w >= 1.5;
     const float w0 = nearZ / max(hiz.Load(p), 1e-7);
-    const float rot = ssrExtra.y > 0.5 ? IgnBlueNoise2(id.xy, ssrExtra.x).x * 6.2831853 : 0.0;
+    const float rot = (!truePbr && ssrExtra.y > 0.5) ? IgnBlueNoise2(id.xy, ssrExtra.x).x * 6.2831853 : 0.0;
     float4 sum = h0;
     float weights = 1;
     [unroll] for (int i = 0; i < 10; i++)
@@ -751,8 +772,9 @@ float4 ps(float4 position : SV_Position) : SV_Target
             else
                 cubeTargetHDR = baseHDR;
         }
+        const float3 ssrHdr = h.a > 1e-4 ? SsrFromKaris(h.rgb / h.a) * h.a : 0.0;
         const float s = min(strength, 1.0);
-        const float3 desired = kr.rgb * (h.rgb * s + cubeTargetHDR * (1.0 - h.a * s));
+        const float3 desired = kr.rgb * (ssrHdr * s + cubeTargetHDR * (1.0 - h.a * s));
         return float4(max(desired - kr.rgb * cubeFwdHDR, -kr.rgb * cubeFwdHDR), 0);
     }
     if (specOccMode > 0.5)

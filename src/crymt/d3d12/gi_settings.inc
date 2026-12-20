@@ -475,9 +475,18 @@
         }
         g.on = b.on && g_giControl.enabled;
         if (g.on && !wasOn)
+        {
             m_giReset = true; // the history is from before
-        if (!g.on && !m_giSrv)
-            m_giCpu = {}; // shaders see the placeholder: no GI (CRYMT_GITEST keeps its texture)
+            m_giFullZeroed = false;
+        }
+        if (wasOn && !g.on && !m_giSrv)
+        {
+            m_giCpu = {}; // shaders see the placeholder until RunGiControlOnly binds the zeroed control texel
+            m_giFullZeroed = false;
+            m_giCtrlTruePbr = false;
+            m_giCtrlFrame = ~0ull;
+            m_giCtrlLast[0] = -1.0f;
+        }
         g.occStrength = b.occStrength * occlusion; // Num4 / Num7: where there is cover above (Strengthen), not everywhere
         g.voxelStrength = b.voxelStrength * bounce;
         g.probeStrength = b.probeStrength * bounce; // GI v2 too (the user liked Sponza's strong bounce)

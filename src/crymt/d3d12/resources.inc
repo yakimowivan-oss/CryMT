@@ -958,6 +958,8 @@ public:
     bool noEnv = false;      // eyes, hair, skin (Eye.cfx, Hair.cfx, HumanSkin.cfx by their own parameters): no CryMT reflection
     bool isSkin = false;     // HumanSkin.cfx (gets its own .pbr view table and CryMT_SkinLutTex)
     int envCubeSlot = -1, env2DSlot = -1; // envMapSamplerCUBE ($EnvironmentCubeMap) / envMapSampler ($Env): the material's env map
+    int envSamplerSlot = -1;              // CryMT_EnvSampler / CryMT_WetEnvSampler / CryMT_RainEnvSampler (forced trilinear clamp)
+    int envCubeSamplerSlot = -1;          // envMapSamplerCUBE (forced trilinear clamp when substituted)
     int waterEnvSamplerSlot = -1;         // Water.cfx's CryMT_WaterEnvSampler (its sampler state: the back end's trilinear clamp)
     bool water = false; // a vertex shader with the constant WaterLevel (WaterOcean.cfx, its z-prepass too): not voxel geometry
     bool discards = false;
@@ -975,6 +977,19 @@ public:
     bool sunMask = false;       // ... with shadowMask: its sun's passes (CryMT_SSSSampler; the terrain's: varianceMapSampler0), not a lamp's
     int vfogSlot = -1;      // the patched fog pass's CryMT_VFogSampler texture slot (RunVfog's volume goes there)
     int fogVolSlot = -1;    // the patched FogVolume shader's CryMT_FogVolSampler texture slot (RunVfog's local volume)
+    int globalFogRaysSlot = -1; // half-res global fog solar visibility (CryMT_GlobalFogRaysSampler)
+    int fogZMapSlot = -1;   // PostProcess.cfx zMap linear depth texture slot
+    int fogRaysSlot = -1;   // the half-resolution ray result for the current FogVolume draw
+    bool fogRaysComposite = false; // premultiplied fog RGB plus additive sunlight, independent of the fog alpha
+    int fogSceneDepthSlot = -1;
+    enum FogRayVar { FogInvObject, FogEyeLocal, FogEyeLocalX2, FogEyeWorld, FogFront, FogFarClip, FogDensity, FogHeightBase, FogHeightDir, FogRayVarCount };
+    struct FogRayConstant
+    {
+        int slot = -1;
+        UINT offset = 0;
+    };
+    FogRayConstant fogRayConstants[FogRayVarCount]{};
+    bool fogInvObjectColumns = false;
     int vfogParamSlot = -1; // ... its CryMT_VFogParamSampler slot (the parameters, with the mark)
     int waterShadowSlot = -1; // CryMT_WaterShadowSampler (sun shadow atlas on water)
     bool waterVolInto = false; // CryMT: WaterVolumeIntoPS (underwater fog pass with cFogColorDensity)
@@ -1087,6 +1102,12 @@ public:
                 envCubeSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "envMapSampler") == 0)
                 env2DSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_SAMPLER && b.Name &&
+                (strcmp(b.Name, "CryMT_EnvSampler") == 0 || strcmp(b.Name, "CryMT_WetEnvSampler") == 0 ||
+                 strcmp(b.Name, "CryMT_RainEnvSampler") == 0))
+                envSamplerSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "envMapSamplerCUBE") == 0)
+                envCubeSamplerSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "CryMT_WaterEnvSampler") == 0)
                 waterEnvSamplerSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_JitterSampler") == 0)
@@ -1097,6 +1118,19 @@ public:
                 vfogSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_FogVolSampler") == 0)
                 fogVolSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_GlobalFogRaysSampler") == 0)
+                globalFogRaysSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "zMap") == 0)
+                fogZMapSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_FogRaysSampler") == 0)
+                fogRaysSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_FogRaysCompositeSampler") == 0)
+            {
+                fogRaysSlot = static_cast<int>(b.BindPoint);
+                fogRaysComposite = true;
+            }
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "sceneDepthSampler") == 0)
+                fogSceneDepthSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_VFogParamSampler") == 0)
                 vfogParamSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_WaterShadowSampler") == 0)
@@ -1216,6 +1250,9 @@ public:
         }
         // The fog's constants (fogSlot): the buffer's slot from its binding by name.
         static const char* const kFogVars[6] = {"vfParams", "vfFogColor", "slHazeColPartialMieInScatter", "slHazeColPartialRayleighInScatter", "SSAO_params", "g_PS_SkyColor"};
+        static const char* const kFogRayVars[FogRayVarCount] = {
+            "invObjSpaceMatrix", "eyePosInOS", "eyePosInOSx2", "eyePosInWS", "cameraFrontVector", "PS_NearFarClipDist",
+            "globalDensity", "heightFallOffBasePoint", "heightFallOffDirScaled"};
         bool hasFogDensity = false, hasFogPlane = false, hasShallowWaterLevel = false;
         for (UINT i = 0; i < d.ConstantBuffers; i++)
             if (ID3D10ShaderReflectionConstantBuffer* cb = r->GetConstantBufferByIndex(i))
@@ -1243,12 +1280,28 @@ public:
                         else if (strcmp(vd.Name, "cFogColorShallowWaterLevel") == 0)
                             hasShallowWaterLevel = true;
                         if (slot >= 0)
+                        {
                             for (int k = 0; k < 6; k++)
                                 if (strcmp(vd.Name, kFogVars[k]) == 0)
                                 {
                                     fogSlot[k] = slot;
                                     fogOffset[k] = vd.StartOffset;
                                 }
+                            if ((vd.uFlags & D3D10_SVF_USED) && (fogRaysSlot >= 0 || std::is_same_v<I, ID3D10VertexShader>))
+                                for (int k = 0; k < FogRayVarCount; ++k)
+                                    if (strcmp(vd.Name, kFogRayVars[k]) == 0)
+                                    {
+                                        if (k == FogInvObject)
+                                        {
+                                            D3D10_SHADER_TYPE_DESC td{};
+                                            if (FAILED(var->GetType()->GetDesc(&td)) || td.Rows < 3 || td.Columns < 3)
+                                                break;
+                                            fogInvObjectColumns = td.Class == D3D10_SVC_MATRIX_COLUMNS;
+                                        }
+                                        fogRayConstants[k] = {slot, vd.StartOffset};
+                                        break;
+                                    }
+                        }
                     }
                 }
             }

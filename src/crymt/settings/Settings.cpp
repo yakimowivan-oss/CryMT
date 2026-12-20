@@ -3586,6 +3586,16 @@ sampler2D CryMT_VFogParamSampler = sampler_state
 };
 #endif
 
+sampler2D CryMT_GlobalFogRaysSampler = sampler_state
+{
+  Texture = Textures/CryMT/vfogp.dds;
+  MinFilter = POINT;
+  MagFilter = POINT;
+  MipFilter = POINT;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
 // The near air's depth along a ray to t: full density to reach / 2, then fading linearly to none at reach.
 float CryMT_HazeDepth(float t, float reach)
 {
@@ -3606,6 +3616,29 @@ void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half
   float slice = sqrt(reach / 128.0) * 64.0;
   float4 loss = tex3Dlod(CryMT_VFogSampler, float4(tc, (slice - 0.5) / 64.0, 0));
   float4 vis = ((1 - loss) * (1 - tNear) + (tNear - tFull)) / max(1 - tFull, 0.00001);
+  // Hybrid solar visibility: half-res raymarched vis.a for [0, min(sceneDepth, 128m)], preserving 3D froxel vis.rgb and >128m.
+  float2 gSize = tex2Dlod(CryMT_VFogParamSampler, float4(0.875, 0.5, 0, 0)).zw;
+  [branch] if (all(gSize >= 1.0))
+  {
+    float2 pixel = tc * gSize - 0.5;
+    float2 cell = floor(pixel);
+    float2 fracP = frac(pixel);
+    float tol = max(0.25, reach * 0.035);
+    float accVis = 0.0;
+    float accW = 0.0;
+    [unroll] for (int i = 0; i < 4; ++i)
+    {
+      float2 off = float2(i & 1, i >> 1);
+      float2 uv = (clamp(cell + off, 0, gSize - 1) + 0.5) / gSize;
+      float2 tap = tex2Dlod(CryMT_GlobalFogRaysSampler, float4(uv, 0, 0)).xy;
+      float2 b = lerp(1.0 - fracP, fracP, off);
+      float w = b.x * b.y * saturate(1.0 - abs(tap.y - reach) / tol);
+      accVis += w * tap.x;
+      accW += w;
+    }
+    if (accW > 1e-4)
+      vis.a = (saturate(accVis / accW) * (1.0 - tNear) + (tNear - tFull)) / max(1.0 - tFull, 0.00001);
+  }
 #if !%_RT_FSAA
   localFogColor.a = tFull;
 #endif
@@ -3778,54 +3811,90 @@ sampler2D CryMT_VFogParamSampler = sampler_state
 };
 #endif
 
-void CryMT_FogVolume(float4 hPosTexProj, float3 frontRel, float3 distVec, float3 viewDirWS, float3 falloffDir, inout float3 fogCol)
+sampler2D CryMT_FogRaysCompositeSampler = sampler_state
 {
+  Texture = Textures/CryMT/vfogp.dds;
+  MinFilter = POINT;
+  MagFilter = POINT;
+  MipFilter = POINT;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
+float CryMT_ResolveFogRays(float2 tc, float3 frontRel, float3 distVec, float sceneDepth, float fallback)
+{
+  float2 size = tex2Dlod(CryMT_VFogParamSampler, float4(0.875, 0.5, 0, 0)).xy;
+  if (any(size < 1))
+    return fallback;
+  float2 pixel = tc * size - 0.5;
+  float2 cell = floor(pixel);
+  float2 fraction = frac(pixel);
+  float2 span = float2(length(frontRel), length(frontRel + distVec));
+  float depthTolerance = max(0.15, sceneDepth * 0.015);
+  float2 spanTolerance = max(0.25, span * 0.035);
+  float visibility = 0;
+  float weight = 0;
+  [unroll] for (int i = 0; i < 4; ++i)
+  {
+    float2 offset = float2(i & 1, i >> 1);
+    float2 uv = (clamp(cell + offset, 0, size - 1) + 0.5) / size;
+    float4 tap = tex2Dlod(CryMT_FogRaysCompositeSampler, float4(uv, 0, 0));
+    float2 b = lerp(1 - fraction, fraction, offset);
+    float2 volumeMatch = saturate(1 - abs(tap.zw - span) / spanTolerance);
+    float depthMatch = saturate(1 - abs(tap.y - sceneDepth) / depthTolerance);
+    float w = tap.w > tap.z ? b.x * b.y * depthMatch * volumeMatch.x * volumeMatch.y : 0;
+    visibility += w * tap.x;
+    weight += w;
+  }
+  return weight > 1e-4 ? saturate(visibility / weight) : fallback;
+}
+
+float3 CryMT_FogSun(float4 hPosTexProj, float3 frontRel, float3 distVec, float3 viewDirWS, float3 falloffDir,
+                    float sceneDepth, float fogInt)
+{
+  // Stock-compatible intensity: driven purely by standard globalDensity.y (no engine/Lua SunRayIntensity hook).
+  float intensity = saturate(globalDensity.y / 0.002);
+  if (intensity <= 0 || fogInt <= 0)
+    return 0;
   float4 p0 = tex2Dlod(CryMT_VFogParamSampler, float4(0.125, 0.5, 0, 0));
   if (p0.w < 4240.5 || p0.w > 4242.5 || p0.z <= 0.001)
-    return;
+    return 0;
   float4 p1 = tex2Dlod(CryMT_VFogParamSampler, float4(0.375, 0.5, 0, 0));
+  if (p1.w <= 0.5)
+    return 0;
   float4 p2 = tex2Dlod(CryMT_VFogParamSampler, float4(0.625, 0.5, 0, 0));
   float2 tc = saturate(hPosTexProj.xy / max(hPosTexProj.w, 1e-5));
-  float jitter = frac(52.9829189 * frac(dot(tc * 1024.0, float2(0.06711056, 0.00583715))));
-  float4 accVis = 0;
-  float accW = 0;
-  [unroll] for (int i = 0; i < 8; i++)
+  float visibility = CryMT_ResolveFogRays(tc, frontRel, distVec, sceneDepth, -1.0);
+  [branch] if (visibility < 0)
   {
-    float s = (i + jitter) / 8.0;
-    float3 rel = frontRel + distVec * s;
-    float d = length(rel);
-    float rho = exp(-clamp(dot(distVec * s, falloffDir), -8.0, 8.0));
-    float reach = min(d, 128.0);
-    float slice = sqrt(reach / 128.0) * 64.0;
-    float4 v = tex3Dlod(CryMT_FogVolSampler, float4(tc, (slice - 0.5) / 64.0, 0));
-    if (d > 128.0)
-      v = lerp(v, float4(1, 1, 1, 1), saturate((d - 128.0) / 32.0));
-    accVis += rho * v;
-    accW += rho;
+    float jitter = frac(52.9829189 * frac(dot(tc * 1024.0, float2(0.06711056, 0.00583715))));
+    float accVis = 0;
+    float accW = 0;
+    [unroll] for (int i = 0; i < 8; i++)
+    {
+      float s = (i + jitter) / 8.0;
+      float d = length(frontRel + distVec * s);
+      float rho = exp(-clamp(dot(distVec * s, falloffDir), -8.0, 8.0));
+      float slice = sqrt(saturate(d / 128.0)) - 0.5 / 64.0;
+      float sh = tex3Dlod(CryMT_FogVolSampler, float4(tc, slice, 0)).a;
+      accVis += rho * saturate(sh) * (1 - saturate((d - 128.0) / 32.0));
+      accW += rho;
+    }
+    visibility = accVis / max(accW, 1e-5);
   }
-  float4 vis = accVis / max(accW, 1e-5);
-  float str = saturate(p0.z);
-  float boost = max(p0.z, 1.0);
-  if (p1.w > 0.5)
-  {
-    float cosT = dot(normalize(viewDirWS), p1.xyz);
-    float g = 0.62;
-    float hg = (1.0 - g * g) / (12.56637 * pow(max(1.0 + g * g - 2.0 * g * cosT, 0.05), 1.5));
-    float sunPhase = clamp(hg * 1.4, 0.15, 2.2);
-    float3 sunNorm = max(p2.rgb, 1e-4);
-    sunNorm = sunNorm / max(max(sunNorm.r, max(sunNorm.g, sunNorm.b)), 1e-4);
-    float3 sunTint = lerp(float3(1, 1, 1), sunNorm, 0.35);
-    float3 lit = fogCol * (pow(max(vis.rgb, 0.0), boost) * 0.45 + vis.a * sunPhase * sunTint * p2.w * boost);
-    fogCol = lerp(fogCol, lit, str);
-  }
-  else
-  {
-    fogCol = lerp(fogCol, fogCol * pow(max(vis.rgb, 0.0), boost), str);
-  }
+  float cosT = clamp(dot(normalize(viewDirWS), p1.xyz), -1.0, 1.0);
+  float g = 0.62;
+  float hg = (1.0 - g * g) / (12.56637 * pow(max(1.0 + g * g - 2.0 * g * cosT, 0.05), 1.5));
+  float sunPhase = clamp(hg * 1.4, 0.15, 2.2);
+  // The independent sun-ray density is 0.01/m (the same value in the half-res raymarch).
+  float rays = 1 - exp2(-0.01442695 * fogInt);
+  return max(g_PS_SunColor.xyz, 0) * (rays * saturate(visibility) * sunPhase * intensity * max(p2.w, 0) * p0.z);
 }
 #else
-void CryMT_FogVolume(float4 hPosTexProj, float3 frontRel, float3 distVec, float3 viewDirWS, float3 falloffDir, inout float3 fogCol)
+float3 CryMT_FogSun(float4 hPosTexProj, float3 frontRel, float3 distVec, float3 viewDirWS, float3 falloffDir,
+                    float sceneDepth, float fogInt)
 {
+  return 0;
 }
 #endif
 
@@ -3904,6 +3973,14 @@ const char* const kPbrRoughness = R"(
     float crymtSkinR2 = crymtSkinR * crymtSkinR;
     float crymtSkinA2 = clamp(crymtSkinR2 * crymtSkinR2 + pPass.crymtTruePbr.w, 0.002, 1.0);
     pPass.crymtTruePbr.xy = half2(pow(crymtSkinA2, 0.25), crymtSkinInvSb);
+    if (pPass.crymtLightPbr.x > 0.5)
+    {
+      half3 cryDiffSharp = tex2D(diffuseMapSampler, pPass.IN.baseTC.xy).xyz;
+      half3 cryDiffSoft = tex2Dbias(diffuseMapSampler, float4(pPass.IN.baseTC.xy, 0, 2.0)).xyz;
+      half3 crySubRatio = clamp(cryDiffSoft / max(cryDiffSharp, 0.02), 0.75, 1.35);
+      half crySkinSss = saturate(pPass.IN.baseTC.z * 0.5);
+      pPass.cDiffuseMap.xyz *= lerp(half3(1, 1, 1), crySubRatio, half3(0.18, 0.06, 0.0) * crySkinSss);
+    }
   }
 #endif
 )";
@@ -3923,7 +4000,8 @@ const char* const kEnvLevelAgain = R"(
 #if D3D10
 #if !%TEMP_VEGETATION
 #if !%TEMP_TERRAIN
-  if (pPass.crymtTruePbr.z > 0.5) // CryMT True PBR v2: unified linear HDR cubemap IBL regardless of Environment slot
+#if %_RT_AMBIENT
+  if (pPass.crymtTruePbr.z > 0.5) // CryMT True PBR v2: unified linear HDR cubemap IBL regardless of Environment slot (ambient pass only)
   {
     float crymtLodT = 6 * pPass.crymtTruePbr.x;
   #if %_TT3_TCUBE
@@ -3937,7 +4015,8 @@ const char* const kEnvLevelAgain = R"(
     pPass.crymtEnvCube = half4(crymtHdrC, pPass.crymtTruePbr.x);
     pPass.nReflectionMapping = 3;
   }
-  else if (pPass.crymtEnvCube.a < 0) // CryMT: a shader's own roughness for the environment (Metal's): read again at its level
+#endif
+  if (pPass.crymtEnvCube.a < 0 && pPass.crymtTruePbr.z < 0.5) // CryMT: a shader's own roughness for the environment (Metal's): read again at its level
   {
     float crymtLodM = 6 * sqrt(saturate(-1 - pPass.crymtEnvCube.a));
   #if %_TT3_TCUBE
@@ -6214,20 +6293,22 @@ std::wstring InstallGi()
                     (!vfogShaders ||
                      (Replace(fogVol, "sampler2D sceneDepthSampler = sampler_state\n",
                               std::string(kFogVolDecl) + "sampler2D sceneDepthSampler = sampler_state\n") &&
-                      Replace(fogVol, "pixout FogVolumeEllipsoidPS(", "pixout CryMT_FogVolumeEllipsoidPS(") &&
+                      Replace(fogVol, "pixout FogVolumeEllipsoidPS(", "pixout CryMT_FogVolumeEllipsoidCompositePS(") &&
                       Replace(fogVol, "    PixelShader = compile ps_Auto FogVolumeEllipsoidPS();\n",
-                              "    PixelShader = compile ps_Auto CryMT_FogVolumeEllipsoidPS();\n") &&
-                      Replace(fogVol, "pixout FogVolumeBoxPS(", "pixout CryMT_FogVolumeBoxPS(") &&
+                              "    PixelShader = compile ps_Auto CryMT_FogVolumeEllipsoidCompositePS();\n") &&
+                      Replace(fogVol, "pixout FogVolumeBoxPS(", "pixout CryMT_FogVolumeBoxCompositePS(") &&
                       Replace(fogVol, "    PixelShader = compile ps_Auto FogVolumeBoxPS();\n",
-                              "    PixelShader = compile ps_Auto CryMT_FogVolumeBoxPS();\n") &&
+                              "    PixelShader = compile ps_Auto CryMT_FogVolumeBoxCompositePS();\n") &&
+                      Replace(fogVol, "    SrcBlend = SrcAlpha;\n    DestBlend = InvSrcAlpha;\n    AlphaBlendEnable = true;\n    ColorWriteEnable = RED|GREEN|BLUE;\n\n    PixelShader = compile ps_Auto CryMT_FogVolumeEllipsoidCompositePS();",
+                              "    SrcBlend = One;\n    DestBlend = InvSrcAlpha;\n    AlphaBlendEnable = true;\n    ColorWriteEnable = RED|GREEN|BLUE;\n\n    PixelShader = compile ps_Auto CryMT_FogVolumeEllipsoidCompositePS();") &&
+                      Replace(fogVol, "    SrcBlend = SrcAlpha;\n    DestBlend = InvSrcAlpha;\n    AlphaBlendEnable = true;\n\n    ColorWriteEnable = RED|GREEN|BLUE;\n\n    PixelShader = compile ps_Auto CryMT_FogVolumeBoxCompositePS();",
+                              "    SrcBlend = One;\n    DestBlend = InvSrcAlpha;\n    AlphaBlendEnable = true;\n\n    ColorWriteEnable = RED|GREEN|BLUE;\n\n    PixelShader = compile ps_Auto CryMT_FogVolumeBoxCompositePS();") &&
                       Replace(fogVol, "\tfloat fog = 1 - exp2( -globalDensity.y * fogInt );\t\t\t\n\tOUT.Color = float4( fogColor.xyz, fog );\n",
-                              "\tfloat3 crymtFogCol = fogColor.xyz;\n"
-                              "\tCryMT_FogVolume(IN.hPosTexProj, tS * cameraLookDirInWS, dist, cameraLookDirInWS, heightFallOffDirScaled, crymtFogCol); // CryMT\n"
-                              "\tfloat fog = 1 - exp2( -globalDensity.y * fogInt );\t\t\t\n\tOUT.Color = float4( crymtFogCol, fog );\n") &&
+                              "\tfloat3 sun = CryMT_FogSun(IN.hPosTexProj, tS * cameraLookDirInWS, dist, cameraLookDirInWS, heightFallOffDirScaled, sceneDepth, fogInt);\n"
+                              "\tfloat fog = saturate(1 - exp2( -globalDensity.y * fogInt ));\n\tOUT.Color = float4( fogColor.xyz * fog + sun, fog );\n") &&
                       Replace(fogVol, "\tfloat fog = 1 - exp2( -globalDensity.y * fogInt );\n\tOUT.Color = float4( fogColor.xyz, fog );\n",
-                              "\tfloat3 crymtFogCol = fogColor.xyz;\n"
-                              "\tCryMT_FogVolume(IN.hPosTexProj, tS * cameraLookDirInWS, dist, cameraLookDirInWS, heightFallOffDirScaled, crymtFogCol); // CryMT\n"
-                              "\tfloat fog = 1 - exp2( -globalDensity.y * fogInt );\n\tOUT.Color = float4( crymtFogCol, fog );\n"))) &&
+                              "\tfloat3 sun = CryMT_FogSun(IN.hPosTexProj, tS * cameraLookDirInWS, dist, cameraLookDirInWS, heightFallOffDirScaled, sceneDepth, fogInt);\n"
+                              "\tfloat fog = saturate(1 - exp2( -globalDensity.y * fogInt ));\n\tOUT.Color = float4( fogColor.xyz * fog + sun, fog );\n"))) &&
                     (!pbrEnv ||
                      // the field in the real struct fragPass, shadeLib.cfi's (fragLib.cfi's is documentation inside a comment)
                      (Replace(shadeLib, "  half3 cEnvironment;    // environment map\n",
@@ -6339,6 +6420,8 @@ std::wstring InstallGi()
                                           "    half3 cDiffuse = (pPass.cAmbientAcc.xyz * saturate(1.0 - cryFibl * cryMS) + pPass.cDiffuseAcc.xyz) * pPass.cDiffuseMap.xyz;\n"
                                           "    if (pPass.nQuality != QUALITY_LOW)\n"
                                           "      cDiffuse *= MatDifColor.xyz;\n"
+                                          "    half3 cSpecular = pPass.cSpecularAcc.xyz;\n"
+                                          "#if %_RT_AMBIENT\n"
                                           "#if %_RT_NEAREST\n"
                                           "    half cryAoTot = saturate(pPass.crymtPbr.y * (1.0 - CryMT_GIShare(CryMT_GI(pPass.IN.screenProj).w)) * saturate(pPass.cAOMapVal));\n"
                                           "#else\n"
@@ -6358,7 +6441,8 @@ std::wstring InstallGi()
                                           "    half3 cryEnvSpec = pPass.cEnvironment.xyz * cryEnvW;\n"
                                           "    pPass.crymtReflK = half4(min(cryEnvW, 8.0), cryR);\n"
                                           "    pPass.crymtReflDir = half4(normalize(pPass.vReflVec.xyz), CryMT_ReflAbove(pPass.vReflVec.xyz, pPass.mTangentToWS[2], pPass.vNormal.xyz));\n"
-                                          "    half3 cSpecular = pPass.cSpecularAcc.xyz + cryEnvSpec;\n"
+                                          "    cSpecular += cryEnvSpec;\n"
+                                          "#endif\n"
                                           "    cFinal.xyz += cDiffuse + cSpecular;\n"
                                           "    return;\n"
                                           "  }\n"
@@ -6647,9 +6731,23 @@ std::wstring InstallGi()
                               "#if D3D10\n"
                               "  if (pPass.crymtLightPbr.x > 0.5)\n"
                               "  {\n"
-                              "    float2 skinLutUV = clamp(float2(cryRawNdotL * 0.5 + 0.5, pPass.crymtSkinCurv), 0.5 / 256.0, 255.5 / 256.0);\n"
-                              "    half3 skinDiff = (half3)CryMT_SkinLutTex.SampleLevel(CryMT_PbrSampState, skinLutUV, 0).rgb;\n"
                               "    half sssAmt = saturate(pPass.pCustom.fSubsurfaceMultiplier * 0.5);\n"
+                              "    half3 skinNdetail = pPass.bDiffuseBump ? normalize(pPass.vNormalDiffuse.xyz) : pPass.vNormal.xyz;\n"
+                              "    float3 skinNsRaw = pPass.mTangentToWS[2];\n"
+                              "    float skinNsLen2 = dot(skinNsRaw, skinNsRaw);\n"
+                              "    half3 skinNsmooth = skinNsLen2 > 1e-4 ? (half3)(skinNsRaw * rsqrt(skinNsLen2)) : skinNdetail;\n"
+                              "    half3 skinNr = normalize(lerp(skinNdetail, skinNsmooth, 0.55 * sssAmt));\n"
+                              "    half3 skinNg = normalize(lerp(skinNdetail, skinNsmooth, 0.18 * sssAmt));\n"
+                              "    half skinNdlR = dot(skinNr, pLight.vLight.xyz);\n"
+                              "    half skinNdlG = dot(skinNg, pLight.vLight.xyz);\n"
+                              "    half skinNdlB = cryRawNdotL;\n"
+                              "    float2 skinUvR = clamp(float2(skinNdlR * 0.5 + 0.5, pPass.crymtSkinCurv), 0.5 / 256.0, 255.5 / 256.0);\n"
+                              "    float2 skinUvG = clamp(float2(skinNdlG * 0.5 + 0.5, pPass.crymtSkinCurv), 0.5 / 256.0, 255.5 / 256.0);\n"
+                              "    float2 skinUvB = clamp(float2(skinNdlB * 0.5 + 0.5, pPass.crymtSkinCurv), 0.5 / 256.0, 255.5 / 256.0);\n"
+                              "    half3 skinDiff = half3(\n"
+                              "      CryMT_SkinLutTex.SampleLevel(CryMT_PbrSampState, skinUvR, 0).r,\n"
+                              "      CryMT_SkinLutTex.SampleLevel(CryMT_PbrSampState, skinUvG, 0).g,\n"
+                              "      CryMT_SkinLutTex.SampleLevel(CryMT_PbrSampState, skinUvB, 0).b);\n"
                               "    half termBand = saturate(1.0 - abs(cryRawNdotL) * 2.5);\n"
                               "    skinDiff = lerp(half3(pLight.fNdotL, pLight.fNdotL, pLight.fNdotL), skinDiff, sssAmt);\n"
                               "    if (pPass.crymtPbr.z < 0.5)\n"
@@ -6702,6 +6800,20 @@ std::wstring InstallGi()
                             "float4 _pos_Modificators(float4x4 VPMatrix, float4x4 InstMatrix, inout streamPos IN, bool bRelativeToCam=true, bool bPrevFrame=false, float fTimeShift=0, float4 vBendBefore=float4(0, 0, 0, 0), bool bBendBefore=false)") &&
                     Replace(modificator, "   _VTModify(InPos, vNorm, InstMatrix, IN, bRelativeToCam, nType);",
                             "   _VTModify(InPos, vNorm, InstMatrix, IN, bRelativeToCam, nType, fTimeShift, vBendBefore, bBendBefore);") &&
+                    Replace(modificator,
+                            "float4 _SkinningPrevPosition(float2x4 SkinQuatL[MAX_NUM_BONES_PER_GROUP], float4 BoneIndices, float4 Weights, inout float4 InPos)\n"
+                            "{\n"
+                            "#if %_RT_SKELETON_SSD\n"
+                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).zyxw;\n",
+                            "float4 _SkinningPrevPosition(float2x4 SkinQuatL[MAX_NUM_BONES_PER_GROUP], float4 BoneIndices, float4 Weights, inout float4 InPos)\n"
+                            "{\n"
+                            "#if %_RT_SKELETON_SSD\n"
+                            "#ifdef D3D10\n"
+                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).xyzw;\n"
+                            "  Weights.xz = Weights.zx;\n"
+                            "#else\n"
+                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).zyxw;\n"
+                            "#endif\n") &&
                     Replace(modificator,
                             "float4 _SkinningPrevPosition(float2x4 SkinQuatS[MAX_NUM_BONES_PER_GROUP], float4 BoneIndices, float4 Weights, float4 BoneSpace, inout float4 InPos)\n"
                             "{\n"

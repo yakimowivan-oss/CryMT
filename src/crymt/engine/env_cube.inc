@@ -900,6 +900,7 @@ void EnvCubeUpdate()
     else
     {
         EnvPoolSlotState& s0 = g_envPool[0];
+        bool outdoorMoved = false;
         if (!s0.allocated)
         {
             s0.allocated = true;
@@ -924,13 +925,19 @@ void EnvCubeUpdate()
         else if (camSlot == 0)
         {
             const float dx0 = cam[0] - s0.probePos[0], dy0 = cam[1] - s0.probePos[1], dz0 = cam[2] - s0.probePos[2];
-            if (s0.provisional || dx0 * dx0 + dy0 * dy0 + dz0 * dz0 > 16.0f * 16.0f || waterCrossed)
+            const float d2 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+            if (s0.provisional || d2 > jump * jump || waterCrossed)
             {
                 memcpy(s0.probePos, cam, sizeof(s0.probePos));
                 s0.provisional = false;
+                s0.ready = false;
                 s0.dirty = true;
                 s0.nextFace = 0;
                 s0.facesDrawn = 0;
+            }
+            else if (d2 > 0.04f)
+            {
+                outdoorMoved = true;
             }
         }
         if (timeJump)
@@ -963,6 +970,13 @@ void EnvCubeUpdate()
         {
             if (rate > 1 && (flushes - 1) % rate != 0)
                 return;
+        }
+        else if (outdoorMoved && s0.ready && !s0.dirty)
+        {
+            if (rate > 1 && (flushes - 1) % rate != 0)
+                return;
+            memcpy(s0.probePos, cam, sizeof(s0.probePos));
+            pick = 0;
         }
         else
         {
@@ -1040,9 +1054,7 @@ void EnvCubeUpdate()
         memcpy(&disp, site + 4, 4);
         if (memcmp(site, kLoad, 4) == 0 && kEnvCubeNearLoad + 8 + static_cast<intptr_t>(disp) == kEnvCubeNearConst)
         {
-            uint8_t* page = nullptr;
-            for (uintptr_t hint = kRenderBase + kRenderSize + 0x200000; hint < kRenderBase + 0x40000000 && !page; hint += 0x10000)
-                page = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(hint), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            uint8_t* page = g_renderNearPage ? g_renderNearPage : AllocNearRendererPage();
             const intptr_t newDisp = page ? reinterpret_cast<intptr_t>(page) - static_cast<intptr_t>(kEnvCubeNearLoad + 8) : 0;
             DWORD old = 0;
             if (page && newDisp == static_cast<int32_t>(newDisp) && VirtualProtect(site + 4, 4, PAGE_EXECUTE_READWRITE, &old))
@@ -1511,11 +1523,18 @@ void EnvCubeUpdate()
     // changes (the CTexture is the engine's object, not COM: only the D3D one is called).
     static ID3D10Resource* lastObject;
     static ID3D10Texture2D* lastCube;
+    static UINT lastW = 0, lastH = 0;
+    static DXGI_FORMAT lastFmt = DXGI_FORMAT_UNKNOWN;
     auto* ctexture = *reinterpret_cast<uint8_t**>(texture + 0x98);
     auto* object = ctexture ? *reinterpret_cast<ID3D10Resource**>(ctexture + kTextureDevice) : nullptr;
     if (object != lastObject)
     {
-        if (lastObject) // another size (r_EnvCMResolution): the whole cube again (fresh, from the next render)
+        ID3D10Texture2D* nextCube = nullptr;
+        D3D10_TEXTURE2D_DESC d{};
+        if (object && SUCCEEDED(object->QueryInterface(__uuidof(ID3D10Texture2D), reinterpret_cast<void**>(&nextCube))))
+            nextCube->GetDesc(&d);
+        const bool layoutChanged = !nextCube || d.Width != lastW || d.Height != lastH || d.Format != lastFmt;
+        if (lastObject && layoutChanged) // another size/format (r_EnvCMResolution): refill the whole cube fresh
         {
             *reinterpret_cast<int*>(entry + 8) = 0;
             g_envCubeRefill = true;
@@ -1523,18 +1542,24 @@ void EnvCubeUpdate()
         lastObject = object;
         if (lastCube)
             lastCube->Release();
-        lastCube = nullptr;
-        if (object && FAILED(object->QueryInterface(__uuidof(ID3D10Texture2D), reinterpret_cast<void**>(&lastCube))))
-            lastCube = nullptr;
+        lastCube = nextCube;
+        if (nextCube)
+        {
+            lastW = d.Width;
+            lastH = d.Height;
+            lastFmt = d.Format;
+        }
+        else
+        {
+            lastW = lastH = 0;
+            lastFmt = DXGI_FORMAT_UNKNOWN;
+        }
         g_envCubeSwaps++;
-        D3D10_TEXTURE2D_DESC d{};
-        if (lastCube)
-            lastCube->GetDesc(&d);
         if (g_envCubeSwaps <= 4)
             FocusLog("frame %llu: engine env cube at %.1f %.1f %.1f: device object %p, texture %p %ux%u format %d, %u mips, array %u, misc %x, "
-                     "flags %x, a face every %d flushes",
+                     "flags %x, a face every %d flushes (layoutChanged %d)",
                      static_cast<unsigned long long>(g_frame), cam[0], cam[1], cam[2], static_cast<void*>(object), static_cast<void*>(lastCube),
-                     d.Width, d.Height, static_cast<int>(d.Format), d.MipLevels, d.ArraySize, d.MiscFlags, flags, rate);
+                     d.Width, d.Height, static_cast<int>(d.Format), d.MipLevels, d.ArraySize, d.MiscFlags, flags, rate, layoutChanged ? 1 : 0);
     }
     // The water gets the cube once this texture has all its faces; a later refill (a jump, the time of day) keeps it (the old
     // faces until the new ones come: better than none; the back end's HDR copy swaps them face by face).

@@ -680,6 +680,12 @@
             !m_ldrCubeReady || !m_ldrCubeSrv.ptr)
         {
             m_stats.matSsrSkipped++;
+            if (!scene || !m_reflSrv[0] || !m_reflSrv[1])
+                m_stats.matSsrSkipNoRefl++;
+            else if (!m_ssrPrevOn || !m_ssrPrevSrv.ptr || !m_jitterCpu.ptr)
+                m_stats.matSsrSkipNoPrev++;
+            else
+                m_stats.matSsrSkipNoCube++;
             return;
         }
         if (m_hizFrame != m_frame && m_zTargetFrame == m_frame)
@@ -692,6 +698,7 @@
         if (m_hizFrame != m_frame || !EnsureMatSsrPipeline() || !EnsureSsrHit())
         {
             m_stats.matSsrSkipped++;
+            m_stats.matSsrSkipNoHiz++;
             return;
         }
         RunSsrBlur(); // once a frame
@@ -741,7 +748,7 @@
         const bool giOk = Gi().on && m_giRunFrame == m_frame && m_giCpu.ptr != 0;
         const bool isMainWorld = !nearestOnly && !late;
         const bool wantTemporal = isMainWorld && MatSsrTemporal() != 0;
-        const bool histValid = wantTemporal && !m_ssrCamCut && m_ssrHistFrame + 1 == m_frame && m_ssrPrevOn;
+        const bool histValid = wantTemporal && !m_ssrCamCut && m_ssrPrevCamFrame != ~0ull && m_ssrHistFrame == m_ssrPrevCamFrame && m_ssrPrevOn;
         const int prevHist = m_ssrHistCur;
         const int curHist = 1 - m_ssrHistCur;
         const bool bendOk = g_objectMotion && m_bendSrv && m_bendSrv->info && m_bendFrame == m_frame && m_bendW == m_reflW && m_bendH == m_reflH;

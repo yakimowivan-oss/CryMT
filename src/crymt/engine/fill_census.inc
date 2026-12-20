@@ -355,7 +355,7 @@ void WriteFillSyncSites(FILE* f)
     }
 }
 
-// "if (g_fillWindow && (r = FillMethodHook(method))) return r - 1; jmp original" with the argument registers kept.
+// "if ((g_fillWindow || g_async) && (r = FillMethodHook(method))) return r - 1; jmp original" with the argument registers kept.
 uint8_t* EmitFillThunk(uint8_t* c, uint64_t original, int method)
 {
     auto put = [&](std::initializer_list<uint8_t> bytes) {
@@ -369,7 +369,11 @@ uint8_t* EmitFillThunk(uint8_t* c, uint64_t original, int method)
     put({0x48, 0xB8});                               // movabs rax, &g_fillWindow
     put64(reinterpret_cast<uint64_t>(&g_fillWindow));
     put({0x80, 0x38, 0x00});                         // cmp byte ptr [rax], 0
-    put({0x75, 0x0C});                               // jne slow
+    put({0x75, 0x1B});                               // jne slow (skip g_async check + jmp original = 10+3+2+10+2 = 27)
+    put({0x48, 0xB8});                               // movabs rax, &g_async
+    put64(reinterpret_cast<uint64_t>(&g_async));
+    put({0x80, 0x38, 0x00});                         // cmp byte ptr [rax], 0
+    put({0x75, 0x0C});                               // jne slow (skip jmp original = 10+2 = 12)
     put({0x48, 0xB8});                               // movabs rax, original
     put64(original);
     put({0xFF, 0xE0});                               // jmp rax
@@ -427,7 +431,7 @@ void InstallFillHooks()
     if (!LoadRendererClasses())
         return;
     InstallMeshListHooks();
-    constexpr size_t kThunkMax = 160; // EmitFillThunk writes 136 bytes
+    constexpr size_t kThunkMax = 192; // EmitFillThunk writes 151 bytes
     auto* mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, g_rendererMethods * kThunkMax, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!mem)
         return;

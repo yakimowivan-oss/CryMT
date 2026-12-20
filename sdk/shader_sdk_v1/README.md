@@ -10,7 +10,7 @@
 - `CryMT_Water.cfi` — `CryMT_WaterReflection`, `CryMT_WaterSunVis`, `CryMT_WaterFluid*`, `CryMT_WaterShadow`, `CryMT_ObjWetFactor`.
 - `CryMT_Fog.cfi` — `CryMT_PVolAt`, `CryMT_GIParticleAmbient`, `CryMT_GIParticleSun`; с `#define CRYMT_NEED_VFOG 1` до инклюда — `CryMT_VFog`.
 - `CryMT_ZPass.cfi` — с `#define CRYMT_NEED_ZPASS 1` после `CommonZPass.cfi`/`ModificatorVT.cfi` — `CryMT_ZPassVS`/`PS`.
-- `CryMT_Motion.cfi` — с `#define CRYMT_NEED_MOTION 1` после `CommonMotionBlurPass.cfi` — `CryMT_MotionBlurPassVS`/`PS`.
+- `CryMT_Motion.cfi` — с `#define CRYMT_NEED_MOTION 1` после `CommonMotionBlurPass.cfi` — `CryMT_MotionBlurPassVS`/`PS`. При использовании своей копии `ModificatorVT.cfi` фикс `#ifdef D3D10` (`.xyzw` + `Weights.xz = Weights.zx`) нужен в **обеих** перегрузках `_SkinningPrevPosition` (`SkinQuatL` и `SkinQuatS`).
 
 ## Работа на ванили и с CryMT
 1. При запуске `-mod <Mod>` движок монтирует архивы `Mods\<Mod>\Game\*.pak` **после** базовых `Game\*.pak`, поэтому файлы в `Mods\<Mod>\Game\` перекрывают `Game\zzCryMT.pak`.

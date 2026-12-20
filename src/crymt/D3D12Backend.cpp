@@ -1087,6 +1087,8 @@ private:
         uint32_t srvBoundMask = 0; // non-null slots in [0, kTableSrvs)
         D3D12_GPU_VIRTUAL_ADDRESS cbApplied[8] = {};
         bool srvDirty = true, samplerDirty = true;
+        bool envAllBound = false, envSub0Bound = false, truePbrHdrBound = false;
+        uint8_t waterFluidState = 0; // bit 0: waterFluidActiveNow, bit 1: riverFluidActiveNow
         UINT srvApplied = 0, samplerApplied = 0;
         D3D12_GPU_DESCRIPTOR_HANDLE srvTable{}; // the table last set (the GI geometry pass reuses the PS's)
         D3D12_CPU_DESCRIPTOR_HANDLE srvTableSrc[kTableSrvs] = {};
@@ -1408,6 +1410,26 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE m_vfogSrv{}, m_vfogUav{};
     TextureCore m_vfogLocal{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_vfogLocalSrv{}, m_vfogLocalUav{};
+    TextureCore m_fogRays{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_fogRaysSrv{}, m_fogRaysUav{};
+    ID3D12RootSignature* m_fogRaysRoot = nullptr;
+    ID3D12PipelineState* m_fogRaysPso = nullptr;
+    bool m_fogRaysFailed = false, m_fogRaysActive = false;
+    TextureCore m_fogRaysScratch{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_fogRaysScratchSrv{}, m_fogRaysScratchUav{};
+    ID3D12RootSignature* m_fogRaysBlurRoot = nullptr;
+    ID3D12PipelineState* m_fogRaysBlurPso = nullptr;
+    bool m_fogRaysBlurFailed = false;
+    TextureCore m_globalFogRays{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_globalFogRaysSrv{}, m_globalFogRaysUav{};
+    TextureCore m_globalFogRaysScratch{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_globalFogRaysScratchSrv{}, m_globalFogRaysScratchUav{};
+    ID3D12RootSignature* m_globalFogRaysRoot = nullptr;
+    ID3D12PipelineState* m_globalFogRaysPso = nullptr;
+    ID3D12RootSignature* m_globalFogRaysBlurRoot = nullptr;
+    ID3D12PipelineState* m_globalFogRaysBlurPso = nullptr;
+    bool m_globalFogRaysFailed = false, m_globalFogRaysBlurFailed = false;
+    uint64_t m_globalFogRaysFrame = ~0ull;
     TextureCore m_vfogParam{}; // the fog pass's parameters (4x1 RGBA32F: the near air, fogVol strength, mark, sun), written by the pass
     D3D12_CPU_DESCRIPTOR_HANDLE m_vfogParamSrv{}, m_vfogParamUav{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_vfogNull3d{}; // a null 3D view: the volume's slot when there is none (reads zero)
@@ -1536,6 +1558,14 @@ private:
     uint32_t m_waterSdfAge = 0;
     int m_waterFluidGrid[2] = {};
     int m_waterTerrainOrigin[2] = {};
+    int m_waterSdfOrigin[2] = {};
+    int m_waterJfaOrigin[2] = {};
+    int m_waterJfaStepIdx = 0;
+    int m_waterJfaCur = 0;
+    bool m_waterJfaPending = false;
+    int m_wfTickPhase = 0;
+    int m_wfTickGrid[2] = {};
+    float m_wfTickSimTime = 0.0f, m_wfTickWarmup = 0.0f;
     uint32_t m_waterTerrainSerial = ~0u;
     uint64_t m_waterTerrainUploads = 0;
     float m_waterTerrainMinD = 0.0f, m_waterTerrainMaxD = 0.0f;
@@ -1710,6 +1740,13 @@ private:
     bool m_voxGeomFailed = false;
     ID3D12Resource* m_giFull = nullptr;           // full-size GI the engine's shaders read
     D3D12_CPU_DESCRIPTOR_HANDLE m_giFullSrv{};
+    ID3D12Resource* m_giCtrl = nullptr;           // control-only fallback RGBA16F texture when GI=0 before EnsureGi()
+    D3D12_CPU_DESCRIPTOR_HANDLE m_giCtrlSrv{};
+    UINT m_giCtrlW = 0, m_giCtrlH = 0;
+    bool m_giFullZeroed = false;
+    bool m_giCtrlTruePbr = false;
+    uint64_t m_giCtrlFrame = ~0ull;
+    float m_giCtrlLast[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
     DXGI_FORMAT m_giColorFormat = DXGI_FORMAT_UNKNOWN;
     UINT m_giW = 0, m_giH = 0, m_giFullW = 0, m_giFullH = 0;
     int m_giCur = 0;
@@ -1795,6 +1832,7 @@ private:
     bool m_ldrPoolReady = false;
     bool m_hdrPrefCubeReady = false;
     bool m_hdrPrefPoolReady = false;
+    bool m_hdrPrefSlotValid[kEnvPoolSlots] = {};
     EnvPoolPacket m_envPoolPkt{};
     uint32_t m_envPoolEpoch = 0;
     int m_activeFwdSlot = 0;
@@ -1895,8 +1933,28 @@ public:
             m_waterFoamBubblesView->Release();
             m_waterFoamBubblesView = nullptr;
         }
+        if (m_giCtrl)
+        {
+            m_giCtrl->Release();
+            m_giCtrl = nullptr;
+        }
         ReleaseRiverJfaAndResources();
         ReleaseThumbResources();
+        auto releaseRes = [](ID3D12Resource*& r) { if (r) { r->Release(); r = nullptr; } };
+        auto releaseRoot = [](ID3D12RootSignature*& r) { if (r) { r->Release(); r = nullptr; } };
+        auto releasePso = [](ID3D12PipelineState*& p) { if (p) { p->Release(); p = nullptr; } };
+        releaseRes(m_fogRays.res);
+        releasePso(m_fogRaysPso);
+        releaseRoot(m_fogRaysRoot);
+        releaseRes(m_fogRaysScratch.res);
+        releasePso(m_fogRaysBlurPso);
+        releaseRoot(m_fogRaysBlurRoot);
+        releaseRes(m_globalFogRays.res);
+        releaseRes(m_globalFogRaysScratch.res);
+        releasePso(m_globalFogRaysPso);
+        releaseRoot(m_globalFogRaysRoot);
+        releasePso(m_globalFogRaysBlurPso);
+        releaseRoot(m_globalFogRaysBlurRoot);
     }
     static bool ThumbAsyncOn()
     {
@@ -2280,7 +2338,7 @@ public:
         int wetC = 0, physC = 0, slopeC = 0;
         float avgSpd = 0.0f;
         CryMTGetRiverFieldStats(wetC, physC, slopeC, avgSpd);
-        fprintf(f, "  water fluid: runs %llu, draws %llu, meshDraws %llu (oceanAnim=%u wind=%.1f ws=%.2f wa=%.2f sz=%.2f dir=%.2f,%.2f rainFrame=%lld terr=(ready=%d uploads=%llu depth=%.1f..%.1f)); river fluid: runs %llu, draws %llu (nearValid=%d nearZ=%.2f flow=%.2f,%.2f field=(wet=%d phys=%d slope=%d avgSpd=%.2f))\n",
+        fprintf(f, "  water fluid: runs %llu, draws %llu, meshDraws %llu (oceanAnim=%u wind=%.1f ws=%.2f wa=%.2f sz=%.2f dir=%.2f,%.2f rainFrame=%lld terr=(ready=%d uploads=%llu depth=%.1f..%.1f) diag=(earlyZ=%llu nullBinds=%llu srvWaits=%llu resets=%llu softPause=%llu)); river fluid: runs %llu, draws %llu (nearValid=%d nearZ=%.2f flow=%.2f,%.2f field=(wet=%d phys=%d slope=%d avgSpd=%.2f))\n",
                 static_cast<unsigned long long>(s.waterFluidRuns), static_cast<unsigned long long>(s.waterFluidDraws),
                 static_cast<unsigned long long>(m_waterMeshDraws),
                 m_giOceanParamsValid, m_giOceanParams0[1], m_giOceanParams0[2], m_giOceanParams0[3], m_giOceanParams1[0],
@@ -2288,6 +2346,9 @@ public:
                 m_rainSeenFrame == ~0ull ? -1LL : static_cast<long long>(m_rainSeenFrame),
                 m_waterTerrainReady ? 1 : 0, static_cast<unsigned long long>(m_waterTerrainUploads),
                 m_waterTerrainMinD, m_waterTerrainMaxD,
+                static_cast<unsigned long long>(s.waterFluidEarlyZ), static_cast<unsigned long long>(s.waterFluidNullBinds),
+                static_cast<unsigned long long>(s.waterFluidSrvWaits), static_cast<unsigned long long>(s.waterFluidResets),
+                static_cast<unsigned long long>(s.waterFluidSoftPauses),
                 static_cast<unsigned long long>(m_riverFluidRuns), static_cast<unsigned long long>(m_riverFluidDraws),
                 m_giNearWaterValid ? 1 : 0, m_giNearWaterZ, m_giNearWaterFlow[0], m_giNearWaterFlow[1],
                 wetC, physC, slopeC, avgSpd);
@@ -3104,9 +3165,9 @@ void Dx12WriteStats(FILE* f, double frames)
     fprintf(f, "  exact object motion (the patched motion blur pass): frames %llu, draws %llu, read by the motion pass %llu\n",
             static_cast<unsigned long long>(s.objectMotionExactFrames), static_cast<unsigned long long>(s.objectMotionExactDraws),
             static_cast<unsigned long long>(s.objectMotionExactPasses));
-    fprintf(f, "  scenes %llu, DLSS applied %llu, motion vectors %llu (with object velocities %llu), GI %llu, voxel updates %llu, GI reads after the scene %llu, with another depth or target %llu\n", static_cast<unsigned long long>(s.scenes),
+    fprintf(f, "  scenes %llu, DLSS applied %llu, motion vectors %llu (with object velocities %llu), GI %llu (ctrlUpdates %llu), voxel updates %llu, GI reads after the scene %llu, with another depth or target %llu\n", static_cast<unsigned long long>(s.scenes),
             static_cast<unsigned long long>(s.dlssFrames), static_cast<unsigned long long>(s.motionPasses), static_cast<unsigned long long>(s.objectMotionPasses),
-            static_cast<unsigned long long>(s.giPasses), static_cast<unsigned long long>(s.voxPasses), static_cast<unsigned long long>(s.giLateReads),
+            static_cast<unsigned long long>(s.giPasses), static_cast<unsigned long long>(s.giCtrlUpdates), static_cast<unsigned long long>(s.voxPasses), static_cast<unsigned long long>(s.giLateReads),
             static_cast<unsigned long long>(s.giOtherDepth));
     fprintf(f, "  AA diag: skip noBind %llu size %llu invalid %llu evalFail %llu; fallbackTarget %llu, targetResets %llu, depthVpFix %llu\n",
             static_cast<unsigned long long>(s.aaSkipNoBind), static_cast<unsigned long long>(s.aaSkipSize),
@@ -3135,14 +3196,18 @@ void Dx12WriteStats(FILE* f, double frames)
     fprintf(f, "  foliage mask: written in %llu frames; R32F draws with depth %.1f per frame, with SV_Target1 %.1f\n", static_cast<unsigned long long>(s.foliageFrames),
             s.zpassDraws / frames, s.zpassTarget1 / frames);
     fprintf(f, "  water SSR: depth pyramid built in %llu frames\n", static_cast<unsigned long long>(s.hizRuns));
-    fprintf(f, "  materials SSR: %llu passes, %llu skipped; late (the weapon): %llu draws, %llu passes\n",
+    fprintf(f, "  materials SSR: %llu passes, %llu skipped (noPrev %llu, noCube %llu, noHiz %llu, noRefl %llu); late (the weapon): %llu draws, %llu passes\n",
             static_cast<unsigned long long>(s.matSsrRuns), static_cast<unsigned long long>(s.matSsrSkipped),
+            static_cast<unsigned long long>(s.matSsrSkipNoPrev), static_cast<unsigned long long>(s.matSsrSkipNoCube),
+            static_cast<unsigned long long>(s.matSsrSkipNoHiz), static_cast<unsigned long long>(s.matSsrSkipNoRefl),
             static_cast<unsigned long long>(s.reflLateDraws), static_cast<unsigned long long>(s.matSsrLateRuns));
     fprintf(f, "  volumetric fog (GI in the fog): made in %llu frames; left to the engine: no GI volumes %llu, no fog constants %llu, other target %llu\n",
             static_cast<unsigned long long>(s.vfogRuns), static_cast<unsigned long long>(s.vfogNoVolume), static_cast<unsigned long long>(s.vfogNoConstants),
             static_cast<unsigned long long>(s.vfogOtherTarget));
-    fprintf(f, "  volumetric fog sun shadows: frames with the sun's cascades %llu, %.2f cascades a frame\n", static_cast<unsigned long long>(s.vfogCascadeFrames),
-            s.vfogCascadeFrames ? static_cast<double>(s.vfogCascadeSum) / static_cast<double>(s.vfogCascadeFrames) : 0.0);
+    fprintf(f, "  volumetric fog sun shadows: frames with the sun's cascades %llu, %.2f cascades a frame; half-res rays: global %llu, FogVolume %llu\n",
+            static_cast<unsigned long long>(s.vfogCascadeFrames),
+            s.vfogCascadeFrames ? static_cast<double>(s.vfogCascadeSum) / static_cast<double>(s.vfogCascadeFrames) : 0.0,
+            static_cast<unsigned long long>(s.globalFogRaysRuns), static_cast<unsigned long long>(s.fogRaysRuns));
     if (s.vfogVolDraws || s.vfogLocalRuns || s.ssmsRuns)
         fprintf(f, "  fog volumes & SSMS: FogVolume draws %llu, local-only runs %llu, SSMS frames %llu\n",
                 static_cast<unsigned long long>(s.vfogVolDraws), static_cast<unsigned long long>(s.vfogLocalRuns),
@@ -3162,12 +3227,12 @@ void Dx12WriteStats(FILE* f, double frames)
     fprintf(f, "  engine cube: the slice each face number of the start mark ends in (0-5): %d %d %d %d %d %d (changed %llu times)\n", g_cubeSliceOfMark[0],
             g_cubeSliceOfMark[1], g_cubeSliceOfMark[2], g_cubeSliceOfMark[3], g_cubeSliceOfMark[4], g_cubeSliceOfMark[5],
             static_cast<unsigned long long>(g_cubeSliceLearned));
-    fprintf(f, "  engine environment cube: %llu draws into it (faces %llu %llu %llu %llu %llu %llu), its source let go as a target %llu times; HDR copy updates %llu\n",
+    fprintf(f, "  engine environment cube: %llu draws into it (faces %llu %llu %llu %llu %llu %llu), its source let go as a target %llu times; HDR copy updates %llu; True PBR HDR cube draws %llu\n",
             static_cast<unsigned long long>(s.engineCubeDraws), static_cast<unsigned long long>(s.engineCubeFaces[0]),
             static_cast<unsigned long long>(s.engineCubeFaces[1]), static_cast<unsigned long long>(s.engineCubeFaces[2]),
             static_cast<unsigned long long>(s.engineCubeFaces[3]), static_cast<unsigned long long>(s.engineCubeFaces[4]),
             static_cast<unsigned long long>(s.engineCubeFaces[5]), static_cast<unsigned long long>(s.engineCubeUnbinds),
-            static_cast<unsigned long long>(s.engineCubeHdrRuns));
+            static_cast<unsigned long long>(s.engineCubeHdrRuns), static_cast<unsigned long long>(s.truePbrHdrCubeDraws));
     fprintf(f, "  box projection: marks %llu (data written over %llu), written into the materials' cubes %llu, cubes without a free level %llu\n",
             static_cast<unsigned long long>(s.envBoxMarks), static_cast<unsigned long long>(s.envBoxLost),
             static_cast<unsigned long long>(s.envBoxWrites), static_cast<unsigned long long>(s.envBoxNoLevel));

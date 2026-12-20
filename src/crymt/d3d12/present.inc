@@ -595,18 +595,21 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
     bool cubeDump = false;
     if (g_cubeDumpWanted.exchange(false))
     {
-        if (m_engineCube && m_dumps.empty())
+        if ((m_engineCube || m_hdrPrefCube.res) && m_dumps.empty())
         {
             SYSTEMTIME t;
             GetLocalTime(&t);
             char tag[48];
             snprintf(tag, sizeof(tag), "cube_%02u%02u_%02u%02u%02u", t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
             m_dumpTag = tag;
-            Require(m_engineCube->info, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            FlushBarriers();
-            static const char* const faces[6] = {"envcube0", "envcube1", "envcube2", "envcube3", "envcube4", "envcube5"};
-            for (UINT face = 0; face < 6; face++)
-                RecordDump(m_engineCube->info->res, faces[face], 6, face);
+            if (m_engineCube)
+            {
+                Require(m_engineCube->info, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                FlushBarriers();
+                static const char* const faces[6] = {"envcube0", "envcube1", "envcube2", "envcube3", "envcube4", "envcube5"};
+                for (UINT face = 0; face < 6; face++)
+                    RecordDump(m_engineCube->info->res, faces[face], 6, face);
+            }
             if (m_hdrCube.res) // the HDR copy the water reads, level 0: <tag>_hdrcube<face>.ppm (D3D layout, 1 - exp(-x))
             {
                 Require(&m_hdrCube, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -615,6 +618,21 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
                 for (UINT face = 0; face < 6; face++)
                     RecordDump(m_hdrCube.res, hdrFaces[face], 0, face * m_hdrCube.mips);
                 Require(&m_hdrCube, kSrvState);
+                FlushBarriers();
+            }
+            if (m_hdrPrefCube.res && m_hdrPrefCubeReady) // True PBR v2 linear HDR prefiltered cube, raw RGBA16F mips 0 and 5
+            {
+                Require(&m_hdrPrefCube, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                FlushBarriers();
+                static const char* const prefM0[6] = {"hdrpref_m0_f0", "hdrpref_m0_f1", "hdrpref_m0_f2", "hdrpref_m0_f3", "hdrpref_m0_f4", "hdrpref_m0_f5"};
+                static const char* const prefM5[6] = {"hdrpref_m5_f0", "hdrpref_m5_f1", "hdrpref_m5_f2", "hdrpref_m5_f3", "hdrpref_m5_f4", "hdrpref_m5_f5"};
+                const UINT m5 = std::min(5u, m_hdrPrefCube.mips > 0 ? m_hdrPrefCube.mips - 1 : 0u);
+                for (UINT face = 0; face < 6; face++)
+                {
+                    RecordDump(m_hdrPrefCube.res, prefM0[face], 11, face * m_hdrPrefCube.mips);
+                    RecordDump(m_hdrPrefCube.res, prefM5[face], 11, m5 + face * m_hdrPrefCube.mips);
+                }
+                Require(&m_hdrPrefCube, kSrvState);
                 FlushBarriers();
             }
             cubeDump = true;

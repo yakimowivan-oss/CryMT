@@ -17,6 +17,7 @@ cbuffer C : register(b0)
   float4 misc3; // the near air: x its density (log2 units a metre), y its reach (m), z shadow samples, w FogVolume strength
   float4 sunDir; // xyz toward the sun, w 1 when valid
   float4 sunCol; // rgb sun colour, w local FogVolume sun scatter scale
+  float4 raySize; // xy half-res local FogVolume rays, zw half-res global fog rays
 };
 
 // The near air's depth along a ray to t (as the patched fog pass's CryMT_HazeDepth): full to reach / 2, then fading.
@@ -56,15 +57,20 @@ float SunShadow(float3 pos)
 }
 
 // ComputeVolumetricFog's exponent: the fog seen through the ray c is exp2(-max(x, 0)).
-float FogExponent(float3 c)
+float FogExponentP(float3 c, float4 fp)
 {
   float fogInt = 1;
   if (abs(c.z) > 0.01)
   {
-    float t = fog.x * c.z;
+    float t = fp.x * c.z;
     fogInt *= (1.0 - exp(-t)) / t;
   }
-  return fogInt * length(c) * fog.y - fog.w;
+  return fogInt * length(c) * fp.y - fp.w;
+}
+
+float FogExponent(float3 c)
+{
+  return FogExponentP(c, fog);
 }
 
 // One of the particles' volumes (as Particles.cfi's CryMT_PVolOne reads pvolume's atlas): its share, sun, indoor share
@@ -142,6 +148,7 @@ void vfog(uint3 id : SV_DispatchThreadID)
     paramOut[int2(0, 0)] = float4(misc3.x, misc3.y, misc3.w, misc.w > 2.5 ? 4241.0 : 4242.0);
     paramOut[int2(1, 0)] = sunDir;
     paramOut[int2(2, 0)] = sunCol;
+    paramOut[int2(3, 0)] = raySize;
   }
   int n = (int)grid.z;
   if (misc.w > 1.5 && misc.w < 2.5)
@@ -206,5 +213,236 @@ void vfog(uint3 id : SV_DispatchThreadID)
     xPrev = x1;
     outVol[int3(id.xy, k)] = 1 - (wsum > 1e-20 ? acc / wsum : v);
   }
+}
+
+Texture2D<float> fogSceneDepth : register(t5);
+Texture3D<float4> fogLocalFallback : register(t6);
+RWTexture2D<float4> fogRaysOut : register(u3);
+cbuffer FogRayDraw : register(b2)
+{
+  float4 rayToWorldX, rayToWorldY, rayToWorldZ;
+  float4 fogToLocalX, fogToLocalY, fogToLocalZ;
+  float4 fogEye;        // xyz camera in object space, w ellipsoid
+  float4 rayProjection; // xy inverse projection scales, zw camera jitter in UV
+  float4 fogDepth;      // xyz camera forward, w far plane of the linear Z target
+  float4 rayDensity;    // xyz height falloff, w log2 extinction at the eye
+  float4 raySettings;   // x cascade shadow strength
+};
+
+float2 FogRayInterval(float3 dir)
+{
+  float3 local = float3(dot(fogToLocalX.xyz, dir), dot(fogToLocalY.xyz, dir), dot(fogToLocalZ.xyz, dir));
+  if (fogEye.w > 0.5)
+  {
+    float a = dot(local, local);
+    float b = dot(fogEye.xyz, local);
+    float c = dot(fogEye.xyz, fogEye.xyz) - 1;
+    float discriminant = b * b - a * c;
+    if (discriminant <= 0 || a <= 0)
+      return 0;
+    return (-b + float2(-1, 1) * sqrt(discriminant)) / a;
+  }
+  // Parallel rays inside a slab impose no constraint. Rays outside it miss the box.
+  bool3 parallel = abs(local) < 1e-10;
+  if (any(parallel & (abs(fogEye.xyz) > 1)))
+    return 0;
+  float3 inv = rcp(parallel ? 1 : local);
+  float3 a = (-1 - fogEye.xyz) * inv;
+  float3 b = ( 1 - fogEye.xyz) * inv;
+  float3 first = parallel ? -1e20 : min(a, b);
+  float3 last = parallel ? 1e20 : max(a, b);
+  return float2(max(first.x, max(first.y, first.z)), min(last.x, min(last.y, last.z)));
+}
+
+float FogRayOpticalDepth(float distance, float density, float gradient)
+{
+  float d = clamp(gradient * distance, -40, 40);
+  float heightIntegral = abs(d) > 0.001 ? (1 - exp(-d)) / d : 1 - 0.5 * d;
+  return distance * density * heightIntegral;
+}
+
+[numthreads(8, 8, 1)]
+void fogRays(uint3 id : SV_DispatchThreadID)
+{
+  uint2 size;
+  fogRaysOut.GetDimensions(size.x, size.y);
+  if (any(id.xy >= size))
+    return;
+  uint2 fullSize;
+  fogSceneDepth.GetDimensions(fullSize.x, fullSize.y);
+  float2 uv = (id.xy + 0.5) / size;
+  float2 ndc = (uv - rayProjection.zw) * float2(2, -2) + float2(-1, 1);
+  float3 view = float3(ndc * rayProjection.xy, -1);
+  float3 dir = normalize(float3(dot(view, rayToWorldX.xyz), dot(view, rayToWorldY.xyz), dot(view, rayToWorldZ.xyz)));
+  float depth = fogSceneDepth.Load(int3(min((uint2)(uv * fullSize), fullSize - 1), 0)) * fogDepth.w;
+  float2 span = FogRayInterval(dir);
+  span.x = max(0, span.x);
+  span.y = min(span.y, depth / max(dot(dir, fogDepth.xyz), 1e-5));
+  if (span.y <= span.x || span.y - span.x < 1e-4)
+  {
+    fogRaysOut[id.xy] = 0;
+    return;
+  }
+
+  // Dither the shadow lookup within each step. The transmittance still uses the step boundaries.
+  static const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+  float jitter = (bayer[(id.y & 3) * 4 + (id.x & 3)] + 0.5) / 16;
+  float lengthSpan = span.y - span.x;
+  int count = (int)clamp(ceil(lengthSpan / 2), 16, 32);
+  float delta = lengthSpan / count;
+  float gradient = dot(dir, rayDensity.xyz);
+  float density = exp2(clamp(rayDensity.w - span.x * gradient * 1.442695, -32, 16));
+  float visibility = 0;
+  float weight = 0;
+  float opticalDepth = 0;
+  [loop] for (int i = 0; i < count; ++i)
+  {
+    float d = span.x + (i + jitter) * delta;
+    float sh = SunShadow(dir * d);
+    if (sh < 0)
+    {
+      float slice = sqrt(saturate(d / 128.0)) - 0.5 / 64;
+      sh = fogLocalFallback.SampleLevel(linearClamp, float3(uv, slice), 0).a;
+    }
+    else
+      sh = lerp(1, sh, raySettings.x);
+    float nextDepth = max(opticalDepth, FogRayOpticalDepth((i + 1) * delta, density, gradient));
+    float dx = nextDepth - opticalDepth;
+    float w = exp2(-opticalDepth) * (dx < 0.001 ? dx * 0.6931472 : 1 - exp2(-dx));
+    visibility += w * saturate(sh);
+    weight += w;
+    opticalDepth = nextDepth;
+  }
+  fogRaysOut[id.xy] = float4(visibility / max(weight, 1e-20), depth, span);
+}
+
+Texture2D<float4> fogRaysBlurInput : register(t7);
+cbuffer FogRayBlur : register(b3)
+{
+  int2 fogRaysBlurAxis;
+};
+
+[numthreads(8, 8, 1)]
+void fogRaysBlur(uint3 id : SV_DispatchThreadID)
+{
+  uint2 size;
+  fogRaysOut.GetDimensions(size.x, size.y);
+  if (any(id.xy >= size))
+    return;
+
+  const int2 pixel = int2(id.xy);
+  const float4 center = fogRaysBlurInput.Load(int3(pixel, 0));
+  if (center.w <= center.z)
+  {
+    fogRaysOut[pixel] = center;
+    return;
+  }
+
+  // Match the depth and volume interval used by FogVolume's full-resolution resolve.
+  const float3 tolerance = max(float3(0.15, 0.25, 0.25), center.yzw * float3(0.015, 0.035, 0.035));
+  static const int offsets[4] = {-2, -1, 1, 2};
+  static const float kernel[4] = {1, 4, 4, 1};
+  float sum = center.x * 6;
+  float weights = 6;
+  [unroll] for (int i = 0; i < 4; ++i)
+  {
+    const int2 samplePixel = clamp(pixel + offsets[i] * fogRaysBlurAxis, 0, int2(size) - 1);
+    const float4 tap = fogRaysBlurInput.Load(int3(samplePixel, 0));
+    const float3 match = saturate(1 - abs(tap.yzw - center.yzw) / tolerance);
+    const float weight = tap.w > tap.z ? kernel[i] * match.x * match.y * match.z : 0;
+    sum += tap.x * weight;
+    weights += weight;
+  }
+  // Carry the unfiltered scene depth and ray endpoints into the next blur and the upsample.
+  fogRaysOut[pixel] = float4(sum / weights, center.yzw);
+}
+
+RWTexture2D<float2> globalFogRaysOut : register(u4);
+Texture2D<float2> globalFogRaysIn : register(t8);
+cbuffer GlobalFogRayCB : register(b4)
+{
+  float4 gToWorldX, gToWorldY, gToWorldZ;
+  float4 gFog;       // level vfParams
+  float4 gProj;      // xy 1/proj._11, 1/proj._22; zw shiftU, shiftV
+  float4 gParams;    // x farZ, y reach (128 m), z hazeDensity, w hazeReach
+  float4 gSunParams; // x vfogSun strength
+};
+
+[numthreads(8, 8, 1)]
+void globalFogRays(uint3 id : SV_DispatchThreadID)
+{
+  uint2 size;
+  globalFogRaysOut.GetDimensions(size.x, size.y);
+  if (any(id.xy >= size))
+    return;
+  uint2 fullSize;
+  fogSceneDepth.GetDimensions(fullSize.x, fullSize.y);
+  float2 uv = (id.xy + 0.5) / size;
+  float2 ndc = (uv - gProj.zw) * float2(2, -2) + float2(-1, 1);
+  float3 view = float3(ndc * gProj.xy, -1);
+  float3 dir = normalize(float3(dot(view, gToWorldX.xyz), dot(view, gToWorldY.xyz), dot(view, gToWorldZ.xyz)));
+  float rawZ = fogSceneDepth.Load(int3(min((uint2)(uv * fullSize), fullSize - 1), 0));
+  float sceneDist = (rawZ <= 1e-5 || rawZ >= 0.9999) ? gParams.y : (rawZ * gParams.x * length(view));
+  float dist = min(sceneDist, gParams.y);
+  if (dist <= 0.01)
+  {
+    globalFogRaysOut[id.xy] = float2(1.0, dist);
+    return;
+  }
+
+  static const float bayer[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
+  float jitter = (bayer[(id.y & 3) * 4 + (id.x & 3)] + 0.5) / 16.0;
+  int count = (int)clamp(ceil(dist / 2.5), 24, 32);
+  float visSum = 0.0;
+  float wSum = 0.0;
+  float unWeightedSum = 0.0;
+  float tauPrev = 0.0;
+  float tauEnginePrev = 0.0;
+  [loop] for (int i = 0; i < count; ++i)
+  {
+    float u0 = (float)i / count;
+    float u1 = (float)(i + 1) / count;
+    float t0 = dist * pow(u0, 1.35);
+    float t1 = dist * pow(u1, 1.35);
+    float tMid = lerp(t0, t1, jitter);
+    float sh = SunShadow(dir * tMid);
+    sh = (sh < 0.0) ? 1.0 : lerp(1.0, saturate(sh), gSunParams.x);
+    tauEnginePrev = max(FogExponentP(dir * t1, gFog), tauEnginePrev);
+    float tau1 = max(tauEnginePrev + gParams.z * HazeDepth(t1, gParams.w), tauPrev);
+    float dtau = tau1 - tauPrev;
+    float w = exp2(-tauPrev) * (dtau < 0.001 ? dtau * 0.6931472 * (1.0 - dtau * 0.3465736) : 1.0 - exp2(-dtau));
+    visSum += w * sh;
+    wSum += w;
+    unWeightedSum += sh;
+    tauPrev = tau1;
+  }
+  float outVis = wSum > 1e-12 ? saturate(visSum / wSum) : saturate(unWeightedSum / max((float)count, 1.0));
+  globalFogRaysOut[id.xy] = float2(outVis, dist);
+}
+
+[numthreads(8, 8, 1)]
+void globalFogRaysBlur(uint3 id : SV_DispatchThreadID)
+{
+  uint2 size;
+  globalFogRaysOut.GetDimensions(size.x, size.y);
+  if (any(id.xy >= size))
+    return;
+  const int2 pixel = int2(id.xy);
+  const float2 center = globalFogRaysIn.Load(int3(pixel, 0));
+  const float tol = max(0.25, center.y * 0.035);
+  static const int offsets[4] = {-2, -1, 1, 2};
+  static const float kernel[4] = {1, 4, 4, 1};
+  float sum = center.x * 6.0;
+  float weights = 6.0;
+  [unroll] for (int i = 0; i < 4; ++i)
+  {
+    const int2 samplePixel = clamp(pixel + offsets[i] * fogRaysBlurAxis, 0, int2(size) - 1);
+    const float2 tap = globalFogRaysIn.Load(int3(samplePixel, 0));
+    const float match = saturate(1.0 - abs(tap.y - center.y) / tol);
+    const float weight = kernel[i] * match;
+    sum += tap.x * weight;
+    weights += weight;
+  }
+  globalFogRaysOut[pixel] = float2(sum / weights, center.y);
 }
 )CRYMT"

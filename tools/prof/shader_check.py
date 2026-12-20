@@ -18,7 +18,7 @@ ALL = {
     'kProbeViewShader': (['vsSphere', 'vsLine'], 'vs_5_0'),
     'kProbeViewShader ': (['psSphere', 'psLine'], 'ps_5_0'),
     'kVoxGeomShader': (['voxelize'], 'ps_5_0'),
-    'kVfogShader': (['vfog'], 'cs_5_0'),
+    'kVfogShader': (['vfog', 'fogRays', 'fogRaysBlur', 'globalFogRays', 'globalFogRaysBlur'], 'cs_5_0'),
     'kWaterShadowShader': (['waterShadow'], 'cs_5_0'),
     'kWaterFluidShader': (['initStep', 'fluxStep', 'heightStep', 'foamStep', 'build',
                           'jfaSeed', 'jfaStep', 'jfaResolve', 'jfaNorm',

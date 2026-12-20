@@ -1154,7 +1154,7 @@ void WriteBendBefore(uintptr_t params, int count, void* dst, int stage, uint32_t
 // lists (batch filter FB_MOTIONBLUR 0x80) gets (f, -777 the mark, 0, 0). The last f also goes to RunMotion (the engine's
 // own target and instanced objects still have it in).
 bool g_mbExact;
-uint64_t g_mbWrites, g_mbMemory, g_mbCalls;
+uint64_t g_mbWrites, g_mbMemory, g_mbDataWrites, g_mbCalls;
 std::atomic<float> g_mbLastF{0.0f};
 void WriteMotionBlurShutter(uintptr_t params, int count, void* dst, int stage, uint32_t cbVectors); // below ResolveTypes
 
@@ -1232,6 +1232,7 @@ bool g_piFast, g_piVerify, g_typesResolved;
 int g_tObjMatrix = -1;
 int g_tBendInfo = -1, g_tAlphaTest = -1, g_tObjectAmbColComp = -1, g_tAmbientOpacity = -1;
 int g_tFogContrib = -1; // PI_AvgFogVolumeContrib: in the z-prepass the carrier of the previous bending (BendBefore)
+int g_tMotionBlurData = -1; // PI_MotionBlurData: recomputed in double to avoid FOB_CAMERA_SPACE f32 cancellation
 uint64_t g_piCalls, g_piFast_, g_piVerified, g_piMismatches, g_piUnseen;
 uint64_t g_piTicks, g_piTimed; // rdtsc cycles of the groups we handle: the original's (verify) or ours (fast)
 std::unordered_map<int, uint64_t> g_piUnsupported; // first unsupported parameter type of a group -> calls
@@ -1268,6 +1269,8 @@ void ResolveTypes()
             g_tAmbientOpacity = t;
         if (n && strcmp(n, "PI_AvgFogVolumeContrib") == 0)
             g_tFogContrib = t;
+        if (n && strcmp(n, "PI_MotionBlurData") == 0)
+            g_tMotionBlurData = t;
     }
 }
 
@@ -1413,6 +1416,44 @@ float MotionBlurShutterF()
     return f;
 }
 
+// FUN_3803AFC0 recomputed in double so 1P camera-space objects (FOB_CAMERA_SPACE, renderer +0xAEC bit 10) do not lose
+// sub-millimeter precision to +camPos/-camPos round-trips at world coordinates of 1000-3000 m.
+// Layout verified in both Crysis 6156 (0x3803AFC0) and Wars 6729 (0x3803B020): r+0x50 View, r+0xD0 PrevView,
+// r+0xA78 obj, obj+0x14 MatCurr (3x4), obj+0x54 MatPrev (3x4); output is transposed (L[col][row]) 3x4.
+bool ComputeMotionBlurDataDouble(uintptr_t r, double f, float out12[12])
+{
+    const uintptr_t obj = *reinterpret_cast<const uintptr_t*>(r + kRdCurObject);
+    if (!obj)
+        return false;
+    const bool camSpace = (*reinterpret_cast<const uint32_t*>(r + kRdObjFlagsB) & 0x400u) != 0;
+    const auto mulObjView = [](const float* obj34, const float* view44, bool zeroViewTrans, double mv[4][4]) {
+        const double m[4][4] = {
+            {obj34[0], obj34[4], obj34[8], 0.0},
+            {obj34[1], obj34[5], obj34[9], 0.0},
+            {obj34[2], obj34[6], obj34[10], 0.0},
+            {obj34[3], obj34[7], obj34[11], 1.0},
+        };
+        double v[4][4];
+        for (int row = 0; row < 4; row++)
+            for (int col = 0; col < 4; col++)
+                v[row][col] = view44[row * 4 + col];
+        if (zeroViewTrans)
+            v[3][0] = v[3][1] = v[3][2] = 0.0;
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+                mv[i][j] = m[i][0] * v[0][j] + m[i][1] * v[1][j] + m[i][2] * v[2][j] + m[i][3] * v[3][j];
+    };
+    double mvCurr[4][4], mvPrev[4][4];
+    mulObjView(reinterpret_cast<const float*>(obj + 0x14), reinterpret_cast<const float*>(r + 0x50), camSpace, mvCurr);
+    mulObjView(reinterpret_cast<const float*>(obj + 0x54), reinterpret_cast<const float*>(r + 0xD0), camSpace, mvPrev);
+    const double w0 = 1.0 - f;
+    const double w1 = f;
+    for (int row = 0; row < 3; row++)
+        for (int col = 0; col < 4; col++)
+            out12[row * 4 + col] = static_cast<float>(w0 * mvCurr[col][row] + w1 * mvPrev[col][row]);
+    return true;
+}
+
 void WriteMotionBlurShutter(uintptr_t params, int count, void* dst, int stage, uint32_t cbVectors)
 {
     if (stage != 0 || !params || count <= 0)
@@ -1426,6 +1467,8 @@ void WriteMotionBlurShutter(uintptr_t params, int count, void* dst, int stage, u
     // pass, once a frame, the renderer's frame id and the render object's now (+0x14) and previous (+0x54) places, to
     // logs\mt\crymt_omb.txt (the first 3000 lines).
     static const bool ombLog = GetEnvironmentVariableW(L"CRYMT_OMBLOG", nullptr, 0) != 0;
+    const float fRaw = MotionBlurShutterF();
+    const float fEff = fRaw > 0.25f ? fRaw : 0.25f;
     if (ombLog)
     {
         static FILE* log = nullptr;
@@ -1442,16 +1485,17 @@ void WriteMotionBlurShutter(uintptr_t params, int count, void* dst, int stage, u
         const float cx = o ? o[0x20 / 4] - cam[0] : 0.0f, cy = o ? o[0x30 / 4] - cam[1] : 0.0f, cz = o ? o[0x40 / 4] - cam[2] : 0.0f;
         const uint32_t rtFlags = *reinterpret_cast<const uint32_t*>(r + 0xAEC);
         const bool skinned = (rtFlags & 0x01000000u) != 0;
+        const bool camSpace = (rtFlags & 0x400u) != 0;
         const bool bigDelta = skinned && (fabsf(mz) > 0.02f || fabsf(mx) > 0.02f || fabsf(my) > 0.02f);
-        const bool moved = bigDelta || ((skinned || mx * mx + my * my + mz * mz > 1e-4f) && cx * cx + cy * cy + cz * cz < 400.0f); // within 20 m
+        const bool moved = camSpace || bigDelta || ((skinned || mx * mx + my * my + mz * mz > 1e-4f) && cx * cx + cy * cy + cz * cz < 400.0f);
         if (log && obj && moved && lines < 3000 && (obj != lastObj || frame != lastFrame))
         {
             void* sys = *reinterpret_cast<void* const*>(kRenderSystemGlobal);
             const int ed = (sys && reinterpret_cast<bool(__fastcall*)(void*)>((*static_cast<void***>(sys))[0xC8 / 8])(sys)) ? 1 : 0;
             // 3x4 rows from +0x14 (now) and +0x54 (previous): translation at +0x20, +0x30, +0x40 / +0x60, +0x70, +0x80
-            fprintf(log, "%d obj %p flags %08x ed=%d now %.4f %.4f %.4f prev %.4f %.4f %.4f f %.4f\n", frame, reinterpret_cast<void*>(obj),
-                    *reinterpret_cast<const uint32_t*>(r + 0xAEC), ed, o[0x20 / 4], o[0x30 / 4], o[0x40 / 4], o[0x60 / 4], o[0x70 / 4], o[0x80 / 4],
-                    MotionBlurShutterF());
+            fprintf(log, "%d obj %p flags %08x cs=%d ed=%d now %.4f %.4f %.4f prev %.4f %.4f %.4f f %.4f fEff %.4f\n",
+                    frame, reinterpret_cast<void*>(obj), rtFlags, camSpace ? 1 : 0, ed, o[0x20 / 4], o[0x30 / 4], o[0x40 / 4],
+                    o[0x60 / 4], o[0x70 / 4], o[0x80 / 4], fRaw, fEff);
             lines++;
             if (lines == 3000)
                 fclose(log), log = nullptr;
@@ -1461,30 +1505,52 @@ void WriteMotionBlurShutter(uintptr_t params, int count, void* dst, int stage, u
         lastObj = obj;
         lastFrame = frame;
     }
-    const float f = MotionBlurShutterF();
-    g_mbLastF.store(f, std::memory_order_relaxed);
-    if (g_tFogContrib < 0)
+    g_mbLastF.store(fRaw, std::memory_order_relaxed);
+    if (g_tFogContrib < 0 && g_tMotionBlurData < 0)
         return;
     for (int i = 0; i < count; i++)
     {
         const uintptr_t p = params + static_cast<uintptr_t>(i) * kParamSize;
         const uint32_t flags = *reinterpret_cast<const uint32_t*>(p + 8);
-        if (!(flags & 0x40000) || static_cast<int>(*reinterpret_cast<const uint32_t*>(p + 0x18) & 0xFF) != g_tFogContrib)
+        if (!(flags & 0x40000))
             continue;
-        alignas(16) const float v[4] = {f, -777.0f, 0.0f, 0.0f};
-        if (dst)
+        const int type = static_cast<int>(*reinterpret_cast<const uint32_t*>(p + 0x18) & 0xFF);
+        if (type == g_tFogContrib && g_tFogContrib >= 0)
         {
-            if (count != 1)
+            alignas(16) const float v[4] = {fEff, -777.0f, 0.0f, 0.0f};
+            if (dst)
+            {
+                if (count != 1)
+                    continue;
+                memcpy(dst, v, sizeof(v));
+                g_mbMemory++;
                 continue;
-            memcpy(dst, v, sizeof(v));
-            g_mbMemory++;
-            continue;
+            }
+            const int reg = *reinterpret_cast<const int16_t*>(p + 0xC);
+            if (reg < 0 && !(flags & 8))
+                continue;
+            g_cbWrite(reg, *reinterpret_cast<const int16_t*>(p + 0xE), stage, v, 4, static_cast<int>(cbVectors));
+            g_mbWrites++;
         }
-        const int reg = *reinterpret_cast<const int16_t*>(p + 0xC);
-        if (reg < 0 && !(flags & 8))
-            continue;
-        g_cbWrite(reg, *reinterpret_cast<const int16_t*>(p + 0xE), stage, v, 4, static_cast<int>(cbVectors));
-        g_mbWrites++;
+        else if (type == g_tMotionBlurData && g_tMotionBlurData >= 0)
+        {
+            if (dst && count != 1)
+                continue;
+            alignas(16) float mb12[12];
+            if (!ComputeMotionBlurDataDouble(r, static_cast<double>(fEff), mb12))
+                continue;
+            if (dst)
+            {
+                memcpy(dst, mb12, sizeof(mb12));
+                g_mbDataWrites++;
+                continue;
+            }
+            const int reg = *reinterpret_cast<const int16_t*>(p + 0xC);
+            if (reg < 0 && !(flags & 8))
+                continue;
+            g_cbWrite(reg, *reinterpret_cast<const int16_t*>(p + 0xE), stage, mb12, 12, static_cast<int>(cbVectors));
+            g_mbDataWrites++;
+        }
     }
 }
 
@@ -4109,10 +4175,11 @@ float MotionBlurShutter()
 
 void MotionBlurStats(char* text, size_t size)
 {
-    snprintf(text, size, "%s; setter calls in the pass %llu, f written %llu (constants %llu, draw packets %llu), last f %.3f",
+    snprintf(text, size, "%s; setter calls in the pass %llu, f written %llu (constants %llu, draw packets %llu, f64 mats %llu), last f %.3f",
              g_mbExact ? "on" : "off (CRYMT_OMB_EXACT=0)", static_cast<unsigned long long>(g_mbCalls),
              static_cast<unsigned long long>(g_mbWrites + g_mbMemory), static_cast<unsigned long long>(g_mbWrites),
-             static_cast<unsigned long long>(g_mbMemory), g_mbLastF.load(std::memory_order_relaxed));
+             static_cast<unsigned long long>(g_mbMemory), static_cast<unsigned long long>(g_mbDataWrites),
+             g_mbLastF.load(std::memory_order_relaxed));
 }
 
 void OnEngineLoaded()

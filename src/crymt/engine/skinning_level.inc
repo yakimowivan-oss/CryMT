@@ -934,6 +934,8 @@ void CaptureCasterCharacters(uint8_t* renderer)
 // Called on main with the render thread idle, right before the frame is queued.
 void PrepareSkinning(uintptr_t renderer)
 {
+    if (g_poseCache.empty() && g_frameObjects.empty())
+        return;
     for (const PoseEntry& e : g_poseCache)
     {
         if (!e.skin || !e.bones || e.arrayBones == 0)
