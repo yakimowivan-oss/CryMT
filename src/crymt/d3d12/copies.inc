@@ -221,8 +221,20 @@
             CopyStagingRows(dst, dstSub, x, y, z, src, srcSub, box);
             return;
         }
-        NoteCopy("CopyTexture", d, x, y, z, s, reinterpret_cast<const D3D12_BOX*>(box));
-        m_list->CopyTextureRegion(&d, x, y, z, &s, reinterpret_cast<const D3D12_BOX*>(box));
+        D3D12_BOX alignedBox{};
+        const D3D12_BOX* copyBox = reinterpret_cast<const D3D12_BOX*>(box);
+        if (box && BlockCompressed(src->format))
+        {
+            alignedBox = *copyBox;
+            const UINT mip = srcSub % src->mips;
+            const UINT maxW = (std::max(1u, src->width >> mip) + 3u) & ~3u;
+            const UINT maxH = src->dim == D3D10_RESOURCE_DIMENSION_TEXTURE1D ? 1u : ((std::max(1u, src->height >> mip) + 3u) & ~3u);
+            alignedBox.right = std::min((alignedBox.right + 3u) & ~3u, maxW);
+            alignedBox.bottom = std::min((alignedBox.bottom + 3u) & ~3u, maxH);
+            copyBox = &alignedBox;
+        }
+        NoteCopy("CopyTexture", d, x, y, z, s, copyBox);
+        m_list->CopyTextureRegion(&d, x, y, z, &s, copyBox);
     }
 
     // A copy between two staging textures. Both are buffers here (each subresource at its copyable footprint), and D3D12's

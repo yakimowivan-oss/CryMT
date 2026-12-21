@@ -547,6 +547,8 @@ const char* const kVoxMaterialBody3 = R"();
 }
 )";
 
+bool BlockCompressed(DXGI_FORMAT f);
+
 #include "d3d12/resources.inc"
 #include "d3d12/pipelines.inc"
 
@@ -1961,6 +1963,8 @@ private:
     std::mutex m_queryLock;
 
     uint64_t m_frameFences[kFramesInFlight] = {};
+    uint64_t m_previewFences[kFramesInFlight] = {};
+    uint64_t m_previewFrame = 0;
     uint64_t m_frame = 0;
     bool m_removedLogged = false;
     bool m_passNamesOn = rdoc::Requested() || GetEnvironmentVariableW(L"CRYMT_MARKERS", nullptr, 0) != 0;

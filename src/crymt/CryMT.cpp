@@ -2398,6 +2398,9 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
                                     : "renderer's NVIDIA query: call site differs (or another tool guards it), not guarded");
         PatchDxgi(reinterpret_cast<uintptr_t>(GetModuleHandleW(L"dxgi.dll")));
         TryPatchRenderer(reinterpret_cast<uintptr_t>(data->base));
+        SetupLog(InstallShaderSlotOverflowPatch()
+                     ? "shader sampler map: t16+ slots skipped (no mod-16 overwrite of t0..t15)"
+                     : "shader sampler map: slot dispatch site mismatch, not patched");
         g_sysEventSyncAll = EnvCubeSetting("CRYMT_SYSEVENTSYNC", 2) == 1;
         if (g_mode == 2 && EnvCubeSetting("CRYMT_SYSEVENTSYNC", 2) != 0)
             PatchVtableSlot(kRenderSysEventVtable, 0, reinterpret_cast<uintptr_t*>(&g_origRenderSysEvent), reinterpret_cast<const void*>(&RenderSysEventHook));

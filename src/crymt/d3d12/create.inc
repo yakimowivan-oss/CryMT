@@ -606,6 +606,8 @@ HRESULT Device::CreateTexture2D(const D3D10_TEXTURE2D_DESC* desc, const D3D10_SU
     if (!out)
         return S_FALSE;
     auto* t = new Texture2D12;
+    if (!g_texture2DVtable)
+        g_texture2DVtable = *reinterpret_cast<void* const*>(t);
     FillTexture(t, *desc, D3D10_RESOURCE_DIMENSION_TEXTURE2D, desc->Width, desc->Height, desc->ArraySize, desc->SampleDesc.Count, desc->SampleDesc.Quality);
     const HRESULT hr = FinishTexture(t, init);
     if (FAILED(hr))

@@ -2462,15 +2462,7 @@ sampler2D CryMT_GISampler = sampler_state
 // slot 3: (envShapeWeak, suitScale, pomOff, leafAoKeepSsao)
 // slot 4: (rainPuddlesOn, floraVarOn, floraWetOn, rainWet)
 // slot 5: (rainPhase8, giControlMask, giControlStartM, 0)
-Texture2D CryMT_ParamsTex = sampler_state
-{
-  Texture = Textures/CryMT/params.dds;
-  MinFilter = POINT;
-  MagFilter = POINT;
-  MipFilter = POINT;
-  AddressU = Clamp;
-  AddressV = Clamp;
-};
+Texture2D CryMT_ParamsTex : register(t20);
 
 float4 CryMT_Param(int slot)
 {
@@ -3281,25 +3273,9 @@ half3 CryMT_SpecFresnel(half3 spec, half3 acc, half NdotE, half specPow, half3 l
 // scalar emissive or baked RGBA16F from _emis.dds * color * nits * scale, with .a = stockBrightness).
 // CryMT_PbrSampState is declared in shadeLib.cfi so HumanSkin.cfx can share the same SamplerState for CryMT_SkinLutTex.
 #if D3D10
-Texture2D CryMT_PbrSampler = sampler_state
-{
-  Texture = Textures/CryMT/pbr.dds;
-  MinFilter = LINEAR;
-  MagFilter = LINEAR;
-  MipFilter = LINEAR;
-  AddressU = Wrap;
-  AddressV = Wrap;
-};
+Texture2D CryMT_PbrSampler : register(t23);
 
-Texture2D CryMT_PbrEmisTex = sampler_state
-{
-  Texture = Textures/CryMT/pbr.dds;
-  MinFilter = LINEAR;
-  MagFilter = LINEAR;
-  MipFilter = LINEAR;
-  AddressU = Wrap;
-  AddressV = Wrap;
-};
+Texture2D CryMT_PbrEmisTex : register(t22);
 
 half4 CryMT_PbrRA(float2 uv)
 {
@@ -7192,15 +7168,7 @@ std::wstring InstallGi()
                     (!pbrLight ||
                      (Replace(skin, "void frag_unify_parameters( inout fragPass pPass )\n",
                               "#if D3D10\n"
-                              "Texture2D CryMT_SkinLutTex = sampler_state\n"
-                              "{\n"
-                              "  Texture = Textures/CryMT/skinlut.dds;\n"
-                              "  MinFilter = LINEAR;\n"
-                              "  MagFilter = LINEAR;\n"
-                              "  MipFilter = POINT;\n"
-                              "  AddressU = Clamp;\n"
-                              "  AddressV = Clamp;\n"
-                              "};\n"
+                              "Texture2D CryMT_SkinLutTex : register(t21);\n"
                               "#endif\n\n"
                               "void frag_unify_parameters( inout fragPass pPass )\n") &&
                       Replace(skin, "void frag_custom_begin(inout fragPass pPass)\n{\n",

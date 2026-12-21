@@ -435,29 +435,32 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         return S_OK;
     if (g.deviceLost.load(std::memory_order_acquire))
         return DXGI_ERROR_DEVICE_REMOVED;
-    DropVoxDraws(); // of a frame whose GI pass did not take them
-    m_note.frame = m_frame;
-    m_notes[m_frame % 16] = m_note;
-    if (m_postLog)
-    {
-        m_postLog = false;
-        Log("post log: present");
-    }
-    if (CopyLog() && m_frame % 600 == 300)
-    {
-        Log("pre-DLSS copies, frame %llu: %u (hand-over in [%s])", static_cast<unsigned long long>(m_frame), m_preCopyCount, m_handOverPass.c_str());
-        for (uint32_t i = 0; i < m_preCopyCount; i++)
-        {
-            const auto* t = static_cast<const TextureCore*>(m_preCopies[i]);
-            Log("  copy %u: %p %ux%u fmt %d, %s%s", i, static_cast<const void*>(t), t->width, t->height, static_cast<int>(t->format),
-                m_preCopyWhere[i].c_str(), m_preCopyReads[i].empty() ? "\n    not read after DLSS" : m_preCopyReads[i].c_str());
-        }
-    }
-    m_note = FrameNote{};
-    m_preCopyCount = 0;
-    GiApplyControl();
     const bool editor = ::CryMTIsEditor();
     const bool smallPreview = editor && (backbuffer->width < 640 || backbuffer->height < 360);
+    if (!smallPreview)
+    {
+        DropVoxDraws(); // of a frame whose GI pass did not take them
+        m_note.frame = m_frame;
+        m_notes[m_frame % 16] = m_note;
+        if (m_postLog)
+        {
+            m_postLog = false;
+            Log("post log: present");
+        }
+        if (CopyLog() && m_frame % 600 == 300)
+        {
+            Log("pre-DLSS copies, frame %llu: %u (hand-over in [%s])", static_cast<unsigned long long>(m_frame), m_preCopyCount, m_handOverPass.c_str());
+            for (uint32_t i = 0; i < m_preCopyCount; i++)
+            {
+                const auto* t = static_cast<const TextureCore*>(m_preCopies[i]);
+                Log("  copy %u: %p %ux%u fmt %d, %s%s", i, static_cast<const void*>(t), t->width, t->height, static_cast<int>(t->format),
+                    m_preCopyWhere[i].c_str(), m_preCopyReads[i].empty() ? "\n    not read after DLSS" : m_preCopyReads[i].c_str());
+            }
+        }
+        m_note = FrameNote{};
+        m_preCopyCount = 0;
+        GiApplyControl();
+    }
     if (m_sceneForPresent && !smallPreview && (!editor || !m_doneWidth || (backbuffer->width == m_doneWidth && backbuffer->height == m_doneHeight)))
     {
         m_panelChain = chain;
@@ -681,6 +684,13 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
     {
         WaitIdle();
         WriteVoxSnap();
+    }
+    if (smallPreview)
+    {
+        m_previewFences[m_previewFrame % kFramesInFlight] = g.signaled;
+        m_previewFrame++;
+        WaitFence(m_previewFences[m_previewFrame % kFramesInFlight]);
+        return hr;
     }
     m_frameFences[m_frame % kFramesInFlight] = g.signaled;
     m_drawsLastFrame = m_drawsThisFrame;

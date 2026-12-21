@@ -102,6 +102,7 @@
         if (!m_giFullSrv.ptr)
             m_giFullSrv = g_srvCpu.Alloc();
         g.dev->CreateShaderResourceView(m_giFull, nullptr, m_giFullSrv);
+        g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
         if (colorUav)
         {
             if (!m_giColorUav.ptr)

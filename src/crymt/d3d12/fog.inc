@@ -465,8 +465,13 @@
             return false;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        if (!m_srvRing.TryAlloc(kVfogCascades + 2 + 4, cpu, gpu))
-            return false;
+        while (!m_srvRing.TryAlloc(kVfogCascades + 2 + 4, cpu, gpu))
+        {
+            Submit();
+            WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+            PollFence();
+            m_srvRing.Reclaim();
+        }
         BindVfogCascades(cpu, mapIndices, picked);
         const D3D12_CPU_DESCRIPTOR_HANDLE depthSlot{cpu.ptr + kVfogCascades * g.srvInc};
         if (depthCpu.ptr)

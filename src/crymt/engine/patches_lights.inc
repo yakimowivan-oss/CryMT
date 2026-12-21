@@ -1611,6 +1611,108 @@ bool InstallRainSmoothPatch()
     return true;
 }
 
+bool InstallShaderSlotOverflowPatch()
+{
+    static bool done = false;
+    if (done)
+        return true;
+    if (reinterpret_cast<uintptr_t>(GetModuleHandleW(L"CryRenderD3D10.dll")) != kRenderBase)
+        return false;
+    const uintptr_t site = kSamplerSlotDispatch;
+    auto* p = reinterpret_cast<uint8_t*>(site);
+    static constexpr uint8_t kJeOp[2] = {0x0F, 0x84};
+    static constexpr uint8_t kExpect[12] = {
+        0x66, 0x41, 0x8B, 0x47, 0x0C, // mov ax, word ptr [r15 + 0xC]
+        0xC1, 0xE8, 0x0E,             // shr eax, 0xE
+        0x24, 0x01,                   // and al, 1
+        0x0F, 0x85                    // jne texBranch
+    };
+    if (memcmp(p - 6, kJeOp, sizeof(kJeOp)) != 0 || memcmp(p, kExpect, sizeof(kExpect)) != 0)
+        return false;
+    int32_t jeRel = 0, jneRel = 0;
+    memcpy(&jeRel, p - 4, 4);
+    memcpy(&jneRel, p + 12, 4);
+    const uintptr_t nextIter = site + jeRel;
+    const uintptr_t notTex = site + 16;
+    const uintptr_t texBranch = notTex + jneRel;
+
+    constexpr size_t kStubSize = 32;
+    uint8_t* cave = nullptr;
+    uint8_t* pageBase = nullptr;
+    AcquireSRWLockExclusive(&g_trampLock);
+    for (int i = 0; i < g_trampPageCount; i++)
+    {
+        uint8_t* cand = g_trampPages[i].base + g_trampPages[i].used;
+        const uintptr_t candAddr = reinterpret_cast<uintptr_t>(cand);
+        if (g_trampPages[i].used + kStubSize <= 4096 &&
+            InRel32Range(site, candAddr) &&
+            InRel32Range(candAddr + 10, notTex) &&
+            InRel32Range(candAddr + 21, nextIter) &&
+            InRel32Range(candAddr + 27, texBranch))
+        {
+            pageBase = g_trampPages[i].base;
+            cave = cand;
+            g_trampPages[i].used += kStubSize;
+            break;
+        }
+    }
+    if (!cave)
+    {
+        pageBase = AllocNearTrampolinePage(site);
+        const uintptr_t candAddr = reinterpret_cast<uintptr_t>(pageBase);
+        if (!pageBase ||
+            !InRel32Range(site, candAddr) ||
+            !InRel32Range(candAddr + 10, notTex) ||
+            !InRel32Range(candAddr + 21, nextIter) ||
+            !InRel32Range(candAddr + 27, texBranch))
+        {
+            ReleaseSRWLockExclusive(&g_trampLock);
+            return false;
+        }
+        cave = pageBase;
+        if (g_trampPageCount < kMaxTrampPages)
+            g_trampPages[g_trampPageCount++] = {pageBase, kStubSize};
+    }
+
+    const uintptr_t tramp = reinterpret_cast<uintptr_t>(cave);
+    const int32_t relNotTex = static_cast<int32_t>(static_cast<intptr_t>(notTex) - static_cast<intptr_t>(tramp + 16));
+    const int32_t relNextIter = static_cast<int32_t>(static_cast<intptr_t>(nextIter) - static_cast<intptr_t>(tramp + 27));
+    const int32_t relTexBranch = static_cast<int32_t>(static_cast<intptr_t>(texBranch) - static_cast<intptr_t>(tramp + 32));
+    uint8_t stub[kStubSize] = {
+        0x41, 0x0F, 0xB7, 0x47, 0x0C, // +0:  movzx eax, word ptr [r15 + 0xC]
+        0xA9, 0x00, 0x40, 0x00, 0x00, // +5:  test eax, 0x4000
+        0x0F, 0x84, 0, 0, 0, 0,       // +10: jz notTex
+        0xA9, 0xF0, 0x3F, 0x00, 0x00, // +16: test eax, 0x3FF0
+        0x0F, 0x85, 0, 0, 0, 0,       // +21: jnz nextIter
+        0xE9, 0, 0, 0, 0              // +27: jmp texBranch
+    };
+    memcpy(stub + 12, &relNotTex, 4);
+    memcpy(stub + 23, &relNextIter, 4);
+    memcpy(stub + 28, &relTexBranch, 4);
+
+    DWORD oldPage = 0;
+    VirtualProtect(pageBase, 4096, PAGE_EXECUTE_READWRITE, &oldPage);
+    memcpy(cave, stub, sizeof(stub));
+    VirtualProtect(pageBase, 4096, PAGE_EXECUTE_READ, &oldPage);
+    FlushInstructionCache(GetCurrentProcess(), cave, sizeof(stub));
+    ReleaseSRWLockExclusive(&g_trampLock);
+
+    uint8_t jmpPatch[16];
+    jmpPatch[0] = 0xE9;
+    const int32_t relStub = static_cast<int32_t>(static_cast<intptr_t>(tramp) - static_cast<intptr_t>(site + 5));
+    memcpy(jmpPatch + 1, &relStub, 4);
+    memset(jmpPatch + 5, 0x90, sizeof(jmpPatch) - 5);
+
+    DWORD old = 0;
+    if (!VirtualProtect(p, sizeof(jmpPatch), PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    memcpy(p, jmpPatch, sizeof(jmpPatch));
+    VirtualProtect(p, sizeof(jmpPatch), old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, sizeof(jmpPatch));
+    done = true;
+    return true;
+}
+
 } // namespace
 
 // Replaces whole, position-independent first instructions of fn (expect, 5..16 bytes) with a jump to hook through a

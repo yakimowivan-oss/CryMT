@@ -88,6 +88,7 @@ constexpr uintptr_t kFrustumCasters = 0x110; // PodArray<IShadowCaster*>*
 constexpr uintptr_t kOpacityDivideJump = 0x3802172E;
 constexpr uintptr_t kRainObjFadeMul = 0x3804225A; // mulss xmm1, xmm0 (F3 0F 59 C8): per-object (1 - dist / r_RainMaxViewDist) on PI_MaterialLayersParams.y
 constexpr uintptr_t kCV_r_rain_maxviewdist = 0x382E9900; // float CV_r_rain_maxviewdist (default 32.0f) in CryRenderD3D10.dll
+constexpr uintptr_t kSamplerSlotDispatch = 0x3804A386; // SHWSInstance::mfUpdateSamplers: skip texture BindPoint >= 16 before & 0xF overwrites t0..t15
 constexpr uintptr_t kBatchListFn = 0x380A4480;      // FX_ProcessBatchesList
 constexpr uintptr_t kTextureDataSizeFn = 0x38131D50; // int (w, h, depth, mips, format): bytes of the texture data, pure
 // SetCamera (0x380E25B0) builds the view matrix on the model-view stack and a right-handed D3DX-style projection on

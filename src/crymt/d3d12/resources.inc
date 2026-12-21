@@ -505,6 +505,11 @@ struct TextureCore : ResourceInfo
                                                                   : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         d.Width = width;
         d.Height = height;
+        if (BlockCompressed(format))
+        {
+            d.Width = (d.Width + 3u) & ~3u;
+            d.Height = (d.Height + 3u) & ~3u;
+        }
         d.DepthOrArraySize = static_cast<UINT16>(depthOrArray);
         d.MipLevels = static_cast<UINT16>(mips);
         d.Format = format;
@@ -1006,6 +1011,7 @@ public:
     int pbrSlot = -1;       // CryMT_PbrSampler (_ra.dds)
     int pbrEmisSlot = -1;   // CryMT_PbrEmisTex (pre-scaled HDR emissive + .a = stockBrightness)
     int skinLutSlot = -1;   // CryMT_SkinLutTex (pre-integrated skin scattering 2D LUT)
+    int paramsSlot = -1;    // CryMT_ParamsTex (16x1 RGBA32F runtime flags/parameters, t20)
     bool reflOut = false;   // SV_Target3: the patched Illum / Metal / Cloth / wet layer with their reflection's data (BindReflTargets)
     bool wetLayer = false;  // SV_Target5 besides: the wet layer (a blended pass that writes them all the same)
     bool rainPass = false;  // binds rainEnvMap (used for automatic rain ripple detection on ocean water)
@@ -1167,6 +1173,16 @@ public:
                 skinLutSlot = static_cast<int>(b.BindPoint);
                 isSkin = true;
             }
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_ParamsTex") == 0)
+                paramsSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.BindPoint >= 16 && b.Name &&
+                strcmp(b.Name, "CryMT_ParamsTex") != 0 && strcmp(b.Name, "CryMT_SkinLutTex") != 0 &&
+                strcmp(b.Name, "CryMT_PbrEmisTex") != 0 && strcmp(b.Name, "CryMT_PbrSampler") != 0)
+            {
+                static int overflowLogged = 0;
+                if (overflowLogged++ < 12)
+                    Log("WARNING: engine texture '%s' bound at t%u (>= t16)", b.Name, b.BindPoint);
+            }
             if (b.Type == D3D10_SIT_CBUFFER)
                 cbMask |= ((1u << b.BindCount) - 1) << b.BindPoint;
             else if (b.Type == D3D10_SIT_SAMPLER)
@@ -1224,7 +1240,13 @@ public:
         {
             static int logged;
             if (logged++ < 6)
-                Log("Illum shader with PBR emissive: ra t%d, emis t%d (diffuse t%d)", pbrSlot, pbrEmisSlot, diffuseSlot);
+                Log("Illum shader with PBR emissive: ra t%d, emis t%d, params t%d (diffuse t%d)", pbrSlot, pbrEmisSlot, paramsSlot, diffuseSlot);
+        }
+        if (skinLutSlot >= 0)
+        {
+            static int logged;
+            if (logged++ < 4)
+                Log("HumanSkin shader: lut t%d, params t%d, ra t%d, emis t%d (diffuse t%d)", skinLutSlot, paramsSlot, pbrSlot, pbrEmisSlot, diffuseSlot);
         }
         if (envCubeSlot >= 0 || env2DSlot >= 0)
         {

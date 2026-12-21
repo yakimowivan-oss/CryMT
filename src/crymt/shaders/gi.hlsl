@@ -1929,7 +1929,7 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
     }
     if (d >= 0.99999)
     {
-        outTex[id.xy] = float4(0, 0, 0, flags);
+        outTex[id.xy] = 0;
         return;
     }
     float z = depthParams.y / (d + depthParams.x);

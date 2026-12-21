@@ -766,7 +766,7 @@ bool Device::ApplyOnce(bool indexed)
     // Also only with the scene's depth buffer (the one bound when the last scene was handed over): passes before the
     // scene that read it too (the water reflection renders the scene from a mirrored camera, not every frame) would
     // run it with their own depth, and the scene would get that GI (zero or garbage: GI flickering from frame to frame).
-    if (Gi().on && GiSolidFill() && m_giLastRun != m_giFrame && m_ps && PsUsesGiPlaceholder())
+    if (Gi().on && GiSolidFill() && !m_engineCubePass && m_giLastRun != m_giFrame && m_ps && PsUsesGiPlaceholder())
     {
         if (!m_giInScene)
             m_stats.giLateReads++;
@@ -774,7 +774,8 @@ bool Device::ApplyOnce(bool indexed)
         {
             auto* rt = m_rtv[0] && m_rtv[0]->info && !m_rtv[0]->info->buffer ? static_cast<TextureCore*>(m_rtv[0]->info) : nullptr;
             auto* ds = m_dsv && m_dsv->info && !m_dsv->info->buffer ? static_cast<TextureCore*>(m_dsv->info) : nullptr;
-            if (rt && ds && (!m_giHist[0] || rt->width != m_giFullW || rt->height != m_giFullH || !SceneColourLike(rt) || ds != m_giSceneDepth) &&
+            const bool vpMatchesRt = !m_numViewports || (rt && static_cast<UINT>(m_vp10[0].Width) == rt->width && static_cast<UINT>(m_vp10[0].Height) == rt->height);
+            if (rt && ds && vpMatchesRt && (!m_giHist[0] || rt->width != m_giFullW || rt->height != m_giFullH || !SceneColourLike(rt) || ds != m_giSceneDepth) &&
                 !(::CryMTIsEditor() && g_screenWidth.load() >= 640 && g_screenHeight.load() >= 360 && (rt->width < 640 || rt->height < 360)) &&
                 IsMainSceneHdrTarget(rt, ds, m_sceneExpectW, m_sceneExpectH))
             {
@@ -788,8 +789,18 @@ bool Device::ApplyOnce(bool indexed)
                     }
                 }
             }
+            const bool giVpOk = !m_numViewports || (static_cast<UINT>(m_vp10[0].Width) == m_giFullW && static_cast<UINT>(m_vp10[0].Height) == m_giFullH);
+            const bool giZReady = !m_zTarget || m_zTargetFrame == m_frame || m_zTargetFrame + 4 < m_frame;
             if (!m_giHist[0] || (m_giSceneDepth && (!m_dsv || m_dsv->info != m_giSceneDepth || !m_rtv[0] || !SceneColourLike(m_rtv[0]->info))))
                 m_stats.giOtherDepth++;
+            else if (!giVpOk || !giZReady)
+            {
+                m_stats.giOtherDepth++;
+                LogLimited("giearly", "GI deferred: vp %d,%d %ux%u (need %ux%u), zTargetFrame %llu frame %llu",
+                           m_numViewports ? m_vp10[0].TopLeftX : 0, m_numViewports ? m_vp10[0].TopLeftY : 0,
+                           m_numViewports ? m_vp10[0].Width : 0u, m_numViewports ? m_vp10[0].Height : 0u,
+                           m_giFullW, m_giFullH, static_cast<unsigned long long>(m_zTargetFrame), static_cast<unsigned long long>(m_frame));
+            }
             else
             {
                 PassName("CryMT GI");
@@ -1315,7 +1326,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     // Resolve .pbr _ra.dds and stockBrightness before env cube selection so True PBR v2 uses linear HDR m_hdrPrefCube.
     Srv12* pbrView = nullptr;
     float pbrStockBr = 0.5f;
-    if (s == kPS && st.srvDirty && g_pbrPlaceholder && m_ps && m_ps->diffuseSlot >= 0 &&
+    if (s == kPS && st.srvDirty && m_ps && (m_ps->pbrSlot >= 0 || m_ps->pbrEmisSlot >= 0 || g_pbrPlaceholder) && m_ps->diffuseSlot >= 0 &&
         m_ps->diffuseSlot < static_cast<int>(kTableSrvs) && st.srv[m_ps->diffuseSlot] && PbrFilesOn())
     {
         ResourceInfo* diffInfo = st.srv[m_ps->diffuseSlot]->info;
@@ -1466,7 +1477,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             Require(&m_ssrBlur, kSrvState);
         if (s == kPS && g_pbrHqCount.load(std::memory_order_relaxed) && PbrFilesOn() && m_ps &&
             static_cast<int>(i) != m_ps->pbrSlot && static_cast<int>(i) != m_ps->pbrEmisSlot &&
-            static_cast<int>(i) != m_ps->skinLutSlot)
+            static_cast<int>(i) != m_ps->skinLutSlot && static_cast<int>(i) != m_ps->paramsSlot)
         {
             if (ID3D10ShaderResourceView* hq = v->info->pbrHqView.load(std::memory_order_acquire))
             {
@@ -1641,7 +1652,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 h = m_pvolCpu;
             if (s == kPS && g_pbrHqCount.load(std::memory_order_relaxed) && PbrFilesOn() && m_ps &&
                 static_cast<int>(i) != m_ps->pbrSlot && static_cast<int>(i) != m_ps->pbrEmisSlot &&
-                static_cast<int>(i) != m_ps->skinLutSlot)
+                static_cast<int>(i) != m_ps->skinLutSlot && static_cast<int>(i) != m_ps->paramsSlot)
             {
                 if (ID3D10ShaderResourceView* hq = v->info->pbrHqView.load(std::memory_order_acquire))
                 {
@@ -1672,6 +1683,10 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     WeaponDofOn() && m_wpnDofFrame == m_frame && m_wpnDofSrv.ptr && st.srv[m_ps->baseMapSlot] &&
                     st.srv[m_ps->baseMapSlot]->info == m_wpnDofSrc && !isBoundOutput(&m_wpnDofTex))
                     src[m_ps->baseMapSlot] = m_wpnDofSrv;
+                if (static_cast<UINT>(m_ps->paramsSlot) < kTableSrvs)
+                    src[m_ps->paramsSlot] = (!m_engineCubePass && m_paramsCpu.ptr) ? m_paramsCpu : g_nullSrv;
+                if (static_cast<UINT>(m_ps->pbrSlot) < kTableSrvs)
+                    src[m_ps->pbrSlot] = pbrView ? pbrView->cpu : g_nullSrv;
                 if (static_cast<UINT>(m_ps->pbrEmisSlot) < kTableSrvs)
                     src[m_ps->pbrEmisSlot] = pbrEmisCpu;
                 if (static_cast<UINT>(m_ps->skinLutSlot) < kTableSrvs)
@@ -1832,6 +1847,10 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     static_cast<int>(i) == m_ps->baseMapSlot && WeaponDofOn() && m_wpnDofFrame == m_frame && m_wpnDofSrv.ptr &&
                     st.srv[m_ps->baseMapSlot] && st.srv[m_ps->baseMapSlot]->info == m_wpnDofSrc && !isBoundOutput(&m_wpnDofTex))
                     src[m_ps->baseMapSlot] = m_wpnDofSrv;
+                if (s == kPS && m_ps && static_cast<int>(i) == m_ps->paramsSlot)
+                    src[i] = (!m_engineCubePass && m_paramsCpu.ptr) ? m_paramsCpu : g_nullSrv;
+                if (s == kPS && m_ps && static_cast<int>(i) == m_ps->pbrSlot)
+                    src[i] = pbrView ? pbrView->cpu : g_nullSrv;
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->pbrEmisSlot)
                     src[i] = pbrEmisCpu;
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->skinLutSlot)
