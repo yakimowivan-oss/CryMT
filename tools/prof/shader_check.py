@@ -116,6 +116,7 @@ def check_fraglib_no_pcustom():
 
     bad = 0
     pat = re.compile(r'\bpCustom\.')
+    pat_defined = re.compile(r'\bdefined\s*\(')
     for m in re.finditer(r'\bReplace\s*\(\s*frag\s*,', src):
         end = read_call_end(src, m.start() + m.group(0).find('('))
         call = src[m.start():end]
@@ -133,8 +134,26 @@ def check_fraglib_no_pcustom():
                     if pat.search(l):
                         print('     ' + l.strip()[:140])
                 bad += 1
+    for m in re.finditer(r'\bReplace\s*\(\s*(frag|glass)\s*,', src):
+        target = m.group(1)
+        end = read_call_end(src, m.start() + m.group(0).find('('))
+        call = src[m.start():end]
+        line = src.count('\n', 0, m.start()) + 1
+        if pat_defined.search(call):
+            print(f'FAIL CryFX defined() in Replace({target}, ...) at Settings.cpp:{line}')
+            for l in call.splitlines():
+                if pat_defined.search(l):
+                    print('     ' + l.strip()[:140])
+            bad += 1
+        for ident in set(re.findall(r'\b(k\w+)\b', call)):
+            if ident in consts and pat_defined.search(consts[ident]):
+                print(f'FAIL CryFX defined() in {ident} (referenced at Settings.cpp:{line})')
+                for l in consts[ident].splitlines():
+                    if pat_defined.search(l):
+                        print('     ' + l.strip()[:140])
+                bad += 1
     if not bad:
-        print('ok   fragLib no pCustom.')
+        print('ok   fragLib no pCustom. / no CryFX defined()')
     return bad
 
 def main():

@@ -252,6 +252,37 @@ pixout WaterSurfacePS(v2fReflect IN)
 #endif
 
 )";
+const char* const kGlassMask = R"(// CryMT: Glass.cfx pixels in DLSS/FSR/TAA reactive/bias mask (see the back end).
+#if D3D10
+struct pixout_cryglass
+{
+  float4 Color : COLOR0;
+  float4 Mask  : COLOR1;
+};
+
+pixout_cryglass GlassPS(vert2FragGeneral IN)
+{
+  pixout c = CryMT_GlassCore(IN);
+  pixout_cryglass OUT;
+  OUT.Color = c.Color;
+  float a = saturate(c.Color.a);
+  float peak = max(c.Color.r, max(c.Color.g, c.Color.b));
+  float vis = saturate(max(a * 0.85, peak * a * 1.35));
+#if %REFRACTION_MAP
+  vis = max(vis, a * (0.35 + saturate(abs(IN.vBinormal.w) * 20.0) * 0.45));
+#endif
+  float effBias = clamp(vis, 0.0, 0.55);
+  OUT.Mask = float4(0.55, 0, 0, saturate(effBias / 0.55));
+  return OUT;
+}
+#else
+pixout GlassPS(vert2FragGeneral IN)
+{
+  return CryMT_GlassCore(IN);
+}
+#endif
+
+)";
 const char* const kParticleMask = R"(// CryMT: the particles' pixels in DLSS's bias mask (see the back end).
 #if D3D10
 struct pixout_crymask
@@ -2553,7 +2584,11 @@ half CryMT_LeavesSSAOMix(float4 screenProj, half ssao)
 // replaces it.
 half CryMT_GIBakedMix(float4 screenProj, half baked, half bit)
 {
+#ifdef CRYMT_IS_GLASS
+  return baked;
+#else
   return CryMT_GIReplaces(screenProj, bit) ? lerp(1, baked, CryMT_GIBakedShare(screenProj)) : baked;
+#endif
 }
 #else
 half3 CryMT_GIAmbient(half3 ambient, float4 screenProj)
@@ -2983,6 +3018,7 @@ const char* const kGiAmbient = R"(  // custom ambient pass
   frag_custom_ambient(pPass, amb);
 
   pPass.crymtSkyGi = g_PS_SkyColor.xyz; // CryMT GI: the sky's light on the ground under the pixel (Vegetation.cfx GetTerrainColor)
+#ifndef CRYMT_IS_GLASS
 #if !%_RT_FOG
   pPass.cAmbientAcc.xyz = CryMT_GIAmbient(pPass.cAmbientAcc.xyz, pPass.IN.screenProj);
   pPass.crymtSkyGi = CryMT_GIAmbient(pPass.crymtSkyGi, pPass.IN.screenProj);
@@ -2995,6 +3031,7 @@ const char* const kGiAmbient = R"(  // custom ambient pass
     pPass.cAmbientAcc.xyz = pPass.cAmbientAcc.xyz * (1.0 - crymtCubeShare) + crymtCubeAdd;
     pPass.crymtSkyGi = pPass.crymtSkyGi * (1.0 - crymtCubeShare) + crymtCubeAdd;
   }
+#endif
 #endif)";
 
 std::string g_patchFailed; // the text the last failed Replace looked for (--gi-install writes it to cache\\gi_install_error.txt)
@@ -4890,6 +4927,7 @@ const wchar_t* kMetal = L"Shaders\\HWScripts\\CryFX\\Metal.cfx";
 const wchar_t* kVegetation = L"Shaders\\HWScripts\\CryFX\\Vegetation.cfx";
 const wchar_t* kWater = L"Shaders\\HWScripts\\CryFX\\Water.cfx";
 const wchar_t* kWaterVols = L"Shaders\\HWScripts\\CryFX\\WaterVols.cfx";
+const wchar_t* kGlass = L"Shaders\\HWScripts\\CryFX\\Glass.cfx";
 const wchar_t* kModificator = L"Shaders\\HWScripts\\CryFX\\ModificatorVT.cfi";
 const wchar_t* kMotionBlurPass = L"Shaders\\HWScripts\\CryFX\\CommonMotionBlurPass.cfi";
 const wchar_t* kPlaceholder = L"Textures\\CryMT\\gi.dds";
@@ -5578,13 +5616,14 @@ std::wstring InstallGi()
         CopyTree(UserShaders(), backup);
     const std::wstring tmp = g_dir + L"cache\\shaders_src";
     SHCreateDirectoryExW(nullptr, tmp.c_str(), nullptr);
-    if (!Run(L"tar.exe -xf \"" + g_game + L"Game\\Shaders.pak\" -C \"" + tmp + L"\" Shaders/HWScripts/CryFX/fragLib.cfi Shaders/HWScripts/CryFX/Terrain.cfx Shaders/HWScripts/CryFX/ShadowMaskGen.cfx Shaders/HWScripts/CryFX/CommonZPass.cfi Shaders/HWScripts/CryFX/Particles.cfi Shaders/HWScripts/CryFX/Metal.cfx Shaders/HWScripts/CryFX/Vegetation.cfx Shaders/HWScripts/CryFX/Water.cfx Shaders/HWScripts/CryFX/WaterVols.cfx Shaders/HWScripts/CryFX/WaterVolume.cfx Shaders/HWScripts/CryFX/ModificatorVT.cfi Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi Shaders/HWScripts/CryFX/PostProcess.cfx Shaders/HWScripts/CryFX/HumanSkin.cfx Shaders/HWScripts/CryFX/Eye.cfx Shaders/HWScripts/CryFX/WaterSurface.cfx Shaders/HWScripts/CryFX/shadeLib.cfi Shaders/HWScripts/CryFX/Illum.cfx Shaders/HWScripts/CryFX/Cloth.cfx Shaders/HWScripts/CryFX/WetLayer.cfx Shaders/HWScripts/CryFX/CommonRainPass.cfi Shaders/HWScripts/CryFX/AmbientOcclusion.cfx Shaders/HWScripts/CryFX/FogVolume.cfx Shaders/HWScripts/CryFX/CommonCausticsPass.cfi"))
+    if (!Run(L"tar.exe -xf \"" + g_game + L"Game\\Shaders.pak\" -C \"" + tmp + L"\" Shaders/HWScripts/CryFX/fragLib.cfi Shaders/HWScripts/CryFX/Terrain.cfx Shaders/HWScripts/CryFX/ShadowMaskGen.cfx Shaders/HWScripts/CryFX/CommonZPass.cfi Shaders/HWScripts/CryFX/Particles.cfi Shaders/HWScripts/CryFX/Metal.cfx Shaders/HWScripts/CryFX/Vegetation.cfx Shaders/HWScripts/CryFX/Water.cfx Shaders/HWScripts/CryFX/WaterVols.cfx Shaders/HWScripts/CryFX/WaterVolume.cfx Shaders/HWScripts/CryFX/ModificatorVT.cfi Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi Shaders/HWScripts/CryFX/PostProcess.cfx Shaders/HWScripts/CryFX/HumanSkin.cfx Shaders/HWScripts/CryFX/Eye.cfx Shaders/HWScripts/CryFX/WaterSurface.cfx Shaders/HWScripts/CryFX/shadeLib.cfi Shaders/HWScripts/CryFX/Illum.cfx Shaders/HWScripts/CryFX/Cloth.cfx Shaders/HWScripts/CryFX/WetLayer.cfx Shaders/HWScripts/CryFX/CommonRainPass.cfi Shaders/HWScripts/CryFX/AmbientOcclusion.cfx Shaders/HWScripts/CryFX/FogVolume.cfx Shaders/HWScripts/CryFX/CommonCausticsPass.cfi Shaders/HWScripts/CryFX/Glass.cfx"))
         return T(L"не удалось распаковать Shaders.pak", L"could not unpack Shaders.pak");
     std::string frag = Lf(ReadAll(tmp + L"\\" + kFragLib)), terrain = Lf(ReadAll(tmp + L"\\" + kTerrain)),
                 shadowMask = Lf(ReadAll(tmp + L"\\" + kShadowMask)), zpass = Lf(ReadAll(tmp + L"\\" + kZPass)),
                 particles = Lf(ReadAll(tmp + L"\\" + kParticles)), metal = Lf(ReadAll(tmp + L"\\" + kMetal)),
                 vegetation = Lf(ReadAll(tmp + L"\\" + kVegetation)), water = Lf(ReadAll(tmp + L"\\" + kWater)),
-                waterVols = Lf(ReadAll(tmp + L"\\" + kWaterVols)), modificator = Lf(ReadAll(tmp + L"\\" + kModificator)),
+                waterVols = Lf(ReadAll(tmp + L"\\" + kWaterVols)), glass = Lf(ReadAll(tmp + L"\\" + kGlass)),
+                modificator = Lf(ReadAll(tmp + L"\\" + kModificator)),
                 motionBlur = Lf(ReadAll(tmp + L"\\" + kMotionBlurPass)), postProcess = Lf(ReadAll(tmp + L"\\" + kPostProcess)),
                 skin = Lf(ReadAll(tmp + L"\\" + kHumanSkin)), eye = Lf(ReadAll(tmp + L"\\" + kEye)), waterSurface = Lf(ReadAll(tmp + L"\\" + kWaterSurface)),
                 shadeLib = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\shadeLib.cfi")),
@@ -6574,9 +6613,14 @@ std::wstring InstallGi()
                             "pPass.vReflVec = (2.0 * pPass.fNdotE * pPass.vNormal.xyz) - pPass.vView.xyz; pPass.crymtBoxDir = pPass.vReflVec.xyz; // CryMT") &&
                     // The sun's shadow mask with CryMT's screen-space shadows, also beyond the shadow maps.
                     Replace(frag, "    pPass.cShadowOcclMap = tex2Dproj(shadowOccludeMapSampler, pPass.IN.screenProj.xyzw);",
+                            "#ifdef CRYMT_IS_GLASS\n"
+                            "    pPass.cShadowOcclMap = 0;\n"
+                            "    pPass.crymtMaskRed = 0;\n"
+                            "#else\n"
                             "    pPass.cShadowOcclMap = tex2Dproj(shadowOccludeMapSampler, pPass.IN.screenProj.xyzw);\n"
                             "    pPass.crymtMaskRed = pPass.cShadowOcclMap.x; // CryMT: the mask's red without the sun's screen-space shadows\n"
-                            "    pPass.cShadowOcclMap.x = CryMT_SunShadow(pPass.cShadowOcclMap.x, pPass.IN.screenProj); // CryMT: screen-space shadows") &&
+                            "    pPass.cShadowOcclMap.x = CryMT_SunShadow(pPass.cShadowOcclMap.x, pPass.IN.screenProj); // CryMT: screen-space shadows\n"
+                            "#endif") &&
                     // The mask's red is the sun's only where the sun is drawn: in a room without it the first shadow casting
                     // lamp's. The sun's screen-space shadows lay on the lamp's light there (Outpost's cave, the user,
                     // 2026-11-25): a lamp takes the mask as the engine made it.
@@ -6763,6 +6807,7 @@ std::wstring InstallGi()
                               "    half crymtSpecShadow = CryMT_SpecShadow(saturate(1 - dot(crymtMask, ShadowChanMask)), fOcclShadow); // CryMT PBR-lite\n") &&
                       Replace(frag, "      pLight.fOcclShadow = fOcclShadow;\n",
                               "#if D3D10\n"
+                              "#ifndef CRYMT_IS_GLASS\n"
                               "#if !%GRASS && !%LEAVES\n"
                               "      int crymtMsMode = CryMT_MicroShadowMode();\n"
                               "      if (crymtMsMode > 0 && fNdotL > 0)\n"
@@ -6800,6 +6845,7 @@ std::wstring InstallGi()
                               "#endif\n"
                               "      if (nType != LT_DIRECTIONAL)\n"
                               "        fOcclShadow *= (1.0 - CryMT_LocalContactShadow(pPass.IN.screenProj) * 0.85);\n"
+                              "#endif\n"
                               "#endif\n"
                               "      pLight.fOcclShadow = fOcclShadow;\n      pLight.cSpecular.xyz *= crymtSpecShadow; // CryMT PBR-lite: no highlight in shadow\n") &&
                       Replace(frag, "    if (pPass.bParallaxOcclusionMapping)\n    {\n      float3 light = mul(pPass.mTangentToWS, vLight.xyz);\n",
@@ -7000,6 +7046,10 @@ std::wstring InstallGi()
                     Replace(frag, "    amb.xyz\t*=\tpPass.cBumpMap.z*RamTex;", "    amb.xyz\t*=\tCryMT_GIBakedMix(pPass.IN.screenProj, pPass.cBumpMap.z*RamTex, 2);") &&
                     Replace(frag, "    amb.xyz *= GetSkyAmount(", "    amb.xyz *= CryMT_GIBakedMix(pPass.IN.screenProj, GetSkyAmount(") &&
                     Replace(frag, "    pPass.IN.screenProj.xyzw);\n #else", "    pPass.IN.screenProj.xyzw), 4);\n #else") &&
+                    Replace(frag, "#if !%_RT_FOG // Skip alpha blended objects",
+                            "#ifndef CRYMT_IS_GLASS\n#if !%_RT_FOG // Skip alpha blended objects") &&
+                    Replace(frag, "    pPass.cAmbientAcc.xyz += ((1.f-vAO.z)*8.f); // positive fill lights\n  }\n#endif",
+                            "    pPass.cAmbientAcc.xyz += ((1.f-vAO.z)*8.f); // positive fill lights\n  }\n#endif\n#endif") &&
                     Replace(frag, "    pPass.cAOMapVal = vAO.x*vAO.y*vAO.w;",
                             "  #if %GRASS\n    pPass.cAOMapVal = vAO.x * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: grass keeps the engine's SSAO\n  #elif %LEAVES\n    pPass.cAOMapVal = CryMT_LeavesSSAOMix(pPass.IN.screenProj, vAO.x) * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: leaves by the panel's mode\n  #elif %_RT_NEAREST\n    pPass.cAOMapVal = vAO.x * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: keep engine SSAO on 1P weapon/hands\n  #else\n    pPass.cAOMapVal = CryMT_GISSAOMix(pPass.IN.screenProj, vAO.x) * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI\n  #endif") &&
                     Replace(terrain, "AmbientOp.xyz * IN.Color.a * (vAO.x * vAO.y * vAO.w)); // ambient",
@@ -7042,6 +7092,22 @@ std::wstring InstallGi()
                     Replace(waterVols, "pixout WaterSurfacePS(v2fReflect IN)\n", "pixout CryMT_WaterVolCore(v2fReflect IN)\n") &&
                     Replace(waterVols, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
                             std::string(kWaterVolsMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
+                    // Glass (Glass.cfx): isolate from background screen-space AO/shadows/GI, depth-aware refraction, reactive/bias mask.
+                    Replace(glass, "#include \"fragLib.cfi\"\n", "#define CRYMT_IS_GLASS 1\n#include \"fragLib.cfi\"\n") &&
+                    Replace(glass,
+                            "  float2 refrNewst = (pPass.IN.screenProj.xy/pPass.IN.screenProj.w) + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl);\n"
+                            "  \n"
+                            "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;",
+                            "  float2 cryBaseUV = pPass.IN.screenProj.xy / pPass.IN.screenProj.w;\n"
+                            "  float2 refrNewst = clamp(cryBaseUV + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl), 0.001, 0.999);\n"
+                            "  float cryGlassDepth = pPass.IN.screenProj.w;\n"
+                            "  float cryBgDepth = tex2D(sceneDepthSamplerAO_, refrNewst).r * PS_NearFarClipDist.y;\n"
+                            "  if (cryBgDepth < cryGlassDepth)\n"
+                            "    refrNewst = clamp(cryBaseUV, 0.001, 0.999);\n"
+                            "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;") &&
+                    Replace(glass, "pixout GlassPS(vert2FragGeneral IN)\n", "pixout CryMT_GlassCore(vert2FragGeneral IN)\n") &&
+                    Replace(glass, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
+                            std::string(kGlassMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
                     Replace(particles, "/////////////////////////////////\n// technique\n", std::string(kParticleMask) + "/////////////////////////////////\n// technique\n") &&
                     // Exact object motion from the motion blur pass (kMotionBlurExact), avoiding double 1/cryF scaling on skinned bones
                     // and enabling alpha-test clip in the motion blur PS.
@@ -7547,6 +7613,7 @@ std::wstring InstallGi()
         {"Shaders/HWScripts/CryFX/Vegetation.cfx", Crlf(vegetation)},
         {"Shaders/HWScripts/CryFX/Water.cfx", Crlf(water)},
         {"Shaders/HWScripts/CryFX/WaterVols.cfx", Crlf(waterVols)},
+        {"Shaders/HWScripts/CryFX/Glass.cfx", Crlf(glass)},
         {"Shaders/HWScripts/CryFX/ModificatorVT.cfi", Crlf(modificator)},
         {"Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi", Crlf(motionBlur)},
         {"Shaders/HWScripts/CryFX/PostProcess.cfx", Crlf(postProcess)},
@@ -7612,6 +7679,7 @@ std::wstring InstallGi()
     std::vector<std::pair<std::string, std::string>> liteEntries = {
         {"Shaders/HWScripts/CryFX/Water.cfx", Crlf(waterL)},
         {"Shaders/HWScripts/CryFX/WaterVols.cfx", Crlf(waterVolsL)},
+        {"Shaders/HWScripts/CryFX/Glass.cfx", Crlf(glass)},
         {"Shaders/HWScripts/CryFX/Particles.cfi", Crlf(particlesL)},
         {"Shaders/HWScripts/CryFX/ShadowMaskGen.cfx", Crlf(shadowMaskL)},
         {"Shaders/HWScripts/CryFX/CommonZPass.cfi", Crlf(zpass)}, // the bending motion's VS, the bias mask's size (the foliage mask)
