@@ -134,7 +134,7 @@ def check_fraglib_no_pcustom():
                     if pat.search(l):
                         print('     ' + l.strip()[:140])
                 bad += 1
-    for m in re.finditer(r'\bReplace\s*\(\s*(frag|glass)\s*,', src):
+    for m in re.finditer(r'\bReplace\s*\(\s*(frag|glass|frozenLayer|ice)\s*,', src):
         target = m.group(1)
         end = read_call_end(src, m.start() + m.group(0).find('('))
         call = src[m.start():end]

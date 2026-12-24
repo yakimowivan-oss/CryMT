@@ -1190,9 +1190,9 @@ public:
             else
                 srvEnd = std::max(srvEnd, end);
         }
-        // Eyes, hair and skin keep their own look (the user, 2026-11-13): told by parameters only their shaders have.
+        // Eyes, hair, skin and FrozenLayerWip keep their own look (the user, 2026-11-13 / 2026-12-25): told by parameters only their shaders have.
         static const char* const kNoEnvParams[] = {"IrisColor", "CorneaOpacity", "IrisGlintMul", "HairColor", "PrimarySpecShift", "SecondarySpecShift",
-                                                   "PrimarySpecColor", "Melanin", "SubsurfaceStrenght", "DiffusionAmount", "WrinklesBlend"};
+                                                   "PrimarySpecColor", "Melanin", "SubsurfaceStrenght", "DiffusionAmount", "WrinklesBlend", "TopSnowAmount"};
         static const char* const kSkinParams[] = {"Melanin", "SubsurfaceStrenght", "DiffusionAmount", "WrinklesBlend"};
         for (UINT i = 0; i < d.ConstantBuffers && !noEnv; i++)
             if (ID3D10ShaderReflectionConstantBuffer* cb = r->GetConstantBufferByIndex(i))
