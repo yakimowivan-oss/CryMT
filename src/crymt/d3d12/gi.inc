@@ -428,8 +428,8 @@ static bool MicroShadowOn() { return MicroShadowMode() > 0; }
             pd.Texture2D.MipLevels = 1;
             D3D12_SHADER_RESOURCE_VIEW_DESC pdd = pd;
             pdd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-            g.dev->CreateShaderResourceView(probeCur, &pd, at(24 + kGiVoxTable - 4));
-            g.dev->CreateShaderResourceView(probeDepthCur, &pdd, at(24 + kGiVoxTable - 3));
+            g.dev->CreateShaderResourceView(probeCur, &pd, at(24 + kGiVoxTable - 5));
+            g.dev->CreateShaderResourceView(probeDepthCur, &pdd, at(24 + kGiVoxTable - 4));
             // t43: the foliage mask for the GI trace/filter and GTAO blur (null: none)
             const bool foliageOk = m_foliageSrv && m_foliageFrame == m_frame && m_foliageW == m_giFullW && m_foliageH == m_giFullH;
             if (foliageOk)
@@ -437,7 +437,7 @@ static bool MicroShadowOn() { return MicroShadowMode() > 0; }
                 m_foliageSrv->Refresh();
                 Require(m_foliageSrv->info, kSrvState);
             }
-            g.dev->CopyDescriptorsSimple(1, at(24 + kGiVoxTable - 2), foliageOk ? m_foliageSrv->cpu : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, at(24 + kGiVoxTable - 3), foliageOk ? m_foliageSrv->cpu : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             // t44: the bent vegetation's screen move of this frame's z-prepass (GTAO's history follows it; null: none)
             m_giBendOk = m_bendSrv && m_bendSrv->info && m_bendFrame == m_frame && m_bendW == m_giFullW && m_bendH == m_giFullH;
             if (m_giBendOk)
@@ -445,7 +445,17 @@ static bool MicroShadowOn() { return MicroShadowMode() > 0; }
                 m_bendSrv->Refresh();
                 Require(m_bendSrv->info, kSrvState);
             }
-            g.dev->CopyDescriptorsSimple(1, at(24 + kGiVoxTable - 1), m_giBendOk ? m_bendSrv->cpu : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, at(24 + kGiVoxTable - 2), m_giBendOk ? m_bendSrv->cpu : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            // t45: previous frame's exact object motion buffer (disocclusion rejection for moving vehicles/characters in GI filter & gtaoBlur)
+            m_giPrevObjMvOk = g_objectMotion && m_objMvSrv && m_objMvSrv->info &&
+                              m_objMvFrame != ~0ull && m_objMvFrame + 1 == m_frame &&
+                              m_objMvW == m_giFullW && m_objMvH == m_giFullH;
+            if (m_giPrevObjMvOk)
+            {
+                m_objMvSrv->Refresh();
+                Require(m_objMvSrv->info, kSrvState);
+            }
+            g.dev->CopyDescriptorsSimple(1, at(24 + kGiVoxTable - 1), m_giPrevObjMvOk ? m_objMvSrv->cpu : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             // u3 after the second table's textures: probeMatch (a null view with probes off)
             D3D12_UNORDERED_ACCESS_VIEW_DESC md{};
             md.Format = DXGI_FORMAT_R32_UINT;
@@ -570,7 +580,8 @@ static bool MicroShadowOn() { return MicroShadowMode() > 0; }
                                     (g_giControl.giNormBilat.load() != 0 ? (1u << 29) : 0u);
         float c[kGiConstants] = {static_cast<float>(m_giFullW), static_cast<float>(m_giFullH), static_cast<float>(m_giW), static_cast<float>(m_giH),
                                  1.0f / m_giProj[0], 1.0f / m_giProj[5], m_giProj[10], m_giProj[14],
-                                 0.0f, m_bendScale, (m_giBendOk && g_giControl.giBend != 0) ? 1.0f : 0.0f, m_giReset ? 0.0f : s.temporal,
+                                 m_giPrevObjMvOk ? std::max(m_objMvShutter, 1e-3f) : 0.0f, m_bendScale,
+                                 (m_giBendOk && g_giControl.giBend != 0) ? 1.0f : 0.0f, m_giReset ? 0.0f : s.temporal,
                                  s.maxDistance, 0.0f, s.debug, 0.0f}; // + reproj, motionParams 0
         memcpy(&c[13], &frameBits, sizeof(frameBits));
         memcpy(&c[15], &optionBits, sizeof(optionBits));

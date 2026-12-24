@@ -259,6 +259,7 @@
             static const FLOAT kZero[4] = {};
             ClearRenderTargetView(m_objMvRtv, kZero);
             m_objMvFrame = m_frame;
+            m_objMvShutter = zpass::MotionBlurShutter();
             m_stats.objectMotionExactFrames++;
         }
         m_stats.objectMotionExactDraws++;

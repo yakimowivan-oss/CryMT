@@ -13,6 +13,7 @@ Texture2D<float4> NearHistIn : register(t4);       // (sunOcc, localOcc, signedZ
 Texture2D<float4> NearBendIn : register(t5);       // copied raw Bend SSS output (read-only on finalPass)
 Texture3D<float> NearRoofTex : register(t6);       // m_voxRoof 3D cover texture (R8_UNORM, half level 0 resolution)
 Texture2D<float2> NearAoTex : register(t7);        // clean screen-space GTAO (m_aoHist, without voxel roof effOcc)
+Texture2D<float4> NearPrevObjMv : register(t8);    // previous frame's exact object motion buffer (AoParams.w = prevOmbShutter)
 
 SamplerState NearLinearWrap : register(s0);
 SamplerState NearLinearClamp : register(s1);
@@ -42,7 +43,7 @@ cbuffer NearSssC : register(b0)
     float4 LocalMeta;        // x = localCount (0..3), y = localCsOn, z = sunCsOn, w = visAreaCount (0..4)
     float4 VisBoxMin[4];     // xyz = VisArea AABB min, w = unused
     float4 VisBoxMax[4];     // xyz = VisArea AABB max, w = unused
-    float4 AoParams;         // x = aoW, y = aoH, z = aoScale (1 or 2), w = unused
+    float4 AoParams;         // x = aoW, y = aoH, z = aoScale (1 or 2), w = prevOmbShutter (> 0 when NearPrevObjMv bound)
 };
 
 static const float kOldMark = 1.0 / 255.0;
@@ -164,6 +165,38 @@ float EvalRoofMask(float3 worldPos)
     return saturate(roof);
 }
 
+bool NearRejectDynamicHistory(float2 curUv, float curZ, float2 prevUv, float prevZ)
+{
+    if (AoParams.w <= 1e-4)
+        return false;
+    const int2 lim = Size - 1;
+    const float2 fSize = (float2)Size;
+    const float2 camMv = prevUv - curUv;
+
+    const int2 prevPx = clamp((int2)(prevUv * fSize), int2(0, 0), lim);
+    const float4 omvP = NearPrevObjMv.Load(int3(prevPx, 0));
+    if (omvP.w > 0.25 && omvP.w < 1.75)
+    {
+        const float2 objMvP = (omvP.w > 0.75) ? omvP.xy : (omvP.xy / max(AoParams.w, 0.05));
+        const float objZP = omvP.z * SunView.w;
+        if (all(isfinite(objMvP)) && objZP <= prevZ + 0.06 * prevZ + 0.12 &&
+            length((objMvP - camMv) * fSize) > 1.25)
+            return true;
+    }
+
+    const int2 curPx = clamp((int2)(curUv * fSize), int2(0, 0), lim);
+    const float4 omvC = NearPrevObjMv.Load(int3(curPx, 0));
+    if (omvC.w > 0.25 && omvC.w < 1.75)
+    {
+        const float2 objMvC = (omvC.w > 0.75) ? omvC.xy : (omvC.xy / max(AoParams.w, 0.05));
+        const float objZC = omvC.z * SunView.w;
+        if (all(isfinite(objMvC)) && abs(objZC - curZ) < 0.08 * curZ + 0.12 &&
+            length(objMvC * fSize) < 3.5 && length(camMv * fSize) > 1.5)
+            return true;
+    }
+    return false;
+}
+
 float EvalLocalGtao(float2 uv, float zDist, bool is1P, float hw0)
 {
     const float aoStr = VoxGridMin0.w;
@@ -174,6 +207,7 @@ float EvalLocalGtao(float2 uv, float zDist, bool is1P, float hw0)
     if (aoSize.x <= 0 || aoSize.y <= 0)
         return 1.0;
     float2 aoUv = uv;
+    float prevRefZ = zDist;
     if (VoxGridMax0.w > 0.5)
     {
         if (is1P)
@@ -186,16 +220,45 @@ float EvalLocalGtao(float2 uv, float zDist, bool is1P, float hw0)
             const float4 pc = mul(float4(P0, 1.0), Reproj);
             if (pc.w > 1e-4)
             {
+                prevRefZ = pc.w;
                 const float2 puv = float2(pc.x / pc.w * 0.5 + 0.5 + PrevParams.x,
                                           0.5 - pc.y / pc.w * 0.5 + PrevParams.y);
                 if (all(puv >= 0.0) && all(puv <= 1.0))
                     aoUv = puv;
             }
+            if (AoParams.w > 1e-4)
+            {
+                const int2 lim = Size - 1;
+                const float2 fSize = (float2)Size;
+                const int2 curPx = clamp((int2)(uv * fSize), int2(0, 0), lim);
+                const float4 omvC = NearPrevObjMv.Load(int3(curPx, 0));
+                if (omvC.w > 0.25 && omvC.w < 1.75)
+                {
+                    const float2 objMvC = (omvC.w > 0.75) ? omvC.xy : (omvC.xy / max(AoParams.w, 0.05));
+                    const float objZC = omvC.z * SunView.w;
+                    if (all(isfinite(objMvC)) && abs(objZC - zDist) < 0.08 * zDist + 0.12 &&
+                        length(objMvC * fSize) < 3.5 && length((aoUv - uv) * fSize) > 1.5)
+                    {
+                        aoUv = saturate(uv + objMvC);
+                        prevRefZ = objZC;
+                    }
+                }
+                const int2 prevPx = clamp((int2)(aoUv * fSize), int2(0, 0), lim);
+                const float4 omvP = NearPrevObjMv.Load(int3(prevPx, 0));
+                if (omvP.w > 0.25 && omvP.w < 1.75)
+                {
+                    const float2 objMvP = (omvP.w > 0.75) ? omvP.xy : (omvP.xy / max(AoParams.w, 0.05));
+                    const float objZP = omvP.z * SunView.w;
+                    if (all(isfinite(objMvP)) && objZP <= prevRefZ + 0.06 * prevRefZ + 0.12 &&
+                        length((objMvP - (aoUv - uv)) * fSize) > 1.25)
+                        return 1.0;
+                }
+            }
         }
     }
     aoUv = saturate(aoUv);
     // gtaoBlur stores WorldProj depth of (hw * 10.0) for 1P and world Z for world pixels in NearAoTex.y
-    const float zRef = is1P ? (WorldProj.w / max(hw0 * 10.0 + WorldProj.z, 1e-5)) : zDist;
+    const float zRef = is1P ? (WorldProj.w / max(hw0 * 10.0 + WorldProj.z, 1e-5)) : prevRefZ;
     const float2 tc = aoUv * (float2)aoSize - 0.5;
     const int2 t0 = (int2)floor(tc);
     const float2 f = tc - (float2)t0;
@@ -502,7 +565,8 @@ void nearTemporal(uint3 id : SV_DispatchThreadID)
             {
                 prevUv = float2(prevClip.x / prevClip.w * 0.5 + 0.5 + PrevParams.x,
                                 0.5 - prevClip.y / prevClip.w * 0.5 + PrevParams.y);
-                onScreen = all(prevUv >= 0.0) && all(prevUv <= 1.0);
+                onScreen = all(prevUv >= 0.0) && all(prevUv <= 1.0) &&
+                           !NearRejectDynamicHistory(uv, curZ, prevUv, prevClip.w);
             }
             else
                 onScreen = false;

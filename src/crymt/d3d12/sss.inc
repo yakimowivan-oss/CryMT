@@ -123,8 +123,8 @@
                 errors->Release();
         }
         D3D12_DESCRIPTOR_RANGE ranges[2] = {
-            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 0, 0, 0},
-            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 8}};
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 9, 0, 0, 0},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 9}};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].Descriptor = {0, 0}; // NearSssC (b0)
@@ -423,12 +423,15 @@
         const UINT aoH = (h + aoScale - 1u) / aoScale;
         const bool haveAo = Gi().on && Gi().replaceSsao && Gi().gtao > 0 && m_giFullW == w && m_giFullH == h &&
                             m_aoHist[m_aoCur] && m_aoHistState[m_aoCur] == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const bool prevObjMvOk = g_objectMotion && m_objMvSrv && m_objMvSrv->info &&
+                                 m_objMvFrame != ~0ull && m_objMvFrame + 1 == m_frame &&
+                                 m_objMvW == w && m_objMvH == h;
         cb.voxGridMin0[3] = haveAo ? (Gi().gtao * GtaoAmount()) : 0.0f;
         cb.voxGridMax0[3] = (haveAo && m_giLastRun != m_giFrame && !resetHist) ? 1.0f : 0.0f;
         cb.aoParams[0] = static_cast<float>(aoW);
         cb.aoParams[1] = static_cast<float>(aoH);
         cb.aoParams[2] = static_cast<float>(aoScale);
-        cb.aoParams[3] = 0.0f;
+        cb.aoParams[3] = prevObjMvOk ? std::max(m_objMvShutter, 1e-3f) : 0.0f;
         cb.viewToWorldX[0] = toWorld[0];
         cb.viewToWorldX[1] = toWorld[4];
         cb.viewToWorldX[2] = toWorld[8];
@@ -495,6 +498,11 @@
         Require(&m_sssTmp, D3D12_RESOURCE_STATE_COPY_DEST);
         FlushBarriers();
         m_list->CopyResource(m_sssTmp.res, bendOut->res);
+        if (prevObjMvOk)
+        {
+            m_objMvSrv->Refresh();
+            Require(m_objMvSrv->info, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
         Require(&m_sssTmp, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(bendOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (haveRoof)
@@ -502,7 +510,7 @@
 
         D3D12_CPU_DESCRIPTOR_HANDLE descCpu;
         D3D12_GPU_DESCRIPTOR_HANDLE descGpu;
-        while (!m_srvRing.TryAlloc(11 * numPasses, descCpu, descGpu))
+        while (!m_srvRing.TryAlloc(12 * numPasses, descCpu, descGpu))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -535,8 +543,8 @@
         const auto fillTable = [&](int passIdx, D3D12_CPU_DESCRIPTOR_HANDLE t3, D3D12_CPU_DESCRIPTOR_HANDLE t4,
                                    D3D12_CPU_DESCRIPTOR_HANDLE t5, D3D12_CPU_DESCRIPTOR_HANDLE u0,
                                    D3D12_CPU_DESCRIPTOR_HANDLE u1) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-            const D3D12_CPU_DESCRIPTOR_HANDLE c{descCpu.ptr + static_cast<SIZE_T>(passIdx * 11) * g.srvInc};
-            const D3D12_GPU_DESCRIPTOR_HANDLE gp{descGpu.ptr + static_cast<SIZE_T>(passIdx * 11) * g.srvInc};
+            const D3D12_CPU_DESCRIPTOR_HANDLE c{descCpu.ptr + static_cast<SIZE_T>(passIdx * 12) * g.srvInc};
+            const D3D12_GPU_DESCRIPTOR_HANDLE gp{descGpu.ptr + static_cast<SIZE_T>(passIdx * 12) * g.srvInc};
             g.dev->CreateShaderResourceView(z->res, &zsd, c);
             g.dev->CopyDescriptorsSimple(1, {c.ptr + g.srvInc}, foliage ? foliage->cpu : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CreateShaderResourceView(hw->res, &hsd, {c.ptr + 2 * g.srvInc});
@@ -548,9 +556,10 @@
                 g.dev->CreateShaderResourceView(m_aoHist[m_aoCur], &aosd, {c.ptr + 7 * g.srvInc});
             else
                 g.dev->CopyDescriptorsSimple(1, {c.ptr + 7 * g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, {c.ptr + 8 * g.srvInc}, u0, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CopyDescriptorsSimple(1, {c.ptr + 9 * g.srvInc}, u1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            g.dev->CreateUnorderedAccessView(bendOut->res, nullptr, &bud, {c.ptr + 10 * g.srvInc});
+            g.dev->CopyDescriptorsSimple(1, {c.ptr + 8 * g.srvInc}, prevObjMvOk ? m_objMvSrv->cpu : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {c.ptr + 9 * g.srvInc}, u0, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CopyDescriptorsSimple(1, {c.ptr + 10 * g.srvInc}, u1, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g.dev->CreateUnorderedAccessView(bendOut->res, nullptr, &bud, {c.ptr + 11 * g.srvInc});
             return gp;
         };
 

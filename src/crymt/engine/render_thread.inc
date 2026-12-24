@@ -2217,7 +2217,7 @@ void MotionBlurGates()
     static bool tried;
     wchar_t v[8] = {};
     const bool wanted = !(GetEnvironmentVariableW(L"CRYMT_OMB_ANYPRESET", v, 8) && _wtoi(v) == 0);
-    const bool needOmb = AaTemporal(Dx12AaMode());
+    const bool needOmb = AaTemporal(Dx12AaMode()) || Dx12GtaoConfigured();
     const auto calcVisualBlur = [](int real) -> int {
         void* sys = *reinterpret_cast<void* const*>(kRenderSystemGlobal);
         const bool editing = sys && reinterpret_cast<bool(__fastcall*)(void*)>((*static_cast<void***>(sys))[0xC8 / 8])(sys);

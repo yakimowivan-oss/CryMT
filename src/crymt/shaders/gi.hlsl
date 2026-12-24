@@ -68,6 +68,7 @@ Texture2D<float4> probeTex : register(t41);
 Texture2D<float4> probeDepthTex : register(t42);
 Texture2D<float> giFoliageTex : register(t43); // the z-prepass's foliage mask (1 leaves, 0.6 grass; null: none): the crowns' filter
 Texture2D<float2> giBendTex : register(t44);   // the bent vegetation's screen move (before minus now per 1/60 s; null: none), GTAO's history
+Texture2D<float4> giPrevObjMvTex : register(t45); // previous frame's exact object motion buffer (disocclusion rejection for vehicles/actors)
 RWTexture2D<float4> probeDepthOut : register(u1);
 // The cones' light matched to the probes' past the probe grid (the user, 2026-11-14: near the probes lit, the cones
 // beyond were darker, a band in the picture). In the second table after the textures (u3). [0..2] / [3..5]: the sums of
@@ -1596,6 +1597,41 @@ void trace(uint3 id : SV_DispatchThreadID)
     outTex[id.xy] = thin ? float4(result.rgb, -1 - result.a) : result;
 }
 
+// Reject static-world camera reprojection when either the history texel at prevUv belonged to a world-moving object last
+// frame, or the current pixel belongs to a camera-attached moving interior (e.g. a driving vehicle dashboard where
+// objMv ~ 0 on screen while static reproj shifts prevUv across crevices). `radius` carries prevOmbShutter (> 0 when bound).
+bool RejectDynamicHistory(float2 curUv, float curZ, float2 prevUv, float prevZ)
+{
+    if (radius <= 1e-4)
+        return false;
+    const int2 lim = int2(fullSize) - 1;
+    const float farZ = depthParams.y / max(1.0 + depthParams.x, 1e-7);
+    const float2 camMv = prevUv - curUv;
+
+    const int2 prevPx = clamp(int2(prevUv * fullSize), 0, lim);
+    const float4 omvP = giPrevObjMvTex.Load(int3(prevPx, 0));
+    if (omvP.w > 0.25 && omvP.w < 1.75)
+    {
+        const float2 objMvP = (omvP.w > 0.75) ? omvP.xy : (omvP.xy / max(radius, 0.05));
+        const float objZP = omvP.z * farZ;
+        if (all(isfinite(objMvP)) && objZP <= prevZ + 0.06 * prevZ + 0.12 &&
+            length((objMvP - camMv) * fullSize) > 1.25)
+            return true;
+    }
+
+    const int2 curPx = clamp(int2(curUv * fullSize), 0, lim);
+    const float4 omvC = giPrevObjMvTex.Load(int3(curPx, 0));
+    if (omvC.w > 0.25 && omvC.w < 1.75)
+    {
+        const float2 objMvC = (omvC.w > 0.75) ? omvC.xy : (omvC.xy / max(radius, 0.05));
+        const float objZC = omvC.z * farZ;
+        if (all(isfinite(objMvC)) && abs(objZC - curZ) < 0.08 * curZ + 0.12 &&
+            length(objMvC * fullSize) < 3.5 && length(camMv * fullSize) > 1.5)
+            return true;
+    }
+    return false;
+}
+
 // 5x5 depth+normal-aware blur of the raw result, then temporal blend with reprojected history.
 groupshared float3 g_filtPos[14][14];
 groupshared float4 g_filtNormZ[12][12];
@@ -1752,8 +1788,10 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
     // behind in turn: the GI's occlusion there changed 10-12 / 255 a frame in a still view, 0.6 without the jitter) -, each
     // weighted bilinearly; else as before: any of the 2x2 at this distance, the history filtered bilinearly whatever theirs.
     const bool byRange = ((uint)visAreas[kProbeOptions].x & 4) != 0;
+    const float2 curDepthUv = GiDepthUv(id.xy);
     float4 previous = 0;
-    if (prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
+    if (prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1) &&
+        (anyLeafC || !RejectDynamicHistory(curDepthUv, zc, prevUv, prevClip.w)))
     {
         // Seen last frame if one of the 2x2 texels the history is filtered from was at this distance (one texel
         // alone misses on distant slopes, where the distance changes fast from row to row).
@@ -2341,7 +2379,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
         N = -N;
     // The radius grows with the distance as the engine's SSAO's does (1 + z / 8 m: from some metres on a constant part of the
     // screen; recesses of far mountains): motionParams.z per metre, 0 not.
-    float gR = (motionParams.x > 0 ? motionParams.x : radius) * (1 + P.z * motionParams.z);
+    float gR = (motionParams.x > 0 ? motionParams.x : 0.5) * (1 + P.z * motionParams.z);
     float2 gRUv = min(gR / (P.z * invProj) * 0.5, 0.15);
     float radiusPx = length(gRUv * fullSize);
     if (radiusPx < 2)
@@ -2508,11 +2546,14 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
     float zc = ZAt(pc);
     float sum = 0, sum2 = 0, weights = 0;
     float zmin = zc, zmax = zc; // the 3x3 around: the distances a jittered frame shows here (a leaf's edge, its background)
+    float zL = zc, zR = zc, zU = zc, zD = zc;
     // Tree crowns (the foliage mask, t43; visAreas[kProbeOptions].x >> 19: CRYMT_GI_GTAOLEAFLOOSE): among leaves the distances'
     // tolerance x aoLoose for the blur and the history, as the GI filter's (a texel's depth sample is a leaf in front or the
     // crown's inside behind it by turns under the jitter).
     const uint aoLoose = ((uint)visAreas[kProbeOptions].x >> 19) & 15;
-    const bool leafC = aoLoose != 0 && giFoliageTex.Load(int3(pc, 0)) > 0.8;
+    const float maskValC = giFoliageTex.Load(int3(pc, 0));
+    const bool anyFoliageC = maskValC > 0.5;
+    const bool leafC = aoLoose != 0 && maskValC > 0.8;
     [unroll] for (int y = -2; y <= 1; y++)
         [unroll] for (int x = -2; x <= 1; x++)
         {
@@ -2522,6 +2563,10 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
             if (d < kWeaponDepth || d >= 0.99999)
                 continue;
             const float zp = ZAt(p);
+            if (x == -1 && y == 0) zL = zp;
+            if (x == 1 && y == 0) zR = zp;
+            if (x == 0 && y == -1) zU = zp;
+            if (x == 0 && y == 1) zD = zp;
             if (x >= -1 && y >= -1)
             {
                 zmin = min(zmin, zp);
@@ -2541,7 +2586,8 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
     float result = current;
     if (temporal > 0 && AoHistory())
     {
-        float3 V = ViewPosAt((pc + 0.5) / fullSize, dc);
+        const float2 curUv = (pc + 0.5) / fullSize;
+        float3 V = ViewPosAt(curUv, dc);
         float4 prevClip = mul(float4(V.xy, -V.z, 1), reproj);
         float2 prevUv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5;
         // Wind-bent vegetation by its own move (t44, motionParams.w 1; z: per 1/60 s to this frame), as the DLSS vectors have it.
@@ -2551,32 +2597,40 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
             if (all(abs(bent) < 0.1) && all(bent == bent))
                 prevUv += bent;
         }
-        if (prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
+        const bool dynReject = !anyFoliageC && prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1) &&
+                               RejectDynamicHistory(curUv, zc, prevUv, prevClip.w);
+        if (!dynReject && prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
         {
             // Bilinear over the 2x2 texels around, each only where its stored distance matches (a point sample at half size
             // moved in texel steps: the history swam); none matching: a disocclusion, this frame's alone.
             const float2 tp = prevUv * aoSize - 0.5;
             const int2 t0 = int2(floor(tp));
             const float2 fr = tp - t0;
+            const float slopeZ = min(abs(zR - zc), abs(zc - zL)) + min(abs(zD - zc), abs(zc - zU));
+            const float solidTol = 0.015 * prevClip.w + 0.015 + 1.5 * slopeZ;
+            const float folTol = (0.04 * prevClip.w + 0.05) * (leafC ? aoLoose : 1);
+            const float tol = anyFoliageC ? folTol : solidTol;
             float hsum = 0, hw = 0;
             [unroll] for (int j = 0; j < 4; j++)
             {
                 const int2 o = int2(j & 1, j >> 1);
                 const int2 t = clamp(t0 + o, 0, aoSize - 1);
                 const float2 h = historyTex.Load(int3(t, 0)).xy;
-                // its stored distance as this point's, or within the distances around it (motionParams.x > 0.5): the DLAA jitter shows a
-                // leaf's edge and its background in turn, and a test on this point alone threw the history away there every frame
-                // (a still view's occlusion changed 10 / 255 a frame; 0 without the jitter)
-                const float tol = (0.04 * prevClip.w + 0.05) * (leafC ? aoLoose : 1);
-                const bool same = abs(h.y - prevClip.w) < tol || (motionParams.x > 0.5 && h.y > zmin - tol && h.y < zmax + tol);
+                // Keep 3x3 range tolerance strictly on foliage (leaves/grass edges under DLAA jitter); solid surfaces use
+                // one-sided planar slope tolerance so silhouettes and vehicle crevices never leak across depth discontinuities.
+                const bool same = abs(h.y - prevClip.w) < tol ||
+                                  (anyFoliageC && motionParams.x > 0.5 && h.y > zmin - tol && h.y < zmax + tol);
                 const float bw = (o.x ? fr.x : 1 - fr.x) * (o.y ? fr.y : 1 - fr.y) * (same ? 1.0 : 0.0);
                 hsum += h.x * bw;
                 hw += bw;
             }
             // the weight: visAreas[kProbeOptions].w (CRYMT_GI_GTAOHISTORY / the AO page's "Накопление GTAO"; was 0.9)
-            const float w = visAreas[kProbeOptions].w > 0 ? visAreas[kProbeOptions].w : 0.9;
-            // the clamp: this frame's spread x motionParams.y (1.5 until 2026-11-26)
-            const float spread = motionParams.y * sigma + 0.03;
+            const float baseW = visAreas[kProbeOptions].w > 0 ? visAreas[kProbeOptions].w : 0.9;
+            const float camMovePx = anyFoliageC ? 0.0 : length((prevUv - curUv) * fullSize);
+            const float moveT = saturate(camMovePx / 18.0);
+            const float w = anyFoliageC ? baseW : lerp(baseW, min(baseW, 0.65), moveT);
+            const float spread = (anyFoliageC ? motionParams.y : lerp(motionParams.y, 0.75, moveT)) * sigma +
+                                 (anyFoliageC ? 0.03 : lerp(0.03, 0.01, moveT));
             if (hw > 0.05)
                 result = lerp(current, clamp(hsum / hw, current - spread, current + spread), w * saturate(hw * 2));
         }

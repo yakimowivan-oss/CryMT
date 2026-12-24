@@ -3188,8 +3188,10 @@ bool CryMT_MicroShadowOn()
 
 half CryMT_MicroShadow(half ao, half NdotL)
 {
-  half aperture = 2.0 * ao * ao;
-  return saturate(abs(NdotL) + aperture - 1.0);
+  half a = saturate(ao);
+  half effAo = lerp(0.58, 1.0, a);
+  half aperture = 2.0 * effAo * effAo;
+  return max(saturate(NdotL + aperture - 1.0), lerp(0.20, 1.0, a));
 }
 
 bool CryMT_EnvMapActive()
@@ -6810,9 +6812,12 @@ std::wstring InstallGi()
                               "#ifndef CRYMT_IS_GLASS\n"
                               "#if !%GRASS && !%LEAVES\n"
                               "      int crymtMsMode = CryMT_MicroShadowMode();\n"
-                              "      if (crymtMsMode > 0 && fNdotL > 0)\n"
+                              "      if (crymtMsMode > 0)\n"
                               "      {\n"
-                              "        half crymtMAo = pPass.crymtPbr.z > 0.5 ? pPass.crymtPbr.y : lerp(1.0, saturate(pPass.cBumpMap.z), 0.35);\n"
+                              "        half crymtIsSkin = pPass.crymtLightPbr.w > 1.5 ? 1.0 : 0.0;\n"
+                              "        half crymtMsNdl = crymtIsSkin > 0.5 ? (dot(vAmbientNormal.xyz, vLight.xyz) * 0.5 + 0.5) : fNdotL;\n"
+                              "        half crymtMAo = pPass.crymtPbr.z > 0.5 ? pPass.crymtPbr.y : lerp(1.0, saturate(pPass.cBumpMap.z), crymtIsSkin > 0.5 ? 0.18 : 0.35);\n"
+                              "        half crymtScreenMs = 1.0;\n"
                               "        if (crymtMsMode == 3)\n"
                               "        {\n"
                               "          half crymtGiOpen = saturate(1.0 - CryMT_GIShare(CryMT_GI(pPass.IN.screenProj).w));\n"
@@ -6824,23 +6829,25 @@ std::wstring InstallGi()
                               "        }\n"
                               "        else\n"
                               "        {\n"
-                              "          half crymtGtao = max(CryMT_LocalGtao(pPass.IN.screenProj), 0.20);\n"
+                              "          half crymtGrazing = 1.0 - smoothstep(0.10, 0.70, crymtMsNdl);\n"
+                              "          half crymtGtaoOcc = saturate(1.0 - CryMT_LocalGtao(pPass.IN.screenProj));\n"
                               "#if %_RT_NEAREST\n"
                               "          if (crymtMsMode == 2)\n"
                               "          {\n"
                               "            half crymtGiOpen = saturate(1.0 - CryMT_GIShare(CryMT_GI(pPass.IN.screenProj).w));\n"
                               "            half crymtRoof = CryMT_RoofMask(pPass.IN.screenProj);\n"
-                              "            crymtMAo *= lerp(lerp(1.0, crymtGiOpen, 0.85), lerp(1.0, crymtGtao, 0.80), crymtRoof);\n"
+                              "            crymtMAo *= lerp(lerp(1.0, crymtGiOpen, 0.85), 1.0, crymtRoof);\n"
+                              "            crymtScreenMs = lerp(1.0, 1.0 - crymtGtaoOcc * crymtGrazing * 0.55, crymtRoof);\n"
                               "          }\n"
                               "          else\n"
                               "          {\n"
-                              "            crymtMAo *= lerp(1.0, crymtGtao, 0.80);\n"
+                              "            crymtScreenMs = 1.0 - crymtGtaoOcc * crymtGrazing * 0.55;\n"
                               "          }\n"
                               "#else\n"
-                              "          crymtMAo *= lerp(1.0, crymtGtao, pPass.crymtPbr.z > 0.5 ? 0.55 : 0.75);\n"
+                              "          crymtScreenMs = 1.0 - crymtGtaoOcc * crymtGrazing * (pPass.crymtPbr.z > 0.5 ? 0.30 : 0.55);\n"
                               "#endif\n"
                               "        }\n"
-                              "        fOcclShadow *= CryMT_MicroShadow(crymtMAo, fNdotL);\n"
+                              "        fOcclShadow *= CryMT_MicroShadow(crymtMAo, crymtMsNdl) * crymtScreenMs;\n"
                               "      }\n"
                               "#endif\n"
                               "      if (nType != LT_DIRECTIONAL)\n"

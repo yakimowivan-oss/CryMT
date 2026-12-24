@@ -467,9 +467,9 @@ constexpr UINT kVoxConstants = 60;
 constexpr int kVoxN = 128;
 constexpr UINT kVoxMips = 5; // 128 .. 8
 constexpr int kVoxLevels = 4;  // cells of voxelSize (0.25 m), 2, 4 and 8 times that: 32, 64, 128 and 256 m around the camera
-// The GI root's second table (kGiShader t3..t41): per level the grid, per-axis opacity, L1 and six directions (9), the
-// VisAreas, the roof, the probes' atlases (t41 light and states, t42 distances).
-constexpr UINT kGiVoxTable = 9 * kVoxLevels + 6; // ... t41, t42 the probes' atlases, t43 the foliage mask, t44 the bent vegetation's move
+// The GI root's second table (kGiShader t3..t45): per level the grid, per-axis opacity, L1 and six directions (9), the
+// VisAreas, the roof, the probes' atlases (t41 light and states, t42 distances), foliage (t43), bend (t44), prev obj MV (t45).
+constexpr UINT kGiVoxTable = 9 * kVoxLevels + 7; // ... t41, t42 the probes' atlases, t43 foliage, t44 bend, t45 prev object MV
 constexpr UINT kProbeCascades = 5; // GI v2's probe cascades (kGiShader's kProbeCascades: 0.5 .. 8 m apart)
 constexpr UINT kVoxUavBase = 21; // descriptors per table: t0..t20 (21 SRVs), then u0..u22 (23 UAVs)
 constexpr UINT kVoxTable = kVoxUavBase + 23; // u6/u7 L1, u8..u19 six dirs, u20..u22 geom normals + accumulators
@@ -1383,6 +1383,8 @@ private:
     Srv12* m_objMvSrv = nullptr;
     UINT m_objMvW = 0, m_objMvH = 0;
     uint64_t m_objMvFrame = ~0ull;
+    float m_objMvShutter = 1.0f;
+    bool m_giPrevObjMvOk = false;
     float m_mvPrevTime = 0;
     bool m_mvHavePrevTime = false;
     float m_bendScale = 1.0f; // the bent vegetation's move per 1/60 s to the frame's (the motion pass's, for GTAO's history)
