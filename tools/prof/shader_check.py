@@ -68,6 +68,75 @@ def check(name, entries, target):
         bad += r.returncode != 0
     return bad
 
+def check_fraglib_no_pcustom():
+    """Forbids pCustom. inside fragLib.cfi patches in Settings.cpp (fragPassCustom differs per shader)."""
+    path = os.path.join(SRC, 'settings', 'Settings.cpp')
+    src = open(path, encoding='utf-8').read()
+
+    # Collect C++ string constants (raw R"(...)" and adjacent "..." literals) named k*.
+    consts = {}
+    for m in re.finditer(r'const\s+char\s*\*\s*(?:const\s+)?(k\w+)\s*=\s*R"\((.*?)\)";', src, re.S):
+        consts[m.group(1)] = m.group(2)
+
+    def read_call_end(text, open_paren):
+        i = open_paren + 1
+        depth = 1
+        n = len(text)
+        while i < n and depth > 0:
+            ch = text[i]
+            if ch == '/' and i + 1 < n and text[i + 1] == '/':
+                nl = text.find('\n', i)
+                i = n if nl < 0 else nl + 1
+                continue
+            if ch == '/' and i + 1 < n and text[i + 1] == '*':
+                end = text.find('*/', i + 2)
+                i = n if end < 0 else end + 2
+                continue
+            if ch == 'R' and i + 1 < n and text[i + 1] == '"':
+                lp = text.find('(', i + 2)
+                if lp > i + 1:
+                    delim = text[i + 2:lp]
+                    end = text.find(')' + delim + '"', lp + 1)
+                    i = n if end < 0 else end + len(delim) + 2
+                    continue
+            if ch == '"':
+                i += 1
+                while i < n and text[i] != '"':
+                    if text[i] == '\\':
+                        i += 1
+                    i += 1
+                i += 1
+                continue
+            if ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+            i += 1
+        return i
+
+    bad = 0
+    pat = re.compile(r'\bpCustom\.')
+    for m in re.finditer(r'\bReplace\s*\(\s*frag\s*,', src):
+        end = read_call_end(src, m.start() + m.group(0).find('('))
+        call = src[m.start():end]
+        line = src.count('\n', 0, m.start()) + 1
+        if pat.search(call):
+            print(f'FAIL fragLib pCustom in Settings.cpp:{line}')
+            for l in call.splitlines():
+                if pat.search(l):
+                    print('     ' + l.strip()[:140])
+            bad += 1
+        for ident in set(re.findall(r'\b(k\w+)\b', call)):
+            if ident in consts and pat.search(consts[ident]):
+                print(f'FAIL fragLib pCustom in {ident} (referenced at Settings.cpp:{line})')
+                for l in consts[ident].splitlines():
+                    if pat.search(l):
+                        print('     ' + l.strip()[:140])
+                bad += 1
+    if not bad:
+        print('ok   fragLib no pCustom.')
+    return bad
+
 def main():
     args = sys.argv[1:]
     target = 'cs_5_0'
@@ -77,6 +146,7 @@ def main():
         del args[i:i + 2]
     if args and args[0] == 'all':
         bad = sum(check(n, e, t) for n, (e, t) in ALL.items())
+        bad += check_fraglib_no_pcustom()
     else:
         bad = check(args[0], args[1:], target)
     sys.exit(1 if bad else 0)

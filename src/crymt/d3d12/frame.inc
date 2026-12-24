@@ -386,45 +386,50 @@
         m_paramsFrame = m_frame;
     }
 
-    // The tone mapping (the engine page's "Тонмаппинг", CRYMT_TONEMAP 0..3; Settings.cpp kTonemapDecl): 0 the engine's
-    // curve, 1 Khronos PBR Neutral, 2 AgX, 3 AgX with the punchy look.
+    // The tone mapping (the engine page's "Тонмаппинг", CRYMT_TONEMAP 0..4; Settings.cpp kTonemapDecl): 0 the engine's
+    // curve, 1 Khronos PBR Neutral, 2 AgX, 3 AgX with the punchy look, 4 ACES Filmic (Stephen Hill fit).
     static int TonemapBase()
     {
         static const int env = [] {
             wchar_t v[8] = {};
-            return GetEnvironmentVariableW(L"CRYMT_TONEMAP", v, 8) ? std::min(std::max(_wtoi(v), 0), 3) : 3; // AgX punchy (the user, 2026-11-26)
+            return GetEnvironmentVariableW(L"CRYMT_TONEMAP", v, 8) ? std::min(std::max(_wtoi(v), 0), 4) : 4; // ACES Filmic (the user, 2026-12-24)
         }();
         return env;
     }
     static int TonemapMode()
     {
         const int panel = g_giControl.tonemap;
-        return panel < 0 ? TonemapBase() : std::min(panel, 3);
+        return panel < 0 ? TonemapBase() : std::min(std::max(panel, 0), 4);
     }
-    // Each operator's exposure against the engine's: the frame's median luminance as the engine's (mine at noon, y1 y3
-    // y5; tools\prof\tonemap_compare.py). Matched over the mid tones instead (k x = 0.3 .. 1: 0.55, 0.44, 0.77,
-    // tools\prof\tonemap_curves.py) the frames came out darker, median 33-56 against 58-70: most of a frame lies below
-    // them. The panel's "Экспозиция" a percent of it (CRYMT_TONEMAP_EXPOSURE, 100).
+    // Mid-gray anchor scales: at gamma exposed = 0.5, each operator's full curve matches 1 - exp(-0.5) = 0.39347
+    // (0.12847 linear at gamma 2.2), so switching operators or toe does not jump scene brightness.
     static float TonemapScaleFor(int mode)
     {
-        static const float scale[4] = {1.0f, 1.29f, 0.65f, 1.29f};
-        return scale[std::min(std::max(mode, 0), 3)];
+        static const float scale[5] = {1.0f, 0.7741f, 0.4606f, 0.8474f, 0.9465f};
+        return scale[std::min(std::max(mode, 0), 4)];
     }
-    // Their curve (CRYMT_TONEMAP_CURVE; the panel's "Кривая тонмаппинга"): 0 the game's (only the operator's colour, default),
-    // 1 the operator's own. The level's colour grading after the final pass cuts the blacks (village: under 0.03 of the
-    // scene to 0), made for the game's curve without a toe: the own curves gave 17 .. 33 % of black against 6.6 (2026-11-25).
+    // Shadow contrast / toe percent (CRYMT_TONEMAP_CURVE; the panel's "Контраст теней (Toe)"): 0% the game's curve
+    // (colour only), 25% default (the user, 2026-12-24), 50/75/100% blend further into the operator's curve.
+    // Backwards compatible: 0 -> 0%, 1 -> 100%, 2..100 -> percent.
     static int TonemapCurveBase()
     {
         static const int env = [] {
             wchar_t v[8] = {};
-            return GetEnvironmentVariableW(L"CRYMT_TONEMAP_CURVE", v, 8) && _wtoi(v) == 1 ? 1 : 0;
+            if (!GetEnvironmentVariableW(L"CRYMT_TONEMAP_CURVE", v, 8))
+                return 25; // Toe 25% (the user, 2026-12-24)
+            const int n = _wtoi(v);
+            if (n <= 0)
+                return 0;
+            if (n == 1)
+                return 100;
+            return std::min(std::max(n, 0), 100);
         }();
         return env;
     }
     static int TonemapCurve()
     {
         const int panel = g_giControl.tonemapCurve;
-        return panel < 0 ? TonemapCurveBase() : std::min(panel, 1);
+        return panel < 0 ? TonemapCurveBase() : std::min(std::max(panel, 0), 100);
     }
     static int TonemapExposureBase()
     {
@@ -527,16 +532,18 @@
             g.dev->CreateShaderResourceView(m_postParam, nullptr, m_postParamSrv);
         }
         const int mode = TonemapMode();
-        const bool own = TonemapCurve() == 1;
+        const int toePct = TonemapCurve();
+        const float expMul = static_cast<float>(TonemapExposure()) / 100.0f;
+        const float anchor = TonemapScaleFor(mode);
         const bool deband = DebandOn();
         const float visorWet = VisorRainOn() ? m_visorWet : 0.0f;
         const float invW = m_giFullW > 0 ? 1.0f / static_cast<float>(m_giFullW) : (m_sss.width > 0 ? 1.0f / static_cast<float>(m_sss.width) : 1.0f / 1920.0f);
         const float invH = m_giFullH > 0 ? 1.0f / static_cast<float>(m_giFullH) : (m_sss.height > 0 ? 1.0f / static_cast<float>(m_sss.height) : 1.0f / 1080.0f);
         const float data[16] = {
-            static_cast<float>(mode), (own ? TonemapScaleFor(mode) : 1.0f) * TonemapExposure() / 100.0f, own ? 1.0f : 0.0f, 4242.0f,
+            static_cast<float>(mode), expMul, static_cast<float>(toePct) / 100.0f, 4242.0f,
             deband ? 1.0f : 0.0f, visorWet, static_cast<float>(std::fmod(m_rainTimeSec, 64.0)), 1.0f,
             m_visorSpawn, static_cast<float>(m_frame & 63u), invW, invH,
-            0.0f, 0.0f, 0.0f, 0.0f};
+            anchor, 0.0f, 0.0f, 0.0f};
         if (!memcmp(data, m_postParamLast, sizeof(data)))
             return;
         const UploadAlloc up = FrameUpload(256, 512);
@@ -555,12 +562,13 @@
         NoteCopy("postparams", dst, 0, 0, 0, src, nullptr);
         m_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         m_barriers.push_back(Transition(m_postParam, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState));
-        const bool modeChanged = data[0] != m_postParamLast[0] || data[1] != m_postParamLast[1] || data[2] != m_postParamLast[2];
+        const bool modeChanged = data[0] != m_postParamLast[0] || data[1] != m_postParamLast[1] || data[2] != m_postParamLast[2] ||
+                                 data[12] != m_postParamLast[12];
         memcpy(m_postParamLast, data, sizeof(data));
         if (modeChanged)
         {
-            static const char* const names[4] = {"the engine's", "PBR Neutral", "AgX", "AgX punchy"};
-            Log("tone mapping: %s (exposure scale %.3f)", names[mode], data[1]);
+            static const char* const names[5] = {"the engine's", "PBR Neutral", "AgX", "AgX punchy", "ACES Filmic"};
+            Log("tone mapping: %s (toe %.0f%%, exposure x%.2f, anchor %.4f)", names[mode], data[2] * 100.0f, data[1], data[12]);
         }
     }
 

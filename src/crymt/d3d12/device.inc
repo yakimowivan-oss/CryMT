@@ -826,7 +826,7 @@ bool Device::ApplyOnce(bool indexed)
         }
     }
     // The blur pyramid for the water's SSR when the materials' pass has not made it this frame (its own once a frame).
-    if (m_ps && g_ssrBlurPlaceholder && m_ssrBlurFrame != m_frame && m_ssrPrevOn && WaterBlurLevel() > 0 && PsReads(g_ssrBlurPlaceholder))
+    if (m_ps && g_ssrBlurPlaceholder && m_ssrBlurFrame != m_frame && m_ssrPrevOn && m_ssrPrevRes && WaterBlurLevel() > 0 && PsReads(g_ssrBlurPlaceholder))
     {
         PassName("CryMT SSR blur");
         RunSsrBlur();
@@ -1385,7 +1385,12 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     if (s == kPS && st.srvDirty)
         st.truePbrHdrBound = useTruePbrHdrCube;
     if (useTruePbrHdrCube)
+    {
         m_stats.truePbrHdrCubeDraws++;
+        if (m_ps && !m_ps->isSkin && st.srv[0] && st.srv[2])
+            LogLimited("tpbrfmt", "True PBR v2 SRV formats: diffuse t0 fmt=%d, gloss t2 fmt=%d",
+                       static_cast<int>(st.srv[0]->d12.Format), static_cast<int>(st.srv[2]->d12.Format));
+    }
     EnvView envSub[2] = {};
     EnvView envAll;
     if (s == kPS && m_ps && (m_ps->wetLayer || useTruePbrHdrCube || ((!g_giControl.active || g_giControl.envAll) && !m_ps->refractive && !m_ps->noEnv)))
@@ -1642,7 +1647,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 h = LastParticleLayer()->cpu;
             if (s == kPS && v->info == g_ssrBlurPlaceholder && m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr && !isBoundOutput(&m_ssrBlur))
                 h = m_ssrBlurSrv;
-            if (s == kPS && v->info == g_ssrPrevPlaceholder && m_ssrPrevOn && m_ssrPrevSrv.ptr)
+            if (s == kPS && v->info == g_ssrPrevPlaceholder && m_ssrPrevOn && m_ssrPrevRes && m_ssrPrevSrv.ptr)
             {
                 h = m_ssrPrevSrv;
                 if (m_ssrPrevBinds++ == 0)

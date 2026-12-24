@@ -108,9 +108,13 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
   float2 st = (id.xy + 0.5) / size * 2 - 1;
   float3 n = normalize(CubeDir(id.z, st.x, st.y));
   float3 c;
+  float3 cHdr;
   const float cubeSlot = box[5].x;
   if (alpha <= 0)
+  {
     c = prevArr.SampleLevel(linearClamp, float4(n, cubeSlot), 0).rgb;
+    cHdr = max(c, 0.0);
+  }
   else
   {
     float3 up = abs(n.z) < 0.999 ? float3(0, 0, 1) : float3(1, 0, 0);
@@ -119,6 +123,7 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
     float a2 = alpha * alpha;
     float texelSa = 4 * 3.14159265 / (6.0 * size0 * size0);
     float3 sum = 0;
+    float3 sumLin = 0;
     float weight = 0;
     for (uint i = 0; i < 64; i++)
     {
@@ -140,15 +145,18 @@ void cubePrefilter(uint3 id : SV_DispatchThreadID)
         if (sMax > sCap)
           sCol *= (sCap + sCap * (sMax - sCap) / max(sMax, 1e-4)) / sMax;
         sum += sCol * nl;
+        sumLin += pow(max(sCol, 0.0), 2.2) * nl;
         weight += nl;
       }
     }
-    c = sum / max(weight, 1e-4);
+    float invW = 1.0 / max(weight, 1e-4);
+    c = sum * invW;
+    cHdr = pow(max(sumLin * invW, 0.0), 1.0 / 2.2);
   }
   // alpha (blend here): 1, or 2 where Illum takes its gloss map into the reflection's level (GlossEnv; fragLib reads it)
   dst[id] = float4(1 - exp(-0.5 * c * scaleAll), blend);
   dst2[id] = float4(1 - exp(-0.5 * c * scaleOwn), blend);
-  float3 hdrOut = c * scaleAll;
+  float3 hdrOut = cHdr * scaleAll;
   float hdrBlend = box[5].y;
   if (hdrBlend > 0.0 && hdrBlend < 0.999)
   {

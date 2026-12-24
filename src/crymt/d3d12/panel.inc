@@ -205,8 +205,9 @@
         static const int ssmsStrValues[5] = {25, 50, 75, 100, 140};
         static const char* const ssmsRadNames[] = {"УЗКИЙ|NARROW", "СРЕДНИЙ|MEDIUM", "ШИРОКИЙ|WIDE"};
         static const int ssmsRadValues[3] = {55, 75, 88};
-        static const char* const tonemap[] = {"ДВИЖОК|ENGINE", "PBR NEUTRAL", "AGX", "AGX PUNCHY"};
-        static const char* const tonemapCurve[] = {"КАК В ИГРЕ (ТОЛЬКО ЦВЕТ)|THE GAME'S (COLOUR ONLY)", "СВОЯ|ITS OWN"};
+        static const char* const tonemap[] = {"ДВИЖОК|ENGINE", "PBR NEUTRAL", "AGX", "AGX PUNCHY", "ACES FILMIC"};
+        static const char* const tonemapToe[] = {"0%", "25%", "50%", "75%", "100%"};
+        static const int tonemapToes[5] = {0, 25, 50, 75, 100};
         static const char* const tonemapExposure[] = {"x0.6", "x0.8", "x1", "x1.25", "x1.6"};
         static const int tonemapExposures[5] = {60, 80, 100, 125, 160};
         static const char* const dlssModel[] = {"K (ТРАНСФОРМЕР)|K (TRANSFORMER)", "J", "L (DLSS 4.5)|L (DLSS 4.5)", "M (DLSS 4.5)|M (DLSS 4.5)",
@@ -770,12 +771,28 @@
             {6, "Weapon DOF (1P)|Weapon DOF (1P)", 0, 1, 1, true, onOff, 0, nullptr,
              [] { return WeaponDofOn() ? 1 : 0; }, [] { return Gi().weaponDof ? 1 : 0; },
              [](int v) { g_giControl.weaponDof = v; }, true, nullptr},
-            // The last tone curve: the engine's, Khronos PBR Neutral, AgX, AgX punchy (kTonemapDecl), to compare; the
-            // exposure against each one's own, matched to the engine's mid tones.
-            {6, "Тонмаппинг|Tone mapping", 0, 3, 1, true, tonemap, 0, nullptr, [] { return TonemapMode(); },
+            // The last tone curve: the engine's, Khronos PBR Neutral, AgX, AgX punchy, ACES Filmic (kTonemapDecl);
+            // toe blends between the game's curve (colour only) and the operator's own curve anchored at 1 - exp(-0.5).
+            {6, "Тонмаппинг|Tone mapping", 0, 4, 1, true, tonemap, 0, nullptr, [] { return TonemapMode(); },
              [] { return TonemapBase(); }, [](int v) { g_giControl.tonemap = v; }, true, nullptr},
-            {6, "Кривая тонмаппинга|Tone mapping curve", 0, 1, 1, true, tonemapCurve, 0, nullptr, [] { return TonemapCurve(); },
-             [] { return TonemapCurveBase(); }, [](int v) { g_giControl.tonemapCurve = v; }, true, nullptr},
+            {6, "Контраст теней (Toe)|Shadow contrast (Toe)", 0, 4, 1, false, tonemapToe, 0, nullptr,
+             [] {
+                 const int v = TonemapCurve();
+                 int best = 0;
+                 for (int i = 1; i < 5; i++)
+                     if (abs(tonemapToes[i] - v) < abs(tonemapToes[best] - v))
+                         best = i;
+                 return best;
+             },
+             [] {
+                 const int v = TonemapCurveBase();
+                 int best = 0;
+                 for (int i = 1; i < 5; i++)
+                     if (abs(tonemapToes[i] - v) < abs(tonemapToes[best] - v))
+                         best = i;
+                 return best;
+             },
+             [](int v) { g_giControl.tonemapCurve = tonemapToes[v]; }, true, nullptr},
             {6, "Экспозиция тонмаппинга|Tone mapping exposure", 0, 4, 1, false, tonemapExposure, 0, nullptr,
              [] {
                  const int v = TonemapExposure();

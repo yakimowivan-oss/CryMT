@@ -486,10 +486,13 @@ void ApplyGiCtlCommand(const char* name, float value)
         g_giControl.matSsrWeapon = v, keepGi = true;
     else if (_stricmp(name, "matssrrough") == 0) // ... the roughness it reaches to (0.1 .. 1)
         g_giControl.matSsrRough = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 10), 100), keepGi = true;
-    else if (_stricmp(name, "tonemap") == 0) // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy
-        g_giControl.tonemap = v, keepGi = true;
-    else if (_stricmp(name, "tonemapcurve") == 0) // ... its curve: 0 the game's, 1 the operator's own
-        g_giControl.tonemapCurve = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "tonemap") == 0) // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy, 4 ACES Filmic
+        g_giControl.tonemap = std::min(std::max(v, 0), 4), keepGi = true;
+    else if (_stricmp(name, "tonemapcurve") == 0) // ... shadow contrast / toe: 0..100% (1 -> 100, 0..1 float -> percent)
+    {
+        int pct = (value > 0.0f && value <= 1.0f) ? static_cast<int>(value * 100.0f + 0.5f) : std::min(std::max(v, 0), 100);
+        g_giControl.tonemapCurve = pct, keepGi = true;
+    }
     else if (_stricmp(name, "tonemapexp") == 0) // ... its exposure, times its own (0.25 .. 4)
         g_giControl.tonemapExposure = std::min(std::max(static_cast<int>(value * 100.0f + 0.5f), 25), 400), keepGi = true;
     else if (_stricmp(name, "segmark") == 0) // A/B segment marker (tools/prof/ab_run.ps1): keep GI history and panel state

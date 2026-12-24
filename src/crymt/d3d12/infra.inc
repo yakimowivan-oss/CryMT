@@ -75,8 +75,11 @@ struct Core
     std::recursive_mutex lock; // allocators, uploads and submissions shared with creation on other threads
     ReflectShaderFn reflect = nullptr;
     std::atomic<bool> deviceLost{false};
+    std::atomic<bool> dredLogged{false};
 };
 Core g;
+
+void LogDred();
 
 uint64_t PollFence()
 {
@@ -92,12 +95,85 @@ void WaitFence(uint64_t value)
         return;
     if (PollFence() >= value || g.deviceLost.load(std::memory_order_acquire))
         return;
-    if (FAILED(g.fence->SetEventOnCompletion(value, nullptr))) // blocks until reached
+    struct WaitEvent
     {
-        g.deviceLost.store(true, std::memory_order_release);
+        HANDLE h = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        ~WaitEvent()
+        {
+            if (h)
+                CloseHandle(h);
+        }
+    };
+    thread_local WaitEvent ev;
+    if (!ev.h)
+    {
+        if (FAILED(g.fence->SetEventOnCompletion(value, nullptr)))
+        {
+            g.deviceLost.store(true, std::memory_order_release);
+            LogDred();
+            return;
+        }
+        PollFence();
         return;
     }
-    PollFence();
+    ResetEvent(ev.h);
+    const HRESULT hr = g.fence->SetEventOnCompletion(value, ev.h);
+    if (FAILED(hr))
+    {
+        Log("WaitFence(%llu): SetEventOnCompletion failed %08lx (removed %08lx)",
+            static_cast<unsigned long long>(value), static_cast<unsigned long>(hr),
+            static_cast<unsigned long>(g.dev ? g.dev->GetDeviceRemovedReason() : S_OK));
+        g.deviceLost.store(true, std::memory_order_release);
+        LogDred();
+        return;
+    }
+    constexpr DWORD kPollMs = 500;
+    constexpr ULONGLONG kStallTimeoutMs = 10000;
+    uint64_t lastDone = g.completed;
+    ULONGLONG lastProgress = GetTickCount64();
+    for (;;)
+    {
+        const DWORD w = WaitForSingleObject(ev.h, kPollMs);
+        if (w == WAIT_OBJECT_0)
+        {
+            PollFence();
+            return;
+        }
+        const uint64_t done = PollFence();
+        if (done >= value)
+            return;
+        if (g.deviceLost.load(std::memory_order_acquire))
+        {
+            LogDred();
+            return;
+        }
+        const HRESULT reason = g.dev ? g.dev->GetDeviceRemovedReason() : S_OK;
+        if (reason != S_OK)
+        {
+            Log("WaitFence(%llu): device removed %08lx (completed %llu, signaled %llu)",
+                static_cast<unsigned long long>(value), static_cast<unsigned long>(reason),
+                static_cast<unsigned long long>(done), static_cast<unsigned long long>(g.signaled));
+            g.deviceLost.store(true, std::memory_order_release);
+            LogDred();
+            return;
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (done > lastDone)
+        {
+            lastDone = done;
+            lastProgress = now;
+        }
+        else if (now - lastProgress >= kStallTimeoutMs)
+        {
+            Log("WaitFence(%llu): timed out after %llu ms (completed %llu, signaled %llu, removed %08lx)",
+                static_cast<unsigned long long>(value), static_cast<unsigned long long>(now - lastProgress),
+                static_cast<unsigned long long>(done), static_cast<unsigned long long>(g.signaled),
+                static_cast<unsigned long>(reason));
+            g.deviceLost.store(true, std::memory_order_release);
+            LogDred();
+            return;
+        }
+    }
 }
 
 uint64_t SignalQueue()
@@ -935,6 +1011,8 @@ uint64_t g_stagingRowCopies; // staging-to-staging copies done as CopyBufferRegi
 // the operations around the last one the GPU completed, then the page fault address and the allocations there.
 void LogDred()
 {
+    if (g.dredLogged.exchange(true, std::memory_order_acq_rel))
+        return;
     static const char* const kOps[] = {"SetMarker", "BeginEvent", "EndEvent", "DrawInstanced", "DrawIndexedInstanced",
                                        "ExecuteIndirect", "Dispatch", "CopyBufferRegion", "CopyTextureRegion", "CopyResource",
                                        "CopyTiles", "ResolveSubresource", "ClearRenderTargetView", "ClearUnorderedAccessView",

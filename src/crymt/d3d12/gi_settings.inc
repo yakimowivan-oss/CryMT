@@ -627,6 +627,8 @@
             return;
         if (!m_sceneCopy || m_sceneCopyW != color->width || m_sceneCopyH != color->height || m_sceneCopyFormat != color->format)
         {
+            ClearSsrPrev(m_sceneCopy);
+            m_sceneCopyFrame = ~0ull;
             DeferRelease(m_sceneCopy);
             m_sceneCopy = nullptr;
             D3D12_HEAP_PROPERTIES hp{};

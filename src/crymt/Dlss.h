@@ -15,6 +15,7 @@ namespace dlss
 bool Init(ID3D12Device* device, const LUID& adapter, void (*log)(const char*));
 bool Active();
 void ForgetHistory(); // DLAA paused (another anti-aliasing mode): its next frame starts a new history
+void FreeResources(); // call after WaitIdle() before swap chain resize/recreation
 // The DLAA model as the launcher / environment set it (CRYMT_DLSS_PRESET), the panel's list index: K J L M F E.
 int PresetDefaultIndex();
 // The command queue and swap chain go through Streamline's proxies so it sees every Present (manual hooking).
@@ -44,6 +45,8 @@ struct Images
     D3D12_RESOURCE_STATES output2State;
 };
 
+// True when the next Evaluate will create or recreate a DLSS feature (submit the command list first).
+bool NeedsRecreate(const Images& images);
 // DLAA on the list; the caller restores its own list state afterwards (descriptor heaps, root signature, pipeline).
 bool Evaluate(ID3D12GraphicsCommandList* list, const Images& images, const DlssSceneInfo& scene);
 void WriteStats(FILE* f);

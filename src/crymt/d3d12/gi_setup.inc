@@ -5,6 +5,8 @@
     {
         if (m_giColor && width == m_giFullW && height == m_giFullH && format == m_giColorFormat)
             return true;
+        ClearSsrPrev(m_giColor);
+        m_giColorFrame = ~0ull;
         DeferRelease(m_giColor);
         DeferRelease(m_giHist[0]);
         DeferRelease(m_giHist[1]);

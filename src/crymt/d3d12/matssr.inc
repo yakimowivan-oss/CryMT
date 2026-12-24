@@ -565,7 +565,7 @@
     // The previous frame's scene (the GI's copy, m_ssrPrevRes) halved level by level: level 0 half its size, 6 levels.
     void RunSsrBlur()
     {
-        if (m_ssrBlurFrame == m_frame || !m_ssrPrevRes || !m_ssrPrevSrv.ptr || !EnsureSsrBlurPipeline())
+        if (m_ssrBlurFrame == m_frame || !m_ssrPrevOn || !m_ssrPrevRes || !m_ssrPrevSrv.ptr || !EnsureSsrBlurPipeline())
             return;
         const D3D12_RESOURCE_DESC sd = m_ssrPrevRes->GetDesc();
         const UINT sw = static_cast<UINT>(sd.Width), sh = sd.Height;
@@ -676,7 +676,7 @@
     {
         UnbindReflTargets(); // read now
         Rtv12* scene = m_rtv[0];
-        if (!scene || !m_reflSrv[0] || !m_reflSrv[1] || !m_ssrPrevOn || !m_ssrPrevSrv.ptr || !m_jitterCpu.ptr || !EnvEngineOn() ||
+        if (!scene || !m_reflSrv[0] || !m_reflSrv[1] || !m_ssrPrevOn || !m_ssrPrevRes || !m_ssrPrevSrv.ptr || !m_jitterCpu.ptr || !EnvEngineOn() ||
             !m_ldrCubeReady || !m_ldrCubeSrv.ptr)
         {
             m_stats.matSsrSkipped++;

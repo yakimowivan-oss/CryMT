@@ -564,10 +564,44 @@ public:
     explicit Device(UINT flags) : m_creationFlags(flags) {}
 
     bool Init();
+    void ClearSsrPrev(ID3D12Resource* onlyIfMatches = nullptr)
+    {
+        if (onlyIfMatches && m_ssrPrevRes != onlyIfMatches)
+            return;
+        m_ssrPrevOn = false;
+        m_ssrPrevRes = nullptr;
+        if (m_ssrPrevSrv.ptr && g_nullSrv.ptr)
+        {
+            g.dev->CopyDescriptorsSimple(1, m_ssrPrevSrv, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     void OnMainResize(UINT width, UINT height)
     {
-        if (width != m_giFullW || height != m_giFullH)
-            m_giReset = true;
+        const bool changed = width != m_giFullW || height != m_giFullH || width != m_dlssWidth || height != m_dlssHeight;
+        if (!changed)
+            return;
+        m_giReset = true;
+        ClearSsrPrev();
+        m_giColorFrame = ~0ull;
+        m_sceneCopyFrame = ~0ull;
+        m_ssrBlurFrame = ~0ull;
+        m_ssrHistFrame = ~0ull;
+        m_zMaxW = m_zMaxH = m_zPrevW = m_zPrevH = 0;
+        m_zMaxFrame = ~0ull;
+        m_zTarget = nullptr;
+        m_zTargetFrame = ~0ull;
+        m_hizFrame = ~0ull;
+        m_hizTriedFrame = ~0ull;
+        m_sssFrame = ~0ull;
+        m_sssTriedFrame = ~0ull;
+        DeferRelease(m_dlssOut);
+        DeferRelease(m_dlssMvec);
+        DeferRelease(m_dlssIn);
+        DeferRelease(m_dlssOut2);
+        m_dlssOut = m_dlssMvec = m_dlssIn = m_dlssOut2 = nullptr;
+        m_dlssWidth = m_dlssHeight = 0;
+        m_dlssFormat = DXGI_FORMAT_UNKNOWN;
     }
 
     // ---- IUnknown
@@ -1004,6 +1038,11 @@ public:
         }
         else
         {
+            if (dlss::NeedsRecreate(images))
+            {
+                FlushBarriers();
+                Submit();
+            }
             PassName("CryMT DLAA");
             done = dlss::Evaluate(m_list, images, *info);
             PassNameEnd();

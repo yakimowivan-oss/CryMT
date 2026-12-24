@@ -690,6 +690,8 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         m_previewFences[m_previewFrame % kFramesInFlight] = g.signaled;
         m_previewFrame++;
         WaitFence(m_previewFences[m_previewFrame % kFramesInFlight]);
+        if (g.deviceLost.load(std::memory_order_acquire))
+            return DXGI_ERROR_DEVICE_REMOVED;
         return hr;
     }
     m_frameFences[m_frame % kFramesInFlight] = g.signaled;
@@ -745,6 +747,8 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
             g_slices.FreeBytes() / 1048576.0, static_cast<unsigned long long>(g_blocks.pages), g_blocks.FreeBytes() / 1048576.0,
             g_replayHolds.size(), g_deferred.size());
     WaitFence(m_frameFences[m_frame % kFramesInFlight]);
+    if (g.deviceLost.load(std::memory_order_acquire))
+        return DXGI_ERROR_DEVICE_REMOVED;
     if (GetTickCount() - g_pipes.savedAt > 5000)
     {
         SavePipelines();
@@ -957,6 +961,7 @@ public:
     HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT, UINT width, UINT height, DXGI_FORMAT format, UINT) override
     {
         ::D3DLayerExclusiveGuard excl;
+        const UINT prevW = desc.BufferDesc.Width, prevH = desc.BufferDesc.Height;
         g_device->WaitIdle();
         ReleaseBuffers();
         if (format != DXGI_FORMAT_UNKNOWN)
@@ -975,6 +980,8 @@ public:
         }
         const bool wantPreview = ::CryMTIsEditor() && effW > 0 && effH > 0 && (effW < 640 || effH < 360);
         const bool wantBypass = wantPreview && dlss::Active();
+        if (!bypassSl && dlss::Active() && (bypassSl != wantBypass || effW != prevW || effH != prevH))
+            dlss::FreeResources();
         HRESULT hr = S_OK;
         if (bypassSl != wantBypass && desc.OutputWindow)
         {

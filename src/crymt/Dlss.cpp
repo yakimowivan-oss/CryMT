@@ -52,6 +52,11 @@ ID3D12Device* g_deviceProxy;
 IDXGIFactory4* g_factoryProxy;
 
 uint32_t g_optionsWidth, g_optionsHeight;
+int g_optionsExposure = -1;
+int g_optionsPreset = -1;
+int g_compareOptionsPreset = -1;
+uint32_t g_compareOptionsWidth = 0, g_compareOptionsHeight = 0;
+bool g_compareLive;                 // the comparison's second DLSS (viewport 1) has resources
 uint64_t g_evaluations, g_failures, g_resets;
 sl::float4x4 g_prevViewToWorld, g_prevProj;
 float g_prevView[16]; // the previous frame's view (the cut test by the turn)
@@ -340,6 +345,28 @@ void ForgetHistory()
     g_havePrev = false; // the next evaluation resets DLSS's history
 }
 
+void FreeResources()
+{
+    if (!g_active)
+        return;
+    if (g_slFreeResources)
+    {
+        if (g_optionsWidth != 0 || g_optionsHeight != 0)
+        {
+            g_slFreeResources(sl::kFeatureDLSS, sl::ViewportHandle(0));
+            Logf("streamline: freed DLSS resources (was %ux%u)", g_optionsWidth, g_optionsHeight);
+        }
+        if (g_compareLive)
+            g_slFreeResources(sl::kFeatureDLSS, sl::ViewportHandle(1));
+    }
+    g_optionsWidth = g_optionsHeight = 0;
+    g_optionsExposure = g_optionsPreset = -1;
+    g_compareLive = false;
+    g_compareOptionsPreset = -1;
+    g_compareOptionsWidth = g_compareOptionsHeight = 0;
+    g_havePrev = false;
+}
+
 HRESULT CreateQueue(ID3D12Device* device, const D3D12_COMMAND_QUEUE_DESC* desc, ID3D12CommandQueue** queue)
 {
     if (!g_active)
@@ -421,15 +448,12 @@ int PresetDefaultIndex()
 
 sl::DLSSOptions g_options{};      // the main DLSS's, for the comparison's copy
 uint64_t g_compareEvaluations;      // the comparison's second DLSS (viewport 1)
-bool g_compareLive;                 // it has resources
 
 // The model comparison: the same inputs into a second DLSS (viewport 1, its own history) with another model, into
 // images.output2. Called after the main one, with its frame token and constants.
 void EvaluateCompare(const Images& images, sl::FrameToken& token, const sl::Constants& c, const sl::ResourceTag* tags, uint32_t tagCount,
                      sl::CommandBuffer* cmd)
 {
-    static int optionsPreset = -1;
-    static uint32_t optionsWidth, optionsHeight;
     const int compare = g_giControl.dlssCompare.load();
     const sl::ViewportHandle viewport(1);
     if (compare < 0 || compare >= 6 || !images.output2)
@@ -437,10 +461,10 @@ void EvaluateCompare(const Images& images, sl::FrameToken& token, const sl::Cons
         if (g_compareLive && g_slFreeResources)
             g_slFreeResources(sl::kFeatureDLSS, viewport);
         g_compareLive = false;
-        optionsPreset = -1;
+        g_compareOptionsPreset = -1;
         return;
     }
-    if (compare != optionsPreset || images.width != optionsWidth || images.height != optionsHeight)
+    if (compare != g_compareOptionsPreset || images.width != g_compareOptionsWidth || images.height != g_compareOptionsHeight)
     {
         sl::DLSSOptions options = g_options;
         options.dlaaPreset = static_cast<sl::DLSSPreset>(kPresetLetters[compare] - 'A' + 1);
@@ -450,9 +474,9 @@ void EvaluateCompare(const Images& images, sl::FrameToken& token, const sl::Cons
                 Logf("streamline: comparison options failed");
             return;
         }
-        optionsPreset = compare;
-        optionsWidth = images.width;
-        optionsHeight = images.height;
+        g_compareOptionsPreset = compare;
+        g_compareOptionsWidth = images.width;
+        g_compareOptionsHeight = images.height;
         Logf("streamline: comparison DLAA preset %u on the right half", static_cast<unsigned>(options.dlaaPreset));
     }
     if (g_slSetConstants(c, token, viewport) != sl::Result::eOk)
@@ -475,16 +499,29 @@ void EvaluateCompare(const Images& images, sl::FrameToken& token, const sl::Cons
         Logf("streamline: comparison evaluate failed");
 }
 
+bool NeedsRecreate(const Images& images)
+{
+    if (!g_active)
+        return false;
+    const int ownExposure = images.exposure ? 1 : 0;
+    const int preset = PresetIndex();
+    if (images.width != g_optionsWidth || images.height != g_optionsHeight || ownExposure != g_optionsExposure || preset != g_optionsPreset)
+        return true;
+    const int compare = g_giControl.dlssCompare.load();
+    if (compare >= 0 && compare < 6 && images.output2 &&
+        (!g_compareLive || compare != g_compareOptionsPreset || images.width != g_compareOptionsWidth || images.height != g_compareOptionsHeight))
+        return true;
+    return false;
+}
+
 bool Evaluate(ID3D12GraphicsCommandList* list, const Images& images, const DlssSceneInfo& scene)
 {
     if (!g_active)
         return false;
     const sl::ViewportHandle viewport(0);
-    static int optionsExposure = -1; // the exposure source the options were set for
-    static int optionsPreset = -1;
     const int ownExposure = images.exposure ? 1 : 0;
     const int preset = PresetIndex();
-    if (images.width != g_optionsWidth || images.height != g_optionsHeight || ownExposure != optionsExposure || preset != optionsPreset)
+    if (images.width != g_optionsWidth || images.height != g_optionsHeight || ownExposure != g_optionsExposure || preset != g_optionsPreset)
     {
         sl::DLSSOptions options{};
         options.mode = sl::DLSSMode::eDLAA;
@@ -513,8 +550,8 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const Images& images, const DlssS
         g_options = options;
         g_optionsWidth = images.width;
         g_optionsHeight = images.height;
-        optionsExposure = ownExposure;
-        optionsPreset = preset;
+        g_optionsExposure = ownExposure;
+        g_optionsPreset = preset;
         g_havePrev = false;
         Logf("streamline: DLAA %ux%u", images.width, images.height);
     }

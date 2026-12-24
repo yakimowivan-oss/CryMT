@@ -142,8 +142,8 @@ struct GiControl
     std::atomic<int> ssms{-1};        // Screen Space Multiple Scattering (after OCASM/SSMS) 1 / 0; -1 as CRYMT_SSMS
     std::atomic<int> ssmsStrength{-1}; // ... strength, percent; -1 as CRYMT_SSMS_STRENGTH
     std::atomic<int> ssmsRadius{-1};   // ... blur radius blend, percent; -1 as CRYMT_SSMS_RADIUS
-    std::atomic<int> tonemap{-1};   // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy; -1 as CRYMT_TONEMAP
-    std::atomic<int> tonemapCurve{-1};    // ... its curve: 0 the game's, 1 the operator's own; -1 as CRYMT_TONEMAP_CURVE
+    std::atomic<int> tonemap{-1};   // tone mapping: 0 the engine's, 1 PBR Neutral, 2 AgX, 3 AgX punchy, 4 ACES Filmic; -1 as CRYMT_TONEMAP
+    std::atomic<int> tonemapCurve{-1};    // ... shadow contrast / toe percent 0..100; -1 as CRYMT_TONEMAP_CURVE
     std::atomic<int> tonemapExposure{-1}; // ... its exposure, percent of its own; -1 as CRYMT_TONEMAP_EXPOSURE
     std::atomic<int> matSsr{-1};          // SSR on the materials 0 off, 1 on, 2 debug; -1 as CRYMT_MATSSR
     std::atomic<int> matSsrStrength{-1};  // ... its strength, percent; -1 as CRYMT_MATSSR_STRENGTH
