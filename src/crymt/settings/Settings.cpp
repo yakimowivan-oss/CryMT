@@ -3221,9 +3221,9 @@ bool CryMT_MicroShadowOn()
 half CryMT_MicroShadow(half ao, half NdotL)
 {
   half a = saturate(ao);
-  half effAo = lerp(0.58, 1.0, a);
+  half effAo = pow(max(a, 1e-4), 0.85);
   half aperture = 2.0 * effAo * effAo;
-  return max(saturate(NdotL + aperture - 1.0), lerp(0.20, 1.0, a));
+  return max(saturate(NdotL + aperture - 1.0), lerp(0.15, 1.0, a * a));
 }
 
 bool CryMT_EnvMapActive()
@@ -6869,22 +6869,24 @@ std::wstring InstallGi()
                               "        }\n"
                               "        else\n"
                               "        {\n"
-                              "          half crymtGrazing = 1.0 - smoothstep(0.10, 0.70, crymtMsNdl);\n"
-                              "          half crymtGtaoOcc = saturate(1.0 - CryMT_LocalGtao(pPass.IN.screenProj));\n"
+                              "          half crymtLocalGtao = CryMT_LocalGtao(pPass.IN.screenProj);\n"
                               "#if %_RT_NEAREST\n"
+                              "          half crymt1pGtao = lerp(1.0, max(crymtLocalGtao, 0.18), 0.75);\n"
                               "          if (crymtMsMode == 2)\n"
                               "          {\n"
                               "            half crymtGiOpen = saturate(1.0 - CryMT_GIShare(CryMT_GI(pPass.IN.screenProj).w));\n"
                               "            half crymtRoof = CryMT_RoofMask(pPass.IN.screenProj);\n"
-                              "            crymtMAo *= lerp(lerp(1.0, crymtGiOpen, 0.85), 1.0, crymtRoof);\n"
-                              "            crymtScreenMs = lerp(1.0, 1.0 - crymtGtaoOcc * crymtGrazing * 0.55, crymtRoof);\n"
+                              "            crymtMAo *= lerp(lerp(1.0, crymtGiOpen, 0.85), crymt1pGtao, crymtRoof);\n"
                               "          }\n"
                               "          else\n"
                               "          {\n"
-                              "            crymtScreenMs = 1.0 - crymtGtaoOcc * crymtGrazing * 0.55;\n"
+                              "            crymtMAo *= crymt1pGtao;\n"
                               "          }\n"
                               "#else\n"
-                              "          crymtScreenMs = 1.0 - crymtGtaoOcc * crymtGrazing * (pPass.crymtPbr.z > 0.5 ? 0.30 : 0.55);\n"
+                              "          half crymtAngleW = lerp(1.0, 0.50, smoothstep(0.15, 0.80, crymtMsNdl));\n"
+                              "          half crymtGtaoOcc = saturate(1.0 - crymtLocalGtao);\n"
+                              "          half crymtWorldStr = crymtIsSkin > 0.5 ? 0.28 : (pPass.crymtPbr.z > 0.5 ? 0.45 : 0.60);\n"
+                              "          crymtScreenMs = 1.0 - crymtGtaoOcc * crymtAngleW * crymtWorldStr;\n"
                               "#endif\n"
                               "        }\n"
                               "        fOcclShadow *= CryMT_MicroShadow(crymtMAo, crymtMsNdl) * crymtScreenMs;\n"
@@ -7008,7 +7010,7 @@ std::wstring InstallGi()
                                           "    float3 cryBaseLin = cryDiffLin + crySpecLin;\n"
                                           "#if %_RT_AMBIENT\n"
                                           "#if %_RT_NEAREST\n"
-                                          "    half cryAoMicro = saturate(pPass.crymtPbr.y * saturate(pPass.cAOMapVal));\n"
+                                          "    half cryAoMicro = saturate(pPass.crymtPbr.y * saturate(pPass.cAOMapVal) * CryMT_LocalGtao(pPass.IN.screenProj));\n"
                                           "#else\n"
                                           "    half cryAoMicro = saturate(pPass.crymtPbr.y * CryMT_LocalGtao(pPass.IN.screenProj));\n"
                                           "#endif\n"
