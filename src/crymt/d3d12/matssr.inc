@@ -117,6 +117,18 @@
     static int GlossEnv() { return g_giControl.glossEnv >= 0 ? g_giControl.glossEnv.load() : GlossEnvBase(); }
     static int MatSsrSpecOcc() { return g_giControl.matSsrSpecOcc >= 0 ? std::min(g_giControl.matSsrSpecOcc.load(), 2) : 1; }
     static int MatSsrTemporal() { return g_giControl.matSsrTemporal >= 0 ? (g_giControl.matSsrTemporal.load() != 0 ? 1 : 0) : 1; }
+    static int MatSsrVoxelBase()
+    {
+        static const int env = MatSsrSetting(L"CRYMT_MATSSR_VOXEL", 1, 0, 1);
+        return env;
+    }
+    static int MatSsrVoxel() { return g_giControl.matSsrVoxel >= 0 ? (g_giControl.matSsrVoxel.load() != 0 ? 1 : 0) : MatSsrVoxelBase(); }
+    static int EnvGroundBase()
+    {
+        static const int env = MatSsrSetting(L"CRYMT_ENVGROUND", 0, 0, 1);
+        return env;
+    }
+    static int EnvGround() { return g_giControl.envGround >= 0 ? (g_giControl.envGround.load() != 0 ? 1 : 0) : EnvGroundBase(); }
 
     // The first-person weapon and hands (CRYMT_MATSSR_WEAPON): 0 none, 1 exact (only directions that land on the screen),
     // 2 the screen as a probe (default: off-screen directions take the nearest screen point, blurred and weaker the
@@ -266,10 +278,10 @@
         auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
         if (!compile || !g_serializeRoot)
             return false;
-        ID3DBlob* code[5] = {};
-        const char* entries[5] = {"vs", "ps", "trace", "resolve", "temporal"};
-        const char* targets[5] = {"vs_5_0", "ps_5_0", "cs_5_0", "cs_5_0", "cs_5_0"};
-        for (int i = 0; i < 5; i++)
+        ID3DBlob* code[6] = {};
+        const char* entries[6] = {"vs", "ps", "trace", "resolve", "temporal", "voxSpec"};
+        const char* targets[6] = {"vs_5_0", "ps_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0"};
+        for (int i = 0; i < 6; i++)
         {
             ID3DBlob* errors = nullptr;
             if (FAILED(compile(kMatSsrShader, strlen(kMatSsrShader), "CryMT_MatSsr", nullptr, nullptr, entries[i], targets[i], 1 << 15, 0, &code[i], &errors)))
@@ -284,8 +296,8 @@
             if (errors)
                 errors->Release();
         }
-        // One layout for the four passes: t0..t16 (t16: camGiTex 8x1), then u0..u2 (the compute passes'), plus b1 (EnvPoolCb).
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 17, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 17}};
+        // One layout for the five passes: t0..t15, t16 camGiTex, t17 voxSpecTex, t18..t53 voxel 3D grids, then u0..u2, plus b1.
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 54, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 54}};
         D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.Num32BitValues = 40;
@@ -296,11 +308,12 @@
         params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[2].Descriptor.ShaderRegister = 1;
         params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        D3D12_STATIC_SAMPLER_DESC samplers[2]{};
-        for (int i = 0; i < 2; i++)
+        D3D12_STATIC_SAMPLER_DESC samplers[3]{};
+        for (int i = 0; i < 3; i++)
         {
             samplers[i].Filter = i ? D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_POINT;
-            samplers[i].AddressU = samplers[i].AddressV = samplers[i].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+            samplers[i].AddressU = samplers[i].AddressV = samplers[i].AddressW =
+                i == 2 ? D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
             samplers[i].MaxLOD = D3D12_FLOAT32_MAX;
             samplers[i].ShaderRegister = i;
             samplers[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -308,7 +321,7 @@
         D3D12_ROOT_SIGNATURE_DESC rd{};
         rd.NumParameters = 3;
         rd.pParameters = params;
-        rd.NumStaticSamplers = 2;
+        rd.NumStaticSamplers = 3;
         rd.pStaticSamplers = samplers;
         ID3DBlob* blob = nullptr;
         ID3DBlob* rootErrors = nullptr;
@@ -347,7 +360,7 @@
             pd.SampleDesc.Count = 1;
             hr = g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_matSsrPso));
         }
-        for (int i = 0; i < 3 && SUCCEEDED(hr); i++)
+        for (int i = 0; i < 4 && SUCCEEDED(hr); i++)
         {
             D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
             cd.pRootSignature = m_matSsrRoot;
@@ -356,6 +369,21 @@
         }
         for (ID3DBlob* c : code)
             c->Release();
+        if (SUCCEEDED(hr) && !m_ssrNull3d[0].ptr)
+        {
+            static const DXGI_FORMAT kFmts[4] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                                 DXGI_FORMAT_R8G8B8A8_SNORM, DXGI_FORMAT_R11G11B10_FLOAT};
+            for (int f = 0; f < 4; f++)
+            {
+                m_ssrNull3d[f] = g_srvCpu.Alloc();
+                D3D12_SHADER_RESOURCE_VIEW_DESC nd{};
+                nd.Format = kFmts[f];
+                nd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                nd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                nd.Texture3D.MipLevels = 1;
+                g.dev->CreateShaderResourceView(nullptr, &nd, m_ssrNull3d[f]);
+            }
+        }
         if (SUCCEEDED(hr) && !m_ssrNullUav.ptr)
         {
             m_ssrNullUav = g_srvCpu.Alloc();
@@ -434,6 +462,40 @@
         {
             m_ssrHistFrame = ~0ull;
             m_ssrHistCur = 0;
+        }
+        const UINT vw = std::max(1u, m_reflW / 2), vh = std::max(1u, m_reflH / 2);
+        if (!m_ssrVox.res || m_ssrVox.width != vw || m_ssrVox.height != vh)
+        {
+            DeferRelease(m_ssrVox.res);
+            m_ssrVox.res = nullptr;
+            m_ssrVox.width = m_ssrVox.height = 0;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = vw;
+            d.Height = vh;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            d.SampleDesc.Count = 1;
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_ssrVox.res))))
+            {
+                m_ssrVox.res = nullptr;
+                return false;
+            }
+            m_ssrVox.width = vw;
+            m_ssrVox.height = vh;
+            m_ssrVox.format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            m_ssrVox.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            if (!m_ssrVoxSrv.ptr)
+                m_ssrVoxSrv = g_srvCpu.Alloc();
+            if (!m_ssrVoxUav.ptr)
+                m_ssrVoxUav = g_srvCpu.Alloc();
+            g.dev->CreateShaderResourceView(m_ssrVox.res, nullptr, m_ssrVoxSrv);
+            g.dev->CreateUnorderedAccessView(m_ssrVox.res, nullptr, nullptr, m_ssrVoxUav);
         }
         return true;
     }
@@ -702,6 +764,14 @@
             return;
         }
         RunSsrBlur(); // once a frame
+        const bool blur = m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr;
+        const bool smooth = MatSsrSmooth() != 0;
+        const bool giOk = Gi().on && m_giRunFrame == m_frame && m_giCpu.ptr != 0;
+        const bool camGiOk = giOk && m_giCam != nullptr;
+        const bool conesOk = giOk && m_voxValid && Gi().voxelMix > 0 && Gi().voxelMix < 4 && m_vox[0] && m_voxDir[0] && m_voxL1[0];
+        const bool voxSpecOn = conesOk && MatSsrVoxel() != 0 && m_matSsrCs[3] != nullptr && m_ssrVox.res != nullptr;
+        const bool envGroundOn = EnvGround() != 0 && m_giTerrainCamValid;
+        const UINT voxW = std::max(1u, m_reflW / 2), voxH = std::max(1u, m_reflH / 2);
         const UploadAlloc poolUp = FrameUpload(512, 256);
         const bool poolReady = m_ldrPoolReady && m_ldrPoolSrv.ptr != 0;
         const bool poolActive = m_envPoolPkt.envPoolOn != 0 && poolReady;
@@ -731,22 +801,35 @@
                 se[2] = m.halfExt[2];
                 se[3] = m.volume;
             }
+            for (int l = 0; l < kVoxLevels; l++)
+            {
+                float* vg = f + 76 + l * 4;
+                vg[0] = static_cast<float>(m_voxPrevGrid[l][0]);
+                vg[1] = static_cast<float>(m_voxPrevGrid[l][1]);
+                vg[2] = static_cast<float>(m_voxPrevGrid[l][2]);
+                vg[3] = (voxSpecOn && m_vox[l] && m_voxPrevGrid[l][0] > -(1 << 20)) ? 1.0f : 0.0f;
+            }
+            f[92] = Gi().voxelSize;
+            f[93] = voxSpecOn ? std::min(std::max(Gi().voxelReach, 64.0f), 160.0f) : 0.0f;
+            f[94] = static_cast<float>(ConeDirMode());
+            f[95] = (Gi().mipOpacity > 3) ? 1.0f : 0.0f;
+            f[96] = envGroundOn ? 1.0f : 0.0f;
+            f[97] = m_giTerrainCamZ - m_matSsrBoxH[11]; // groundRelZ = terrZ - camWorldZ (boxH[2].w)
+            f[98] = static_cast<float>(voxW);
+            f[99] = static_cast<float>(voxH);
         }
         const D3D12_GPU_VIRTUAL_ADDRESS poolCbGpu = poolUp.res ? (poolUp.res->GetGPUVirtualAddress() + poolUp.offset) : 0;
-        constexpr UINT kTable = 20; // t0..t16, u0..u2
+        constexpr UINT kTable = 57; // t0..t53, u0..u2
+        const UINT numPasses = voxSpecOn ? 5u : 4u;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        while (!m_srvRing.TryAlloc(4 * kTable, cpu, gpu))
+        while (!m_srvRing.TryAlloc(numPasses * kTable, cpu, gpu))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
             PollFence();
             m_srvRing.Reclaim();
         }
-        const bool blur = m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr;
-        const bool smooth = MatSsrSmooth() != 0;
-        const bool giOk = Gi().on && m_giRunFrame == m_frame && m_giCpu.ptr != 0;
-        const bool camGiOk = giOk && m_giCam != nullptr;
         const bool isMainWorld = !nearestOnly && !late;
         const bool wantTemporal = isMainWorld && MatSsrTemporal() != 0;
         const bool histValid = wantTemporal && !m_ssrCamCut && m_ssrPrevCamFrame != ~0ull && m_ssrHistFrame == m_ssrPrevCamFrame && m_ssrPrevOn;
@@ -762,25 +845,29 @@
         const D3D12_CPU_DESCRIPTOR_HANDLE hdrPoolSrv = hdrPrefPoolOk ? m_hdrPrefPoolSrv : NullSrvCubeArray();
         const D3D12_CPU_DESCRIPTOR_HANDLE resolvedSrv = m_ssrHitSrv[smooth ? 1 : 0];
         const D3D12_CPU_DESCRIPTOR_HANDLE finalSrv = wantTemporal ? m_ssrHitHistSrv[curHist] : resolvedSrv;
-        for (UINT pass = 0; pass < 4; pass++)
+        for (UINT pass = 0; pass < numPasses; pass++)
         {
-            const D3D12_CPU_DESCRIPTOR_HANDLE views[kTable] = {
+            const bool isVox = (pass == 4);
+            const D3D12_CPU_DESCRIPTOR_HANDLE base[18] = {
                 m_reflSrv[0]->cpu, m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv,
                 blur ? m_ssrBlurSrv : m_ssrPrevSrv,
-                pass == 0 ? g_nullSrv : pass == 3 ? finalSrv : pass == 2 ? resolvedSrv : m_ssrHitSrv[0],
+                pass == 0 ? g_nullSrv : (pass == 3 || isVox) ? finalSrv : pass == 2 ? resolvedSrv : m_ssrHitSrv[0],
                 giOk ? m_giCpu : g_nullSrv, poolSrv,
-                pass >= 1 ? m_ssrDistSrv : g_nullSrv,
+                (pass >= 1) ? m_ssrDistSrv : g_nullSrv,
                 (pass == 0 && bendOk) ? m_bendSrv->cpu : g_nullSrv,
                 pass == 2 ? m_ssrHitHistSrv[prevHist] : g_nullSrv,
-                pass == 2 ? m_ssrMetaHistSrv[prevHist] : (pass == 3 && wantTemporal ? m_ssrMetaHistSrv[curHist] : g_nullSrv),
+                pass == 2 ? m_ssrMetaHistSrv[prevHist] : ((pass == 3 || isVox) && wantTemporal ? m_ssrMetaHistSrv[curHist] : g_nullSrv),
                 pass == 3 ? hdrCubeSrv : NullSrvCube(),
                 pass == 3 ? hdrPoolSrv : NullSrvCubeArray(),
-                g_nullSrv, // t16 filled below for pass 3 (m_giCam)
-                pass == 0 ? m_ssrHitUav[0] : pass == 1 ? m_ssrHitUav[1] : pass == 2 ? m_ssrHitHistUav[curHist] : m_ssrNullUav,
+                g_nullSrv, // t16: camGiTex
+                (pass == 3 && voxSpecOn) ? m_ssrVoxSrv : g_nullSrv}; // t17: voxSpecTex
+            const D3D12_CPU_DESCRIPTOR_HANDLE uavs[3] = {
+                pass == 0 ? m_ssrHitUav[0] : pass == 1 ? m_ssrHitUav[1] : pass == 2 ? m_ssrHitHistUav[curHist] : isVox ? m_ssrVoxUav : m_ssrNullUav,
                 pass == 0 ? m_ssrDistUav : m_ssrNullDistUav,
                 pass == 2 ? m_ssrMetaHistUav[curHist] : m_ssrNullUav};
-            for (UINT i = 0; i < kTable; i++)
-                g.dev->CopyDescriptorsSimple(1, {cpu.ptr + (pass * kTable + i) * g.srvInc}, views[i], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            const auto dstAt = [&](UINT idx) { return D3D12_CPU_DESCRIPTOR_HANDLE{cpu.ptr + (pass * kTable + idx) * g.srvInc}; };
+            for (UINT i = 0; i < 18; i++)
+                g.dev->CopyDescriptorsSimple(1, dstAt(i), base[i], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             if (pass == 3 && camGiOk)
             {
                 D3D12_SHADER_RESOURCE_VIEW_DESC csd{};
@@ -788,8 +875,43 @@
                 csd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 csd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 csd.Texture2D.MipLevels = 1;
-                g.dev->CreateShaderResourceView(m_giCam, &csd, {cpu.ptr + (pass * kTable + 16) * g.srvInc});
+                g.dev->CreateShaderResourceView(m_giCam, &csd, dstAt(16));
             }
+            if (isVox)
+            {
+                for (int l = 0; l < kVoxLevels; l++)
+                {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC vd{};
+                    vd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                    vd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    vd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    vd.Texture3D.MipLevels = m_vox[l] ? kVoxMips : 1;
+                    g.dev->CreateShaderResourceView(m_vox[l], &vd, dstAt(18 + l));
+                    vd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    vd.Texture3D.MipLevels = m_voxDir[l] ? (kVoxMips - 1) : 1;
+                    g.dev->CreateShaderResourceView(m_voxDir[l], &vd, dstAt(22 + l));
+                    vd.Format = DXGI_FORMAT_R8G8B8A8_SNORM;
+                    vd.Texture3D.MipLevels = m_voxL1[l] ? kVoxMips : 1;
+                    g.dev->CreateShaderResourceView(m_voxL1[l], &vd, dstAt(26 + l));
+                    vd.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+                    vd.Texture3D.MipLevels = (m_voxSixReady && m_voxSix[l][0]) ? kVoxMips : 1;
+                    for (int f = 0; f < 6; f++)
+                        g.dev->CreateShaderResourceView((m_voxSixReady && m_voxSix[l][f]) ? m_voxSix[l][f] : nullptr, &vd, dstAt(30 + l * 6 + f));
+                }
+            }
+            else
+            {
+                for (UINT l = 0; l < 4; l++)
+                {
+                    g.dev->CopyDescriptorsSimple(1, dstAt(18 + l), m_ssrNull3d[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    g.dev->CopyDescriptorsSimple(1, dstAt(22 + l), m_ssrNull3d[1], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    g.dev->CopyDescriptorsSimple(1, dstAt(26 + l), m_ssrNull3d[2], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
+                for (UINT s6 = 0; s6 < 24; s6++)
+                    g.dev->CopyDescriptorsSimple(1, dstAt(30 + s6), m_ssrNull3d[3], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            for (UINT u = 0; u < 3; u++)
+                g.dev->CopyDescriptorsSimple(1, dstAt(54 + u), uavs[u], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
         Require(m_reflSrv[0]->info, kSrvState);
         Require(m_reflSrv[1]->info, kSrvState);
@@ -876,6 +998,41 @@
         {
             Require(&m_ssrHitHist[curHist], kSrvState);
             Require(&m_ssrMetaHist[curHist], kSrvState);
+        }
+        if (voxSpecOn)
+        {
+            for (int l = 0; l < kVoxLevels; l++)
+            {
+                if (m_vox[l])
+                    m_barriers.push_back(Transition(m_vox[l], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                if (m_voxDir[l])
+                    m_barriers.push_back(Transition(m_voxDir[l], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                if (m_voxL1[l])
+                    m_barriers.push_back(Transition(m_voxL1[l], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                if (m_voxSixReady)
+                    for (int f = 0; f < 6; f++)
+                        if (m_voxSix[l][f])
+                            m_barriers.push_back(Transition(m_voxSix[l][f], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            }
+            Require(&m_ssrVox, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            FlushBarriers();
+            m_list->SetComputeRootDescriptorTable(1, {gpu.ptr + 4 * kTable * g.srvInc});
+            m_list->SetPipelineState(m_matSsrCs[3]);
+            m_list->Dispatch((voxW + 7) / 8, (voxH + 7) / 8, 1);
+            Require(&m_ssrVox, kSrvState);
+            for (int l = 0; l < kVoxLevels; l++)
+            {
+                if (m_vox[l])
+                    m_barriers.push_back(Transition(m_vox[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                if (m_voxDir[l])
+                    m_barriers.push_back(Transition(m_voxDir[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                if (m_voxL1[l])
+                    m_barriers.push_back(Transition(m_voxL1[l], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                if (m_voxSixReady)
+                    for (int f = 0; f < 6; f++)
+                        if (m_voxSix[l][f])
+                            m_barriers.push_back(Transition(m_voxSix[l][f], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            }
         }
         if (camGiOk)
             m_barriers.push_back(Transition(m_giCam, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState));

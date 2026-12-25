@@ -541,6 +541,10 @@ void ApplyGiCtlCommand(const char* name, float value)
         g_giControl.probeInit = v != 0 ? 1 : 0, keepGi = true;
     else if (_stricmp(name, "matssrspecocc") == 0) // Lagarde cubemap specular occlusion: 0 off, 1 on, 2 strong
         g_giControl.matSsrSpecOcc = std::min(std::max(v, 0), 2), keepGi = true;
+    else if (_stricmp(name, "matssrvoxel") == 0) // half-res voxel specular cone in matssr.hlsl: 1 on, 0 off
+        g_giControl.matSsrVoxel = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "envground") == 0) // optional outdoor ground-plane parallax (R.z < 0): 0 off, 1 on
+        g_giControl.envGround = v != 0 ? 1 : 0, keepGi = true;
     else if (_stricmp(name, "envpool") == 0) // LRU pool of VisArea room env probes 1 / cam cube 0
         g_giControl.envPool = v != 0 ? 1 : 0, keepGi = true;
     else if (_stricmp(name, "envroomgi") == 0) // local DDGI probe GI at fixed room probe center inside cube 1 / old 0

@@ -36,7 +36,7 @@ ALL = {
     'kNearSssShader': (['nearTrace', 'nearTemporal', 'nearAtrous'], 'cs_5_0'),
     'kWeaponDofShader': (['main'], 'cs_5_0'),
     'kMatSsrShader': (['ps'], 'ps_5_0'),  # its vs: -t vs_5_0
-    'kMatSsrShader ': (['trace', 'resolve', 'temporal'], 'cs_5_0'),
+    'kMatSsrShader ': (['trace', 'resolve', 'temporal', 'voxSpec'], 'cs_5_0'),
     'kSsrBlurShader': (['downFirst', 'downNext', 'copyScene'], 'cs_5_0'),
     'kSsmsShader': (['prefilter', 'down', 'up', 'composite'], 'cs_5_0'),
     'kTaaShader': (['main', 'sharpen'], 'cs_5_0'),

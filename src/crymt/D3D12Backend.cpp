@@ -1349,9 +1349,12 @@ private:
     uint64_t m_reflFrame = ~0ull, m_matSsrTriedFrame = ~0ull, m_reflDraws = 0;
     ID3D12RootSignature* m_matSsrRoot = nullptr;
     ID3D12PipelineState* m_matSsrPso = nullptr;
-    ID3D12PipelineState* m_matSsrCs[3] = {}; // trace, resolve, temporal
+    ID3D12PipelineState* m_matSsrCs[4] = {}; // trace, resolve, temporal, voxSpec
     TextureCore m_ssrHit[2]{};               // trace/resolve results
     D3D12_CPU_DESCRIPTOR_HANDLE m_ssrHitSrv[2]{}, m_ssrHitUav[2]{};
+    TextureCore m_ssrVox{};                  // half-res voxel specular cone result (RGBA16F)
+    D3D12_CPU_DESCRIPTOR_HANDLE m_ssrVoxSrv{}, m_ssrVoxUav{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_ssrNull3d[4]{}; // RGBA16F, RGBA8_UNORM, R8G8B8A8_SNORM, R11G11B10_FLOAT
     TextureCore m_ssrDist{};                 // normalized hit distance for contact hardening
     D3D12_CPU_DESCRIPTOR_HANDLE m_ssrDistSrv{}, m_ssrDistUav{};
     TextureCore m_ssrHitHist[2]{};           // temporal history (RGBA16F)
@@ -1782,6 +1785,8 @@ private:
     TextureCore m_giTerrain{};
     bool m_giTerrainReady = false;
     float m_giTerrainOrigin[2] = {};
+    float m_giTerrainCamZ = 0.0f;
+    bool m_giTerrainCamValid = false;
     uint32_t m_giTerrainSerial = ~0u;
     uint64_t m_giTerrainUploads = 0;
     float m_giLamps[kGiLamps][12] = {};                  // and its lamps (DlssSceneInfo::lamps)

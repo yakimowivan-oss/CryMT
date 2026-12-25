@@ -269,6 +269,8 @@ struct GiControl
     std::atomic<int> voxInherit{1};    // entered voxel cells inherit from level l+1 1 / zero 0
     std::atomic<int> probeInit{1};     // new (!valid) probes inherit from cascade c+1 + 1-probe warmup margin 1 / old 0
     std::atomic<int> matSsrSpecOcc{1}; // Lagarde cubemap specular occlusion in matssr.hlsl: 0 off, 1 on, 2 strong
+    std::atomic<int> matSsrVoxel{-1};  // Half-res voxel specular cone in matssr.hlsl: 1 on (default), 0 off
+    std::atomic<int> envGround{-1};    // Optional outdoor ground-plane parallax (R.z < 0): 0 off (default), 1 on
     std::atomic<int> envPool{1};       // cached LRU pool of VisArea room Env Probes (TextureCubeArray) 1 / single cam cube 0
     std::atomic<int> envRoomGi{1};     // local DDGI probe GI at fixed room probe center inside cube render 1 / old 0
     std::atomic<int> envContact{1};    // contact-hardening mip modulation from BoxProject hit distance 1 / off 0

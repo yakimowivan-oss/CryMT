@@ -322,6 +322,39 @@
         }
         m_giTerrainOrigin[0] = terrOrig[0];
         m_giTerrainOrigin[1] = terrOrig[1];
+        {
+            const float fx = (m_giCamPos[0] - terrOrig[0]) * 0.5f;
+            const float fy = (m_giCamPos[1] - terrOrig[1]) * 0.5f;
+            if (fx >= 0.0f && fx <= 255.0f && fy >= 0.0f && fy <= 255.0f)
+            {
+                const int ix0 = std::min(std::max(static_cast<int>(floorf(fx)), 0), 254);
+                const int iy0 = std::min(std::max(static_cast<int>(floorf(fy)), 0), 254);
+                const float tx = fx - static_cast<float>(ix0);
+                const float ty = fy - static_cast<float>(iy0);
+                const float z00 = terrCpu[iy0 * 256 + ix0];
+                const float z10 = terrCpu[iy0 * 256 + ix0 + 1];
+                const float z01 = terrCpu[(iy0 + 1) * 256 + ix0];
+                const float z11 = terrCpu[(iy0 + 1) * 256 + ix0 + 1];
+                if (z00 > -1e5f && z10 > -1e5f && z01 > -1e5f && z11 > -1e5f)
+                {
+                    const float z0 = z00 + (z10 - z00) * tx;
+                    const float z1 = z01 + (z11 - z01) * tx;
+                    m_giTerrainCamZ = z0 + (z1 - z0) * ty;
+                    m_giTerrainCamValid = true;
+                }
+                else
+                {
+                    const int ix = std::min(std::max(static_cast<int>(fx + 0.5f), 0), 255);
+                    const int iy = std::min(std::max(static_cast<int>(fy + 0.5f), 0), 255);
+                    const float zn = terrCpu[iy * 256 + ix];
+                    m_giTerrainCamValid = zn > -1e5f;
+                    if (m_giTerrainCamValid)
+                        m_giTerrainCamZ = zn;
+                }
+            }
+            else
+                m_giTerrainCamValid = false;
+        }
         if (terrChanged || !m_giTerrainReady)
         {
             const UploadAlloc up = FrameUpload(256 * 256 * sizeof(float), 512);

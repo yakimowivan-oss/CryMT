@@ -27,11 +27,17 @@ Texture2D<float4> histMetaTex : register(t13);  // previous frame's wP, oct(R), 
 TextureCube<float4> hdrCube : register(t14);    // linear HDR prefiltered cube for True PBR v2
 TextureCubeArray<float4> hdrCubePool : register(t15); // linear HDR prefiltered pool for VisArea rooms
 Texture2D<float4> camGiTex : register(t16);     // 8x1 camera/1P GI probe lobes (0 avg, 1..6 axes, 7 eyeRoof/visArea)
+Texture2D<float4> voxSpecTex : register(t17);   // half-res voxel specular cone output (rgb radiance, a blocked; <0 invalid)
+Texture3D<float4> voxGrid[4] : register(t18);   // voxel cascades L0..L3 (rgb premult at mips 1..4, a mean opacity)
+Texture3D<float4> voxDir[4] : register(t22);    // per-axis opacity at grid mips 1..4 (mip-1)
+Texture3D<float4> voxL1[4] : register(t26);     // L1 light direction (DIRLIGHT 1)
+Texture3D<float3> voxSix[24] : register(t30);   // 6-directional radiance (level-major, DIRLIGHT 2)
 RWTexture2D<float4> outHit : register(u0);
 RWTexture2D<float> outDist : register(u1);
 RWTexture2D<float4> outMeta : register(u2);
 SamplerState pointClamp : register(s0);
 SamplerState linearClamp : register(s1);
+SamplerState linearWrap : register(s2);
 cbuffer Constants : register(b0)
 {
     float2 screenSize;
@@ -62,6 +68,9 @@ cbuffer EnvPoolCb : register(b1)
     float4 slotProbe[6]; // xyz: probeRelCam, w: slot kind (0 invalid, 1 outdoor, 2 room)
     float4 slotBox[6];   // xyz: boxRelCam, w: yaw
     float4 slotExt[6];   // xyz: halfExt, w: volume
+    float4 voxGridMin[4]; // xyz: grid first cell for L0..L3, w: 1 valid
+    float4 voxSpecCfg;    // x: L0 voxelSize, y: reach (0=off), z: dirMode (0/1/2), w: useDirOpacity
+    float4 voxExtraCfg;   // x: envGround on, y: groundRelZ, z: voxW, w: voxH
 };
 
 // The box projection (Settings.cpp kEnvBoxDecl, CryMT_BoxProject; the cube's last level holds the camera room's box): the
@@ -650,6 +659,432 @@ void temporal(uint3 id : SV_DispatchThreadID)
     outHit[id.xy] = lerp(cur, clampedHist, hyst);
 }
 
+// Deterministic half-res Voxel Specular Cone Tracing (Crassin 2011) across toroidal cascades L0..L3.
+// Uses minimum cone aperture & minimum mip filtering (minMipCol >= 1.65 on mirrors) so missed SSR rays on
+// smooth chrome/plastic never reveal blocky 25 cm voxel facets.
+bool SpecInGrid(int level, float3 X, float radius, float3 eye)
+{
+    if (voxGridMin[level].w < 0.5)
+        return false;
+    const float vs = voxSpecCfg.x * (float)(1 << level);
+    const float n = 128.0;
+    const float3 g = level == 0 ? voxGridMin[0].xyz : floor(eye / vs) - n * 0.5;
+    return all(X - radius > (g + 3.0) * vs) && all(X + radius < (g + n - 3.0) * vs);
+}
+
+float SpecEdgeCells(int level, float3 X, float radius, float3 eye)
+{
+    const float vs = voxSpecCfg.x * (float)(1 << level);
+    const float n = 128.0;
+    const float3 g = level == 0 ? voxGridMin[0].xyz : floor(eye / vs) - n * 0.5;
+    const float3 lo = (X - radius) / vs - (g + 3.0);
+    const float3 hi = (g + n - 3.0) - (X + radius) / vs;
+    return min(min(lo.x, min(lo.y, lo.z)), min(hi.x, min(hi.y, hi.z)));
+}
+
+float SpecCascadeWeight(int level, float3 X, float radius, float3 eye)
+{
+    const float scale = (float)(1 << level);
+    const float3 ad = abs(X - eye);
+    const float3 ad2 = ad * ad;
+    const float dSuper = sqrt(sqrt(dot(ad2, ad2)));
+    const float rOuter = max(15.2 * scale - radius, 10.5 * scale);
+    const float rInner = min(12.0 * scale, rOuter - 0.5 * scale);
+    const float wRad = 1.0 - smoothstep(rInner, rOuter, dSuper);
+    const float wBox = saturate(SpecEdgeCells(level, X, radius, eye) / 3.0);
+    return min(wRad, wBox);
+}
+
+float SpecLocalVoxelSize(float3 Pw, float3 eye)
+{
+    const float vs0 = voxSpecCfg.x;
+    int lvl = 0;
+    [unroll] for (int k = 0; k < 3; k++)
+        if (lvl == k && (!SpecInGrid(k, Pw, 0.0, eye) || SpecCascadeWeight(k, Pw, 0.0, eye) <= 1e-4))
+            lvl++;
+    float lvs = vs0 * exp2((float)lvl);
+    if (lvl < 3)
+        lvs = lerp(lvs * 2.0, lvs, SpecCascadeWeight(lvl, Pw, 0.0, eye));
+    return lvs;
+}
+
+float4 SpecSampleGrid(int level, float3 X, float mip)
+{
+    const float3 uvw = X / (voxSpecCfg.x * (float)(1 << level) * 128.0);
+    [forcecase] switch (level)
+    {
+    case 0: return voxGrid[0].SampleLevel(linearWrap, uvw, mip);
+    case 1: return voxGrid[1].SampleLevel(linearWrap, uvw, mip);
+    case 2: return voxGrid[2].SampleLevel(linearWrap, uvw, mip);
+    default: return voxGrid[3].SampleLevel(linearWrap, uvw, mip);
+    }
+}
+
+float3 SpecSampleDir(int level, float3 X, float mip)
+{
+    const float3 uvw = X / (voxSpecCfg.x * (float)(1 << level) * 128.0);
+    const float dm = max(mip - 1.0, 0.0);
+    [forcecase] switch (level)
+    {
+    case 0: return voxDir[0].SampleLevel(linearWrap, uvw, dm).xyz;
+    case 1: return voxDir[1].SampleLevel(linearWrap, uvw, dm).xyz;
+    case 2: return voxDir[2].SampleLevel(linearWrap, uvw, dm).xyz;
+    default: return voxDir[3].SampleLevel(linearWrap, uvw, dm).xyz;
+    }
+}
+
+float3 SpecSampleL1(int level, float3 X, float mip)
+{
+    const float3 uvw = X / (voxSpecCfg.x * (float)(1 << level) * 128.0);
+    [forcecase] switch (level)
+    {
+    case 0: return voxL1[0].SampleLevel(linearWrap, uvw, mip).xyz;
+    case 1: return voxL1[1].SampleLevel(linearWrap, uvw, mip).xyz;
+    case 2: return voxL1[2].SampleLevel(linearWrap, uvw, mip).xyz;
+    default: return voxL1[3].SampleLevel(linearWrap, uvw, mip).xyz;
+    }
+}
+
+float3 SpecSampleSix(int level, int face, float3 X, float mip)
+{
+    const float3 uvw = X / (voxSpecCfg.x * (float)(1 << level) * 128.0);
+    [forcecase] switch (level * 6 + face)
+    {
+    case 0: return voxSix[0].SampleLevel(linearWrap, uvw, mip);
+    case 1: return voxSix[1].SampleLevel(linearWrap, uvw, mip);
+    case 2: return voxSix[2].SampleLevel(linearWrap, uvw, mip);
+    case 3: return voxSix[3].SampleLevel(linearWrap, uvw, mip);
+    case 4: return voxSix[4].SampleLevel(linearWrap, uvw, mip);
+    case 5: return voxSix[5].SampleLevel(linearWrap, uvw, mip);
+    case 6: return voxSix[6].SampleLevel(linearWrap, uvw, mip);
+    case 7: return voxSix[7].SampleLevel(linearWrap, uvw, mip);
+    case 8: return voxSix[8].SampleLevel(linearWrap, uvw, mip);
+    case 9: return voxSix[9].SampleLevel(linearWrap, uvw, mip);
+    case 10: return voxSix[10].SampleLevel(linearWrap, uvw, mip);
+    case 11: return voxSix[11].SampleLevel(linearWrap, uvw, mip);
+    case 12: return voxSix[12].SampleLevel(linearWrap, uvw, mip);
+    case 13: return voxSix[13].SampleLevel(linearWrap, uvw, mip);
+    case 14: return voxSix[14].SampleLevel(linearWrap, uvw, mip);
+    case 15: return voxSix[15].SampleLevel(linearWrap, uvw, mip);
+    case 16: return voxSix[16].SampleLevel(linearWrap, uvw, mip);
+    case 17: return voxSix[17].SampleLevel(linearWrap, uvw, mip);
+    case 18: return voxSix[18].SampleLevel(linearWrap, uvw, mip);
+    case 19: return voxSix[19].SampleLevel(linearWrap, uvw, mip);
+    case 20: return voxSix[20].SampleLevel(linearWrap, uvw, mip);
+    case 21: return voxSix[21].SampleLevel(linearWrap, uvw, mip);
+    case 22: return voxSix[22].SampleLevel(linearWrap, uvw, mip);
+    default: return voxSix[23].SampleLevel(linearWrap, uvw, mip);
+    }
+}
+
+float3 SpecSixToward(int level, float3 X, float mip, float3 dir)
+{
+    const float3 w2 = dir * dir;
+    return w2.x * SpecSampleSix(level, dir.x > 0 ? 1 : 0, X, mip) +
+           w2.y * SpecSampleSix(level, dir.y > 0 ? 3 : 2, X, mip) +
+           w2.z * SpecSampleSix(level, dir.z > 0 ? 5 : 4, X, mip);
+}
+
+float4 SpecConeTrace(float3 O, float3 dir, float rough, float start, float reach, bool surface, float3 Ps, float3 Ns, float3 eye)
+{
+    const float vs = voxSpecCfg.x;
+    const float mirrorFactor = 1.0 - smoothstep(0.04, 0.22, rough);
+    const float halfTanOcc = max(rough * 0.65, 0.11);
+    const float halfTanCol = max(rough * 0.78, 0.15);
+    const float minMipOcc = 1.15;
+    const float minMipCol = lerp(1.25, 1.65, mirrorFactor);
+    const float dirMode = voxSpecCfg.z;
+    const bool useDir = voxSpecCfg.w > 0.5;
+    const float3 d2 = dir * dir;
+    float3 light = 0.0;
+    float blocked = 0.0;
+    float d = start;
+    [loop] for (int i = 0; i < 24 && blocked < 0.96 && d < reach; i++)
+    {
+        const float diamOcc = max(2.0 * d * halfTanOcc, 2.0 * vs);
+        const float diamCol = max(2.0 * d * halfTanCol, 2.2 * vs);
+        const float3 X = O + dir * d;
+        const float lodOcc = log2(diamOcc / vs);
+        const float lodCol = log2(diamCol / vs);
+        int level = 0;
+        [loop] while (level < 3 && (lodOcc - level > 4.0 || !SpecInGrid(level, X, diamCol * 0.5, eye) ||
+                                    SpecCascadeWeight(level, X, diamCol * 0.5, eye) <= 1e-4))
+            level++;
+        if (!SpecInGrid(level, X, diamCol * 0.5, eye))
+            break;
+        const float edge = (level < 3 && SpecInGrid(level + 1, X, diamCol * 0.5, eye))
+            ? SpecCascadeWeight(level, X, diamCol * 0.5, eye) : 1.0;
+        const float mipOcc = clamp(lodOcc - level, minMipOcc, 4.0);
+        const float mipOcc1 = clamp(lodOcc - level - 1.0, minMipOcc, 4.0);
+        const float mipCol = clamp(lodCol - level, minMipCol, 4.0);
+        const float mipCol1 = clamp(lodCol - level - 1.0, minMipCol, 4.0);
+        float cellSizeOcc = vs * exp2((float)level + mipOcc);
+        if (edge < 1.0)
+            cellSizeOcc = lerp(vs * exp2((float)(level + 1) + mipOcc1), cellSizeOcc, edge);
+
+        float4 gCur = SpecSampleGrid(level, X, mipCol);
+        if (edge < 1.0)
+            gCur = lerp(SpecSampleGrid(level + 1, X, mipCol1), gCur, edge);
+        float va = gCur.a;
+        if (useDir)
+        {
+            float3 dOp = SpecSampleDir(level, X, mipOcc);
+            if (edge < 1.0)
+                dOp = lerp(SpecSampleDir(level + 1, X, mipOcc1), dOp, edge);
+            if (surface)
+            {
+                const float h = dot(X - Ps, Ns);
+                const float selfNorm = (1.0 - saturate((h - 0.15 * cellSizeOcc) / (0.60 * cellSizeOcc))) * saturate((cellSizeOcc - 0.50) / 0.65);
+                const float3 n2 = Ns * Ns;
+                dOp *= (1.0 - selfNorm * lerp(0.55, 1.0, n2));
+            }
+            va = dot(d2, dOp);
+        }
+
+        float3 cRad = gCur.rgb;
+        if (dirMode > 1.5)
+        {
+            cRad = SpecSixToward(level, X, mipCol, dir);
+            if (edge < 1.0)
+                cRad = lerp(SpecSixToward(level + 1, X, mipCol1, dir), cRad, edge);
+        }
+        else if (dirMode > 0.5)
+        {
+            float3 gl = SpecSampleL1(level, X, mipCol);
+            if (edge < 1.0)
+                gl = lerp(SpecSampleL1(level + 1, X, mipCol1), gl, edge);
+            cRad *= max(1.0 - dot(gl, dir), 0.0);
+        }
+
+        const float baseStep = diamOcc * 0.55;
+        const float step = max(diamOcc, cellSizeOcc) * 0.55;
+        if (step > baseStep * 1.01 && va > 1e-4)
+        {
+            const float stepRatio = min(step / max(baseStep, 1e-4), 4.0);
+            va = 1.0 - pow(max(1.0 - saturate(va), 1e-4), stepRatio);
+        }
+        const float planeClear = surface
+            ? saturate((dot(X - Ps, Ns) - 0.35 * cellSizeOcc) / max(0.65 * cellSizeOcc, 0.15))
+            : 1.0;
+        const float alphaStep = saturate(va * planeClear);
+        const float meanA = max(gCur.a, 0.0);
+        const float3 surfRad = cRad * (smoothstep(0.005, 0.04, meanA) / max(meanA, 0.04));
+        light += (1.0 - blocked) * alphaStep * min(surfRad, 16.0);
+        blocked += (1.0 - blocked) * alphaStep;
+        d += step;
+    }
+    return float4(light, saturate(blocked));
+}
+
+[numthreads(8, 8, 1)]
+void voxSpec(uint3 id : SV_DispatchThreadID)
+{
+    const uint vw = (uint)voxExtraCfg.z;
+    const uint vh = (uint)voxExtraCfg.w;
+    if (id.x >= vw || id.y >= vh)
+        return;
+    const int2 fullLim = int2(screenSize) - 1;
+    const int2 baseP = int2(id.xy) * 2;
+    int3 pick = int3(-1, -1, 0);
+    int pickSub = 0;
+    float bestScore = -1.0;
+    [unroll] for (int oy = 0; oy < 2; oy++)
+        [unroll] for (int ox = 0; ox < 2; ox++)
+        {
+            const int3 q = int3(min(baseP + int2(ox, oy), fullLim), 0);
+            bool physQ, tpQ;
+            const float4 kq = LoadK(q, physQ, tpQ);
+            const float km = max(kq.r, max(kq.g, kq.b));
+            if (km <= 0.0)
+                continue;
+            const float4 rq = reflDir.Load(q);
+            const bool isF = rq.w >= 1.5;
+            const float above = isF ? (rq.w - 2.0) : rq.w;
+            if (above <= 0.0 || (nearestOnly > 0.5 && !isF))
+                continue;
+            const float score = km + (isF ? 0.5 : 0.0);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                pick = q;
+                pickSub = oy * 2 + ox;
+            }
+        }
+    if (pick.x < 0 || voxSpecCfg.y <= 0.5)
+    {
+        outHit[id.xy] = float4(0, 0, 0, -1);
+        return;
+    }
+    bool physP, tpP;
+    const float4 kr = LoadK(pick, physP, tpP);
+    const float4 rd = reflDir.Load(pick);
+    const bool first = rd.w >= 1.5;
+    const float rough = saturate(kr.a);
+    const float4 h = hitTex.Load(pick);
+    const float metaDist = ssrExtra.z > 0.5 ? histMetaTex.Load(pick).w : distTex.Load(pick);
+    const bool isGeomHit = metaDist <= 1.5;
+    if (isGeomHit && h.a * min(strength, 1.0) >= 0.97)
+    {
+        outHit[id.xy] = float4(0, 0, 0, -1);
+        return;
+    }
+    const float nearZ = F(7).z;
+    const float zP = first ? 0.0 : hiz.Load(pick);
+    if (!first && (zP <= 0.0 || nearZ <= 0.0))
+    {
+        outHit[id.xy] = float4(0, 0, 0, -1);
+        return;
+    }
+    const float3 eye = float3(boxH[0].w, boxH[1].w, boxH[2].w);
+    const float3 R = normalize(rd.xyz + 1e-6);
+    float3 H = 0.0;
+    if (!first)
+    {
+        const float wP = nearZ / zP;
+        const float3 s3 = float3((pick.xy + 0.5) / screenSize * wP, wP);
+        H = s3.x * boxH[0].xyz + s3.y * boxH[1].xyz + s3.z * boxH[2].xyz + boxH[3].xyz;
+        if (envHeader.x > 0.5)
+        {
+            [unroll] for (int s = 1; s < 6; s++)
+            {
+                if (slotProbe[s].w < 1.5)
+                    continue;
+                float rw = 0.0, rt = 0.0;
+                const float2 cs = float2(cos(slotBox[s].w), sin(slotBox[s].w));
+                BoxProjectHit(rd.xyz, H, slotBox[s].xyz, cs, slotExt[s].xyz, slotProbe[s].xyz, 1.0, 1.0, rw, rt);
+                if (rw >= 0.98)
+                {
+                    outHit[id.xy] = float4(0, 0, 0, -1);
+                    return;
+                }
+            }
+        }
+    }
+    else if (envHeader.x > 0.5)
+    {
+        [unroll] for (int s = 1; s < 6; s++)
+        {
+            if (slotProbe[s].w < 1.5)
+                continue;
+            float rw = 0.0, rt = 0.0;
+            const float2 cs = float2(cos(slotBox[s].w), sin(slotBox[s].w));
+            BoxProjectHit(rd.xyz, 0.0, slotBox[s].xyz, cs, slotExt[s].xyz, slotProbe[s].xyz, 1.0, 1.0, rw, rt);
+            if (rw >= 0.98)
+            {
+                outHit[id.xy] = float4(0, 0, 0, -1);
+                return;
+            }
+        }
+    }
+    float3 Ps, O, Ns;
+    float start;
+    bool surface;
+    if (first)
+    {
+        const float2 uvp = (pick.xy + 0.5) / screenSize;
+        const float3 sDir = normalize(uvp.x * boxH[0].xyz + uvp.y * boxH[1].xyz + boxH[2].xyz + 1e-6);
+        Ps = eye + sDir * 0.35;
+        O = Ps;
+        Ns = R;
+        start = max(1.8 * voxSpecCfg.x, 0.45);
+        surface = false;
+    }
+    else
+    {
+        Ps = eye + H;
+        const float3 V = dot(H, H) > 1e-8 ? normalize(-H) : -R;
+        Ns = dot(R + V, R + V) > 1e-5 ? normalize(R + V) : R;
+        const float lvs = SpecLocalVoxelSize(Ps, eye);
+        O = Ps + Ns * (1.20 * lvs);
+        start = 1.45 * lvs;
+        surface = true;
+    }
+    const float4 vc = SpecConeTrace(O, R, rough, start, voxSpecCfg.y, surface, Ps, Ns, eye);
+    outHit[id.xy] = float4(vc.rgb, (float)pickSub * 2.0 + saturate(vc.a));
+}
+
+// 4-tap depth/direction-aware bilateral upsample from half-res voxSpecTex.
+bool SampleVoxSpec(int3 p, float3 rNorm, float wP, bool first, float rough, out float3 outRadG, out float outBlocked)
+{
+    outRadG = 0.0;
+    outBlocked = 0.0;
+    if (voxSpecCfg.y <= 0.5)
+        return false;
+    const int2 vMax = int2((int)voxExtraCfg.z - 1, (int)voxExtraCfg.w - 1);
+    const float2 vc = (float2(p.xy) + 0.5) * 0.5 - 0.5;
+    const int2 v0 = clamp((int2)floor(vc), 0, vMax);
+    const float2 vf = saturate(vc - float2(v0));
+    const float nearZ = F(7).z;
+    const int2 fullLim = int2(screenSize) - 1;
+    const float dirPow = lerp(24.0, 4.0, saturate(rough * 2.5));
+    float3 sumRgb = 0.0;
+    float sumA = 0.0;
+    float sumW = 0.0;
+    float3 bestRgb = 0.0;
+    float bestA = 0.0;
+    float bestSim = -1.0;
+    [unroll] for (int oy = 0; oy < 2; oy++)
+        [unroll] for (int ox = 0; ox < 2; ox++)
+        {
+            const int2 vq = min(v0 + int2(ox, oy), vMax);
+            const float4 vs = voxSpecTex.Load(int3(vq, 0));
+            if (vs.a < 0.0)
+                continue;
+            const int subIdx = clamp((int)floor(vs.a * 0.5 + 0.25), 0, 3);
+            const float tapBlocked = saturate(vs.a - (float)subIdx * 2.0);
+            const int2 fq = min(vq * 2 + int2(subIdx & 1, subIdx >> 1), fullLim);
+            const float3 rq = normalize(reflDir.Load(int3(fq, 0)).xyz + 1e-6);
+            const float dSim = saturate(dot(rNorm, rq));
+            const float wBil = (ox ? vf.x : (1.0 - vf.x)) * (oy ? vf.y : (1.0 - vf.y));
+            float w = wBil * pow(dSim, dirPow);
+            if (!first && wP > 0.0 && nearZ > 0.0)
+            {
+                const float zq = hiz.Load(int3(fq, 0));
+                if (zq > 0.0)
+                    w *= exp(-abs(nearZ / zq - wP) / (0.04 * wP + 0.08));
+                else
+                    w *= 0.05;
+            }
+            if (dSim > bestSim)
+            {
+                bestSim = dSim;
+                bestRgb = vs.rgb;
+                bestA = tapBlocked;
+            }
+            sumRgb += vs.rgb * w;
+            sumA += tapBlocked * w;
+            sumW += w;
+        }
+    if (sumW > 1e-4)
+    {
+        outRadG = max(sumRgb / sumW, 0.0);
+        outBlocked = saturate(sumA / sumW);
+        return true;
+    }
+    if (bestSim >= 0.0)
+    {
+        outRadG = max(bestRgb, 0.0);
+        outBlocked = saturate(bestA);
+        return true;
+    }
+    return false;
+}
+
+float3 OutdoorGroundDir(float3 rDir, float3 H, float3 cProbe)
+{
+    if (voxExtraCfg.x < 0.5)
+        return rDir;
+    const float3 r = normalize(rDir);
+    if (r.z >= -1e-3)
+        return rDir;
+    const float hP = H.z - voxExtraCfg.y;
+    if (hP <= 0.05 || hP >= 40.0)
+        return rDir;
+    const float wG = smoothstep(0.0, -0.06, r.z);
+    const float tG = min(hP / (-r.z), 250.0);
+    return normalize(lerp(r, normalize(H + r * tG - cProbe), wG));
+}
+
 // Macro sky visibility (separate from forward-pass micro Lagarde AO):
 // - World (!first): local GI occlusion share & bounce from giTex.
 // - 1P weapon (first): directional 6-axis camera GI probe (camGiTex texels 1..6) + eye roof cover (texel 7.x).
@@ -774,6 +1209,17 @@ float4 ps(float4 position : SV_Position) : SV_Target
     float skyVis = 1.0;
     float3 giBounceG = 0.0;
     EvalMacroSky(p, rd.xyz, rough, first, specOccMode, skyVis, giBounceG);
+    const float3 rNorm = normalize(rd.xyz + 1e-6);
+    const float wPNow = (!first && zP > 0 && F(7).z > 0) ? (F(7).z / zP) : 0.0;
+    float3 voxRadG = 0.0;
+    float voxBlocked = 0.0;
+    const bool hasVox = SampleVoxSpec(p, rNorm, wPNow, first, rough, voxRadG, voxBlocked);
+    const float hemiVis = hasVox ? lerp(1.0, skyVis, smoothstep(0.20, 0.68, rough)) : skyVis;
+    const float T_vox = hasVox ? (1.0 - voxBlocked) : 1.0;
+    const float3 outDir = (!first && envHeader.x > 0.5 && slotProbe[0].w > 0.5)
+        ? OutdoorGroundDir(rd.xyz, H, slotProbe[0].xyz)
+        : OutdoorGroundDir(rd.xyz, H, 0.0);
+    const float3 fallbackDir = (envHeader.x < 0.5 && m < -7.5 && boxStrength >= 0.002) ? cubeDir : outDir;
     float3 cubeTarget = cubeFwd;
     float roomWeight = 0.0;
     int bestRoom = -1;
@@ -800,7 +1246,7 @@ float4 ps(float4 position : SV_Position) : SV_Target
                 bestDir = d;
             }
         }
-        const float3 baseCol = slotProbe[0].w > 0.5 ? max(cubePool.SampleLevel(linearClamp, float4(rd.xyz, 0.0), rough * 6.0).rgb, 0) : cubeFwd;
+        const float3 baseCol = slotProbe[0].w > 0.5 ? max(cubePool.SampleLevel(linearClamp, float4(outDir, 0.0), rough * 6.0).rgb, 0) : cubeFwd;
         if (bestRoom > 0)
         {
             if (envHeader.y > 0.5)
@@ -820,13 +1266,17 @@ float4 ps(float4 position : SV_Position) : SV_Target
     if (truePbr)
     {
         // True PBR v2: forward pass already multiplied env cube by BRDF * microSpecOcc * horiz (stored in kr.rgb) and used linear HDR hdrCube.
-        // Apply macro sky occlusion to BOTH outdoor hdrCube AND skyScreen (outDist = 2.0) before compositing room probe and near geom SSR.
+        // Hybrid outdoor chain: near geom SSR -> voxel specular cone (parallax + directional sky occlusion) -> skyScreen / hdrCube.
         const float3 cubeFwdHDR = max(hdrCube.SampleLevel(linearClamp, cubeDir, rough * 6.0).rgb, 0);
         const float3 baseCubeHDR = (!first && envHeader.x > 0.5 && slotProbe[0].w > 0.5)
-            ? max(hdrCubePool.SampleLevel(linearClamp, float4(rd.xyz, 0.0), rough * 6.0).rgb, 0) : cubeFwdHDR;
+            ? max(hdrCubePool.SampleLevel(linearClamp, float4(outDir, 0.0), rough * 6.0).rgb, 0)
+            : max(hdrCube.SampleLevel(linearClamp, fallbackDir, rough * 6.0).rgb, 0);
         const float3 ssrVal = h.a > 1e-4 ? SsrFromKaris(h.rgb / h.a) : 0.0;
         const float3 outdoorInfLin = lerp(pow(baseCubeHDR, 2.2), pow(max(ssrVal, 0.0), 2.2), wSky);
-        const float3 outdoorOccLin = outdoorInfLin * skyVis + pow(max(giBounceG, 0.0), 2.2) * (1.0 - skyVis) * 0.45;
+        const float3 giBounceLin = pow(max(giBounceG, 0.0), 2.2);
+        const float3 outdoorOccLin = hasVox
+            ? (pow(voxRadG, 2.2) + T_vox * (outdoorInfLin * hemiVis + giBounceLin * (1.0 - hemiVis) * 0.45))
+            : (outdoorInfLin * skyVis + giBounceLin * (1.0 - skyVis) * 0.45);
         float3 farLin = outdoorOccLin;
         if (envHeader.x > 0.5 && bestRoom > 0)
         {
@@ -846,10 +1296,12 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const bool asB = first && !physical ? firstMode > 1.5 : lightFree > 0.5;
     if (!asB)
     {
-        const float3 targetCube = envHeader.x > 0.5 ? cubeTarget : cubeFwd;
+        const float3 targetCube = envHeader.x > 0.5 ? cubeTarget : max(cube.SampleLevel(linearClamp, fallbackDir, rough * 6.0).rgb, 0);
         const float3 ssrVal0 = h.a > 1e-4 ? h.rgb / h.a : 0.0;
-        const float3 outdoorInf0 = lerp(targetCube, ssrVal0, wSky) * specOcc;
-        const float3 far0 = bestRoom > 0 ? lerp(outdoorInf0, targetCube, bestW) : outdoorInf0;
+        const float3 outdoorInf0 = lerp(targetCube, ssrVal0, wSky);
+        const float3 voxCube0 = 1.0 - exp(-0.5 * max(encScale, 0.01) * voxRadG);
+        const float3 outdoorOcc0 = hasVox ? (voxCube0 + T_vox * outdoorInf0 * hemiVis) : (outdoorInf0 * specOcc);
+        const float3 far0 = bestRoom > 0 ? lerp(outdoorOcc0, targetCube, bestW) : outdoorOcc0;
         const float3 final0 = lerp(far0, ssrVal0, wGeom);
         return float4(max((final0 - cubeFwd) * kr.rgb, -kr.rgb * cubeFwd), 0);
     }
@@ -869,8 +1321,9 @@ float4 ps(float4 position : SV_Position) : SV_Target
     }
     const float3 cubeScene = -2 * log(max(1 - cubeTarget, 0.004)) / max(encScale, 0.01);
     const float3 ssrValB = h.a > 1e-4 ? h.rgb / h.a : 0.0;
-    const float3 outdoorInfB = lerp(cubeScene * dark, ssrValB, wSky) * specOcc;
-    const float3 farB = bestRoom > 0 ? lerp(outdoorInfB, cubeScene * dark, bestW) : outdoorInfB;
+    const float3 outdoorInfB = lerp(cubeScene * dark, ssrValB, wSky);
+    const float3 outdoorOccB = hasVox ? (voxRadG + T_vox * outdoorInfB * hemiVis) : (outdoorInfB * specOcc);
+    const float3 farB = bestRoom > 0 ? lerp(outdoorOccB, cubeScene * dark, bestW) : outdoorOccB;
     const float3 all = reflectance * lerp(farB, ssrValB, wGeom);
     return float4(max(all - kr.rgb * cubeFwd, -kr.rgb * cubeFwd), 0);
 }

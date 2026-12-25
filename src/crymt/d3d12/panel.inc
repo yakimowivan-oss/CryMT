@@ -519,6 +519,9 @@
             {3, "Контактная резкость бокса|Box contact hardening", 0, 1, 1, true, onOff, 0, nullptr,
              [] { return g_giControl.envContact != 0 ? 1 : 0; }, [] { return 1; },
              [](int v) { g_giControl.envContact = v ? 1 : 0; }, true, nullptr},
+            {3, "Параллакс земли (улица, R.z<0)|Ground parallax (outdoor, R.z<0)", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return EnvGround(); }, [] { return EnvGroundBase(); },
+             [](int v) { g_giControl.envGround = v ? 1 : 0; }, true, nullptr},
             // The objects' view distance in the cube in a room (CryMT.cpp EnvCubeViewDistSet): the engine's recursive passes
             // show a prop to 10 % of its own distance (the stand's far wall tiles missing in the cube).
             {3, "Дальность объектов в кубкарте (в помещении)|Objects' distance in the cube (indoors)", 0, 4, 1, false, cubeRoomDist, 0, nullptr,
@@ -532,6 +535,9 @@
              [] { return MatSsrBase(); }, [](int v) { g_giControl.matSsr = v; }, true, nullptr},
             {3, "SSR на оружии|SSR on the weapon", 0, 2, 1, true, matSsrWeapon, 0, nullptr, [] { return MatSsrWeapon(); },
              [] { return MatSsrWeaponBase(); }, [](int v) { g_giControl.matSsrWeapon = v; }, true, nullptr},
+            {3, "Воксельные отражения (конус)|Voxel cone reflections", 0, 1, 1, true, onOff, 0, nullptr,
+             [] { return MatSsrVoxel(); }, [] { return MatSsrVoxelBase(); },
+             [](int v) { g_giControl.matSsrVoxel = v ? 1 : 0; }, true, nullptr},
             {3, "Сила SSR материалов|Materials SSR strength", 0, 8, 1, false, nullptr, 0.25f, "x%.2f",
              [] { return std::min(std::max((MatSsrStrength() + 12) / 25, 0), 8); }, [] { return std::min(std::max((MatSsrStrengthBase() + 12) / 25, 0), 8); },
              [](int v) { g_giControl.matSsrStrength = v * 25; }, true, nullptr},
