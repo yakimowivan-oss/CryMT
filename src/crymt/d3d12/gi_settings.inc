@@ -219,7 +219,7 @@
         int waterFluidDamp = 1;            // CRYMT_WATERFLUID_DAMP: wave damping (0 long, 1 normal, 2 fast)
         bool waterFluidMesh = true;        // CRYMT_WATERFLUID_MESH: dense 448x640 radial ocean mesh (1 on, 0 off)
         int riverStyle = 1;                // CRYMT_RIVER_STYLE: 0 vanilla (author), 1 balanced (default), 2 ocean (turquoise)
-        bool ssms = true;                  // CRYMT_SSMS: Screen Space Multiple Scattering (1 on, 0 off)
+        bool ssms = false;                 // CRYMT_SSMS: Screen Space Multiple Scattering (1 on, 0 off; default 0)
         float ssmsStrength = 0.75f;        // CRYMT_SSMS_STRENGTH: SSMS intensity (percent 10..200 -> 0.1..2.0)
         float ssmsRadius = 0.75f;          // CRYMT_SSMS_RADIUS: SSMS pyramid diffusion radius blend (percent 30..95 -> 0.3..0.95)
         float particleCell = 1.5f;         // CRYMT_GI_PARTICLECELL: their coarse occlusion volume's cell (m; 64 x 64 x 32 cells)
@@ -448,7 +448,8 @@
                 v.waterFluidMesh = _wtoi(text) != 0;
             if (GetEnvironmentVariableW(L"CRYMT_RIVER_STYLE", text, 32))
                 v.riverStyle = std::min(std::max(_wtoi(text), 0), 2);
-            v.ssms = !(GetEnvironmentVariableW(L"CRYMT_SSMS", text, 32) && _wtoi(text) == 0);
+            if (GetEnvironmentVariableW(L"CRYMT_SSMS", text, 32))
+                v.ssms = _wtoi(text) != 0;
             if (GetEnvironmentVariableW(L"CRYMT_SSMS_STRENGTH", text, 32))
                 v.ssmsStrength = std::min(std::max(_wtof(text), 10.0), 200.0) / 100.0;
             if (GetEnvironmentVariableW(L"CRYMT_SSMS_RADIUS", text, 32))
