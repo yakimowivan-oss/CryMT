@@ -113,6 +113,7 @@
                                            // 1.0 until 2026-11-14 (at 1.5 the loop through the screen's colour once lit
                                            // closed rooms by itself, before the probes' fixes); 1.5: the user's +50%
         float gtaoRadius = 0.5f;          // CRYMT_GI_GTAORADIUS, metres
+        float gtao1pRadius = 0.032f;      // CRYMT_GI_GTAO1PRADIUS, metres (1P weapon cavity GTAO)
         bool contactShadows = true;        // CRYMT_CONTACTSHADOWS=0: no screen-space contact shadows in the sun's shadow mask
         float contactLength = 0.35f;       // CRYMT_CONTACTLENGTH: the march's length at 10 m (metres; scales with distance)
         bool contactFoliage = true;        // CRYMT_CONTACTFOLIAGE=0: foliage (the z-prepass mask) casts no contact shadows (default on since 2026-11-10, the user)
@@ -330,6 +331,7 @@
             v.replaceSsao = !(GetEnvironmentVariableW(L"CRYMT_GI_SSAO", text, 32) && wcscmp(text, L"0") != 0);
             read(L"CRYMT_GI_GTAO", v.gtao);
             read(L"CRYMT_GI_GTAORADIUS", v.gtaoRadius);
+            read(L"CRYMT_GI_GTAO1PRADIUS", v.gtao1pRadius);
             v.contactShadows = !(GetEnvironmentVariableW(L"CRYMT_CONTACTSHADOWS", text, 32) && wcscmp(text, L"0") == 0);
             read(L"CRYMT_CONTACTLENGTH", v.contactLength);
             v.contactFoliage = !(GetEnvironmentVariableW(L"CRYMT_CONTACTFOLIAGE", text, 32) && wcscmp(text, L"0") == 0);

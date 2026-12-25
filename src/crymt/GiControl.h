@@ -113,6 +113,8 @@ struct GiControl
     std::atomic<int> giHistRange{-1}; // the GI filter's history by the distances around 1 / 0; -1 as set (CRYMT_GI_HISTRANGE)
     std::atomic<int> gtaoRange{1};    // GTAO's history kept where its distance is among those around (the jitter's edges) 1 / 0
     std::atomic<int> gtaoClamp{-1};   // GTAO's history clamp, the current's spread x 0.1 (crymt_gictl gtaoclamp; -1: 15)
+    std::atomic<int> gtao1pRadius{-1}; // 1P GTAO radius in mm (crymt_gictl gtao1pradius; -1: CRYMT_GI_GTAO1PRADIUS = 32 mm)
+    std::atomic<int> gtao1pStr{-1};    // 1P GTAO output strength, percent (crymt_gictl gtao1pstr; -1: 95)
     std::atomic<int> gtaoTod{1};   // ... its strength times the level's SSAO amount 1 / 0 (A/B)
     std::atomic<float> todSsao{-1.0f}; // the time of day's "SSAO amount multiplier" now (main, TodSsaoMultiplier), -1 unknown
     std::atomic<int> foliageGi{-1}, foliageBounce{-1}, foliageScatter{-1}; // leaves: the GI's occlusion / bounce / scattering x 100; -1 as set

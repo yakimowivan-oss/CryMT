@@ -276,6 +276,10 @@ void ApplyGiCtlCommand(const char* name, float value)
         g_giControl.gtaoRange = v ? 1 : 0, keepGi = true;
     else if (_stricmp(name, "gtaoclamp") == 0) // GTAO's history clamp: the spread x 0.1
         g_giControl.gtaoClamp = std::min(std::max(v, 1), 200), keepGi = true;
+    else if (_stricmp(name, "gtao1pradius") == 0) // 1P GTAO cavity radius in mm (10..250, -1 default/env)
+        g_giControl.gtao1pRadius = v < 0 ? -1 : std::min(std::max(v, 10), 250), keepGi = true;
+    else if (_stricmp(name, "gtao1pstr") == 0) // 1P GTAO output strength, percent (0..150, -1 default 95)
+        g_giControl.gtao1pStr = v < 0 ? -1 : std::min(std::max(v, 0), 150), keepGi = true;
     else if (_stricmp(name, "aopreset") == 0) // the vegetation's AO: 0 the defaults, 1 as 1a94729 (GiControl.h ApplyAoPreset)
         ApplyAoPreset(v), keepGi = true;
     else if (_stricmp(name, "leafcrown") == 0) // leaves' occlusion as the SSAO's: radius x 0.1 GTAO's, 0 GTAO's horizons

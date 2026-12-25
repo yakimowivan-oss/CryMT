@@ -2306,8 +2306,8 @@ void gtao(uint3 id : SV_DispatchThreadID)
         float3 N = cr * rsqrt(len2);
         if (dot(N, P) > 0)
             N = -N;
-        float gR = 0.05;
-        float2 gRUv = min(gR / (P.z * invProj) * 0.5, 0.035);
+        float gR = radius > 0 ? radius : 0.032;
+        float2 gRUv = min(gR / (P.z * invProj) * 0.5, 0.025);
         float radiusPx = length(gRUv * fullSize);
         if (radiusPx < 2)
         {
@@ -2363,7 +2363,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
             float sinN = sin(n);
             vis += pnLen * ((cosN + 2 * h0 * sinN - cos(2 * h0 - n)) + (cosN + 2 * h1 * sinN - cos(2 * h1 - n))) * 0.25;
         }
-        distOut[id.xy] = saturate(1 - vis / 2) * 0.85;
+        distOut[id.xy] = saturate(1 - vis / 2) * (bounce >= 0 ? bounce : 0.95);
         return;
     }
     float3 P = ViewPosAt(uv, d0);
@@ -2536,7 +2536,7 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
                 if (d <= 0 || d >= kWeaponDepth)
                     continue;
                 float zp = depthParams.y / (d * 10.0 + depthParams.x);
-                float w = exp(-abs(zp - zc) / (0.02 * zc + 0.05));
+                float w = exp(-abs(zp - zc) / (0.015 * zc + 0.015));
                 sum += srcTex.Load(int3(t, 0)).x * w;
                 weights += w;
             }
@@ -2677,7 +2677,7 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
                     continue;
                 float tz = depthParams.y / (td * 10.0 + depthParams.x);
                 float bil = (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y);
-                float w = bil * (exp(-abs(tz - z) / (0.02 * z + 0.05)) + 1e-3);
+                float w = bil * (exp(-abs(tz - z) / (0.015 * z + 0.015)) + 1e-3);
                 sum += srcTex.Load(int3(t, 0)).x * w;
                 weights += w;
             }

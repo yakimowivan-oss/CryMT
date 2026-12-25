@@ -809,7 +809,14 @@ static bool MicroShadowOn() { return MicroShadowMode() > 0; }
                                                                 16384 * std::min(std::max(GtaoFarFrom(), 0), 127) +
                                                                 2097152 * std::max((GrassOcclusion() + 12) / 25, 0));
                 m_list->SetComputeRoot32BitConstants(0, 1, &leafBits, 33);
+                const int r1pMm = g_giControl.gtao1pRadius.load();
+                const float gtao1pR = std::min(std::max(r1pMm > 0 ? r1pMm * 0.001f : s.gtao1pRadius, 0.01f), 0.25f);
+                const int s1pPct = g_giControl.gtao1pStr.load();
+                const float gtao1pS = std::min(std::max(s1pPct >= 0 ? s1pPct * 0.01f : 0.95f, 0.0f), 1.5f);
+                const float gtao1p[2] = {gtao1pR, gtao1pS};
+                m_list->SetComputeRoot32BitConstants(0, 2, gtao1p, 8); // radius (c[8]) / bounce (c[9]) unused in gtao -> 1P radius & strength
                 m_list->Dispatch((aoW + 7) / 8, (aoH + 7) / 8, 1);
+                m_list->SetComputeRoot32BitConstants(0, 2, &c[8], 8); // restore m_objMvShutter & m_bendScale for gtaoBlur
                 m_list->SetComputeRoot32BitConstants(0, 1, &c[33], 33); // the strength again for the passes after
                 D3D12_RESOURCE_BARRIER rawToRead = Transition(m_aoRaw, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 m_list->ResourceBarrier(1, &rawToRead);
