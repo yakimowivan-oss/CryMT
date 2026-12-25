@@ -287,6 +287,58 @@ pixout GlassPS(vert2FragGeneral IN)
 #endif
 
 )";
+const char* const kGlassFrostedDecl = R"(// CryMT: depth-aware frosted refraction blur (12-tap rotated Vogel disk) and Beer-Lambert absorption for Glass.cfx (%REFRACTION_MAP).
+// Uses only Glass.cfx's existing envMapSamplerRefr ($SceneTarget) and sceneDepthSamplerAO_ ($ZTarget): 0 extra samplers/SRVs.
+#ifndef CRYMT_GLASS_FROSTED_DECL
+#define CRYMT_GLASS_FROSTED_DECL
+#if D3D10
+half3 CryMT_GlassFrosted(sampler2D refrSamp, sampler2D depthSamp,
+                         float2 baseUV, float2 refrUV, float glassZ, float screenW, float2 bumpXY,
+                         float frostedAmt, float frostedRange, half3 diffRGB, half tintAmnt,
+                         float2 screenSize, float2 nearFarYZ, float isNearest)
+{
+  float bgZ = tex2Dlod(depthSamp, float4(refrUV, 0, 0)).r * nearFarYZ.x;
+  if (bgZ < glassZ)
+  {
+    refrUV = clamp(baseUV, 0.001, 0.999);
+    bgZ = tex2Dlod(depthSamp, float4(refrUV, 0, 0)).r * nearFarYZ.x;
+  }
+  float thickness = max(bgZ - glassZ, 0.0);
+  if (isNearest > 0.5)
+    thickness /= max(nearFarYZ.y, 1e-4); // CommonZPass.cfi scales %_RT_NEAREST ZTarget by NearFarClipDist.z (see Methagen.cfx)
+  float depthRange = max(frostedRange, 0.01);
+  float depthFac = saturate(thickness / depthRange);
+  float fAmt = saturate(frostedAmt);
+  float radUV = fAmt * lerp(0.35, 1.0, depthFac) * clamp(0.012 / max(screenW, 0.15), 0.002, 0.016);
+  float aspectFix = clamp(screenSize.y / max(screenSize.x, 1.0), 0.25, 1.0);
+  // Continuous surface-normal phase rotation (no screen-pixel floor() discontinuity -> zero shimmer under DLAA/TAA jitter and zero stipple noise).
+  float rot = bumpXY.x * 2.1 + bumpXY.y * 3.4;
+
+  float3 blurSum = tex2Dlod(refrSamp, float4(refrUV, 0, 0)).xyz;
+  float wSum = 1.0;
+  [unroll] for (int k = 0; k < 12; k++)
+  {
+    float rNorm2 = (k + 0.5) * (1.0 / 12.0);
+    float rNorm = sqrt(rNorm2);
+    float theta = k * 2.39996323 + rot;
+    float2 tapUV = clamp(refrUV + float2(cos(theta) * aspectFix, sin(theta)) * (radUV * rNorm), 0.001, 0.999);
+    float tapZ = tex2Dlod(depthSamp, float4(tapUV, 0, 0)).r * nearFarYZ.x;
+    float tapW = (tapZ < glassZ) ? 0.0 : (1.0 - 0.40 * rNorm2);
+    blurSum += tex2Dlod(refrSamp, float4(tapUV, 0, 0)).xyz * tapW;
+    wSum += tapW;
+  }
+  float3 blurred = blurSum / wSum;
+
+  // Beer-Lambert absorption over [0 .. FrostedDepthRange], respecting TintAmount=0 -> zero absorption.
+  float3 absorb = (1.0 - saturate((float3)diffRGB)) * saturate((float)tintAmnt) * 1.8;
+  float3 beerTint = exp(-depthFac * absorb);
+  float3 sharpTint = saturate((float3)diffRGB + (1.0 - (float)tintAmnt));
+  return (half3)(blurred * lerp(sharpTint, beerTint, fAmt));
+}
+#endif
+#endif
+
+)";
 const char* const kParticleMask = R"(// CryMT: the particles' pixels in DLSS's bias mask (see the back end).
 #if D3D10
 struct pixout_crymask
@@ -7186,16 +7238,90 @@ std::wstring InstallGi()
                     Replace(waterVols, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
                             std::string(kWaterVolsMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
                     // Glass (Glass.cfx): isolate from background screen-space AO/shadows/GI, add 3D GI + voxel sun shadow (CryMT_PVolAt),
-                    // VisArea box projection + roughness mip LOD, %_RT_NEAREST depth-aware refraction, and reactive/bias mask.
+                    // VisArea box projection + roughness mip LOD, %_RT_NEAREST depth-aware frosted refraction blur, Beer-Lambert
+                    // absorption, and reactive/bias mask.
                     // Note: frag_custom_begin in Glass.cfx precedes #include "fragLib.cfi", so declare CRYMT_IS_GLASS + box/env helpers after VertexLib.cfi.
                     Replace(glass, "#include \"VertexLib.cfi\"\n",
                             std::string("#define CRYMT_IS_GLASS 1\n#include \"VertexLib.cfi\"\n") + kEnvSamplerDecl + kGiCoreDecl + kEnvBoxDecl + kPbrLite) &&
+                    Replace(glass,
+                            "sampler2D envMapSamplerRefr\n"
+                            "{\n"
+                            "  Texture = $SceneTarget;\n"
+                            "  MinFilter = POINT;\n"
+                            "  MagFilter = POINT;\n"
+                            "  MipFilter = POINT;  \n"
+                            "  AddressU = Clamp;\n"
+                            "  AddressV = Clamp;   \n"
+                            "};\n",
+                            std::string("sampler2D envMapSamplerRefr\n"
+                                        "{\n"
+                                        "  Texture = $SceneTarget;\n"
+                                        "  MinFilter = POINT;\n"
+                                        "  MagFilter = POINT;\n"
+                                        "  MipFilter = POINT;  \n"
+                                        "  AddressU = Clamp;\n"
+                                        "  AddressV = Clamp;   \n"
+                                        "};\n\n") + kGlassFrostedDecl) &&
+                    Replace(glass,
+                            "#if %GRADIENT_COLORING\n\n"
+                            "  float GradientMultiplier\n"
+                            "  <      \n"
+                            "    psregister = PS_REG_PM_5.x;\n"
+                            "    string UIName = \"Gradient multiplier\";      \n"
+                            "    string UIWidget = \"slider\";\n"
+                            "    float UIMin = 0.0;\n"
+                            "    float UIMax = 10.0;\n"
+                            "    float UIStep = 0.001;\n"
+                            "  > = 1.0;\n\n"
+                            "#endif\n",
+                            "#if %GRADIENT_COLORING\n\n"
+                            "  float GradientMultiplier\n"
+                            "  <      \n"
+                            "    psregister = PS_REG_PM_5.x;\n"
+                            "    string UIName = \"Gradient multiplier\";      \n"
+                            "    string UIWidget = \"slider\";\n"
+                            "    float UIMin = 0.0;\n"
+                            "    float UIMax = 10.0;\n"
+                            "    float UIStep = 0.001;\n"
+                            "  > = 1.0;\n\n"
+                            "#endif\n\n"
+                            "#if %REFRACTION_MAP\n\n"
+                            "  float FrostedAmount\n"
+                            "  <\n"
+                            "    psregister = PS_REG_PM_5.y;\n"
+                            "    string UIHelp = \"Set amount of frosted refraction blur and translucent scattering\";\n"
+                            "    string UIName = \"Frosted amount\";\n"
+                            "    string UIWidget = \"slider\";\n"
+                            "    float UIMin = 0.0;\n"
+                            "    float UIMax = 1.0;\n"
+                            "    float UIStep = 0.01;\n"
+                            "  > = 0.0;\n\n"
+                            "  float FrostedDepthRange\n"
+                            "  <\n"
+                            "    psregister = PS_REG_PM_5.z;\n"
+                            "    string UIHelp = \"Set characteristic thickness in meters for frosted blur and absorption\";\n"
+                            "    string UIName = \"Frosted depth range\";\n"
+                            "    string UIWidget = \"slider\";\n"
+                            "    float UIMin = 0.01;\n"
+                            "    float UIMax = 2.0;\n"
+                            "    float UIStep = 0.01;\n"
+                            "  > = 0.15;\n\n"
+                            "#endif\n") &&
                     Replace(glass, "  pPass.cGlossMap = tex2D(glossMapSampler, pPass.IN.baseTC.xy);\n",
                             "  pPass.cGlossMap = tex2D(glossMapSampler, pPass.IN.baseTC.xy);\n"
                             "#if %GLOSS_MAP\n"
                             "  pPass.fSpecPow *= max(pPass.cGlossMap.w, 0.01);\n"
                             "#endif\n"
-                            "  half cryGlassLod = 6.0 * sqrt(sqrt(2.0 / (max(pPass.fSpecPow, 0.0) + 2.0)));\n") &&
+                            "  half cryGlassLod = 6.0 * sqrt(sqrt(2.0 / (max(pPass.fSpecPow, 0.0) + 2.0)));\n"
+                            "#if %REFRACTION_MAP\n"
+                            "#if D3D10\n"
+                            "  if (FrostedAmount > 0.001)\n"
+                            "  {\n"
+                            "    pPass.fSpecPow = lerp(pPass.fSpecPow, min(pPass.fSpecPow, 16.0), saturate(FrostedAmount) * 0.75);\n"
+                            "    cryGlassLod = max(cryGlassLod, saturate(FrostedAmount) * 3.5);\n"
+                            "  }\n"
+                            "#endif\n"
+                            "#endif\n") &&
                     Replace(glass, "        pPass.cEnvironment = GetEnvironmentCMap(envMapSamplerCUBE, pPass.vReflVec.xyz);    ",
                             "#if D3D10\n"
                             "        pPass.crymtBoxDir = CryMT_BoxDir(envMapSamplerCUBE, pPass.vReflVec.xyz, pPass.IN.vView.xyz);\n"
@@ -7215,17 +7341,61 @@ std::wstring InstallGi()
                     Replace(glass,
                             "  float2 refrNewst = (pPass.IN.screenProj.xy/pPass.IN.screenProj.w) + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl);\n"
                             "  \n"
-                            "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;",
+                            "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;\n"
+                            "                                \n"
+                            "  // Apply tint\n"
+                            "  pPass.pCustom.cRefraction *= saturate( pPass.cDiffuseMap.xyz + (1 - pPass.pCustom.fTintAmnt)) ;  ",
                             "  float2 cryBaseUV = pPass.IN.screenProj.xy / pPass.IN.screenProj.w;\n"
                             "  float2 refrNewst = clamp(cryBaseUV + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl), 0.001, 0.999);\n"
-                            "  float cryGlassDepth = pPass.IN.screenProj.w;\n"
+                            "  float glassZ = pPass.IN.screenProj.w;\n"
+                            "  float cryIsNearest = 0.0;\n"
                             "#if %_RT_NEAREST\n"
-                            "  cryGlassDepth *= PS_NearFarClipDist.z;\n"
+                            "  glassZ *= PS_NearFarClipDist.z;\n"
+                            "  cryIsNearest = 1.0;\n"
                             "#endif\n"
-                            "  float cryBgDepth = tex2D(sceneDepthSamplerAO_, refrNewst).r * PS_NearFarClipDist.y;\n"
-                            "  if (cryBgDepth < cryGlassDepth)\n"
-                            "    refrNewst = clamp(cryBaseUV, 0.001, 0.999);\n"
-                            "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;") &&
+                            "#if D3D10\n"
+                            "  [branch] if (FrostedAmount > 0.001)\n"
+                            "  {\n"
+                            "    pPass.pCustom.cRefraction = CryMT_GlassFrosted(\n"
+                            "        envMapSamplerRefr, sceneDepthSamplerAO_,\n"
+                            "        cryBaseUV, refrNewst, glassZ, pPass.IN.screenProj.w, pPass.cBumpMap.xy,\n"
+                            "        FrostedAmount, FrostedDepthRange, pPass.cDiffuseMap.xyz, pPass.pCustom.fTintAmnt,\n"
+                            "        PS_ScreenSize.xy, PS_NearFarClipDist.yz, cryIsNearest);\n"
+                            "  }\n"
+                            "  else\n"
+                            "#endif\n"
+                            "  {\n"
+                            "    float bgZ = tex2D(sceneDepthSamplerAO_, refrNewst).r * PS_NearFarClipDist.y;\n"
+                            "    if (bgZ < glassZ)\n"
+                            "      refrNewst = clamp(cryBaseUV, 0.001, 0.999);\n"
+                            "    pPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst).xyz;\n"
+                            "    pPass.pCustom.cRefraction *= saturate(pPass.cDiffuseMap.xyz + (1 - pPass.pCustom.fTintAmnt));\n"
+                            "  }") &&
+                    Replace(glass,
+                            "#elif %REFRACTION_MAP\n"
+                            "  pPass.fAlpha *= 0.5;\n"
+                            "#endif",
+                            "#elif %REFRACTION_MAP\n"
+                            "#if D3D10\n"
+                            "  pPass.fAlpha *= lerp(0.5, 1.0, saturate(FrostedAmount));\n"
+                            "#else\n"
+                            "  pPass.fAlpha *= 0.5;\n"
+                            "#endif\n"
+                            "#endif") &&
+                    Replace(glass,
+                            "  pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;  \n"
+                            "}",
+                            "#if %REFRACTION_MAP\n"
+                            "#if D3D10\n"
+                            "  [branch] if (FrostedAmount > 0.001)\n"
+                            "  {\n"
+                            "    half3 cryFrostedScatterTint = lerp(half3(1.0, 1.0, 1.0), saturate(pPass.cDiffuseMap.xyz), saturate(pPass.pCustom.fTintAmnt));\n"
+                            "    pPass.pCustom.cRefraction.xyz += (cAmbient.xyz + pPass.cDiffuseAcc.xyz * 0.35) * cryFrostedScatterTint * (FrostedAmount * 0.35);\n"
+                            "  }\n"
+                            "#endif\n"
+                            "#endif\n"
+                            "  pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;  \n"
+                            "}") &&
                     Replace(glass, "pixout GlassPS(vert2FragGeneral IN)\n", "pixout CryMT_GlassCore(vert2FragGeneral IN)\n") &&
                     Replace(glass, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
                             std::string(kGlassMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
@@ -7860,19 +8030,127 @@ std::wstring InstallGi()
         Replace(waterVolsL, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
                 std::string(kWaterVolsMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
         Replace(glassL,
+                "sampler2D envMapSamplerRefr\n"
+                "{\n"
+                "  Texture = $SceneTarget;\n"
+                "  MinFilter = POINT;\n"
+                "  MagFilter = POINT;\n"
+                "  MipFilter = POINT;  \n"
+                "  AddressU = Clamp;\n"
+                "  AddressV = Clamp;   \n"
+                "};\n",
+                std::string("sampler2D envMapSamplerRefr\n"
+                            "{\n"
+                            "  Texture = $SceneTarget;\n"
+                            "  MinFilter = POINT;\n"
+                            "  MagFilter = POINT;\n"
+                            "  MipFilter = POINT;  \n"
+                            "  AddressU = Clamp;\n"
+                            "  AddressV = Clamp;   \n"
+                            "};\n\n") + kGlassFrostedDecl) &&
+        Replace(glassL,
+                "#if %GRADIENT_COLORING\n\n"
+                "  float GradientMultiplier\n"
+                "  <      \n"
+                "    psregister = PS_REG_PM_5.x;\n"
+                "    string UIName = \"Gradient multiplier\";      \n"
+                "    string UIWidget = \"slider\";\n"
+                "    float UIMin = 0.0;\n"
+                "    float UIMax = 10.0;\n"
+                "    float UIStep = 0.001;\n"
+                "  > = 1.0;\n\n"
+                "#endif\n",
+                "#if %GRADIENT_COLORING\n\n"
+                "  float GradientMultiplier\n"
+                "  <      \n"
+                "    psregister = PS_REG_PM_5.x;\n"
+                "    string UIName = \"Gradient multiplier\";      \n"
+                "    string UIWidget = \"slider\";\n"
+                "    float UIMin = 0.0;\n"
+                "    float UIMax = 10.0;\n"
+                "    float UIStep = 0.001;\n"
+                "  > = 1.0;\n\n"
+                "#endif\n\n"
+                "#if %REFRACTION_MAP\n\n"
+                "  float FrostedAmount\n"
+                "  <\n"
+                "    psregister = PS_REG_PM_5.y;\n"
+                "    string UIHelp = \"Set amount of frosted refraction blur and translucent scattering\";\n"
+                "    string UIName = \"Frosted amount\";\n"
+                "    string UIWidget = \"slider\";\n"
+                "    float UIMin = 0.0;\n"
+                "    float UIMax = 1.0;\n"
+                "    float UIStep = 0.01;\n"
+                "  > = 0.0;\n\n"
+                "  float FrostedDepthRange\n"
+                "  <\n"
+                "    psregister = PS_REG_PM_5.z;\n"
+                "    string UIHelp = \"Set characteristic thickness in meters for frosted blur and absorption\";\n"
+                "    string UIName = \"Frosted depth range\";\n"
+                "    string UIWidget = \"slider\";\n"
+                "    float UIMin = 0.01;\n"
+                "    float UIMax = 2.0;\n"
+                "    float UIStep = 0.01;\n"
+                "  > = 0.15;\n\n"
+                "#endif\n") &&
+        Replace(glassL,
                 "  float2 refrNewst = (pPass.IN.screenProj.xy/pPass.IN.screenProj.w) + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl);\n"
                 "  \n"
-                "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;",
+                "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;\n"
+                "                                \n"
+                "  // Apply tint\n"
+                "  pPass.pCustom.cRefraction *= saturate( pPass.cDiffuseMap.xyz + (1 - pPass.pCustom.fTintAmnt)) ;  ",
                 "  float2 cryBaseUV = pPass.IN.screenProj.xy / pPass.IN.screenProj.w;\n"
                 "  float2 refrNewst = clamp(cryBaseUV + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl), 0.001, 0.999);\n"
-                "  float cryGlassDepth = pPass.IN.screenProj.w;\n"
+                "  float glassZ = pPass.IN.screenProj.w;\n"
+                "  float cryIsNearest = 0.0;\n"
                 "#if %_RT_NEAREST\n"
-                "  cryGlassDepth *= PS_NearFarClipDist.z;\n"
+                "  glassZ *= PS_NearFarClipDist.z;\n"
+                "  cryIsNearest = 1.0;\n"
                 "#endif\n"
-                "  float cryBgDepth = tex2D(sceneDepthSamplerAO_, refrNewst).r * PS_NearFarClipDist.y;\n"
-                "  if (cryBgDepth < cryGlassDepth)\n"
-                "    refrNewst = clamp(cryBaseUV, 0.001, 0.999);\n"
-                "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;") &&
+                "#if D3D10\n"
+                "  [branch] if (FrostedAmount > 0.001)\n"
+                "  {\n"
+                "    pPass.pCustom.cRefraction = CryMT_GlassFrosted(\n"
+                "        envMapSamplerRefr, sceneDepthSamplerAO_,\n"
+                "        cryBaseUV, refrNewst, glassZ, pPass.IN.screenProj.w, pPass.cBumpMap.xy,\n"
+                "        FrostedAmount, FrostedDepthRange, pPass.cDiffuseMap.xyz, pPass.pCustom.fTintAmnt,\n"
+                "        PS_ScreenSize.xy, PS_NearFarClipDist.yz, cryIsNearest);\n"
+                "  }\n"
+                "  else\n"
+                "#endif\n"
+                "  {\n"
+                "    float bgZ = tex2D(sceneDepthSamplerAO_, refrNewst).r * PS_NearFarClipDist.y;\n"
+                "    if (bgZ < glassZ)\n"
+                "      refrNewst = clamp(cryBaseUV, 0.001, 0.999);\n"
+                "    pPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst).xyz;\n"
+                "    pPass.pCustom.cRefraction *= saturate(pPass.cDiffuseMap.xyz + (1 - pPass.pCustom.fTintAmnt));\n"
+                "  }") &&
+        Replace(glassL,
+                "#elif %REFRACTION_MAP\n"
+                "  pPass.fAlpha *= 0.5;\n"
+                "#endif",
+                "#elif %REFRACTION_MAP\n"
+                "#if D3D10\n"
+                "  pPass.fAlpha *= lerp(0.5, 1.0, saturate(FrostedAmount));\n"
+                "#else\n"
+                "  pPass.fAlpha *= 0.5;\n"
+                "#endif\n"
+                "#endif") &&
+        Replace(glassL,
+                "  pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;  \n"
+                "}",
+                "#if %REFRACTION_MAP\n"
+                "#if D3D10\n"
+                "  [branch] if (FrostedAmount > 0.001)\n"
+                "  {\n"
+                "    half3 cryFrostedScatterTint = lerp(half3(1.0, 1.0, 1.0), saturate(pPass.cDiffuseMap.xyz), saturate(pPass.pCustom.fTintAmnt));\n"
+                "    pPass.pCustom.cRefraction.xyz += (cAmbient.xyz + pPass.cDiffuseAcc.xyz * 0.35) * cryFrostedScatterTint * (FrostedAmount * 0.35);\n"
+                "  }\n"
+                "#endif\n"
+                "#endif\n"
+                "  pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;  \n"
+                "}") &&
         Replace(glassL, "pixout GlassPS(vert2FragGeneral IN)\n", "pixout CryMT_GlassCore(vert2FragGeneral IN)\n") &&
         Replace(glassL, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
                 std::string(kGlassMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&

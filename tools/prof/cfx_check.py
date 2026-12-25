@@ -13,7 +13,7 @@ m = re.search(r'const char\* const ' + re.escape(name) + r' = R"\((.*?)\)";', sr
 if not m:
     sys.exit('no raw string ' + name)
 code = re.sub(r'(sampler(?:2D|3D|CUBE)\s+\w+)\s*=\s*sampler_state\s*\{.*?\};', r'\1;', m.group(1), flags=re.S)
-code = '#define D3D10 1\n#define half float\n#define half2 float2\n#define half3 float3\n#define half4 float4\n' + code
+code = '#define D3D10 1\n#define half float\n#define half2 float2\n#define half3 float3\n#define half4 float4\nsampler2D crymt_s0, crymt_s1;\n' + code
 code += '\nfloat4 crymt_test(float4 p : TEXCOORD0) : SV_Target0\n{\n  return ' + call + ';\n}\n'
 path = os.path.join(tempfile.gettempdir(), 'crymt_' + name + '.hlsl')
 open(path, 'w', encoding='utf-8').write(code)
