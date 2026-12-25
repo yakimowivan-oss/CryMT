@@ -788,53 +788,46 @@ float3 SpecSixToward(int level, float3 X, float mip, float3 dir)
 float4 SpecConeTrace(float3 O, float3 dir, float rough, float start, float reach, bool surface, float3 Ps, float3 Ns, float3 eye)
 {
     const float vs = voxSpecCfg.x;
-    const float mirrorFactor = 1.0 - smoothstep(0.04, 0.22, rough);
-    const float halfTanOcc = max(rough * 0.65, 0.11);
-    const float halfTanCol = max(rough * 0.78, 0.15);
-    const float minMipOcc = 1.15;
-    const float minMipCol = lerp(1.25, 1.65, mirrorFactor);
+    const float halfTan = max(rough * 0.75, 0.13);
+    const float minMip = 1.25;
     const float dirMode = voxSpecCfg.z;
     const bool useDir = voxSpecCfg.w > 0.5;
     const float3 d2 = dir * dir;
     float3 light = 0.0;
     float blocked = 0.0;
     float d = start;
-    [loop] for (int i = 0; i < 24 && blocked < 0.96 && d < reach; i++)
+    [loop] for (int i = 0; i < 32 && blocked < 0.97 && d < reach; i++)
     {
-        const float diamOcc = max(2.0 * d * halfTanOcc, 2.0 * vs);
-        const float diamCol = max(2.0 * d * halfTanCol, 2.2 * vs);
+        const float diam = max(2.0 * d * halfTan, 2.2 * vs);
         const float3 X = O + dir * d;
-        const float lodOcc = log2(diamOcc / vs);
-        const float lodCol = log2(diamCol / vs);
+        const float lod = log2(diam / vs);
         int level = 0;
-        [loop] while (level < 3 && (lodOcc - level > 4.0 || !SpecInGrid(level, X, diamCol * 0.5, eye) ||
-                                    SpecCascadeWeight(level, X, diamCol * 0.5, eye) <= 1e-4))
+        [loop] while (level < 3 && (lod - level > 4.0 || !SpecInGrid(level, X, diam * 0.5, eye) ||
+                                    SpecCascadeWeight(level, X, diam * 0.5, eye) <= 1e-4))
             level++;
-        if (!SpecInGrid(level, X, diamCol * 0.5, eye))
+        if (!SpecInGrid(level, X, diam * 0.5, eye))
             break;
-        const float edge = (level < 3 && SpecInGrid(level + 1, X, diamCol * 0.5, eye))
-            ? SpecCascadeWeight(level, X, diamCol * 0.5, eye) : 1.0;
-        const float mipOcc = clamp(lodOcc - level, minMipOcc, 4.0);
-        const float mipOcc1 = clamp(lodOcc - level - 1.0, minMipOcc, 4.0);
-        const float mipCol = clamp(lodCol - level, minMipCol, 4.0);
-        const float mipCol1 = clamp(lodCol - level - 1.0, minMipCol, 4.0);
-        float cellSizeOcc = vs * exp2((float)level + mipOcc);
+        const float edge = (level < 3 && SpecInGrid(level + 1, X, diam * 0.5, eye))
+            ? SpecCascadeWeight(level, X, diam * 0.5, eye) : 1.0;
+        const float mip = clamp(lod - level, minMip, 4.0);
+        const float mip1 = clamp(lod - level - 1.0, minMip, 4.0);
+        float cellSize = vs * exp2((float)level + mip);
         if (edge < 1.0)
-            cellSizeOcc = lerp(vs * exp2((float)(level + 1) + mipOcc1), cellSizeOcc, edge);
+            cellSize = lerp(vs * exp2((float)(level + 1) + mip1), cellSize, edge);
 
-        float4 gCur = SpecSampleGrid(level, X, mipCol);
+        float4 gCur = SpecSampleGrid(level, X, mip);
         if (edge < 1.0)
-            gCur = lerp(SpecSampleGrid(level + 1, X, mipCol1), gCur, edge);
+            gCur = lerp(SpecSampleGrid(level + 1, X, mip1), gCur, edge);
         float va = gCur.a;
         if (useDir)
         {
-            float3 dOp = SpecSampleDir(level, X, mipOcc);
+            float3 dOp = SpecSampleDir(level, X, mip);
             if (edge < 1.0)
-                dOp = lerp(SpecSampleDir(level + 1, X, mipOcc1), dOp, edge);
+                dOp = lerp(SpecSampleDir(level + 1, X, mip1), dOp, edge);
             if (surface)
             {
                 const float h = dot(X - Ps, Ns);
-                const float selfNorm = (1.0 - saturate((h - 0.15 * cellSizeOcc) / (0.60 * cellSizeOcc))) * saturate((cellSizeOcc - 0.50) / 0.65);
+                const float selfNorm = (1.0 - saturate((h - 0.15 * cellSize) / (0.60 * cellSize))) * saturate((cellSize - 0.50) / 0.65);
                 const float3 n2 = Ns * Ns;
                 dOp *= (1.0 - selfNorm * lerp(0.55, 1.0, n2));
             }
@@ -844,31 +837,33 @@ float4 SpecConeTrace(float3 O, float3 dir, float rough, float start, float reach
         float3 cRad = gCur.rgb;
         if (dirMode > 1.5)
         {
-            cRad = SpecSixToward(level, X, mipCol, dir);
+            cRad = SpecSixToward(level, X, mip, dir);
             if (edge < 1.0)
-                cRad = lerp(SpecSixToward(level + 1, X, mipCol1, dir), cRad, edge);
+                cRad = lerp(SpecSixToward(level + 1, X, mip1, dir), cRad, edge);
         }
         else if (dirMode > 0.5)
         {
-            float3 gl = SpecSampleL1(level, X, mipCol);
+            float3 gl = SpecSampleL1(level, X, mip);
             if (edge < 1.0)
-                gl = lerp(SpecSampleL1(level + 1, X, mipCol1), gl, edge);
+                gl = lerp(SpecSampleL1(level + 1, X, mip1), gl, edge);
             cRad *= max(1.0 - dot(gl, dir), 0.0);
         }
 
-        const float baseStep = diamOcc * 0.55;
-        const float step = max(diamOcc, cellSizeOcc) * 0.55;
-        if (step > baseStep * 1.01 && va > 1e-4)
+        const float baseStep = diam * 0.50;
+        const float step = max(diam, cellSize) * 0.36;
+        float alphaRaw = saturate(va);
+        if (alphaRaw > 1e-4)
         {
-            const float stepRatio = min(step / max(baseStep, 1e-4), 4.0);
-            va = 1.0 - pow(max(1.0 - saturate(va), 1e-4), stepRatio);
+            const float ext = -log(max(1.0 - min(alphaRaw, 0.995), 1e-3)) / max(baseStep, 1e-4);
+            alphaRaw = 1.0 - exp(-ext * step);
         }
         const float planeClear = surface
-            ? saturate((dot(X - Ps, Ns) - 0.35 * cellSizeOcc) / max(0.65 * cellSizeOcc, 0.15))
+            ? saturate((dot(X - Ps, Ns) - 0.35 * cellSize) / max(0.65 * cellSize, 0.15))
             : 1.0;
-        const float alphaStep = saturate(va * planeClear);
         const float meanA = max(gCur.a, 0.0);
-        const float3 surfRad = cRad * (smoothstep(0.005, 0.04, meanA) / max(meanA, 0.04));
+        const float edgeFade = smoothstep(0.005, 0.05, meanA);
+        const float alphaStep = saturate(alphaRaw * planeClear * edgeFade);
+        const float3 surfRad = cRad * (edgeFade / max(meanA, 0.05));
         light += (1.0 - blocked) * alphaStep * min(surfRad, 16.0);
         blocked += (1.0 - blocked) * alphaStep;
         d += step;
@@ -1214,8 +1209,18 @@ float4 ps(float4 position : SV_Position) : SV_Target
     float3 voxRadG = 0.0;
     float voxBlocked = 0.0;
     const bool hasVox = SampleVoxSpec(p, rNorm, wPNow, first, rough, voxRadG, voxBlocked);
+    // On smooth mirrors/gloss (rough < 0.14..0.34), voxel mips (~0.6..0.9 m) lack angular resolution to form a mirror image:
+    // 1) If 1-px screen-space Hi-Z ray confirmed unoccluded open sky (wSky), suppress lateral voxel mip dilation halo around on-screen silhouettes.
+    // 2) Above horizon (skyHemi, R.z > 0), use the voxel cone strictly as smooth directional sky occlusion (roofs/walls/DarkBox/canopies off-screen)
+    //    filled by smooth GI bounce; below horizon (R.z <= 0), keep crisp hdrCube ground attenuated only by smooth macro skyVis (0 raymarch rings).
+    // 3) Ramp full 3D voxel color radiance (voxRadG) in smoothly with roughness (wVoxCol = smoothstep(0.14, 0.34, rough)).
+    const float skyClear = wSky * (1.0 - smoothstep(0.06, 0.28, rough));
+    const float wVoxCol = smoothstep(0.14, 0.34, rough);
+    const float skyHemi = smoothstep(0.0, 0.10, rNorm.z);
+    const float effOcc = (hasVox ? lerp(smoothstep(0.08, 0.78, voxBlocked), voxBlocked, wVoxCol) : 0.0) * (1.0 - skyClear);
+    const float3 effVoxRadG = voxRadG * (1.0 - skyClear);
     const float hemiVis = hasVox ? lerp(1.0, skyVis, smoothstep(0.20, 0.68, rough)) : skyVis;
-    const float T_vox = hasVox ? (1.0 - voxBlocked) : 1.0;
+    const float T_vox = 1.0 - effOcc;
     const float3 outDir = (!first && envHeader.x > 0.5 && slotProbe[0].w > 0.5)
         ? OutdoorGroundDir(rd.xyz, H, slotProbe[0].xyz)
         : OutdoorGroundDir(rd.xyz, H, 0.0);
@@ -1274,8 +1279,12 @@ float4 ps(float4 position : SV_Position) : SV_Target
         const float3 ssrVal = h.a > 1e-4 ? SsrFromKaris(h.rgb / h.a) : 0.0;
         const float3 outdoorInfLin = lerp(pow(baseCubeHDR, 2.2), pow(max(ssrVal, 0.0), 2.2), wSky);
         const float3 giBounceLin = pow(max(giBounceG, 0.0), 2.2);
+        const float3 fullVoxLin = pow(effVoxRadG, 2.2) + T_vox * (outdoorInfLin * hemiVis + giBounceLin * (1.0 - hemiVis) * 0.45);
+        const float3 mirrorSkyLin = T_vox * outdoorInfLin + effOcc * (giBounceLin * 0.45);
+        const float3 mirrorGndLin = outdoorInfLin * skyVis + giBounceLin * (1.0 - skyVis) * 0.35;
+        const float3 mirrorLin = lerp(mirrorGndLin, mirrorSkyLin, skyHemi);
         const float3 outdoorOccLin = hasVox
-            ? (pow(voxRadG, 2.2) + T_vox * (outdoorInfLin * hemiVis + giBounceLin * (1.0 - hemiVis) * 0.45))
+            ? lerp(mirrorLin, fullVoxLin, wVoxCol)
             : (outdoorInfLin * skyVis + giBounceLin * (1.0 - skyVis) * 0.45);
         float3 farLin = outdoorOccLin;
         if (envHeader.x > 0.5 && bestRoom > 0)
@@ -1299,8 +1308,12 @@ float4 ps(float4 position : SV_Position) : SV_Target
         const float3 targetCube = envHeader.x > 0.5 ? cubeTarget : max(cube.SampleLevel(linearClamp, fallbackDir, rough * 6.0).rgb, 0);
         const float3 ssrVal0 = h.a > 1e-4 ? h.rgb / h.a : 0.0;
         const float3 outdoorInf0 = lerp(targetCube, ssrVal0, wSky);
-        const float3 voxCube0 = 1.0 - exp(-0.5 * max(encScale, 0.01) * voxRadG);
-        const float3 outdoorOcc0 = hasVox ? (voxCube0 + T_vox * outdoorInf0 * hemiVis) : (outdoorInf0 * specOcc);
+        const float3 voxCube0 = 1.0 - exp(-0.5 * max(encScale, 0.01) * effVoxRadG);
+        const float3 giCube0 = 1.0 - exp(-0.5 * max(encScale, 0.01) * giBounceG * 0.45);
+        const float3 fullVox0 = voxCube0 + T_vox * outdoorInf0 * hemiVis;
+        const float3 mirrorSky0 = T_vox * outdoorInf0 + effOcc * giCube0;
+        const float3 mirrorGnd0 = outdoorInf0 * specOcc;
+        const float3 outdoorOcc0 = hasVox ? lerp(lerp(mirrorGnd0, mirrorSky0, skyHemi), fullVox0, wVoxCol) : (outdoorInf0 * specOcc);
         const float3 far0 = bestRoom > 0 ? lerp(outdoorOcc0, targetCube, bestW) : outdoorOcc0;
         const float3 final0 = lerp(far0, ssrVal0, wGeom);
         return float4(max((final0 - cubeFwd) * kr.rgb, -kr.rgb * cubeFwd), 0);
@@ -1322,7 +1335,10 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const float3 cubeScene = -2 * log(max(1 - cubeTarget, 0.004)) / max(encScale, 0.01);
     const float3 ssrValB = h.a > 1e-4 ? h.rgb / h.a : 0.0;
     const float3 outdoorInfB = lerp(cubeScene * dark, ssrValB, wSky);
-    const float3 outdoorOccB = hasVox ? (voxRadG + T_vox * outdoorInfB * hemiVis) : (outdoorInfB * specOcc);
+    const float3 fullVoxB = effVoxRadG + T_vox * outdoorInfB * hemiVis;
+    const float3 mirrorSkyB = T_vox * outdoorInfB + effOcc * (giBounceG * 0.45);
+    const float3 mirrorGndB = outdoorInfB * specOcc;
+    const float3 outdoorOccB = hasVox ? lerp(lerp(mirrorGndB, mirrorSkyB, skyHemi), fullVoxB, wVoxCol) : (outdoorInfB * specOcc);
     const float3 farB = bestRoom > 0 ? lerp(outdoorOccB, cubeScene * dark, bestW) : outdoorOccB;
     const float3 all = reflectance * lerp(farB, ssrValB, wGeom);
     return float4(max(all - kr.rgb * cubeFwd, -kr.rgb * cubeFwd), 0);

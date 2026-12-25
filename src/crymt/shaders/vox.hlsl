@@ -564,9 +564,8 @@ void update(uint3 id : SV_DispatchThreadID)
         v.a = max(v.a, 1.0);
         if (!track && !onScreenColour && (entered || prevA < 0.05 || (voxFlags & 4u) != 0))
         {
-            const bool surfaceCell = centre.z >= terrZ - 0.85 * voxelSize;
-            const float sunVis = (surfaceCell && voxSunDir.w > 0.5) ? saturate(dot(terrN, voxSunDir.xyz)) * 0.60 : 0.0;
-            const float skyVis = surfaceCell ? saturate(0.5 + 0.5 * terrN.z) * 0.75 : 0.15;
+            const float sunVis = (voxSunDir.w > 0.5) ? saturate(dot(terrN, voxSunDir.xyz)) * 0.60 : 0.0;
+            const float skyVis = saturate(0.5 + 0.5 * terrN.z) * 0.75;
             const float3 baseCol = clamp((voxSunCol.rgb * sunVis + voxSkyCol.rgb * skyVis) * 0.75, 0, 4);
             v.rgb = (voxFlags & 3u) ? (0.5 * baseCol) : baseCol;
             if (voxFlags & 1u)
