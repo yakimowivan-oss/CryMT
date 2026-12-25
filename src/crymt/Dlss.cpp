@@ -1,6 +1,7 @@
 ﻿// DLSS through NVIDIA Streamline (SDK in D:\Games\Crysis-RE\sdk\streamline-*, runtime DLLs in the streamline folder
-// next to CryMT.dll). Manual hooking: Streamline gets our D3D12 device, and the command queue and swap chain
-// are created through its proxies so it sees every Present. DLAA runs on the scene's HDR color before the renderer's HDR
+// next to CryMT.dll). Manual hooking: Streamline gets our D3D12 device, the command queue is created directly on the
+// device, and each non-preview swap chain is wrapped via slUpgradeInterface so Streamline sees Present and ResizeBuffers
+// without colliding with other DXGI/D3D12 interposers (e.g. ReShade) during CreateSwapChainForHwnd.
 // post-processing; camera motion is derived by Streamline from depth and the matrices (no object motion yet).
 // Over-the-air updates are off: nothing is downloaded at run time.
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
@@ -45,11 +46,6 @@ PFun_slUpgradeInterface* g_slUpgradeInterface;
 PFun_slGetNativeInterface* g_slGetNativeInterface;
 PFun_slGetFeatureFunction* g_slGetFeatureFunction;
 PFun_slDLSSSetOptions* g_slDLSSSetOptions;
-// Streamline's proxies are kept for the life of the device: the command queue proxy points back at the device
-// proxy without a reference, and releasing the device proxy after CreateCommandQueue left the factory proxy's
-// CreateSwapChainForHwnd reading freed memory (about 1 start in 10 faulted at sl.interposer+0x2A063).
-ID3D12Device* g_deviceProxy;
-IDXGIFactory4* g_factoryProxy;
 
 uint32_t g_optionsWidth, g_optionsHeight;
 int g_optionsExposure = -1;
@@ -367,56 +363,41 @@ void FreeResources()
     g_havePrev = false;
 }
 
-HRESULT CreateQueue(ID3D12Device* device, const D3D12_COMMAND_QUEUE_DESC* desc, ID3D12CommandQueue** queue)
+bool UpgradeSwapChain(IDXGISwapChain3*& chain)
 {
-    if (!g_active)
-        return device->CreateCommandQueue(desc, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(queue));
-    if (!g_deviceProxy)
-    {
-        ID3D12Device* proxy = device;
-        proxy->AddRef();
-        if (g_slUpgradeInterface(reinterpret_cast<void**>(&proxy)) != sl::Result::eOk)
-        {
-            proxy->Release();
-            Logf("streamline: device proxy failed");
-            return device->CreateCommandQueue(desc, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(queue));
-        }
-        g_deviceProxy = proxy;
-    }
-    return g_deviceProxy->CreateCommandQueue(desc, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(queue));
-}
-
-IDXGIFactory4* ProxyFactory(IDXGIFactory4* factory)
-{
-    if (g_active && !g_factoryProxy)
-    {
-        IDXGIFactory4* proxy = factory;
-        proxy->AddRef();
-        if (g_slUpgradeInterface(reinterpret_cast<void**>(&proxy)) == sl::Result::eOk)
-            g_factoryProxy = proxy;
-        else
-        {
-            proxy->Release();
-            Logf("streamline: factory proxy failed");
-        }
-    }
-    IDXGIFactory4* result = g_factoryProxy ? g_factoryProxy : factory;
-    result->AddRef();
-    return result;
-}
-
-ID3D12CommandQueue* NativeQueue(ID3D12CommandQueue* queue)
-{
-    if (!queue)
-        return nullptr;
-    if (g_active && g_slGetNativeInterface)
+    if (!g_active || !chain || !g_slUpgradeInterface)
+        return false;
+    if (g_slGetNativeInterface)
     {
         void* native = nullptr;
-        if (g_slGetNativeInterface(queue, &native) == sl::Result::eOk && native)
-            return static_cast<ID3D12CommandQueue*>(native); // AddRef'd by slGetNativeInterface
+        if (g_slGetNativeInterface(chain, &native) == sl::Result::eOk && native)
+        {
+            const bool already = native != static_cast<void*>(chain);
+            static_cast<IUnknown*>(native)->Release();
+            if (already)
+                return true;
+        }
     }
-    queue->AddRef();
-    return queue;
+    IDXGISwapChain3* orig = chain;
+    IUnknown* upgraded = orig;
+    if (g_slUpgradeInterface(reinterpret_cast<void**>(&upgraded)) != sl::Result::eOk || !upgraded || upgraded == orig)
+    {
+        Logf("streamline: swap chain proxy failed");
+        return false;
+    }
+    IDXGISwapChain3* sc3 = nullptr;
+    const HRESULT hr = upgraded->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&sc3));
+    upgraded->Release();
+    if (FAILED(hr) || !sc3)
+    {
+        Logf("streamline: swap chain IDXGISwapChain3 failed %08lx", static_cast<unsigned long>(hr));
+        return false;
+    }
+    // slUpgradeInterface constructs DXGISwapChain (which AddRefs m_base) and overwrites the pointer without
+    // releasing the caller's original reference; drop ours so chain->Release() destroys m_base cleanly.
+    orig->Release();
+    chain = sc3;
+    return true;
 }
 
 // The DLAA model (2026-11-13: the panel switches it live; the launcher sets CRYMT_DLSS_PRESET): K the transformer (the
@@ -490,13 +471,14 @@ void EvaluateCompare(const Images& images, sl::FrameToken& token, const sl::Cons
     if (g_slSetTagForFrame(token, viewport, mine, tagCount, cmd) != sl::Result::eOk)
         return;
     const sl::BaseStructure* inputs[] = {&viewport};
-    if (g_slEvaluateFeature(sl::kFeatureDLSS, token, inputs, 1, cmd) == sl::Result::eOk)
+    const sl::Result r = g_slEvaluateFeature(sl::kFeatureDLSS, token, inputs, 1, cmd);
+    if (r == sl::Result::eOk || r == sl::Result::eWarnOutOfVRAM)
     {
         g_compareEvaluations++;
         g_compareLive = true;
     }
     else if (g_failures++ < 5)
-        Logf("streamline: comparison evaluate failed");
+        Logf("streamline: comparison evaluate failed %d", static_cast<int>(r));
 }
 
 bool NeedsRecreate(const Images& images)
@@ -651,7 +633,7 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const Images& images, const DlssS
     }
     const sl::BaseStructure* inputs[] = {&viewport};
     const sl::Result r = g_slEvaluateFeature(sl::kFeatureDLSS, *token, inputs, 1, cmd);
-    if (r != sl::Result::eOk)
+    if (r != sl::Result::eOk && r != sl::Result::eWarnOutOfVRAM)
     {
         if (g_failures++ < 5)
             Logf("streamline: slEvaluateFeature failed %d", static_cast<int>(r));

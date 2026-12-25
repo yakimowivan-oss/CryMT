@@ -867,10 +867,14 @@ public:
                 ::D3DLayerExclusiveGuard excl;
                 g_device->WaitIdle();
                 ReleaseBuffers();
-                g_device->ForgetChain(chain);
-                if (!windowed)
-                    chain->SetFullscreenState(FALSE, nullptr);
-                chain->Release();
+                if (chain)
+                {
+                    g_device->ForgetChain(chain);
+                    if (!windowed)
+                        chain->SetFullscreenState(FALSE, nullptr);
+                    chain->Release();
+                    chain = nullptr;
+                }
             }
             PrivateErase(this);
             delete this;
@@ -893,7 +897,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void** parent) override
     {
-        return chain->GetParent(riid, parent);
+        return chain ? chain->GetParent(riid, parent) : E_FAIL;
     }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** device) override
     {
@@ -903,6 +907,8 @@ public:
     // ---- IDXGISwapChain
     HRESULT STDMETHODCALLTYPE Present(UINT sync, UINT presentFlags) override
     {
+        if (!chain)
+            return S_OK;
         if (presentFlags & DXGI_PRESENT_TEST)
             return chain->Present(sync, presentFlags);
         if (windowed && sync == 0 && (flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING))
@@ -929,6 +935,8 @@ public:
             Log("SetFullscreenState(%d): borderless", fullscreen);
             return S_OK;
         }
+        if (!chain)
+            return E_FAIL;
         ::D3DLayerExclusiveGuard excl;
         g_device->WaitIdle();
         const HRESULT hr = chain->SetFullscreenState(fullscreen, target);
@@ -941,7 +949,7 @@ public:
     HRESULT STDMETHODCALLTYPE GetFullscreenState(WINBOOL* fullscreen, IDXGIOutput** target) override
     {
         if (!borderless)
-            return chain->GetFullscreenState(fullscreen, target);
+            return chain ? chain->GetFullscreenState(fullscreen, target) : E_FAIL;
         if (fullscreen)
             *fullscreen = BorderlessFullscreen();
         if (target)
@@ -983,7 +991,7 @@ public:
         if (!bypassSl && dlss::Active() && (bypassSl != wantBypass || effW != prevW || effH != prevH))
             dlss::FreeResources();
         HRESULT hr = S_OK;
-        if (bypassSl != wantBypass && desc.OutputWindow)
+        if ((!chain || bypassSl != wantBypass) && desc.OutputWindow)
         {
             if (chain)
             {
@@ -1006,38 +1014,25 @@ public:
             d1.Flags = flags;
             DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs = fsDesc;
             fs.Windowed = windowed ? TRUE : FALSE;
-            IDXGIFactory4* factory = nullptr;
-            ID3D12CommandQueue* queue = nullptr;
-            bool actualBypass = false;
-            if (wantBypass)
-            {
-                ID3D12CommandQueue* nativeQueue = dlss::NativeQueue(g.queue);
-                if (nativeQueue && nativeQueue != g.queue)
-                {
-                    queue = nativeQueue;
-                    factory = g.factory;
-                    factory->AddRef();
-                    actualBypass = true;
-                }
-                else if (nativeQueue)
-                    nativeQueue->Release();
-            }
-            if (!factory)
-            {
-                factory = dlss::ProxyFactory(g.factory);
-                queue = g.queue;
-                queue->AddRef();
-            }
             IDXGISwapChain1* sc1 = nullptr;
-            hr = factory->CreateSwapChainForHwnd(queue, desc.OutputWindow, &d1, &fs, nullptr, &sc1);
-            queue->Release();
-            factory->Release();
+            hr = g.factory->CreateSwapChainForHwnd(g.queue, desc.OutputWindow, &d1, &fs, nullptr, &sc1);
+            if (FAILED(hr) && !fs.Windowed)
+            {
+                Log("ResizeBuffers fullscreen swap chain failed %08lx, creating windowed", static_cast<unsigned long>(hr));
+                fs.Windowed = TRUE;
+                hr = g.factory->CreateSwapChainForHwnd(g.queue, desc.OutputWindow, &d1, &fs, nullptr, &sc1);
+            }
             if (SUCCEEDED(hr) && sc1)
             {
+                windowed = fs.Windowed != FALSE;
+                fsDesc = fs;
                 g.factory->MakeWindowAssociation(desc.OutputWindow, DXGI_MWA_NO_ALT_ENTER);
                 sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&chain));
                 sc1->Release();
-                bypassSl = actualBypass;
+                if (chain && dlss::Active())
+                    bypassSl = wantPreview ? true : !dlss::UpgradeSwapChain(chain);
+                else
+                    bypassSl = false;
                 if (!chain || !CreateBuffers())
                     Log("ResizeBuffers: buffers not recreated");
                 else if (!::CryMTIsEditor() || (desc.BufferDesc.Width >= 640 && desc.BufferDesc.Height >= 360))
@@ -1051,6 +1046,8 @@ public:
                 Log("ResizeBuffers recreate failed %08lx", static_cast<unsigned long>(hr));
             return hr;
         }
+        if (!chain)
+            return E_FAIL;
         hr = chain->ResizeBuffers(kSwapBuffers, width, height, format != DXGI_FORMAT_UNKNOWN ? SwapFormat(format) : DXGI_FORMAT_UNKNOWN, flags);
         if (SUCCEEDED(hr))
         {
@@ -1068,19 +1065,19 @@ public:
 
     HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* mode) override
     {
-        return borderless && BorderlessFullscreen() ? S_OK : chain->ResizeTarget(mode);
+        return borderless && BorderlessFullscreen() ? S_OK : (chain ? chain->ResizeTarget(mode) : E_FAIL);
     }
     HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** output) override
     {
-        return chain->GetContainingOutput(output);
+        return chain ? chain->GetContainingOutput(output) : E_FAIL;
     }
     HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* stats) override
     {
-        return chain->GetFrameStatistics(stats);
+        return chain ? chain->GetFrameStatistics(stats) : E_FAIL;
     }
     HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* count) override
     {
-        return chain->GetLastPresentCount(count);
+        return chain ? chain->GetLastPresentCount(count) : E_FAIL;
     }
 
 private:
@@ -1167,7 +1164,7 @@ bool InitCore(IDXGIAdapter* engineAdapter)
         dlss::Init(g.dev, g.dev->GetAdapterLuid(), [](const char* text) { Log("%s", text); });
     fsr::Init([](const char* text) { Log("%s", text); }); // its DLLs load when the FSR mode is first chosen
     D3D12_COMMAND_QUEUE_DESC qd{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
-    if (FAILED(dlss::CreateQueue(g.dev, &qd, &g.queue)) ||
+    if (FAILED(g.dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&g.queue))) ||
         FAILED(g.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), reinterpret_cast<void**>(&g.fence))))
     {
         Log("queue or fence creation failed");

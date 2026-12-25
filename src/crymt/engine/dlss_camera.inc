@@ -1030,7 +1030,7 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
 {
     uint32_t width, height;
     // The main camera goes to the back end for DLSS and for GI; the jitter only with DLSS.
-    const bool dlss = D3DLayerDlssScreen(&width, &height);
+    bool dlss = D3DLayerDlssScreen(&width, &height);
     if (!dlss && !D3DLayerScreen(&width, &height))
         return;
     if (level > 1)
@@ -1053,6 +1053,8 @@ void DlssCamera(uintptr_t renderer, const uint8_t* camera, int level)
             return;
         width = static_cast<uint32_t>(vp[2]);
         height = static_cast<uint32_t>(vp[3]);
+        if (width < 640 || height < 360)
+            dlss = false;
         sceneVp[0] = vp[0];
         sceneVp[1] = vp[1];
         sceneVp[2] = vp[2];

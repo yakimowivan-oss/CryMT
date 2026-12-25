@@ -825,6 +825,12 @@ public:
         GiSceneDone(info, sceneColor, sceneDepth);
         GiCamera(info);
         m_giInScene = false; // until the next frame's camera
+        if (::CryMTIsEditor() && sceneColor && (sceneColor->width < 640 || sceneColor->height < 360))
+        {
+            if (SsmsOn() && sceneDepth)
+                RunSsms(sceneColor, sceneDepth);
+            return;
+        }
         // CRYMT_DLSS_NOEVAL: jitter alone, to check it; "after:N" from N seconds after start (a reference in the same run).
         static const DWORD noEvalTick = [] {
             wchar_t text[32] = {};
@@ -3144,8 +3150,8 @@ HRESULT Dx12CreateSwapChain(IUnknown*, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChai
     const bool borderless = BorderlessOn();
     if (borderless)
         fs.Windowed = TRUE;
-    // Through Streamline's factory proxy when DLSS runs, so it sees every Present — except small child preview
-    // swap chains (< 640x360) in editors, where a second proxied swap chain triggers ~60 Hz notifyAfterPresent spam.
+    // Wrap non-preview swap chains in Streamline's proxy after creation (manual hooking), bypassing small child preview
+    // swap chains (< 640x360) in editors so they never trigger notifyAfterPresent spam or claim Streamline's active slot.
     uint32_t effW = d1.Width, effH = d1.Height;
     if ((!effW || !effH) && desc->OutputWindow)
     {
@@ -3159,28 +3165,6 @@ HRESULT Dx12CreateSwapChain(IUnknown*, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChai
         }
     }
     const bool editorPreview = ::CryMTIsEditor() && effW > 0 && effH > 0 && (effW < 640 || effH < 360);
-    IDXGIFactory4* factory = nullptr;
-    ID3D12CommandQueue* queue = nullptr;
-    bool bypassSl = false;
-    if (editorPreview && dlss::Active())
-    {
-        ID3D12CommandQueue* nativeQueue = dlss::NativeQueue(g.queue);
-        if (nativeQueue && nativeQueue != g.queue)
-        {
-            queue = nativeQueue;
-            factory = g.factory;
-            factory->AddRef();
-            bypassSl = true;
-        }
-        else if (nativeQueue)
-            nativeQueue->Release();
-    }
-    if (!factory)
-    {
-        factory = dlss::ProxyFactory(g.factory);
-        queue = g.queue;
-        queue->AddRef();
-    }
     IDXGISwapChain1* sc1 = nullptr;
     HRESULT hr = S_OK;
     auto* s = new SwapChain12;
@@ -3188,15 +3172,13 @@ HRESULT Dx12CreateSwapChain(IUnknown*, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChai
         ::D3DLayerExclusiveGuard excl;
         if (g_device)
             g_device->WaitIdle();
-        hr = factory->CreateSwapChainForHwnd(queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
+        hr = g.factory->CreateSwapChainForHwnd(g.queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
         if (FAILED(hr) && !fs.Windowed)
         {
             Log("fullscreen swap chain failed %08lx, creating windowed", static_cast<unsigned long>(hr));
             fs.Windowed = TRUE;
-            hr = factory->CreateSwapChainForHwnd(queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
+            hr = g.factory->CreateSwapChainForHwnd(g.queue, desc->OutputWindow, &d1, &fs, nullptr, &sc1);
         }
-        queue->Release();
-        factory->Release();
         if (FAILED(hr))
         {
             delete s;
@@ -3206,6 +3188,7 @@ HRESULT Dx12CreateSwapChain(IUnknown*, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChai
         g.factory->MakeWindowAssociation(desc->OutputWindow, DXGI_MWA_NO_ALT_ENTER);
         sc1->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void**>(&s->chain));
         sc1->Release();
+        const bool bypassSl = s->chain && dlss::Active() ? (editorPreview ? true : !dlss::UpgradeSwapChain(s->chain)) : false;
         s->desc = *desc;
         s->flags = d1.Flags;
         s->windowed = fs.Windowed != FALSE;
@@ -3225,7 +3208,7 @@ HRESULT Dx12CreateSwapChain(IUnknown*, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChai
         }
     }
     Log("swap chain: %ux%u fmt %d, %u buffers, windowed %d, flags 0x%x%s", s->desc.BufferDesc.Width, s->desc.BufferDesc.Height, d1.Format, kSwapBuffers,
-        s->windowed, d1.Flags, bypassSl ? " (editor preview, native)" : "");
+        s->windowed, d1.Flags, s->bypassSl ? " (editor preview, native)" : "");
     *out = s;
     return S_OK;
 }

@@ -18,10 +18,8 @@ void ForgetHistory(); // DLAA paused (another anti-aliasing mode): its next fram
 void FreeResources(); // call after WaitIdle() before swap chain resize/recreation
 // The DLAA model as the launcher / environment set it (CRYMT_DLSS_PRESET), the panel's list index: K J L M F E.
 int PresetDefaultIndex();
-// The command queue and swap chain go through Streamline's proxies so it sees every Present (manual hooking).
-HRESULT CreateQueue(ID3D12Device* device, const D3D12_COMMAND_QUEUE_DESC* desc, ID3D12CommandQueue** queue);
-IDXGIFactory4* ProxyFactory(IDXGIFactory4* factory); // AddRef'd; the factory itself when Streamline is off
-ID3D12CommandQueue* NativeQueue(ID3D12CommandQueue* queue); // AddRef'd; the underlying D3D12 queue when Streamline is active
+// Wraps a swap chain in Streamline's proxy (manual hooking) so it sees Present and ResizeBuffers.
+bool UpgradeSwapChain(IDXGISwapChain3*& chain);
 
 struct Images
 {

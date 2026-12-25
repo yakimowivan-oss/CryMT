@@ -2899,13 +2899,17 @@ void* D3DLayerFastCbDiscard(ID3D10Buffer* buffer)
 // Called for every module load (CryMT's LdrRegisterDllNotification callback).
 void D3DLayerOnDll(const wchar_t* name, size_t chars, uintptr_t base)
 {
-    if (chars != 9 || _wcsnicmp(name, L"d3d10.dll", 9) != 0)
+    const bool isCrySystem = chars == 13 && _wcsnicmp(name, L"CrySystem.dll", 13) == 0;
+    const bool isDxgi = chars == 8 && _wcsnicmp(name, L"dxgi.dll", 8) == 0;
+    const bool isD3d10 = chars == 9 && _wcsnicmp(name, L"d3d10.dll", 9) == 0;
+    if (!isCrySystem && !isDxgi && !isD3d10)
         return;
-    // The renderer is loading (d3d10.dll, before its own imports such as dxgi.dll): the engine modules CryMT patches that
-    // CrySystem loads after it get their address ranges held until CrySystem's LoadLibrary asks for them. Otherwise an
-    // overlay that comes with the renderer (ReShade as Bin64\dxgi.dll, its add-ons) can take that memory first, the module
-    // lands elsewhere and CryMT turns off ("CryAnimation.dll is not the ... 6156 module").
+    // Hold preferred address ranges of engine DLLs CrySystem loads later before renderer imports (such as ReShade
+    // loaded as Bin64\dxgi.dll) can claim them and force relocation that disables CryMT.
+    static bool s_earlyRangesHeld = false;
+    if (!s_earlyRangesHeld)
     {
+        s_earlyRangesHeld = true;
         static const wchar_t* const kLater[] = {L"Cry3DEngine.dll", L"CryAnimation.dll"};
         std::lock_guard<std::mutex> guard(g_reservedLock);
         auto held = ReserveModuleRanges(kLater, 2);
@@ -2917,6 +2921,8 @@ void D3DLayerOnDll(const wchar_t* name, size_t chars, uintptr_t base)
                  hooked, hostHooked);
         SetupLog(line);
     }
+    if (!isD3d10)
+        return;
     g_censusOn = GetEnvironmentVariableW(L"CRYMT_D3DCENSUS", nullptr, 0) != 0;
     g_d3d12On = GetEnvironmentVariableW(L"CRYMT_D3D12", nullptr, 0) != 0;
     g_streamOn = GetEnvironmentVariableW(L"CRYMT_D3DSTREAM", nullptr, 0) != 0;

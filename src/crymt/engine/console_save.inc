@@ -1530,7 +1530,9 @@ HRESULT WINAPI HookCreateDXGIFactory(REFIID riid, void** out)
 
 void PatchDxgi(uintptr_t dxgi)
 {
-    if (g_dxgiPatched || (!g_backBuffers && !BorderlessOn()) || !dxgi)
+    wchar_t d3d12[8] = {};
+    if (g_dxgiPatched || (!g_backBuffers && !BorderlessOn()) || !dxgi ||
+        (GetEnvironmentVariableW(L"CRYMT_D3D12", d3d12, 8) && wcscmp(d3d12, L"0") != 0))
         return;
     g_dxgiPatched = true;
     g_origCreateFactory = reinterpret_cast<CreateFactoryFn>(
