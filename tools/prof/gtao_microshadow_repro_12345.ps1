@@ -1,5 +1,5 @@
 param(
-    [string]$Out = 'D:\Games\Crysis-RE\logs\verify_v39_gtao_ms_12345_20261225'
+    [string]$Out = 'D:\Games\Crysis-RE\logs\verify_v42_gtao_ms_12345_20261225'
 )
 . 'D:\Games\Crysis-RE\tools\prof\run_game.ps1'
 

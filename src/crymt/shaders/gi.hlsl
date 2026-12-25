@@ -2306,7 +2306,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
         float3 N = cr * rsqrt(len2);
         if (dot(N, P) > 0)
             N = -N;
-        float gR = 0.10;
+        float gR = 0.05;
         float2 gRUv = min(gR / (P.z * invProj) * 0.5, 0.035);
         float radiusPx = length(gRUv * fullSize);
         if (radiusPx < 2)
@@ -2333,9 +2333,9 @@ void gtao(uint3 id : SV_DispatchThreadID)
             float n = (dot(ortho, pn) < 0 ? -1.0 : 1.0) * acos(cosN);
             float low0 = cos(n + 1.5707963), low1 = cos(n - 1.5707963);
             float hc0 = low0, hc1 = low1;
-            [unroll] for (int st = 0; st < 4; st++)
+            [unroll] for (int st = 0; st < 6; st++)
             {
-                float sN = (st + stepNoise) / 4;
+                float sN = (st + stepNoise) / 6;
                 sN = sN * sN + minS;
                 float2 offset = dir * gRUv * sN;
                 [unroll] for (int side = 0; side < 2; side++)
@@ -2363,7 +2363,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
             float sinN = sin(n);
             vis += pnLen * ((cosN + 2 * h0 * sinN - cos(2 * h0 - n)) + (cosN + 2 * h1 * sinN - cos(2 * h1 - n))) * 0.25;
         }
-        distOut[id.xy] = saturate(1 - vis / 2) * 0.65;
+        distOut[id.xy] = saturate(1 - vis / 2) * 0.85;
         return;
     }
     float3 P = ViewPosAt(uv, d0);

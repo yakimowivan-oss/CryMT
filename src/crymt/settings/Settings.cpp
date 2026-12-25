@@ -3276,7 +3276,7 @@ bool CryMT_MicroShadowOn()
 half CryMT_MicroShadow(half ao, half NdotL)
 {
   half a = saturate(ao);
-  half effAo = pow(max(a, 1e-4), 0.85);
+  half effAo = pow(max(a, 1e-4), 1.30);
   half aperture = 2.0 * effAo * effAo;
   return max(saturate(NdotL + aperture - 1.0), lerp(0.15, 1.0, a * a));
 }
