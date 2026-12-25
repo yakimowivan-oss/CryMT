@@ -136,6 +136,10 @@
                                              "ТОЛЬКО GTAO (SSAO ВЫКЛ)|GTAO ALONE (SSAO OFF)"};
         static const char* const farStr[] = {"50%", "60%", "75%", "100%"};
         static const int farStrs[4] = {50, 60, 75, 100};
+        static const char* const gtao1pRadNames[] = {"20 мм|20 mm", "32 мм|32 mm", "50 мм|50 mm", "80 мм|80 mm"};
+        static const int gtao1pRadVals[4] = {20, 32, 50, 80};
+        static const char* const gtao1pStrNames[] = {"ВЫКЛ|OFF", "65%", "85%", "95%", "110%"};
+        static const int gtao1pStrVals[5] = {0, 65, 85, 95, 110};
         static const char* const leafScatter[] = {"ВЫКЛ|OFF", "0.3", "0.6", "0.8"};
         static const char* const crown[] = {"ВЫКЛ (ГОРИЗОНТЫ GTAO)|OFF (GTAO'S HORIZONS)", "РАДИУС 1.0|RADIUS 1.0", "РАДИУС 1.5|RADIUS 1.5", "РАДИУС 2.0|RADIUS 2.0", "РАДИУС 2.5|RADIUS 2.5"};
         static const int crowns[5] = {0, 10, 15, 20, 25};
@@ -252,6 +256,17 @@
             {1, "Сила GTAO вдали|GTAO far away, strength", 0, 3, 1, false, farStr, 0, nullptr,
              [] { const int v = GtaoFarStrength(); return v <= 55 ? 0 : v <= 67 ? 1 : v <= 87 ? 2 : 3; },
              [] { const int v = Gi().gtaoFarStrength; return v <= 55 ? 0 : v <= 67 ? 1 : v <= 87 ? 2 : 3; }, [](int v) { g_giControl.gtaoFarStrength = farStrs[v]; }, true, nullptr},
+            {1, "1P GTAO: радиус|1P GTAO: radius", 0, 3, 1, false, gtao1pRadNames, 0, nullptr,
+             [] {
+                 const int v = g_giControl.gtao1pRadius.load();
+                 const int mm = v > 0 ? v : static_cast<int>(lroundf(GiBase().gtao1pRadius * 1000.0f));
+                 return PanelNearest(gtao1pRadVals, 4, mm);
+             },
+             [] { return PanelNearest(gtao1pRadVals, 4, static_cast<int>(lroundf(GiBase().gtao1pRadius * 1000.0f))); },
+             [](int v) { g_giControl.gtao1pRadius = gtao1pRadVals[v]; }, true, nullptr},
+            {1, "1P GTAO: сила|1P GTAO: strength", 0, 4, 1, false, gtao1pStrNames, 0, nullptr,
+             [] { const int v = g_giControl.gtao1pStr.load(); return PanelNearest(gtao1pStrVals, 5, v >= 0 ? v : 95); },
+             [] { return 3; }, [](int v) { g_giControl.gtao1pStr = gtao1pStrVals[v]; }, true, nullptr},
             // Leaves' AO (CRYMT_GI_LEAFAO; the user, 2026-11-26: GTAO flat in leaves against the SSAO).
             {1, "Затенение растительности|Vegetation's occlusion", 0, 3, 1, true, leafAo, 0, nullptr, [] { return LeafAo(); },
              [] { return Gi().leafAo; }, [](int v) { g_giControl.leafAo = v; }, true, nullptr},
