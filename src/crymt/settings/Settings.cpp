@@ -3029,6 +3029,9 @@ const char* const kFPlusLight = R"(#if %DYN_BRANCHING
 )";
 
 const char* const kGiAmbient = R"(  // custom ambient pass
+#ifdef CRYMT_IS_GLASS
+  amb.xyz = CryMT_GIParticleAmbient(amb.xyz, crymtGlassVol, 1.0);
+#endif
   frag_custom_ambient(pPass, amb);
 
   pPass.crymtSkyGi = g_PS_SkyColor.xyz; // CryMT GI: the sky's light on the ground under the pixel (Vegetation.cfx GetTerrainColor)
@@ -6649,7 +6652,14 @@ std::wstring InstallGi()
                             "      pPass.cEnvironment = crymtOwn4.xyz;\n"
                             "      pPass.crymtGlossEnv = crymtOwn4.a;\n"
                             "      pPass.crymtEnvCube = half4(pPass.cEnvironment, sqrt(sqrt(2 / (pPass.fSpecPow + 2)))); // CryMT materials SSR") &&
-                    Replace(frag, "#include \"CommonRAM.cfi\"\n", std::string("#include \"CommonRAM.cfi\"\n") + kEnvSamplerDecl + kGiCoreDecl + kSssCoreDecl + kFPlusDecl + kPbrLite + kEnvBoxDecl + kRainPuddleDecl) && // PBR-lite before frag_final_composition (its Fresnel)
+                    Replace(frag, "#include \"CommonRAM.cfi\"\n",
+                            std::string("#include \"CommonRAM.cfi\"\n") + kEnvSamplerDecl + kGiCoreDecl + kSssCoreDecl + kFPlusDecl + kPbrLite + kEnvBoxDecl + kRainPuddleDecl +
+                                "#ifdef CRYMT_IS_GLASS\n" + kPVolDecl + "#endif\n") && // PBR-lite before frag_final_composition (its Fresnel)
+                    Replace(frag, "  frag_quality_setup( pPass );\n",
+                            "  frag_quality_setup( pPass );\n"
+                            "#ifdef CRYMT_IS_GLASS\n"
+                            "  CryMT_PVol crymtGlassVol = CryMT_PVolAt(pPass.IN.vView.xyz);\n"
+                            "#endif\n") &&
                     // The environment's lookup direction (box projection, kEnvBoxDecl): the plain reflection until a lookup projects it.
                     Replace(frag, "pPass.vReflVec = (2.0 * pPass.fNdotE * pPass.vNormal.xyz) - pPass.vView.xyz;",
                             "pPass.vReflVec = (2.0 * pPass.fNdotE * pPass.vNormal.xyz) - pPass.vView.xyz; pPass.crymtBoxDir = pPass.vReflVec.xyz; // CryMT") &&
@@ -6846,7 +6856,14 @@ std::wstring InstallGi()
                               "  half3 cEnvironment;    // environment map\n  half crymtSunEnv;      // CryMT PBR-lite: the share of the environment's sun hidden (its shadow)\n") &&
                       Replace(frag, "      fOcclShadow = saturate( 1 - dot(crymtMask, ShadowChanMask));                    // 1 alu\n",
                               "      fOcclShadow = saturate( 1 - dot(crymtMask, ShadowChanMask));                    // 1 alu\n"
-                              "    half crymtSpecShadow = CryMT_SpecShadow(saturate(1 - dot(crymtMask, ShadowChanMask)), fOcclShadow); // CryMT PBR-lite\n") &&
+                              "    half crymtSpecShadow = CryMT_SpecShadow(saturate(1 - dot(crymtMask, ShadowChanMask)), fOcclShadow); // CryMT PBR-lite\n"
+                              "#ifdef CRYMT_IS_GLASS\n"
+                              "    if (nType == LT_DIRECTIONAL)\n"
+                              "    {\n"
+                              "      fOcclShadow = CryMT_GIParticleSun(1.0, crymtGlassVol);\n"
+                              "      crymtSpecShadow = 1.0;\n"
+                              "    }\n"
+                              "#endif\n") &&
                       Replace(frag, "      pLight.fOcclShadow = fOcclShadow;\n",
                               "#if D3D10\n"
                               "#ifndef CRYMT_IS_GLASS\n"
@@ -7168,8 +7185,33 @@ std::wstring InstallGi()
                     Replace(waterVols, "pixout WaterSurfacePS(v2fReflect IN)\n", "pixout CryMT_WaterVolCore(v2fReflect IN)\n") &&
                     Replace(waterVols, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
                             std::string(kWaterVolsMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
-                    // Glass (Glass.cfx): isolate from background screen-space AO/shadows/GI, depth-aware refraction, reactive/bias mask.
-                    Replace(glass, "#include \"fragLib.cfi\"\n", "#define CRYMT_IS_GLASS 1\n#include \"fragLib.cfi\"\n") &&
+                    // Glass (Glass.cfx): isolate from background screen-space AO/shadows/GI, add 3D GI + voxel sun shadow (CryMT_PVolAt),
+                    // VisArea box projection + roughness mip LOD, %_RT_NEAREST depth-aware refraction, and reactive/bias mask.
+                    // Note: frag_custom_begin in Glass.cfx precedes #include "fragLib.cfi", so declare CRYMT_IS_GLASS + box/env helpers after VertexLib.cfi.
+                    Replace(glass, "#include \"VertexLib.cfi\"\n",
+                            std::string("#define CRYMT_IS_GLASS 1\n#include \"VertexLib.cfi\"\n") + kEnvSamplerDecl + kGiCoreDecl + kEnvBoxDecl + kPbrLite) &&
+                    Replace(glass, "  pPass.cGlossMap = tex2D(glossMapSampler, pPass.IN.baseTC.xy);\n",
+                            "  pPass.cGlossMap = tex2D(glossMapSampler, pPass.IN.baseTC.xy);\n"
+                            "#if %GLOSS_MAP\n"
+                            "  pPass.fSpecPow *= max(pPass.cGlossMap.w, 0.01);\n"
+                            "#endif\n"
+                            "  half cryGlassLod = 6.0 * sqrt(sqrt(2.0 / (max(pPass.fSpecPow, 0.0) + 2.0)));\n") &&
+                    Replace(glass, "        pPass.cEnvironment = GetEnvironmentCMap(envMapSamplerCUBE, pPass.vReflVec.xyz);    ",
+                            "#if D3D10\n"
+                            "        pPass.crymtBoxDir = CryMT_BoxDir(envMapSamplerCUBE, pPass.vReflVec.xyz, pPass.IN.vView.xyz);\n"
+                            "        pPass.cEnvironment = texCUBElod(envMapSamplerCUBE, float4(pPass.crymtBoxDir, cryGlassLod)).xyz;\n"
+                            "#else\n"
+                            "        pPass.cEnvironment = GetEnvironmentCMap(envMapSamplerCUBE, pPass.vReflVec.xyz);\n"
+                            "#endif") &&
+                    Replace(glass, "        pPass.cEnvironment = GetEnvironment2DMap(envMapSampler, vReflectES.xy);      ",
+                            "        pPass.cEnvironment = GetEnvironment2DMap(envMapSampler, vReflectES.xy);\n"
+                            "#if D3D10\n"
+                            "        if (CryMT_EnvCubeFor2D())\n"
+                            "        {\n"
+                            "          pPass.crymtBoxDir = CryMT_BoxDir(CryMT_EnvSampler, pPass.vReflVec.xyz, pPass.IN.vView.xyz);\n"
+                            "          pPass.cEnvironment = texCUBElod(CryMT_EnvSampler, float4(pPass.crymtBoxDir, cryGlassLod)).xyz;\n"
+                            "        }\n"
+                            "#endif") &&
                     Replace(glass,
                             "  float2 refrNewst = (pPass.IN.screenProj.xy/pPass.IN.screenProj.w) + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl);\n"
                             "  \n"
@@ -7177,6 +7219,9 @@ std::wstring InstallGi()
                             "  float2 cryBaseUV = pPass.IN.screenProj.xy / pPass.IN.screenProj.w;\n"
                             "  float2 refrNewst = clamp(cryBaseUV + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl), 0.001, 0.999);\n"
                             "  float cryGlassDepth = pPass.IN.screenProj.w;\n"
+                            "#if %_RT_NEAREST\n"
+                            "  cryGlassDepth *= PS_NearFarClipDist.z;\n"
+                            "#endif\n"
                             "  float cryBgDepth = tex2D(sceneDepthSamplerAO_, refrNewst).r * PS_NearFarClipDist.y;\n"
                             "  if (cryBgDepth < cryGlassDepth)\n"
                             "    refrNewst = clamp(cryBaseUV, 0.001, 0.999);\n"
@@ -7805,6 +7850,7 @@ std::wstring InstallGi()
     // bending motion (the motion blur pass, ModificatorVT and the z-prepass as in the whole pak: without the z-prepass's
     // patch the bending motion and the bias mask were off). Vanilla, MT and MT + DX12 run without a pak.
     std::string waterL = Lf(ReadAll(tmp + L"\\" + kWater)), waterVolsL = Lf(ReadAll(tmp + L"\\" + kWaterVols)),
+                glassL = Lf(ReadAll(tmp + L"\\" + kGlass)),
                 particlesL = Lf(ReadAll(tmp + L"\\" + kParticles)), shadowMaskL = Lf(ReadAll(tmp + L"\\" + kShadowMask));
     const bool liteOk =
         Replace(waterL, "pixout WaterPS(v2fWater IN)\n", "pixout CryMT_WaterCore(v2fWater IN)\n") &&
@@ -7813,6 +7859,23 @@ std::wstring InstallGi()
         Replace(waterVolsL, "pixout WaterSurfacePS(v2fReflect IN)\n", "pixout CryMT_WaterVolCore(v2fReflect IN)\n") &&
         Replace(waterVolsL, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
                 std::string(kWaterVolsMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
+        Replace(glassL,
+                "  float2 refrNewst = (pPass.IN.screenProj.xy/pPass.IN.screenProj.w) + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl);\n"
+                "  \n"
+                "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;",
+                "  float2 cryBaseUV = pPass.IN.screenProj.xy / pPass.IN.screenProj.w;\n"
+                "  float2 refrNewst = clamp(cryBaseUV + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl), 0.001, 0.999);\n"
+                "  float cryGlassDepth = pPass.IN.screenProj.w;\n"
+                "#if %_RT_NEAREST\n"
+                "  cryGlassDepth *= PS_NearFarClipDist.z;\n"
+                "#endif\n"
+                "  float cryBgDepth = tex2D(sceneDepthSamplerAO_, refrNewst).r * PS_NearFarClipDist.y;\n"
+                "  if (cryBgDepth < cryGlassDepth)\n"
+                "    refrNewst = clamp(cryBaseUV, 0.001, 0.999);\n"
+                "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;") &&
+        Replace(glassL, "pixout GlassPS(vert2FragGeneral IN)\n", "pixout CryMT_GlassCore(vert2FragGeneral IN)\n") &&
+        Replace(glassL, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
+                std::string(kGlassMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
         Replace(particlesL, "pixout ParticlePS(v2f IN)\n", "pixout CryMT_ParticleCore(v2f IN)\n") &&
         Replace(particlesL, "    PixelShader = compile ps_Auto ParticlePS() GeneralPS;    \n", "    PixelShader = compile ps_Auto CryMT_ParticlePS() GeneralPS;    \n") &&
         Replace(particlesL, "    PixelShader = compile ps_Auto ParticlePS() GeneralPS; \n", "    PixelShader = compile ps_Auto CryMT_ParticlePS() GeneralPS; \n") &&
@@ -7825,7 +7888,7 @@ std::wstring InstallGi()
     std::vector<std::pair<std::string, std::string>> liteEntries = {
         {"Shaders/HWScripts/CryFX/Water.cfx", Crlf(waterL)},
         {"Shaders/HWScripts/CryFX/WaterVols.cfx", Crlf(waterVolsL)},
-        {"Shaders/HWScripts/CryFX/Glass.cfx", Crlf(glass)},
+        {"Shaders/HWScripts/CryFX/Glass.cfx", Crlf(glassL)},
         {"Shaders/HWScripts/CryFX/Particles.cfi", Crlf(particlesL)},
         {"Shaders/HWScripts/CryFX/ShadowMaskGen.cfx", Crlf(shadowMaskL)},
         {"Shaders/HWScripts/CryFX/CommonZPass.cfi", Crlf(zpass)}, // the bending motion's VS, the bias mask's size (the foliage mask)

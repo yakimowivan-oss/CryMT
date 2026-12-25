@@ -962,6 +962,7 @@ public:
     bool refractive = false; // water, glass, ice, liquids (no CryMT reflection): see IsRefractiveResource
     bool noEnv = false;      // eyes, hair, skin (Eye.cfx, Hair.cfx, HumanSkin.cfx by their own parameters): no CryMT reflection
     bool isSkin = false;     // HumanSkin.cfx (gets its own .pbr view table and CryMT_SkinLutTex)
+    bool isGlass = false;    // patched Glass.cfx (CryMT_PVolSampler + kGlassMask): takes engine/room cube + CryMT_BoxDir even with %REFRACTION_MAP
     int envCubeSlot = -1, env2DSlot = -1; // envMapSamplerCUBE ($EnvironmentCubeMap) / envMapSampler ($Env): the material's env map
     int envSamplerSlot = -1;              // CryMT_EnvSampler / CryMT_WetEnvSampler / CryMT_RainEnvSampler (forced trilinear clamp)
     int envCubeSamplerSlot = -1;          // envMapSamplerCUBE (forced trilinear clamp when substituted)
@@ -1090,6 +1091,7 @@ public:
         D3D10_SHADER_DESC d{};
         r->GetDesc(&d);
         std::string resourceNames; // for the environment map log below
+        bool hasPvol = false;
         for (UINT i = 0; i < d.BoundResources; i++)
         {
             D3D10_SHADER_INPUT_BIND_DESC b{};
@@ -1175,6 +1177,8 @@ public:
             }
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_ParamsTex") == 0)
                 paramsSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_PVolSampler") == 0)
+                hasPvol = true;
             if (b.Type == D3D10_SIT_TEXTURE && b.BindPoint >= 16 && b.Name &&
                 strcmp(b.Name, "CryMT_ParamsTex") != 0 && strcmp(b.Name, "CryMT_SkinLutTex") != 0 &&
                 strcmp(b.Name, "CryMT_PbrEmisTex") != 0 && strcmp(b.Name, "CryMT_PbrSampler") != 0)
@@ -1248,12 +1252,6 @@ public:
             if (logged++ < 4)
                 Log("HumanSkin shader: lut t%d, params t%d, ra t%d, emis t%d (diffuse t%d)", skinLutSlot, paramsSlot, pbrSlot, pbrEmisSlot, diffuseSlot);
         }
-        if (envCubeSlot >= 0 || env2DSlot >= 0)
-        {
-            static int kept, replaced;
-            if (refractive ? kept++ < 24 : replaced++ < 8)
-                Log("pixel shader with an environment map %s: %s", refractive ? "keeps it (water, glass)" : "may take CryMT's", resourceNames.c_str());
-        }
         for (UINT i = 0; i < d.OutputParameters; i++)
         {
             D3D10_SIGNATURE_PARAMETER_DESC o{};
@@ -1272,6 +1270,16 @@ public:
                     particleLayer = o.Mask == 0x1;
                 }
             }
+        }
+        isGlass = hasPvol && writesTarget1 && !writesTarget2;
+        if (envCubeSlot >= 0 || env2DSlot >= 0)
+        {
+            static int kept, replaced;
+            const bool keepOwn = refractive && !isGlass;
+            if (keepOwn ? kept++ < 24 : replaced++ < 12)
+                Log("pixel shader with an environment map %s: %s",
+                    keepOwn ? "keeps it (water)" : (isGlass ? "takes CryMT engine cube (glass)" : "may take CryMT's"),
+                    resourceNames.c_str());
         }
         // The fog's constants (fogSlot): the buffer's slot from its binding by name.
         static const char* const kFogVars[6] = {"vfParams", "vfFogColor", "slHazeColPartialMieInScatter", "slHazeColPartialRayleighInScatter", "SSAO_params", "g_PS_SkyColor"};

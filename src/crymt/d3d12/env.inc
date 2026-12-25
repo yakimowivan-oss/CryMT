@@ -437,8 +437,9 @@
     EnvView EnvSubstitute(int slot, bool useHdrPrefCube = false)
     {
         EnvView v;
-        if (!m_ps || (slot != m_ps->envCubeSlot && slot != m_ps->env2DSlot) || m_ps->refractive || m_ps->noEnv)
-            return v; // water, glass: their maps stay (the user: the river came out overbright); eyes, hair, skin too
+        if (!m_ps || (slot != m_ps->envCubeSlot && slot != m_ps->env2DSlot) ||
+            (m_ps->refractive && !(m_ps->isGlass && EnvEngineOn())) || m_ps->noEnv)
+            return v; // water: its maps stay (the user: the river came out overbright); eyes, hair, skin too; patched Glass takes engine/room cube
         if (EnvTestColour() == 0xFFFFFFFFu)
         {
             if (useHdrPrefCube && EnvEngineOn() && m_hdrPrefCubeReady && slot == m_ps->envCubeSlot)

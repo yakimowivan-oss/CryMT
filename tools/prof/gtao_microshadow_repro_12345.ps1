@@ -17,7 +17,7 @@ $cmd = 'crymt_waitlevel;ai_SystemUpdate 0;e_particles 0;r_MotionBlur 0;c_shakeMu
        'e_time_of_day 16.0;crymt_gictl leafao 3;crymt_gictl skinpbr 1;cl_fov 75;crymt_wait 1;' +
        '#g_localActor.inventory:Destroy();crymt_wait 1;' +
        '#ItemSystem.GiveItem("AK74",g_localActor.id,true);#ItemSystem.GiveItem("AKReflex",g_localActor.id,false);crymt_wait 1;' +
-       '#local w=g_localActor.inventory:GetCurrentItem(); if w and w.weapon then w.weapon:AttachAccessory("AKReflex",true,true) end;crymt_wait 2;' +
+       '#local w=g_localActor.inventory:GetCurrentItem() if w and w.weapon then w.weapon:AttachAccessory("AKReflex",true,true) end;crymt_wait 2;' +
        'goto 123.0 120.0 0.0;#g_gameRules.game:MovePlayer(g_localActor.id,{x=123.0,y=120.0,z=0.0},{x=-0.08,y=0,z=0.45});crymt_wait 1;#g_localActor:SetAngles({x=-0.08,y=0,z=0.45});' +
        'crymt_gictl microshadow 1;crymt_wait 5;crymt_capture 1;crymt_wait 1;' +
        'crymt_gictl microshadow 0;crymt_wait 4;crymt_capture 1;crymt_wait 1;' +

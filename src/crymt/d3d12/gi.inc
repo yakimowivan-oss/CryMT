@@ -881,7 +881,7 @@ static bool MicroShadowOn() { return MicroShadowMode() > 0; }
         m_giFullZeroed = false;
         m_paramsFrame = ~0ull;
         GiStamp(3);
-        if (cones && (s.particlesGi || s.vfog) && m_pvol && m_pvolPso)
+        if (cones && m_pvol && m_pvolPso)
         {
             // The particles' occlusion volume around the camera, from the grid (its parameters in reproj's rows); also
             // for the GI in the fog (RunVfog), with the particles' own GI off.

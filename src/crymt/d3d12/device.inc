@@ -1316,7 +1316,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     {
         const bool stillValid = m_ps && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) && paramsBound &&
                                 (m_ps->isSkin ? Gi().skinPbr
-                                              : (!m_ps->refractive && !m_ps->noEnv && Gi().truePbr && m_paramsTruePbr));
+                                              : (!m_ps->refractive && !m_ps->isGlass && !m_ps->noEnv && Gi().truePbr && m_paramsTruePbr));
         if (!stillValid)
         {
             st.srvDirty = true;
@@ -1378,7 +1378,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                                 paramsBound;
     const bool useTruePbrHdrCube = s == kPS && (st.srvDirty
         ? (useSkinHdrCube ||
-           ((pbrView != nullptr) && m_ps && !m_ps->isSkin && !m_ps->refractive && !m_ps->noEnv &&
+           ((pbrView != nullptr) && m_ps && !m_ps->isSkin && !m_ps->refractive && !m_ps->isGlass && !m_ps->noEnv &&
             Gi().truePbr && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) &&
             paramsBound && m_paramsTruePbr))
         : st.truePbrHdrBound);
@@ -1393,7 +1393,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     }
     EnvView envSub[2] = {};
     EnvView envAll;
-    if (s == kPS && m_ps && (m_ps->wetLayer || useTruePbrHdrCube || ((!g_giControl.active || g_giControl.envAll) && !m_ps->refractive && !m_ps->noEnv)))
+    const bool allowEnvAll = (!m_ps->refractive || (m_ps->isGlass && EnvEngineOn())) && !m_ps->noEnv;
+    if (s == kPS && m_ps && (m_ps->wetLayer || useTruePbrHdrCube || ((!g_giControl.active || g_giControl.envAll) && allowEnvAll)))
     {
         if (useTruePbrHdrCube)
         {
@@ -1653,7 +1654,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 if (m_ssrPrevBinds++ == 0)
                     Log("water SSR: the previous frame's scene bound (frame %llu)", static_cast<unsigned long long>(m_frame));
             }
-            if (s == kPS && m_pvolBuilt && m_pvolCpu.ptr && v->info == g_pvolPlaceholder && Gi().on && Gi().particlesGi)
+            if (s == kPS && m_pvolBuilt && m_pvolCpu.ptr && v->info == g_pvolPlaceholder && Gi().on &&
+                (!m_ps || !m_ps->particleLayer || Gi().particlesGi))
                 h = m_pvolCpu;
             if (s == kPS && g_pbrHqCount.load(std::memory_order_relaxed) && PbrFilesOn() && m_ps &&
                 static_cast<int>(i) != m_ps->pbrSlot && static_cast<int>(i) != m_ps->pbrEmisSlot &&
