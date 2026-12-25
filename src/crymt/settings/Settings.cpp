@@ -2496,12 +2496,17 @@ sampler2D CryMT_GISampler = sampler_state
 // slot 2: (pbrLightFresnelOff, truePbrOn, skinPbrOn, microShadowMode)
 // slot 3: (envShapeWeak, suitScale, pomOff, leafAoKeepSsao)
 // slot 4: (rainPuddlesOn, floraVarOn, floraWetOn, rainWet)
-// slot 5: (rainPhase8, giControlMask, giControlStartM, 0)
+// slot 5: (rainPhase8, giControlMask, giControlStartM, matSsrOn)
 Texture2D CryMT_ParamsTex : register(t20);
 
 float4 CryMT_Param(int slot)
 {
   return CryMT_ParamsTex.Load(int3(slot, 0, 0));
+}
+
+bool CryMT_MatSsrActive()
+{
+  return CryMT_Param(0).x > 0.5 && CryMT_Param(5).w > 0.5;
 }
 
 // a = share + 2 where CryMT's GI is in effect. Which of the engine's terms it replaces: the top-left texel's a / 2
@@ -2623,6 +2628,11 @@ half CryMT_GIBakedMix(float4 screenProj, half baked, half bit)
 half CryMT_GITerrainAOMix(float4 screenProj, half tao)
 {
   return tao;
+}
+
+bool CryMT_MatSsrActive()
+{
+  return false;
 }
 #endif
 #endif
@@ -3133,6 +3143,24 @@ float3 CryMT_BoxDir(samplerCUBE s, float3 R, float3 toPoint)
                                    texCUBElod(s, float4(-1, 0.5, -0.5, L - 1)).a,
                                    texCUBElod(s, float4(-1, -0.5, 0.5, L - 1)).a) : float3(0, 0, 0);
   return CryMT_BoxProject(R, toPoint, B, float2(cos(yaw), sin(yaw)), h, C, saturate(strength), 1);
+}
+
+// Weight (0..1) of the camera room's VisArea box projection at toPoint (0 outdoors or without box data).
+half CryMT_BoxStrength(samplerCUBE s, float3 toPoint)
+{
+  float m = texCUBElod(s, float4(1, 0, 0, 16)).a;
+  float L = floor(-m);
+  float strength = (-m - L) / 0.99;
+  if (m > -7.5 || strength < 0.002)
+    return 0;
+  float yaw = texCUBElod(s, float4(-1, 0, 0, 16)).a;
+  float3 h = float3(texCUBElod(s, float4(0, 1, 0, 16)).a, texCUBElod(s, float4(0, -1, 0, 16)).a, texCUBElod(s, float4(0, 0, 1, 16)).a);
+  float3 B = float3(texCUBElod(s, float4(1, 0.5, 0.5, L - 1)).a, texCUBElod(s, float4(1, 0.5, -0.5, L - 1)).a,
+                    texCUBElod(s, float4(1, -0.5, 0.5, L - 1)).a);
+  float2 cs = float2(cos(yaw), sin(yaw));
+  float3 q = toPoint - B;
+  q.xy = float2(cs.x * q.x + cs.y * q.y, cs.x * q.y - cs.y * q.x);
+  return (half)(saturate(strength) * saturate(1 - length(max(abs(q) - h, 0))));
 }
 #endif
 #endif
@@ -6980,11 +7008,28 @@ std::wstring InstallGi()
                                           "    float3 cryBaseLin = cryDiffLin + crySpecLin;\n"
                                           "#if %_RT_AMBIENT\n"
                                           "#if %_RT_NEAREST\n"
-                                          "    half cryAoTot = saturate(pPass.crymtPbr.y * (1.0 - CryMT_GIShare(CryMT_GI(pPass.IN.screenProj).w)) * saturate(pPass.cAOMapVal));\n"
+                                          "    half cryAoMicro = saturate(pPass.crymtPbr.y * saturate(pPass.cAOMapVal));\n"
                                           "#else\n"
-                                          "    half cryAoTot = saturate(pPass.crymtPbr.y * (1.0 - CryMT_GIShare(CryMT_GI(pPass.IN.screenProj).w)));\n"
+                                          "    half cryAoMicro = saturate(pPass.crymtPbr.y * CryMT_LocalGtao(pPass.IN.screenProj));\n"
                                           "#endif\n"
-                                          "    half crySpecOcc = saturate(pow(max(cryNoV + cryAoTot, 1e-4), exp2(-16.0 * cryR - 1.0)) - 1.0 + cryAoTot);\n"
+                                          "    half crySpecOcc = saturate(pow(max(cryNoV + cryAoMicro, 1e-4), exp2(-16.0 * cryR - 1.0)) - 1.0 + cryAoMicro);\n"
+                                          "    if (!CryMT_MatSsrActive())\n"
+                                          "    {\n"
+                                          "      half4 cryGiF = CryMT_GI(pPass.IN.screenProj);\n"
+                                          "      if (CryMT_GIFlags(cryGiF.w) > 0.5)\n"
+                                          "      {\n"
+                                          "        half cryGiOcc = smoothstep(0.12, 0.92, CryMT_GIShare(cryGiF.w));\n"
+                                          "        half crySkyLum = max(dot((float3)g_PS_SkyColor.xyz, float3(0.2126, 0.7152, 0.0722)), 0.05);\n"
+                                          "        half cryGiRatio = saturate(dot((float3)cryGiF.xyz, float3(0.2126, 0.7152, 0.0722)) / crySkyLum);\n"
+                                          "        half cryMacroVis = saturate((1.0 - cryGiOcc) + cryGiRatio * 0.65);\n"
+                                          "#if %_TT3_TCUBE\n"
+                                          "        half cryBoxW = CryMT_BoxStrength(envMapSamplerCUBE, pPass.IN.vView.xyz);\n"
+                                          "#else\n"
+                                          "        half cryBoxW = CryMT_BoxStrength(CryMT_EnvSampler, pPass.IN.vView.xyz);\n"
+                                          "#endif\n"
+                                          "        crySpecOcc *= lerp(lerp(cryMacroVis * cryMacroVis, cryMacroVis, cryR), 1.0, cryBoxW);\n"
+                                          "      }\n"
+                                          "    }\n"
                                           "    float3 cryNg = pPass.mTangentToWS[2];\n"
                                           "    float cryLng = dot(cryNg, cryNg);\n"
                                           "    half cryHoriz = 1.0;\n"
@@ -7039,8 +7084,18 @@ std::wstring InstallGi()
                                           "        float skH = saturate(1.0 + 1.3 * dot(normalize(pPass.vReflVec.xyz), skNg));\n"
                                           "        skHoriz_k = skH * skH;\n"
                                           "      }\n"
-                                          "      float skAo_k = saturate(skPbrAo_k * (1.0 - (float)CryMT_GIShare(CryMT_GI(pPass.IN.screenProj).w)) * saturate((float)pPass.cAOMapVal));\n"
-                                          "      float skSpecOcc_k = saturate(pow(max((float)skNoV + skAo_k, 1e-4), exp2(-16.0 * (float)skR1 - 1.0)) - 1.0 + skAo_k);\n"
+                                          "      float skAoMicro = saturate(skPbrAo_k * saturate((float)pPass.cAOMapVal) * (float)CryMT_LocalGtao(pPass.IN.screenProj));\n"
+                                          "      float skSpecOcc_k = saturate(pow(max((float)skNoV + skAoMicro, 1e-4), exp2(-16.0 * (float)skR1 - 1.0)) - 1.0 + skAoMicro);\n"
+                                          "      half4 skGi = CryMT_GI(pPass.IN.screenProj);\n"
+                                          "      if (CryMT_GIFlags(skGi.w) > 0.5)\n"
+                                          "      {\n"
+                                          "        float skGiOcc = smoothstep(0.12, 0.92, (float)CryMT_GIShare(skGi.w));\n"
+                                          "        float skSkyLum = max(dot((float3)g_PS_SkyColor.xyz, float3(0.2126, 0.7152, 0.0722)), 0.05);\n"
+                                          "        float skGiRatio = saturate(dot((float3)skGi.xyz, float3(0.2126, 0.7152, 0.0722)) / skSkyLum);\n"
+                                          "        float skBoxW = (float)CryMT_BoxStrength(CryMT_EnvSampler, pPass.IN.vView.xyz);\n"
+                                          "        float skMacroVis = lerp(saturate((1.0 - skGiOcc) + skGiRatio * 0.65), 1.0, skBoxW);\n"
+                                          "        skSpecOcc_k *= lerp(skMacroVis, 1.0, 0.12);\n"
+                                          "      }\n"
                                           "      float3 skDir = CryMT_BoxDir(CryMT_EnvSampler, pPass.vReflVec.xyz, pPass.IN.vView.xyz);\n"
                                           "      float3 skEnv1_g = max((float3)texCUBElod(CryMT_EnvSampler, float4(skDir, 6.0 * skR1)).rgb, 0.0);\n"
                                           "      float3 skEnv2_g = max((float3)texCUBElod(CryMT_EnvSampler, float4(skDir, 6.0 * skR2)).rgb, 0.0);\n"

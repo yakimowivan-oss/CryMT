@@ -26,6 +26,7 @@ Texture2D<float4> histHitTex : register(t12);   // previous frame's SSR hit/weig
 Texture2D<float4> histMetaTex : register(t13);  // previous frame's wP, oct(R), hitDist
 TextureCube<float4> hdrCube : register(t14);    // linear HDR prefiltered cube for True PBR v2
 TextureCubeArray<float4> hdrCubePool : register(t15); // linear HDR prefiltered pool for VisArea rooms
+Texture2D<float4> camGiTex : register(t16);     // 8x1 camera/1P GI probe lobes (0 avg, 1..6 axes, 7 eyeRoof/visArea)
 RWTexture2D<float4> outHit : register(u0);
 RWTexture2D<float> outDist : register(u1);
 RWTexture2D<float4> outMeta : register(u2);
@@ -365,38 +366,36 @@ float4 Trace(int3 p, out float outDist)
     float camFade = 1.0;
     if (nearest)
     {
-        // A weapon at the camera sees what the camera sees in that direction (the parallax of a few decimetres is
-        // nothing against the scene's distances): the screen point the direction lands on, unless the weapon is there.
-        // Most of a weapon's directions leave the screen (its top reflects what is above the view): mode 2 takes the
-        // nearest point of the screen for them, blurred and weaker the further off it they point - not exact, but the
-        // weapon takes the surroundings' colours and lights, moving with the scene.
+        // A weapon at the camera sees what the camera sees only for directions that actually land on screen.
+        // Off-screen directions return 0 so they fall back to directional 1P macro occlusion / voxel cone / cube
+        // instead of clamping bright open sky from the top screen border onto a shadowed gun barrel.
         if (weaponMode < 0.5 || wR <= 0.02)
             return 0;
         const float2 uvR = Rh.xy / Rh.z;
-        const float2 off = max(max(-uvR, uvR - 1), 0);
-        const float outside = length(off * float2(screenSize.x / screenSize.y, 1)); // in screen heights
-        float2 uvS = uvR;
-        if (outside > 0)
-        {
-            if (weaponMode < 1.5)
-                return 0;
-            uvS = clamp(uvR, 0.02, 0.98);
-            confidence = exp(-2 * outside);
-            extraLod = min(outside * 8, 5);
-        }
-        else
-        {
-            const float2 edge = smoothstep(0, 0.06, uvR) * (1 - smoothstep(0.94, 1, uvR));
-            confidence = weaponMode > 1.5 ? 1 : edge.x * edge.y;
-        }
+        if (any(uvR < 0) || any(uvR > 1))
+            return 0;
+        const float2 edge = smoothstep(0, 0.08, uvR) * (1 - smoothstep(0.92, 1, uvR));
+        confidence = edge.x * edge.y;
         if (truePbr && weaponMode > 1.5)
             extraLod += kr.a * 4.0;
         if (confidence <= 0.02)
             return 0;
-        const float zR = hiz.SampleLevel(pointClamp, uvS, 0);
-        if (zR < 0 || (zR > 0 && nearZ / zR < 2))
+        const float zR = hiz.SampleLevel(pointClamp, uvR, 0);
+        if (zR < 0)
             return 0;
-        if (!PrevUv(float4(uvS * Rh.z, Rh.z, 0), uvPrev))
+        if (zR <= skyZ)
+        {
+            if (skyScreen < 0.5)
+                return 0;
+            outDist = 2.0; // sky hit at infinity: subject to macro / voxel occlusion in ps
+        }
+        else
+        {
+            if (nearZ / zR < 2.0)
+                return 0;
+            outDist = 0.35; // real on-screen geometry hit
+        }
+        if (!PrevUv(float4(uvR * Rh.z, Rh.z, 0), uvPrev))
             return 0;
         distPx = 0.25 * screenSize.y;
     }
@@ -428,27 +427,26 @@ float4 Trace(int3 p, out float outDist)
                     uvPrev = saturate(uvPrev + bend);
             }
             distPx = length((hit.xy - uvP) * screenSize);
-            outDist = saturate(distPx / (0.15 * screenSize.y));
+            outDist = min(saturate(distPx / (0.15 * screenSize.y)), 0.95);
         }
         else
         {
             // Nothing met on the way (2026-11-28, the user's puddles: the sky in them was the cube's, 256 a face and blurred,
             // a flat colour): the direction's point at infinity on the screen; where the screen shows the sky there, the
-            // sky as drawn (its clouds, the sun, the haze of the fog) from the previous frame, as a hit; else the cube.
+            // sky as drawn (its clouds, the sun, the haze of the fog) from the previous frame, as a far hit (outDist = 2.0)
+            // so macro/voxel occlusion in ps can still block it under canopies/DarkBox.
             if (skyScreen < 0.5 || wR <= 0.02)
                 return 0;
             const float2 uvR = Rh.xy / Rh.z;
             if (any(uvR < 0) || any(uvR > 1))
                 return 0;
-            // The screen's sky is the camera's view; the reflecting point sees from lower down (the mirrored camera), so where
-            // the camera sees an object in this direction the reflection may well see sky (the march found nothing): the
-            // sky next to that object, up the screen in growing steps (else the cube there left object-shaped holes of
-            // another colour, off the real reflections by the parallax - the user, 2026-11-29). The objects themselves
-            // come from the march's hits, with their right parallax.
             float2 uvSky = uvR;
             const float zSky0 = hiz.SampleLevel(pointClamp, uvR, 0);
             if (!(zSky0 >= 0 && zSky0 <= skyZ))
             {
+                // Only step up across distant blockers; never pierce a close roof/canopy overhang right above the point.
+                if (zSky0 < 0 || (zSky0 > 0 && nearZ / zSky0 <= max(wP * 1.25, 6.0)))
+                    return 0;
                 bool found = false;
                 float up = 0.006;
                 [loop] for (int s = 0; s < 10 && !found; s++)
@@ -469,6 +467,7 @@ float4 Trace(int3 p, out float outDist)
             if (confidence <= 0.02 || !PrevUv(float4(uvSky * Rh.z, Rh.z, 0), uvPrev))
                 return 0;
             distPx = length((uvR - uvP) * screenSize);
+            outDist = 2.0;
         }
     }
     // Rough surfaces: the scene blurred as wide as the lobe's footprint at the hit (alpha = roughness^2 times the
@@ -610,13 +609,16 @@ void temporal(uint3 id : SV_DispatchThreadID)
     const float prevW = dot(s, F(10));
     const float4 histHit = histHitTex.SampleLevel(linearClamp, prevUv, 0);
     const float4 histMeta = histMetaTex.SampleLevel(pointClamp, prevUv, 0);
-    const bool validHist = histMeta.x > 0 && abs(prevW - histMeta.x) < 0.03 * prevW + 0.05 &&
+    const bool sameKind = (cur.a <= 1e-4) || (histHit.a <= 1e-4) || ((curDist > 1.5) == (histMeta.w > 1.5));
+    const bool validHist = histMeta.x > 0 && sameKind && abs(prevW - histMeta.x) < 0.03 * prevW + 0.05 &&
                            dot(r0, UnpackOct(histMeta.yz)) > 0.90 && all(isfinite(histHit));
     if (!validHist)
     {
         outHit[id.xy] = cur;
         return;
     }
+    if (cur.a <= 1e-4 && histHit.a > 1e-4)
+        outMeta[id.xy] = float4(wP, PackOct(r0), histMeta.w);
     const int2 last = int2(screenSize) - 1;
     float4 m1 = 0, m2 = 0, bmin = 1e9, bmax = -1e9;
     float wSum = 0;
@@ -646,6 +648,57 @@ void temporal(uint3 id : SV_DispatchThreadID)
     float hyst = lerp(0.88, 0.55, saturate(ssrExtra.w));
     hyst *= lerp(0.70, 1.0, saturate(kr.a * 10.0));
     outHit[id.xy] = lerp(cur, clampedHist, hyst);
+}
+
+// Macro sky visibility (separate from forward-pass micro Lagarde AO):
+// - World (!first): local GI occlusion share & bounce from giTex.
+// - 1P weapon (first): directional 6-axis camera GI probe (camGiTex texels 1..6) + eye roof cover (texel 7.x).
+void EvalMacroSky(int3 p, float3 rDir, float rough, bool first, float specOccMode, out float outSkyVis, out float3 outGiBounceG)
+{
+    outSkyVis = 1.0;
+    outGiBounceG = 0.0;
+    if (specOccMode < 0.5)
+        return;
+    float rawOcc = 0.0;
+    float3 giRgb = 0.0;
+    bool haveGi = false;
+    if (first)
+    {
+        uint cw = 0, ch = 0;
+        camGiTex.GetDimensions(cw, ch);
+        if (cw >= 8)
+        {
+            const float3 r = normalize(rDir);
+            const float3 w2 = r * r;
+            const float4 camAxis = w2.x * camGiTex.Load(int3(r.x >= 0 ? 1 : 2, 0, 0)) +
+                                   w2.y * camGiTex.Load(int3(r.y >= 0 ? 3 : 4, 0, 0)) +
+                                   w2.z * camGiTex.Load(int3(r.z >= 0 ? 5 : 6, 0, 0));
+            const float4 camAvg = camGiTex.Load(int3(0, 0, 0));
+            const float4 camMix = lerp(camAvg, camAxis, 0.75);
+            const float eyeRoof = saturate(camGiTex.Load(int3(7, 0, 0)).x);
+            rawOcc = max(saturate(camMix.a), eyeRoof * saturate(0.35 + 0.65 * r.z));
+            giRgb = max(camMix.rgb, 0.0);
+            haveGi = true;
+        }
+    }
+    if (!haveGi)
+    {
+        const int3 gp = (p.x == 0 && p.y == 0) ? int3(1, 0, 0) : p;
+        const float4 gi4 = giTex.Load(gp);
+        const float giFlags = floor(gi4.w * 0.5);
+        if (giFlags > 0.5)
+        {
+            rawOcc = saturate(gi4.w - 2.0 * giFlags);
+            giRgb = max(gi4.rgb, 0.0);
+            haveGi = true;
+        }
+    }
+    if (!haveGi)
+        return;
+    const float effOcc = smoothstep(0.14, 0.92, rawOcc);
+    const float expPow = lerp(1.35, 1.0, rough) * (specOccMode > 1.5 ? 1.5 : 1.0);
+    outSkyVis = pow(max(1.0 - effOcc, 0.0), expPow);
+    outGiBounceG = giRgb;
 }
 
 float4 ps(float4 position : SV_Position) : SV_Target
@@ -710,16 +763,24 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const float3 cubeFwd = max(cube.SampleLevel(linearClamp, cubeDir, kr.a * 6).rgb, 0);
     // Lagarde & de Rousiers 2014 specular occlusion for cubemap fallback only (does not dim direct sun/lamp highlights).
     const float specOccMode = boxH[3].w;
-    const float first = rd.w >= 1.5;
+    const bool first = rd.w >= 1.5;
     float specOcc = 1.0;
     const float rough = saturate(kr.a);
+    const float metaDist = ssrExtra.z > 0.5 ? histMetaTex.Load(p).w : distTex.Load(p);
+    const bool isSkyHit = metaDist > 1.5;
+    const float sClamp = min(strength, 1.0);
+    const float wGeom = isSkyHit ? 0.0 : saturate(h.a * sClamp);
+    const float wSky = isSkyHit ? saturate(h.a * sClamp) : 0.0;
+    float skyVis = 1.0;
+    float3 giBounceG = 0.0;
+    EvalMacroSky(p, rd.xyz, rough, first, specOccMode, skyVis, giBounceG);
     float3 cubeTarget = cubeFwd;
     float roomWeight = 0.0;
     int bestRoom = -1;
     float bestW = 0.0;
     float3 bestDir = rd.xyz;
     float roomTargetLod = rough * 6.0;
-    if (envHeader.x > 0.5 && (first > 0.5 || zP > 0))
+    if (envHeader.x > 0.5 && (first || zP > 0))
     {
         float bestVol = 1e30;
         float bestT = 10.0;
@@ -758,52 +819,26 @@ float4 ps(float4 position : SV_Position) : SV_Target
     }
     if (truePbr)
     {
-        // True PBR v2: forward pass already multiplied env cube by full split-sum envW (stored in kr.rgb) and used linear HDR hdrCube.
+        // True PBR v2: forward pass already multiplied env cube by BRDF * microSpecOcc * horiz (stored in kr.rgb) and used linear HDR hdrCube.
+        // Apply macro sky occlusion to BOTH outdoor hdrCube AND skyScreen (outDist = 2.0) before compositing room probe and near geom SSR.
         const float3 cubeFwdHDR = max(hdrCube.SampleLevel(linearClamp, cubeDir, rough * 6.0).rgb, 0);
-        float3 cubeTargetHDR = cubeFwdHDR;
-        if (envHeader.x > 0.5 && (first > 0.5 || zP > 0))
+        const float3 baseCubeHDR = (!first && envHeader.x > 0.5 && slotProbe[0].w > 0.5)
+            ? max(hdrCubePool.SampleLevel(linearClamp, float4(rd.xyz, 0.0), rough * 6.0).rgb, 0) : cubeFwdHDR;
+        const float3 ssrVal = h.a > 1e-4 ? SsrFromKaris(h.rgb / h.a) : 0.0;
+        const float3 outdoorInfLin = lerp(pow(baseCubeHDR, 2.2), pow(max(ssrVal, 0.0), 2.2), wSky);
+        const float3 outdoorOccLin = outdoorInfLin * skyVis + pow(max(giBounceG, 0.0), 2.2) * (1.0 - skyVis) * 0.45;
+        float3 farLin = outdoorOccLin;
+        if (envHeader.x > 0.5 && bestRoom > 0)
         {
-            const float3 baseHDR = (first <= 0.5 && slotProbe[0].w > 0.5) ? max(hdrCubePool.SampleLevel(linearClamp, float4(rd.xyz, 0.0), rough * 6.0).rgb, 0) : cubeFwdHDR;
-            if (bestRoom > 0)
-            {
-                const float3 roomHDR = max(hdrCubePool.SampleLevel(linearClamp, float4(bestDir, (float)bestRoom), roomTargetLod).rgb, 0);
-                cubeTargetHDR = lerp(baseHDR, roomHDR, bestW);
-            }
-            else
-                cubeTargetHDR = baseHDR;
+            const float3 roomHDR = max(hdrCubePool.SampleLevel(linearClamp, float4(bestDir, (float)bestRoom), roomTargetLod).rgb, 0);
+            farLin = lerp(outdoorOccLin, pow(roomHDR, 2.2), bestW);
         }
-        const float3 ssrHdr = h.a > 1e-4 ? SsrFromKaris(h.rgb / h.a) * h.a : 0.0;
-        const float s = min(strength, 1.0);
-        const float3 desired = kr.rgb * (ssrHdr * s + cubeTargetHDR * (1.0 - h.a * s));
+        const float3 finalLin = lerp(farLin, pow(max(ssrVal, 0.0), 2.2), wGeom);
+        const float3 desired = kr.rgb * pow(max(finalLin, 0.0), 1.0 / 2.2);
         return float4(max(desired - kr.rgb * cubeFwdHDR, -kr.rgb * cubeFwdHDR), 0);
     }
     if (specOccMode > 0.5)
-    {
-        const int3 gp = (p.x == 0 && p.y == 0) ? int3(1, 0, 0) : p;
-        const float gw = giTex.Load(gp).w;
-        const float giFlags = floor(gw * 0.5);
-        const float giShare = giFlags > 0.5 ? saturate(gw - 2.0 * giFlags) : 0.0;
-        const float ao = 1.0 - giShare;
-        float3 V = -normalize(rd.xyz);
-        if (!first)
-        {
-            if (dot(H, H) > 1e-8)
-                V = normalize(-H);
-        }
-        else
-        {
-            const float2 uvp = (p.xy + 0.5) / screenSize;
-            const float3 sDir = uvp.x * boxH[0].xyz + uvp.y * boxH[1].xyz + boxH[2].xyz;
-            if (dot(sDir, sDir) > 1e-8)
-                V = normalize(-sDir);
-        }
-        const float NdotV = sqrt(saturate((dot(V, normalize(rd.xyz)) + 1.0) * 0.5));
-        specOcc = saturate(pow(max(NdotV + ao, 1e-4), exp2(-16.0 * rough - 1.0)) - 1.0 + ao);
-        if (specOccMode > 1.5)
-            specOcc *= specOcc;
-        if (roomWeight > 0.01)
-            specOcc = lerp(specOcc, sqrt(specOcc), roomWeight * 0.35);
-    }
+        specOcc = lerp(skyVis, 1.0, roomWeight);
     // Never more taken away than the cube's part added (k cube): the pixel cannot go below what it was without it.
     // So without B, and for the first-person view's stock materials unless its setting (firstMode) says B: their reflectance
     // (SCAR 1.1 %, the suit 1.6 % at x4; a dielectric has 4 %) shows only by the engine's light factor (6 in the sun).
@@ -811,11 +846,12 @@ float4 ps(float4 position : SV_Position) : SV_Target
     const bool asB = first && !physical ? firstMode > 1.5 : lightFree > 0.5;
     if (!asB)
     {
-        const float s0 = min(strength, 1);
         const float3 targetCube = envHeader.x > 0.5 ? cubeTarget : cubeFwd;
-        const float3 baseDiff = (h.rgb - targetCube * h.a) * kr.rgb * strength + (targetCube - cubeFwd) * (1 - h.a * s0) * kr.rgb;
-        const float3 occDiff = specOccMode > 0.5 ? targetCube * (1 - h.a * s0) * kr.rgb * (1 - specOcc) : 0;
-        return float4(max(baseDiff - occDiff, -kr.rgb * cubeFwd), 0);
+        const float3 ssrVal0 = h.a > 1e-4 ? h.rgb / h.a : 0.0;
+        const float3 outdoorInf0 = lerp(targetCube, ssrVal0, wSky) * specOcc;
+        const float3 far0 = bestRoom > 0 ? lerp(outdoorInf0, targetCube, bestW) : outdoorInf0;
+        const float3 final0 = lerp(far0, ssrVal0, wGeom);
+        return float4(max((final0 - cubeFwd) * kr.rgb, -kr.rgb * cubeFwd), 0);
     }
     // B: the engine's reflection is its LDR cube x the light on the surface x the reflectance: up to 4 x the reflectance in
     // the sun, next to nothing in the dark. In its place the scene's own brightness (the hits, the cube brought back to it)
@@ -831,12 +867,11 @@ float4 ps(float4 position : SV_Position) : SV_Target
         reflectance = min(reflectance * (1 + 5 * exp(-m / 0.06)), 1);
         dark *= dark;
     }
-    const float reflMax = max(reflectance.r, max(reflectance.g, reflectance.b));
-    const float mirrorKeep = saturate((0.18 - rough) / 0.18) * saturate((reflMax - 0.08) / 0.5) * 0.65;
-    const float cubeOcc = lerp(specOcc, 1.0, mirrorKeep);
     const float3 cubeScene = -2 * log(max(1 - cubeTarget, 0.004)) / max(encScale, 0.01);
-    const float s = min(strength, 1);
-    const float3 all = reflectance * (h.rgb * s + cubeScene * (1 - h.a * s) * dark * cubeOcc);
+    const float3 ssrValB = h.a > 1e-4 ? h.rgb / h.a : 0.0;
+    const float3 outdoorInfB = lerp(cubeScene * dark, ssrValB, wSky) * specOcc;
+    const float3 farB = bestRoom > 0 ? lerp(outdoorInfB, cubeScene * dark, bestW) : outdoorInfB;
+    const float3 all = reflectance * lerp(farB, ssrValB, wGeom);
     return float4(max(all - kr.rgb * cubeFwd, -kr.rgb * cubeFwd), 0);
 }
 )CRYMT"

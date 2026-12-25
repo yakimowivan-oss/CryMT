@@ -350,11 +350,12 @@
         data[17] = FloraVarOn() ? 1.0f : 0.0f;
         data[18] = FloraWetOn() ? 1.0f : 0.0f;
         data[19] = m_rainWet;
-        // slot 5: rainPhase8, giControlMask, giControlStartM, 0
+        // slot 5: rainPhase8, giControlMask, giControlStartM, matSsrOn
+        const bool matSsrOn = MatSsrMode() > 0 && EnvEngineOn() && m_ldrCubeReady;
         data[20] = rainPhase8;
         data[21] = static_cast<float>(giMask);
         data[22] = giStartM;
-        data[23] = 0.0f;
+        data[23] = matSsrOn ? 1.0f : 0.0f;
 
         if (!m_paramsValid || memcmp(data, m_paramsLast, sizeof(data)) != 0)
         {

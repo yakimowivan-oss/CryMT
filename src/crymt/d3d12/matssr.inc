@@ -284,8 +284,8 @@
             if (errors)
                 errors->Release();
         }
-        // One layout for the four passes: t0..t15, then u0..u2 (the compute passes'), plus b1 (EnvPoolCb).
-        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 16, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 16}};
+        // One layout for the four passes: t0..t16 (t16: camGiTex 8x1), then u0..u2 (the compute passes'), plus b1 (EnvPoolCb).
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 17, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 17}};
         D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.Num32BitValues = 40;
@@ -733,7 +733,7 @@
             }
         }
         const D3D12_GPU_VIRTUAL_ADDRESS poolCbGpu = poolUp.res ? (poolUp.res->GetGPUVirtualAddress() + poolUp.offset) : 0;
-        constexpr UINT kTable = 19; // t0..t15, u0..u2
+        constexpr UINT kTable = 20; // t0..t16, u0..u2
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         while (!m_srvRing.TryAlloc(4 * kTable, cpu, gpu))
@@ -746,6 +746,7 @@
         const bool blur = m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr;
         const bool smooth = MatSsrSmooth() != 0;
         const bool giOk = Gi().on && m_giRunFrame == m_frame && m_giCpu.ptr != 0;
+        const bool camGiOk = giOk && m_giCam != nullptr;
         const bool isMainWorld = !nearestOnly && !late;
         const bool wantTemporal = isMainWorld && MatSsrTemporal() != 0;
         const bool histValid = wantTemporal && !m_ssrCamCut && m_ssrPrevCamFrame != ~0ull && m_ssrHistFrame == m_ssrPrevCamFrame && m_ssrPrevOn;
@@ -768,17 +769,27 @@
                 blur ? m_ssrBlurSrv : m_ssrPrevSrv,
                 pass == 0 ? g_nullSrv : pass == 3 ? finalSrv : pass == 2 ? resolvedSrv : m_ssrHitSrv[0],
                 giOk ? m_giCpu : g_nullSrv, poolSrv,
-                (pass == 1 || pass == 2) ? m_ssrDistSrv : g_nullSrv,
+                pass >= 1 ? m_ssrDistSrv : g_nullSrv,
                 (pass == 0 && bendOk) ? m_bendSrv->cpu : g_nullSrv,
                 pass == 2 ? m_ssrHitHistSrv[prevHist] : g_nullSrv,
-                pass == 2 ? m_ssrMetaHistSrv[prevHist] : g_nullSrv,
+                pass == 2 ? m_ssrMetaHistSrv[prevHist] : (pass == 3 && wantTemporal ? m_ssrMetaHistSrv[curHist] : g_nullSrv),
                 pass == 3 ? hdrCubeSrv : NullSrvCube(),
                 pass == 3 ? hdrPoolSrv : NullSrvCubeArray(),
+                g_nullSrv, // t16 filled below for pass 3 (m_giCam)
                 pass == 0 ? m_ssrHitUav[0] : pass == 1 ? m_ssrHitUav[1] : pass == 2 ? m_ssrHitHistUav[curHist] : m_ssrNullUav,
                 pass == 0 ? m_ssrDistUav : m_ssrNullDistUav,
                 pass == 2 ? m_ssrMetaHistUav[curHist] : m_ssrNullUav};
             for (UINT i = 0; i < kTable; i++)
                 g.dev->CopyDescriptorsSimple(1, {cpu.ptr + (pass * kTable + i) * g.srvInc}, views[i], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if (pass == 3 && camGiOk)
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC csd{};
+                csd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                csd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                csd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                csd.Texture2D.MipLevels = 1;
+                g.dev->CreateShaderResourceView(m_giCam, &csd, {cpu.ptr + (pass * kTable + 16) * g.srvInc});
+            }
         }
         Require(m_reflSrv[0]->info, kSrvState);
         Require(m_reflSrv[1]->info, kSrvState);
@@ -866,6 +877,8 @@
             Require(&m_ssrHitHist[curHist], kSrvState);
             Require(&m_ssrMetaHist[curHist], kSrvState);
         }
+        if (camGiOk)
+            m_barriers.push_back(Transition(m_giCam, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState));
         Require(scene->info, D3D12_RESOURCE_STATE_RENDER_TARGET);
         FlushBarriers();
         m_list->SetGraphicsRootSignature(m_matSsrRoot);
@@ -881,6 +894,11 @@
         m_list->OMSetRenderTargets(1, &scene->cpu, FALSE, nullptr);
         m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_list->DrawInstanced(3, 1, 0, 0);
+        if (camGiOk)
+        {
+            m_barriers.push_back(Transition(m_giCam, kSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            FlushBarriers();
+        }
         RestoreListState();
         if (nearestOnly || late)
             m_stats.matSsrLateRuns++;
