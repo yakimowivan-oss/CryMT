@@ -273,6 +273,8 @@ struct Stats
     uint64_t engineCubeUnbinds;                   // its source let go as a render target (ReleaseOutput)
     uint64_t engineCubeHdrRuns;                   // faces taken into the HDR copy (RunCubeUpdate)
     uint64_t truePbrHdrCubeDraws;                 // PS draws that bound m_hdrPrefCube (True PBR v2)
+    uint64_t glassTruePbrDraws;                   // Glass PS draws that bound m_hdrPrefCube (True PBR v2 Glass)
+    uint64_t opticScopeDraws, opticWorldCopies, opticScopeSubst, opticInterleaveFrames; // OpticScope world-only copy stats
     uint64_t envBoxMarks, envBoxLost, envBoxWrites, envBoxNoLevel; // box projection: marks, their data written over, written into
                                                                    // the materials' cubes, encodes whose cube had no free level
     uint64_t hizRuns; // RunHiz: frames whose depth pyramid was built (the water's SSR)

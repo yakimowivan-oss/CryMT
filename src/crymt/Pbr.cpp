@@ -259,7 +259,7 @@ std::string PathKey(const char* path)
     return k;
 }
 
-using PbrTableKey = std::pair<std::string, bool>; // (albedoKey, isSkin)
+using PbrTableKey = std::pair<std::string, uint8_t>; // (albedoKey, shaderKind: 0=Illum, 1=HumanSkin, 2=Glass)
 using PbrTable = std::map<PbrTableKey, PbrMaterial>;
 std::shared_ptr<const PbrTable> g_table; // replaced atomically under g_tableLock; old tables free once snapshots drop
 std::mutex g_tableLock;
@@ -428,9 +428,10 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
         const std::string shader = m.Str("shader");
         const bool isIllum = shader.empty() || _stricmp(shader.c_str(), "illum") == 0;
         const bool isSkin = _stricmp(shader.c_str(), "humanskin") == 0;
-        if (!isIllum && !isSkin)
+        const bool isGlass = _stricmp(shader.c_str(), "glass") == 0;
+        if (!isIllum && !isSkin && !isGlass)
         {
-            nonIllum++; // Glass, Hair, Eye keep their own look and must not overwrite Illum sharing albedo.map
+            nonIllum++; // Hair, Eye, Scopes, etc. keep their own look and must not overwrite Illum sharing albedo.map
             continue;
         }
         const std::string albedo = MapOf(m.Get("albedo"));
@@ -448,6 +449,8 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
         e.shader = shader;
         e.alphaMode = m.Str("alphaMode");
         e.isSkin = isSkin;
+        e.isGlass = isGlass;
+        e.shaderKind = isSkin ? 1 : (isGlass ? 2 : 0);
         e.f0Map = MapOf(m.Get("f0"));
         if (const Json* aj = m.Get("albedo"); aj && aj->kind == Json::kObject)
             e.hqAlbedo = aj->Str("hqMap");
@@ -483,7 +486,7 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
             else if (!e.emissiveMap.empty() || e.emissive[0] > 0.0f || e.emissive[1] > 0.0f || e.emissive[2] > 0.0f)
                 e.intensity = 100.0f;
         }
-        const PbrTableKey key{PathKey(albedo.c_str()), isSkin};
+        const PbrTableKey key{PathKey(albedo.c_str()), e.shaderKind};
         const auto existing = table.find(key);
         const bool hasData = PbrHasSurface(e) || PbrHasEmissive(e);
         if (existing != table.end() && !hasData && (PbrHasSurface(existing->second) || PbrHasEmissive(existing->second)))
@@ -529,12 +532,13 @@ void PbrScan()
     std::string firstError;
     for (const auto& p : paths)
         ReadPbrFile(p, *table, files, materials, skipped, nonIllum, firstError);
-    int roughMaps = 0, aoMaps = 0, emissive = 0;
+    int roughMaps = 0, aoMaps = 0, emissive = 0, glassCount = 0;
     for (const auto& kv : *table)
     {
         roughMaps += !kv.second.roughnessMap.empty();
         aoMaps += !kv.second.aoMap.empty();
         emissive += !kv.second.emissiveMap.empty() || kv.second.intensity > 0;
+        glassCount += kv.second.isGlass;
     }
     {
         std::lock_guard<std::mutex> guard(g_tableLock);
@@ -544,18 +548,18 @@ void PbrScan()
     g_scanSerial++;
     char line[512];
     snprintf(line, sizeof(line),
-             "pbr: %d of %zu .pbr files read (%s, mod by %s), %d materials (roughness maps %d, AO %d, emissive %d), %d without a diffuse map, %d non-Illum%s%s",
-             files, paths.size(), mod.empty() ? "game" : "game + mod", g_modSource, materials, roughMaps, aoMaps, emissive, skipped, nonIllum,
+             "pbr: %d of %zu .pbr files read (%s, mod by %s), %d materials (roughness maps %d, AO %d, emissive %d, glass %d), %d without a diffuse map, %d non-Illum%s%s",
+             files, paths.size(), mod.empty() ? "game" : "game + mod", g_modSource, materials, roughMaps, aoMaps, emissive, glassCount, skipped, nonIllum,
              firstError.empty() ? "" : "; first unread: ", firstError.empty() ? "" : firstError.c_str());
     CryMTSetupLog(line);
 }
 
-const PbrMaterial* PbrSnapshot::Find(const char* name, bool skin) const
+const PbrMaterial* PbrSnapshot::Find(const char* name, uint8_t shaderKind) const
 {
     if (!owner || !name || !*name)
         return nullptr;
     const auto* table = static_cast<const PbrTable*>(owner.get());
-    const auto it = table->find(PbrTableKey{PathKey(name), skin});
+    const auto it = table->find(PbrTableKey{PathKey(name), shaderKind});
     return it == table->end() ? nullptr : &it->second;
 }
 

@@ -264,6 +264,8 @@ void ApplyGiCtlCommand(const char* name, float value)
         g_giControl.visorRain = v ? 1 : 0, keepGi = true;
     else if (_stricmp(name, "weapondof") == 0) // subtle near 1P weapon DOF 1 / 0
         g_giControl.weaponDof = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "opticcopy") == 0) // world-only HDR copy for OpticScope zoomSampler 1 / 0
+        g_giControl.opticCopy = v ? 1 : 0, keepGi = true;
     else if (_stricmp(name, "gileafloose") == 0) // the GI filter among leaves: the distances' tolerance x this (0 as for all)
         g_giControl.giLeafLoose = std::min(std::max(v, 0), 15), keepGi = true;
     else if (_stricmp(name, "gileaftemporal") == 0) // the GI history's weight on leaves, percent (0 the common one)

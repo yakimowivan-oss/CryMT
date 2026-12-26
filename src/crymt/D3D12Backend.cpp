@@ -217,8 +217,10 @@ struct ResourceInfo
     bool envCube = false; // a material's environment cube map (see IsEnvCube)
     std::atomic<ID3D10ShaderResourceView*> pbrView{nullptr}; // .pbr companion view (_ra.dds) for direct lookup (Illum)
     std::atomic<ID3D10ShaderResourceView*> pbrSkinView{nullptr}; // .pbr companion view for HumanSkin
+    std::atomic<ID3D10ShaderResourceView*> pbrGlassView{nullptr}; // .pbr companion view for Glass
     std::atomic<float> pbrStockBrightness{0.5f};
     std::atomic<float> pbrSkinStockBrightness{0.5f};
+    std::atomic<float> pbrGlassStockBrightness{0.5f};
     std::atomic<ID3D10ShaderResourceView*> pbrHqView{nullptr}; // optional BC7 hqAlbedo / hqSpecular override (sbx-pbr v2)
     struct PbrEmisBinding;
     std::atomic<const PbrEmisBinding*> pbrEmis{nullptr}; // .pbr emissive binding (_emis.dds / scalar + 1x1 metadata)
@@ -252,6 +254,7 @@ const void* g_texture2DVtable; // our ID3D10Texture2D's vtable (the placeholder'
 std::mutex g_pbrLock;
 std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> g_pbrViews;
 std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> g_pbrSkinViews;
+std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> g_pbrGlassViews;
 std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> g_pbrHqViews;
 // Bumped under g_pbrLock when g_pbrViews changes: the stream thread copies the map then and looks up its copy without the
 // lock (a lock per new texture table cost ~0.8 ms a frame on miami, 2026-11-27).
@@ -288,6 +291,7 @@ void UnregisterPbrTexture(ResourceInfo* key)
         return;
     key->pbrView.store(nullptr, std::memory_order_release);
     key->pbrSkinView.store(nullptr, std::memory_order_release);
+    key->pbrGlassView.store(nullptr, std::memory_order_release);
     key->pbrHqView.store(nullptr, std::memory_order_release);
     key->pbrEmis.store(nullptr, std::memory_order_release);
     std::lock_guard<std::mutex> guard(g_pbrLock);
@@ -304,6 +308,13 @@ void UnregisterPbrTexture(ResourceInfo* key)
     {
         sit->second->Release();
         g_pbrSkinViews.erase(sit);
+    }
+    const auto git = g_pbrGlassViews.find(key);
+    if (git != g_pbrGlassViews.end())
+    {
+        git->second->Release();
+        g_pbrGlassViews.erase(git);
+        g_pbrSerial.fetch_add(1, std::memory_order_release);
     }
     const auto hit = g_pbrHqViews.find(key);
     if (hit != g_pbrHqViews.end())
@@ -585,6 +596,7 @@ public:
         ClearSsrPrev();
         m_giColorFrame = ~0ull;
         m_sceneCopyFrame = ~0ull;
+        m_opticCopyFrame = ~0ull;
         m_ssrBlurFrame = ~0ull;
         m_ssrHistFrame = ~0ull;
         m_zMaxW = m_zMaxH = m_zPrevW = m_zPrevH = 0;
@@ -1607,6 +1619,74 @@ private:
     uint64_t m_waterShadowTriedFrame = ~0ull, m_waterShadowFrame = ~0ull;
     const ResourceInfo* m_waterShadowTarget = nullptr;
     uint32_t m_waterShadowCascadesUsed = 0;
+    // OpticScope world-only HDR scene copy (captured strictly before the first 1P viewmodel draw when OpticScope is active).
+    TextureCore m_opticWorldTex{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_opticWorldSrv{};
+    uint64_t m_opticLastSeenFrame = ~0ull, m_opticCopyFrame = ~0ull;
+    const ResourceInfo* m_opticCopySrc = nullptr;
+    bool m_opticSeen1P = false, m_opticLastWas1P = false;
+    bool m_opticFogBefore1P = false, m_opticFogAfter1P = false;
+    bool m_opticMatSsrBefore1P = false, m_opticEngineCopyBefore1P = false;
+    bool m_opticTraceActive = false;
+    uint32_t m_opticWorldBefore1P = 0, m_optic1PDraws = 0;
+    uint32_t m_opticWorldOpaqueAfter1P = 0, m_opticWorldTranspAfter1P = 0;
+    uint32_t m_opticTransitions = 0, m_opticScopeDrawsFrame = 0, m_opticScopeSubstFrame = 0;
+    uint32_t m_opticDetailLogs = 0, m_opticFrameLogs = 0;
+    uint64_t m_opticLastSummaryFrame = ~0ull;
+    bool m_opticInterleaveLogged = false;
+    std::string m_opticTrace;
+    bool CaptureOpticWorldCopy(TextureCore* rt)
+    {
+        if (!rt || !rt->res || rt->buffer || rt->samples != 1)
+            return false;
+        if (m_opticWorldTex.res && (m_opticWorldTex.width != rt->width || m_opticWorldTex.height != rt->height || m_opticWorldTex.format != rt->format))
+        {
+            DeferRelease(m_opticWorldTex.res);
+            m_opticWorldTex.res = nullptr;
+        }
+        if (!m_opticWorldTex.res)
+        {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = rt->width;
+            d.Height = rt->height;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = rt->format;
+            d.SampleDesc.Count = 1;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_opticWorldTex.res))))
+            {
+                m_opticWorldTex.res = nullptr;
+                LogLimited("opticcopyfail", "optic world copy target %ux%u fmt %d creation failed", rt->width, rt->height, static_cast<int>(rt->format));
+                return false;
+            }
+            m_opticWorldTex.dim = D3D10_RESOURCE_DIMENSION_TEXTURE2D;
+            m_opticWorldTex.width = rt->width;
+            m_opticWorldTex.height = rt->height;
+            m_opticWorldTex.depthOrArray = 1;
+            m_opticWorldTex.format = rt->format;
+            m_opticWorldTex.samples = 1;
+            m_opticWorldTex.mips = 1;
+            m_opticWorldTex.state = D3D12_RESOURCE_STATE_COPY_DEST;
+            if (!m_opticWorldSrv.ptr)
+                m_opticWorldSrv = g_srvCpu.Alloc();
+            g.dev->CreateShaderResourceView(m_opticWorldTex.res, nullptr, m_opticWorldSrv);
+            g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
+            Log("optic world copy target: %ux%u fmt %d", rt->width, rt->height, static_cast<int>(rt->format));
+        }
+        Require(rt, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Require(&m_opticWorldTex, D3D12_RESOURCE_STATE_COPY_DEST);
+        FlushBarriers();
+        m_list->CopyResource(m_opticWorldTex.res, rt->res);
+        Require(&m_opticWorldTex, kSrvState);
+        m_opticCopyFrame = m_frame;
+        m_opticCopySrc = rt;
+        m_stats.opticWorldCopies++;
+        return true;
+    }
     float m_giOceanLevel = -1e9f, m_giFrameTime = 0.0f, m_giTime = 0.0f, m_giFarZ = 2000.0f;
     float m_giShift[2] = {};
     float m_giOceanParams0[4] = {}, m_giOceanParams1[4] = {};
@@ -1893,6 +1973,7 @@ private:
     uint32_t m_engineCubeSerial = ~0u;          // g_engineCubeSerial when EngineCube last took the lock
     UINT m_drawsThisFrame = 0, m_drawsLastFrame = 0; // the engine's draws a frame (the automatic submit size)
     std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> m_pbrViews; // g_pbrViews as of m_pbrViewsSerial
+    std::unordered_map<const ResourceInfo*, ID3D10ShaderResourceView*> m_pbrGlassViews; // g_pbrGlassViews as of m_pbrViewsSerial
     uint32_t m_pbrViewsSerial = ~0u;
     uint64_t m_engineCubeViews = 0;
     // The engine's cube kept in HDR with its mips (RunCubeUpdate, kCubeShader): what the water reads once all six faces
@@ -2777,7 +2858,7 @@ bool Dx12PbrRegisterHq(ID3D10Resource* baseTex, ID3D10ShaderResourceView* hqView
 
 // The engine's texture (a material's diffuse: its CTexture's device texture) draws with this .pbr view from now on. False
 // when the pointer is not one of this device's 2D textures (or before the placeholder came).
-bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view, bool isSkin, float stockBrightness)
+bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view, uint8_t shaderKind, float stockBrightness)
 {
     using namespace dx12;
     if (!diffuse || !g_texture2DVtable || *reinterpret_cast<void* const*>(diffuse) != g_texture2DVtable)
@@ -2787,7 +2868,7 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view, bo
         return false;
     if (!view)
     {
-        if (isSkin)
+        if (shaderKind == 1)
         {
             key->pbrSkinView.store(nullptr, std::memory_order_release);
             std::lock_guard<std::mutex> guard(g_pbrLock);
@@ -2796,6 +2877,19 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view, bo
             {
                 sit->second->Release();
                 g_pbrSkinViews.erase(sit);
+            }
+            return true;
+        }
+        if (shaderKind == 2)
+        {
+            key->pbrGlassView.store(nullptr, std::memory_order_release);
+            std::lock_guard<std::mutex> guard(g_pbrLock);
+            const auto git = g_pbrGlassViews.find(key);
+            if (git != g_pbrGlassViews.end())
+            {
+                git->second->Release();
+                g_pbrGlassViews.erase(git);
+                g_pbrSerial.fetch_add(1, std::memory_order_release);
             }
             return true;
         }
@@ -2826,7 +2920,7 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view, bo
         }
     }
     const float sb = std::min(std::max(stockBrightness, 0.05f), 2.0f);
-    if (isSkin)
+    if (shaderKind == 1)
     {
         key->pbrSkinStockBrightness.store(sb, std::memory_order_release);
         key->pbrSkinView.store(view, std::memory_order_release);
@@ -2838,6 +2932,22 @@ bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view, bo
             if (slot)
                 slot->Release();
             slot = view;
+        }
+        return true;
+    }
+    if (shaderKind == 2)
+    {
+        key->pbrGlassStockBrightness.store(sb, std::memory_order_release);
+        key->pbrGlassView.store(view, std::memory_order_release);
+        std::lock_guard<std::mutex> guard(g_pbrLock);
+        auto& slot = g_pbrGlassViews[key];
+        if (slot != view)
+        {
+            view->AddRef();
+            if (slot)
+                slot->Release();
+            slot = view;
+            g_pbrSerial.fetch_add(1, std::memory_order_release);
         }
         return true;
     }
@@ -3356,12 +3466,17 @@ void Dx12WriteStats(FILE* f, double frames)
     fprintf(f, "  engine cube: the slice each face number of the start mark ends in (0-5): %d %d %d %d %d %d (changed %llu times)\n", g_cubeSliceOfMark[0],
             g_cubeSliceOfMark[1], g_cubeSliceOfMark[2], g_cubeSliceOfMark[3], g_cubeSliceOfMark[4], g_cubeSliceOfMark[5],
             static_cast<unsigned long long>(g_cubeSliceLearned));
-    fprintf(f, "  engine environment cube: %llu draws into it (faces %llu %llu %llu %llu %llu %llu), its source let go as a target %llu times; HDR copy updates %llu; True PBR HDR cube draws %llu\n",
+    fprintf(f, "  engine environment cube: %llu draws into it (faces %llu %llu %llu %llu %llu %llu), its source let go as a target %llu times; HDR copy updates %llu; True PBR HDR cube draws %llu (glass %llu)\n",
             static_cast<unsigned long long>(s.engineCubeDraws), static_cast<unsigned long long>(s.engineCubeFaces[0]),
             static_cast<unsigned long long>(s.engineCubeFaces[1]), static_cast<unsigned long long>(s.engineCubeFaces[2]),
             static_cast<unsigned long long>(s.engineCubeFaces[3]), static_cast<unsigned long long>(s.engineCubeFaces[4]),
             static_cast<unsigned long long>(s.engineCubeFaces[5]), static_cast<unsigned long long>(s.engineCubeUnbinds),
-            static_cast<unsigned long long>(s.engineCubeHdrRuns), static_cast<unsigned long long>(s.truePbrHdrCubeDraws));
+            static_cast<unsigned long long>(s.engineCubeHdrRuns), static_cast<unsigned long long>(s.truePbrHdrCubeDraws),
+            static_cast<unsigned long long>(s.glassTruePbrDraws));
+    if (s.opticScopeDraws || s.opticWorldCopies)
+        fprintf(f, "  optic scope: draws %llu, world copies %llu, zoomSampler subst %llu, interleave frames %llu\n",
+                static_cast<unsigned long long>(s.opticScopeDraws), static_cast<unsigned long long>(s.opticWorldCopies),
+                static_cast<unsigned long long>(s.opticScopeSubst), static_cast<unsigned long long>(s.opticInterleaveFrames));
     fprintf(f, "  box projection: marks %llu (data written over %llu), written into the materials' cubes %llu, cubes without a free level %llu\n",
             static_cast<unsigned long long>(s.envBoxMarks), static_cast<unsigned long long>(s.envBoxLost),
             static_cast<unsigned long long>(s.envBoxWrites), static_cast<unsigned long long>(s.envBoxNoLevel));

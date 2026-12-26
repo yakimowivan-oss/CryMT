@@ -806,7 +806,17 @@
         TextureCore* dt = AsTexture(dst);
         TextureCore* st = AsTexture(src);
         if (!m_pastScene && dt && st && LikeSceneColour(st) && LikeSceneColour(dt))
+        {
             NotePreCopy(dt); // a copy of the scene colour before DLSS (jittered)
+            if (!m_opticSeen1P)
+                m_opticEngineCopyBefore1P = true;
+            if (m_opticTraceActive && m_opticTrace.size() < 2048)
+            {
+                char buf[128];
+                snprintf(buf, sizeof(buf), " EngineCopy(%p->%p,after1P=%d)", static_cast<const void*>(st), static_cast<const void*>(dt), m_opticSeen1P ? 1 : 0);
+                m_opticTrace += buf;
+            }
+        }
         if (!dt || !st)
             return;
         if (dt->Staging() || st->Staging())

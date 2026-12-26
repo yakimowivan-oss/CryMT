@@ -17,6 +17,8 @@ struct PbrMaterial
     float stockBrightness = 0.5f;        // the .mtl's Diffuse / Specular multiplier the importer wrote
     std::string shader, alphaMode;       // "Illum" (or empty in older files), "Glass", "HumanSkin", ...; "opaque" | "mask" | "blend"
     bool isSkin = false;                 // shader == "HumanSkin"
+    bool isGlass = false;                // shader == "Glass"
+    uint8_t shaderKind = 0;              // 0=Illum, 1=HumanSkin, 2=Glass
     std::string f0Map, hqAlbedo, hqSpecular; // optional sbx-pbr v2 fields (BC7 high-quality maps)
 };
 
@@ -45,7 +47,7 @@ struct PbrSnapshot
     std::shared_ptr<const void> owner;
     std::vector<const PbrMaterial*> list;
     int serial = 0;
-    const PbrMaterial* Find(const char* name, bool skin = false) const;
+    const PbrMaterial* Find(const char* name, uint8_t shaderKind = 0) const;
 };
 
 // Finds the .pbr files under Game\Objects and the active mod's Game\Objects and replaces the table. Called at a level load

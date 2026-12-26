@@ -872,6 +872,8 @@ bool Device::ApplyOnce(bool indexed)
         m_matSsrTriedFrame = m_frame;
         if (MatSsrMode() > 0)
         {
+            if (!m_opticSeen1P)
+                m_opticMatSsrBefore1P = true;
             PassName("CryMT materials SSR");
             RunMatSsr();
             PassNameEnd();
@@ -1077,6 +1079,116 @@ bool Device::ApplyOnce(bool indexed)
         m_note.lateDraws++;
         if (m_dsv)
             m_note.late3D++;
+    }
+    if (!m_engineCubePass && !m_pastScene && !m_glowList && !(m_vs && m_vs->motionBlur) && m_rtv[0] && m_rtv[0]->info &&
+        !m_rtv[0]->info->buffer)
+    {
+        auto* opticRt = static_cast<TextureCore*>(m_rtv[0]->info);
+        if (opticRt->format == DXGI_FORMAT_R16G16B16A16_FLOAT && opticRt->samples == 1 && opticRt->width >= 640 && opticRt->height >= 360 &&
+            (SceneColourLike(opticRt) || (m_sceneColorRtv && opticRt == m_sceneColorRtv->info) ||
+             (m_giFullW && opticRt->width == m_giFullW && opticRt->height == m_giFullH)))
+        {
+            if (m_ps && m_ps->vfogSlot >= 0)
+            {
+                if (!m_opticSeen1P)
+                    m_opticFogBefore1P = true;
+                else
+                    m_opticFogAfter1P = true;
+                if (m_opticTraceActive && m_opticTrace.size() < 2048)
+                {
+                    char buf[64];
+                    snprintf(buf, sizeof(buf), " FogPass(after1P=%d)", m_opticSeen1P ? 1 : 0);
+                    m_opticTrace += buf;
+                }
+            }
+            if (m_dsv)
+            {
+                const float vpMaxD = m_numViewports > 0 ? m_viewports[0].MaxDepth : 1.0f;
+                const bool is1P = m_numViewports > 0 && vpMaxD < 0.5f;
+                const bool isBlended = m_blend && m_blend->d12.RenderTarget[0].BlendEnable;
+                const bool zWrite = !m_depth || m_depth->d12.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
+                if (is1P)
+                {
+                    if (!m_opticSeen1P)
+                    {
+                        m_opticSeen1P = true;
+                        m_opticLastWas1P = true;
+                        m_opticTransitions++;
+                        int copied = 0;
+                        if (m_opticLastSeenFrame != ~0ull && m_frame <= m_opticLastSeenFrame + 2 &&
+                            g_giControl.opticCopy.load(std::memory_order_relaxed) != 0 && m_opticCopyFrame != m_frame)
+                            copied = CaptureOpticWorldCopy(opticRt) ? 1 : 0;
+                        if (m_opticTraceActive && m_opticTrace.size() < 2048)
+                        {
+                            char buf[128];
+                            snprintf(buf, sizeof(buf), " first1P(vpMaxD=%.2f,blend=%d,ps=%016llx,copy=%d)",
+                                     vpMaxD, isBlended ? 1 : 0, static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0), copied);
+                            m_opticTrace += buf;
+                        }
+                    }
+                    else if (!m_opticLastWas1P)
+                    {
+                        m_opticLastWas1P = true;
+                        m_opticTransitions++;
+                        if (m_opticTraceActive && m_opticTrace.size() < 2048)
+                        {
+                            char buf[96];
+                            snprintf(buf, sizeof(buf), " ->1P(ps=%016llx,blend=%d)",
+                                     static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0), isBlended ? 1 : 0);
+                            m_opticTrace += buf;
+                        }
+                    }
+                    m_optic1PDraws++;
+                }
+                else
+                {
+                    if (!m_opticSeen1P)
+                        m_opticWorldBefore1P++;
+                    else
+                    {
+                        if (m_opticLastWas1P)
+                        {
+                            m_opticLastWas1P = false;
+                            m_opticTransitions++;
+                            if (m_opticTraceActive && m_opticTrace.size() < 2048)
+                            {
+                                char buf[112];
+                                snprintf(buf, sizeof(buf), " ->WorldAfter1P(blend=%d,zWrite=%d,ps=%016llx)",
+                                         isBlended ? 1 : 0, zWrite ? 1 : 0, static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0));
+                                m_opticTrace += buf;
+                            }
+                        }
+                        if (isBlended)
+                            m_opticWorldTranspAfter1P++;
+                        else
+                            m_opticWorldOpaqueAfter1P++;
+                    }
+                }
+            }
+            if (m_ps && m_ps->isOpticScope)
+            {
+                const float vpMaxD = m_numViewports > 0 ? m_viewports[0].MaxDepth : 1.0f;
+                const bool isBlended = m_blend && m_blend->d12.RenderTarget[0].BlendEnable;
+                const bool copyOk = m_opticCopyFrame == m_frame && m_opticWorldTex.res && m_opticWorldSrv.ptr &&
+                                    g_giControl.opticCopy.load(std::memory_order_relaxed) != 0;
+                m_opticLastSeenFrame = m_frame;
+                m_opticScopeDrawsFrame++;
+                m_stats.opticScopeDraws++;
+                if (copyOk)
+                    m_stage[kPS].srvDirty = true;
+                if (m_opticTraceActive && m_opticTrace.size() < 2048)
+                {
+                    const Srv12* zv = m_ps->opticZoomSlot >= 0 && m_ps->opticZoomSlot < static_cast<int>(kTableSrvs)
+                                          ? m_stage[kPS].srv[m_ps->opticZoomSlot]
+                                          : nullptr;
+                    char buf[160];
+                    snprintf(buf, sizeof(buf), " OpticScope(vpMaxD=%.2f,blend=%d,zoomSlot=t%d,zoomSrc=%p,copyOk=%d)",
+                             vpMaxD, isBlended ? 1 : 0, m_ps->opticZoomSlot,
+                             zv ? static_cast<const void*>(zv->info) : nullptr, copyOk ? 1 : 0);
+                    m_opticTrace += buf;
+                }
+            }
+        }
     }
     const uint8_t riverStencil = RiverStencilMask();
     if (riverStencil && m_dsv && (m_riverStencilClearFrame != m_frame || m_riverStencilClearDsv != m_dsv->info))
@@ -1316,7 +1428,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     {
         const bool stillValid = m_ps && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) && paramsBound &&
                                 (m_ps->isSkin ? Gi().skinPbr
-                                              : (!m_ps->refractive && !m_ps->isGlass && !m_ps->noEnv && Gi().truePbr && m_paramsTruePbr));
+                                              : ((!m_ps->refractive || m_ps->isGlass) && !m_ps->noEnv && Gi().truePbr && m_paramsTruePbr));
         if (!stillValid)
         {
             st.srvDirty = true;
@@ -1338,6 +1450,33 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 pbrStockBr = diffInfo->pbrSkinStockBrightness.load(std::memory_order_acquire);
             }
         }
+        else if (m_ps->isGlass)
+        {
+            if (opt2)
+            {
+                if (ID3D10ShaderResourceView* raw = diffInfo->pbrGlassView.load(std::memory_order_acquire))
+                {
+                    pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : raw));
+                    pbrStockBr = diffInfo->pbrGlassStockBrightness.load(std::memory_order_acquire);
+                }
+            }
+            else
+            {
+                if (g_pbrSerial.load(std::memory_order_acquire) != m_pbrViewsSerial)
+                {
+                    std::lock_guard<std::mutex> guard(g_pbrLock);
+                    m_pbrViews = g_pbrViews;
+                    m_pbrGlassViews = g_pbrGlassViews;
+                    m_pbrViewsSerial = g_pbrSerial.load(std::memory_order_relaxed);
+                }
+                const auto it = m_pbrGlassViews.find(diffInfo);
+                if (it != m_pbrGlassViews.end())
+                {
+                    pbrView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(PbrFilesMode() == 2 && g_pbrDebugView ? g_pbrDebugView : it->second));
+                    pbrStockBr = diffInfo->pbrGlassStockBrightness.load(std::memory_order_acquire);
+                }
+            }
+        }
         else if (g_pbrCount.load(std::memory_order_relaxed))
         {
             if (opt2)
@@ -1354,6 +1493,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 {
                     std::lock_guard<std::mutex> guard(g_pbrLock);
                     m_pbrViews = g_pbrViews;
+                    m_pbrGlassViews = g_pbrGlassViews;
                     m_pbrViewsSerial = g_pbrSerial.load(std::memory_order_relaxed);
                 }
                 const auto it = m_pbrViews.find(diffInfo);
@@ -1378,7 +1518,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                                 paramsBound;
     const bool useTruePbrHdrCube = s == kPS && (st.srvDirty
         ? (useSkinHdrCube ||
-           ((pbrView != nullptr) && m_ps && !m_ps->isSkin && !m_ps->refractive && !m_ps->isGlass && !m_ps->noEnv &&
+           ((pbrView != nullptr) && m_ps && !m_ps->isSkin && (!m_ps->refractive || m_ps->isGlass) && !m_ps->noEnv &&
             Gi().truePbr && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) &&
             paramsBound && m_paramsTruePbr))
         : st.truePbrHdrBound);
@@ -1387,6 +1527,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     if (useTruePbrHdrCube)
     {
         m_stats.truePbrHdrCubeDraws++;
+        if (m_ps && m_ps->isGlass)
+            m_stats.glassTruePbrDraws++;
         if (m_ps && !m_ps->isSkin && st.srv[0] && st.srv[2])
             LogLimited("tpbrfmt", "True PBR v2 SRV formats: diffuse t0 fmt=%d, gloss t2 fmt=%d",
                        static_cast<int>(st.srv[0]->d12.Format), static_cast<int>(st.srv[2]->d12.Format));
@@ -1603,6 +1745,13 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     if (s == kPS && m_ps && m_ps->postParamSlot >= 0 && m_ps->baseMapSlot >= 0 && m_ps->baseMapSlot != m_ps->postParamSlot &&
         WeaponDofOn() && m_wpnDofFrame == m_frame && m_wpnDofTex.res && !isBoundOutput(&m_wpnDofTex))
         Require(&m_wpnDofTex, kSrvState);
+    const bool opticSub = s == kPS && m_ps && m_ps->isOpticScope && m_ps->opticZoomSlot >= 0 &&
+                          static_cast<UINT>(m_ps->opticZoomSlot) < kTableSrvs && !m_engineCubePass &&
+                          g_giControl.opticCopy.load(std::memory_order_relaxed) != 0 &&
+                          m_opticCopyFrame == m_frame && m_opticWorldTex.res && m_opticWorldSrv.ptr &&
+                          !isBoundOutput(&m_opticWorldTex);
+    if (opticSub)
+        Require(&m_opticWorldTex, kSrvState);
     // The table always holds all bound views (and the GI slot), so a later shader reading further slots finds them.
     if (srvEnd && st.srvDirty)
     {
@@ -1748,6 +1897,12 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     src[m_ps->foamSlot] = waterFoamLaceSrv->cpu;
                 if (waterFoamBubSrv && static_cast<UINT>(m_ps->foamSecSlot) < kTableSrvs)
                     src[m_ps->foamSecSlot] = waterFoamBubSrv->cpu;
+                if (opticSub)
+                {
+                    src[m_ps->opticZoomSlot] = m_opticWorldSrv;
+                    m_opticScopeSubstFrame++;
+                    m_stats.opticScopeSubst++;
+                }
             }
             if (s == kVS && m_vs && m_vs->waterFluidSlot >= 0 && static_cast<UINT>(m_vs->waterFluidSlot) < kTableSrvs)
             {
@@ -1912,6 +2067,12 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     src[i] = waterFoamLaceSrv->cpu;
                 if (waterFoamBubSrv && static_cast<int>(i) == m_ps->foamSecSlot)
                     src[i] = waterFoamBubSrv->cpu;
+            }
+            if (opticSub)
+            {
+                src[m_ps->opticZoomSlot] = m_opticWorldSrv;
+                m_opticScopeSubstFrame++;
+                m_stats.opticScopeSubst++;
             }
             const uint64_t epoch = g_srvCpuEpoch.load(std::memory_order_relaxed);
             if (g_giControl.cpuOpt.load(std::memory_order_relaxed) && st.srvTableValid && st.srvTableEpoch == epoch &&

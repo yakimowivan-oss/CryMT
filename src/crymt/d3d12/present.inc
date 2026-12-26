@@ -459,6 +459,36 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         }
         m_note = FrameNote{};
         m_preCopyCount = 0;
+        if (m_opticScopeDrawsFrame > 0)
+        {
+            if (m_opticWorldOpaqueAfter1P > 0)
+                m_stats.opticInterleaveFrames++;
+            const bool firstInterleave = (m_opticWorldOpaqueAfter1P > 0 && !m_opticInterleaveLogged);
+            if (m_opticFrameLogs < 5 || firstInterleave || m_opticLastSummaryFrame == ~0ull || m_frame >= m_opticLastSummaryFrame + 120)
+            {
+                m_opticFrameLogs++;
+                if (firstInterleave)
+                    m_opticInterleaveLogged = true;
+                m_opticLastSummaryFrame = m_frame;
+                Log("optic frame %llu: draws=%u subst=%u copy=%d | worldBefore1P=%u 1pDraws=%u worldOpaqueAfter1P=%u worldTranspAfter1P=%u transitions=%u | fogBefore1P=%d fogAfter1P=%d matSsrBefore1P=%d engCopyBefore1P=%d",
+                    static_cast<unsigned long long>(m_frame), m_opticScopeDrawsFrame, m_opticScopeSubstFrame,
+                    m_opticCopyFrame == m_frame ? 1 : 0, m_opticWorldBefore1P, m_optic1PDraws,
+                    m_opticWorldOpaqueAfter1P, m_opticWorldTranspAfter1P, m_opticTransitions,
+                    m_opticFogBefore1P ? 1 : 0, m_opticFogAfter1P ? 1 : 0,
+                    m_opticMatSsrBefore1P ? 1 : 0, m_opticEngineCopyBefore1P ? 1 : 0);
+            }
+            if (!m_opticTrace.empty() && m_opticDetailLogs < 4)
+            {
+                m_opticDetailLogs++;
+                Log("optic trace frame %llu:%s", static_cast<unsigned long long>(m_frame), m_opticTrace.c_str());
+            }
+        }
+        m_opticSeen1P = m_opticLastWas1P = false;
+        m_opticFogBefore1P = m_opticFogAfter1P = m_opticMatSsrBefore1P = m_opticEngineCopyBefore1P = false;
+        m_opticWorldBefore1P = m_optic1PDraws = m_opticWorldOpaqueAfter1P = m_opticWorldTranspAfter1P = 0;
+        m_opticTransitions = m_opticScopeDrawsFrame = m_opticScopeSubstFrame = 0;
+        m_opticTrace.clear();
+        m_opticTraceActive = (m_opticLastSeenFrame != ~0ull && m_frame + 1 <= m_opticLastSeenFrame + 2 && m_opticDetailLogs < 4);
         GiApplyControl();
     }
     if (m_sceneForPresent && !smallPreview && (!editor || !m_doneWidth || (backbuffer->width == m_doneWidth && backbuffer->height == m_doneHeight)))

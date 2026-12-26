@@ -60,7 +60,7 @@ void PaceFrame()
 // null and its map never gained them, 2026-11-19), so materials are not looked up at all.
 ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb);
 ID3D10ShaderResourceView* Dx12PbrCreateConstRA(float rough, float ao);
-bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view, bool isSkin, float stockBrightness);
+bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view, uint8_t shaderKind, float stockBrightness);
 bool Dx12PbrRegisterHq(ID3D10Resource* baseTex, ID3D10ShaderResourceView* hqView);
 bool Dx12PbrRegisterEmissive(ID3D10Resource* diffuse, ID3D10ShaderResourceView* emisTex, const float color[3], float intensity, bool hasMap, float stockBrightness);
 void Dx12PbrStats(uint64_t* binds, int* materials);
@@ -79,12 +79,13 @@ struct PbrRegistration
     bool emisHasMap = false;
     bool raRegistered = false;
     bool emisRegistered = false;
+    uint8_t shaderKind = 0; // 0=Illum, 1=HumanSkin, 2=Glass
     bool isSkin = false;
     bool hqDone = false;
     int logs = 0;
     uint64_t retryAt = 0;                      // a failed registration is tried again from this tick frame (as rarely as before: 64 frames)
 };
-std::map<std::pair<std::string, bool>, PbrRegistration> g_pbrRegs; // keyed by (PbrTextureKey(albedo), isSkin)
+std::map<std::pair<std::string, uint8_t>, PbrRegistration> g_pbrRegs; // keyed by (PbrTextureKey(albedo), shaderKind)
 std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrViewByPath; // _ra.dds (linear): kept for the run
 std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrEmisViewByPath; // _emis.dds (sRGB): kept for the run
 std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrHqViewByPath;   // hqAlbedo / hqSpecular (BC7 sRGB): kept for the run
@@ -189,8 +190,9 @@ void PbrRegisterTick()
         const bool wantEmis = PbrHasEmissive(*m);
         if ((!wantRa && !wantEmis) || m->albedo.empty())
             continue;
-        PbrRegistration& reg = g_pbrRegs[{PbrTextureKey(m->albedo.c_str()), m->isSkin}];
+        PbrRegistration& reg = g_pbrRegs[{PbrTextureKey(m->albedo.c_str()), m->shaderKind}];
         reg.isSkin = m->isSkin;
+        reg.shaderKind = m->shaderKind;
         if (!reg.texture)
         {
             if (!wholePass && lookups >= 64)
@@ -243,7 +245,7 @@ void PbrRegisterTick()
             }
             else
             {
-                const bool ok = view && Dx12PbrRegister(device, view, m->isSkin, m->stockBrightness);
+                const bool ok = view && Dx12PbrRegister(device, view, m->shaderKind, m->stockBrightness);
                 if (ok)
                 {
                     if (!reg.raRegistered || devChanged)
@@ -253,11 +255,11 @@ void PbrRegisterTick()
                 }
                 else
                     anyFailed = true;
-                if ((!ok && reg.logs < 3) || (ok && g_pbrRegistered <= 20))
+                if ((!ok && reg.logs < 3) || (ok && (g_pbrRegistered <= 20 || (m->isGlass && g_pbrRegistered <= 200))))
                 {
                     reg.logs++;
                     FocusLog("frame %llu: pbr%s %s: %s (texture %p, device %p, view %p)", static_cast<unsigned long long>(g_frame),
-                             m->isSkin ? " [skin]" : "", m->albedo.c_str(),
+                             m->shaderKind == 1 ? " [skin]" : (m->shaderKind == 2 ? " [glass]" : ""), m->albedo.c_str(),
                              ok ? "registered" : path.empty() ? "its _ra.dds not found" : view ? "the device texture is not the back end's" : "_ra.dds not loaded",
                              reinterpret_cast<void*>(reg.texture), static_cast<void*>(device), static_cast<void*>(view));
                 }

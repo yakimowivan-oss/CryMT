@@ -4190,6 +4190,7 @@ const char* const kGlossEnv = R"(
 
 const char* const kEnvLevelAgain = R"(
 #if D3D10
+#ifndef CRYMT_IS_GLASS
 #if !%TEMP_VEGETATION
 #if !%TEMP_TERRAIN
 #if %_RT_AMBIENT
@@ -4219,6 +4220,7 @@ const char* const kEnvLevelAgain = R"(
     pPass.cEnvironment *= min(crymtNew / max(pPass.crymtEnvCube.rgb, 1e-4), 16);
     pPass.crymtEnvCube = half4(crymtNew, crymtLodM / 6);
   }
+#endif
 #endif
 #endif
 #endif
@@ -6706,7 +6708,7 @@ std::wstring InstallGi()
                             "      pPass.crymtEnvCube = half4(pPass.cEnvironment, sqrt(sqrt(2 / (pPass.fSpecPow + 2)))); // CryMT materials SSR") &&
                     Replace(frag, "#include \"CommonRAM.cfi\"\n",
                             std::string("#include \"CommonRAM.cfi\"\n") + kEnvSamplerDecl + kGiCoreDecl + kSssCoreDecl + kFPlusDecl + kPbrLite + kEnvBoxDecl + kRainPuddleDecl +
-                                "#ifdef CRYMT_IS_GLASS\n" + kPVolDecl + "#endif\n") && // PBR-lite before frag_final_composition (its Fresnel)
+                                "#ifdef CRYMT_IS_GLASS\n" + kPVolDecl + kWaterShadowDecl + "#endif\n") && // PBR-lite before frag_final_composition (its Fresnel)
                     Replace(frag, "  frag_quality_setup( pPass );\n",
                             "  frag_quality_setup( pPass );\n"
                             "#ifdef CRYMT_IS_GLASS\n"
@@ -6912,7 +6914,10 @@ std::wstring InstallGi()
                               "#ifdef CRYMT_IS_GLASS\n"
                               "    if (nType == LT_DIRECTIONAL)\n"
                               "    {\n"
-                              "      fOcclShadow = CryMT_GIParticleSun(1.0, crymtGlassVol);\n"
+                              "      half crymtGlassVoxSun = CryMT_GIParticleSun(1.0, crymtGlassVol);\n"
+                              "      half crymtGlassWsStr = 0, crymtGlassWsFloor = 0.30;\n"
+                              "      half crymtGlassCsmSun = CryMT_WaterShadow(pPass.IN.vView.xyz, crymtGlassWsStr, crymtGlassWsFloor);\n"
+                              "      fOcclShadow = min(crymtGlassVoxSun, crymtGlassCsmSun);\n"
                               "      crymtSpecShadow = 1.0;\n"
                               "    }\n"
                               "#endif\n") &&
@@ -6968,7 +6973,11 @@ std::wstring InstallGi()
                               "      pLight.fOcclShadow = fOcclShadow;\n      pLight.cSpecular.xyz *= crymtSpecShadow; // CryMT PBR-lite: no highlight in shadow\n") &&
                       Replace(frag, "    if (pPass.bParallaxOcclusionMapping)\n    {\n      float3 light = mul(pPass.mTangentToWS, vLight.xyz);\n",
                               "    if (nType == LT_DIRECTIONAL) // CryMT PBR-lite: the sun in the environment hidden in its shadow\n"
-                              "      pPass.crymtSunEnv = CryMT_SunEnvOcc(saturate(1 - dot(crymtMask, ShadowChanMask)), pPass.vReflVec, vLight, pPass.fSpecPow);\n\n"
+                              "#ifdef CRYMT_IS_GLASS\n"
+                              "      pPass.crymtSunEnv = CryMT_SunEnvOcc(fOcclShadow, pPass.vReflVec, vLight, pPass.fSpecPow);\n"
+                              "#else\n"
+                              "      pPass.crymtSunEnv = CryMT_SunEnvOcc(saturate(1 - dot(crymtMask, ShadowChanMask)), pPass.vReflVec, vLight, pPass.fSpecPow);\n"
+                              "#endif\n\n"
                               "    if (pPass.bParallaxOcclusionMapping)\n    {\n      float3 light = mul(pPass.mTangentToWS, vLight.xyz);\n") &&
                       Replace(frag, "    pPass.cEnvironment.xyz *= ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) ;                 // 2 alu\n",
                               "    pPass.cEnvironment.xyz *= ( pPass.cAmbientAcc.xyz + pPass.cDiffuseAcc.xyz ) ;                 // 2 alu\n"
@@ -7244,6 +7253,12 @@ std::wstring InstallGi()
                     Replace(glass, "#include \"VertexLib.cfi\"\n",
                             std::string("#define CRYMT_IS_GLASS 1\n#include \"VertexLib.cfi\"\n") + kEnvSamplerDecl + kGiCoreDecl + kEnvBoxDecl + kPbrLite) &&
                     Replace(glass,
+                            "  half3 cRefraction;     // refraction map\n"
+                            "};",
+                            "  half3 cRefraction;     // refraction map\n"
+                            "  half3 cGlassAmb;       // CryMT: 3D GI ambient for True PBR Glass (no double cAmbient*cEnv)\n"
+                            "};") &&
+                    Replace(glass,
                             "sampler2D envMapSamplerRefr\n"
                             "{\n"
                             "  Texture = $SceneTarget;\n"
@@ -7309,19 +7324,119 @@ std::wstring InstallGi()
                             "#endif\n") &&
                     Replace(glass, "  pPass.cGlossMap = tex2D(glossMapSampler, pPass.IN.baseTC.xy);\n",
                             "  pPass.cGlossMap = tex2D(glossMapSampler, pPass.IN.baseTC.xy);\n"
-                            "#if %GLOSS_MAP\n"
-                            "  pPass.fSpecPow *= max(pPass.cGlossMap.w, 0.01);\n"
-                            "#endif\n"
-                            "  half cryGlassLod = 6.0 * sqrt(sqrt(2.0 / (max(pPass.fSpecPow, 0.0) + 2.0)));\n"
-                            "#if %REFRACTION_MAP\n"
                             "#if D3D10\n"
-                            "  if (FrostedAmount > 0.001)\n"
                             "  {\n"
-                            "    pPass.fSpecPow = lerp(pPass.fSpecPow, min(pPass.fSpecPow, 16.0), saturate(FrostedAmount) * 0.75);\n"
-                            "    cryGlassLod = max(cryGlassLod, saturate(FrostedAmount) * 3.5);\n"
+                            "    float3 cryGlassDx = ddx(pPass.vNormal.xyz), cryGlassDy = ddy(pPass.vNormal.xyz);\n"
+                            "    float cryGlassVar = min(2.0 * (dot(cryGlassDx, cryGlassDx) + dot(cryGlassDy, cryGlassDy)), 0.18);\n"
+                            "    pPass.crymtPbr = CryMT_PbrRA(pPass.IN.baseTC.xy);\n"
+                            "    if (pPass.crymtPbr.z > 0.5 && CryMT_TruePbrOn() && pPass.nQuality != QUALITY_LOW)\n"
+                            "    {\n"
+                            "      float cryGlassR = clamp(pPass.crymtPbr.x, 0.045, 1.0);\n"
+                            "#if %REFRACTION_MAP\n"
+                            "      if (FrostedAmount > 0.001)\n"
+                            "        cryGlassR = max(cryGlassR, saturate(FrostedAmount) * 0.65);\n"
+                            "#endif\n"
+                            "      float cryGlassR2 = cryGlassR * cryGlassR;\n"
+                            "      float cryGlassA2 = clamp(cryGlassR2 * cryGlassR2 + cryGlassVar, 0.0004, 1.0);\n"
+                            "      float cryGlassRaa = pow(cryGlassA2, 0.25);\n"
+                            "      float cryGlassSb = clamp(CryMT_PbrStockBrightness(pPass.IN.baseTC.xy), 0.1, 1.0);\n"
+                            "      pPass.crymtTruePbr = half4(cryGlassRaa, 1.0 / cryGlassSb, 1.0, cryGlassVar);\n"
+                            "      pPass.fSpecPow = 2.0 / max(cryGlassA2, 1e-4) - 2.0;\n"
+                            "    }\n"
                             "  }\n"
                             "#endif\n"
-                            "#endif\n") &&
+                            "  half cryGlassLod = 6.0 * sqrt(sqrt(2.0 / (max(pPass.fSpecPow, 0.0) + 2.0)));\n"
+                            "#if D3D10\n"
+                            "  if (pPass.crymtTruePbr.z > 0.5)\n"
+                            "    cryGlassLod = 6.0 * pPass.crymtTruePbr.x;\n"
+                            "  else\n"
+                            "#endif\n"
+                            "  {\n"
+                            "#if %GLOSS_MAP\n"
+                            "    pPass.fSpecPow *= max(pPass.cGlossMap.w, 0.01);\n"
+                            "#endif\n"
+                            "    cryGlassLod = 6.0 * sqrt(sqrt(2.0 / (max(pPass.fSpecPow, 0.0) + 2.0)));\n"
+                            "#if %REFRACTION_MAP\n"
+                            "#if D3D10\n"
+                            "    if (FrostedAmount > 0.001)\n"
+                            "    {\n"
+                            "      pPass.fSpecPow = lerp(pPass.fSpecPow, min(pPass.fSpecPow, 16.0), saturate(FrostedAmount) * 0.75);\n"
+                            "      cryGlassLod = max(cryGlassLod, saturate(FrostedAmount) * 3.5);\n"
+                            "    }\n"
+                            "#endif\n"
+                            "#endif\n"
+                            "  }\n") &&
+                    Replace(glass,
+                            "  // load the environment map\n"
+                            "  if( pPass.nReflectionMapping > 0 )",
+                            "  // load the environment map\n"
+                            "#if D3D10\n"
+                            "  if (pPass.crymtTruePbr.z > 0.5)\n"
+                            "  {\n"
+                            "    #if %REALTIME_MIRROR_REFLECTION\n"
+                            "      half fRecip = 1.0 / pPass.IN.screenProj.w;\n"
+                            "      half2 reflNewst = pPass.IN.screenProj.xy*float2(-1, 1) * fRecip + pPass.cBumpMap.xy;\n"
+                            "      pPass.cEnvironment = tex2D(envMapSampler, reflNewst);\n"
+                            "    #elif %_TT3_TCUBE\n"
+                            "      pPass.crymtBoxDir = CryMT_BoxDir(envMapSamplerCUBE, pPass.vReflVec.xyz, pPass.IN.vView.xyz);\n"
+                            "      pPass.cEnvironment = texCUBElod(envMapSamplerCUBE, float4(pPass.crymtBoxDir, cryGlassLod)).xyz;\n"
+                            "    #else\n"
+                            "      pPass.crymtBoxDir = CryMT_BoxDir(CryMT_EnvSampler, pPass.vReflVec.xyz, pPass.IN.vView.xyz);\n"
+                            "      pPass.cEnvironment = texCUBElod(CryMT_EnvSampler, float4(pPass.crymtBoxDir, cryGlassLod)).xyz;\n"
+                            "    #endif\n"
+                            "    pPass.nReflectionMapping = 3;\n"
+                            "  }\n"
+                            "  else\n"
+                            "#endif\n"
+                            "  if( pPass.nReflectionMapping > 0 )") &&
+                    Replace(glass,
+                            "  // Apply fresnel to environment map\n"
+                            "  pPass.cEnvironment *= pPass.fFresnel * pPass.fReflection_Amount;     // 2 alu",
+                            "  // Apply fresnel to environment map\n"
+                            "#if D3D10\n"
+                            "  if (pPass.crymtTruePbr.z < 0.5)\n"
+                            "#endif\n"
+                            "    pPass.cEnvironment *= pPass.fFresnel * pPass.fReflection_Amount;     // 2 alu") &&
+                    Replace(glass,
+                            "  half3 cSpecular = Phong(pPass.vReflVec, pLight.vLight, pPass.fSpecPow);                          // 4 alu  \n"
+                            "  cSpecular *= pLight.cSpecular.xyz;                           // 2 alu \n"
+                            "  \n"
+                            "\n"
+                            "  half3 cK = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * NdotLBackLight;               // 2 alu \n"
+                            "  \n"
+                            "  pPass.cDiffuseAcc.xyz += cDiffuse.xyz * cK.xyz;                                                   // 1 alu\n"
+                            "  pPass.cSpecularAcc.xyz += cSpecular.xyz * cK.xyz;                                                 // 1 alu ",
+                            "#if D3D10\n"
+                            "  if (pPass.crymtTruePbr.z > 0.5)\n"
+                            "  {\n"
+                            "    half cryNoL = saturate(pLight.fNdotL);\n"
+                            "    half cryBackNoL = (pPass.nQuality == QUALITY_HIGH) ? (saturate(-pLight.fNdotL) * pPass.pCustom.fBackLightMul + cryNoL) : cryNoL;\n"
+                            "    half3 cryH = normalize(pPass.vView.xyz + pLight.vLight.xyz);\n"
+                            "    half cryNoV = max(saturate(pPass.fNdotE), 1e-4);\n"
+                            "    half cryNoH = saturate(dot(pPass.vNormal.xyz, cryH));\n"
+                            "    half cryVoH = saturate(dot(pPass.vView.xyz, cryH));\n"
+                            "    half cryR = pPass.crymtTruePbr.x;\n"
+                            "    float crySb = 1.0 / max((float)pPass.crymtTruePbr.y, 1e-3);\n"
+                            "    float3 cryF0Lin = pow(saturate((float3)pPass.cGlossMap.xyz * (float3)MatSpecColor.xyz), 2.2);\n"
+                            "    half3 cryF0 = (half3)cryF0Lin;\n"
+                            "    half3 cryF = CryMT_SchlickF90(cryF0, cryVoH) * saturate((half)ReflectionAmount);\n"
+                            "    half2 cryAB = (half2)CryMT_EnvBRDF_AB(cryR, cryNoV);\n"
+                            "    half3 cryMS = 1.0 + cryF0 * (1.0 / max(cryAB.x + cryAB.y, 0.1) - 1.0);\n"
+                            "    half cryDV = CryMT_GGX_DV(cryNoH, cryNoV, cryNoL, cryR);\n"
+                            "    float cryAtten = (float)pLight.fOcclShadow * pow(saturate((float)pLight.fFallOff), 2.2);\n"
+                            "    float3 cryDiffLightLin = pow(max((float3)pLight.cDiffuse.xyz * (float3)pLight.cFilter * crySb, 0.0), 2.2);\n"
+                            "    float3 crySpecLightLin = pow(max((float3)pLight.cSpecular.xyz * (float3)pLight.cFilter * crySb, 0.0), 2.2);\n"
+                            "    pPass.cDiffuseAcc.xyz += (half3)(cryDiffLightLin * ((float)cryBackNoL * saturate(1.0 - (float3)cryF) * cryAtten));\n"
+                            "    pPass.cSpecularAcc.xyz += (half3)(crySpecLightLin * ((float)cryDV * (float3)cryF * (float3)cryMS * (float)cryNoL * 3.14159265 * cryAtten));\n"
+                            "    return;\n"
+                            "  }\n"
+                            "#endif\n"
+                            "  half3 cSpecular = Phong(pPass.vReflVec, pLight.vLight, pPass.fSpecPow);                          // 4 alu  \n"
+                            "  cSpecular *= pLight.cSpecular.xyz;                           // 2 alu \n"
+                            "  half3 cKDiff = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * NdotLBackLight;\n"
+                            "  half3 cKSpec = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * saturate(pLight.fNdotL);\n"
+                            "  pPass.cDiffuseAcc.xyz += cDiffuse.xyz * cKDiff.xyz;\n"
+                            "  pPass.cSpecularAcc.xyz += cSpecular.xyz * cKSpec.xyz;") &&
                     Replace(glass, "        pPass.cEnvironment = GetEnvironmentCMap(envMapSamplerCUBE, pPass.vReflVec.xyz);    ",
                             "#if D3D10\n"
                             "        pPass.crymtBoxDir = CryMT_BoxDir(envMapSamplerCUBE, pPass.vReflVec.xyz, pPass.IN.vView.xyz);\n"
@@ -7383,8 +7498,22 @@ std::wstring InstallGi()
                             "#endif\n"
                             "#endif") &&
                     Replace(glass,
+                            "  pPass.cSpecularAcc.xyz += cAmbient.xyz * pPass.cEnvironment.xyz;\n"
+                            "//endif\n"
+                            "  \n"
                             "  pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;  \n"
                             "}",
+                            "  pPass.cEnvironment.xyz *= (1.0 - pPass.crymtSunEnv);\n"
+                            "#if D3D10\n"
+                            "  if (pPass.crymtTruePbr.z > 0.5)\n"
+                            "  {\n"
+                            "    pPass.pCustom.cGlassAmb = cAmbient.xyz;\n"
+                            "    pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;\n"
+                            "    return;\n"
+                            "  }\n"
+                            "#endif\n"
+                            "  pPass.cSpecularAcc.xyz += cAmbient.xyz * pPass.cEnvironment.xyz;\n"
+                            "//endif\n"
                             "#if %REFRACTION_MAP\n"
                             "#if D3D10\n"
                             "  [branch] if (FrostedAmount > 0.001)\n"
@@ -7396,6 +7525,56 @@ std::wstring InstallGi()
                             "#endif\n"
                             "  pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;  \n"
                             "}") &&
+                    Replace(glass,
+                            "void frag_custom_end(inout fragPass pPass, inout half3 cFinal)\n"
+                            "{\n",
+                            "void frag_custom_end(inout fragPass pPass, inout half3 cFinal)\n"
+                            "{\n"
+                            "#if D3D10\n"
+                            "  if (pPass.crymtTruePbr.z > 0.5)\n"
+                            "  {\n"
+                            "    float crySb = 1.0 / max((float)pPass.crymtTruePbr.y, 1e-3);\n"
+                            "    half cryR = pPass.crymtTruePbr.x;\n"
+                            "    half cryNoV = max(saturate(pPass.fNdotE), 1e-4);\n"
+                            "    float3 cryF0Lin = pow(saturate((float3)pPass.cGlossMap.xyz * (float3)MatSpecColor.xyz), 2.2);\n"
+                            "    float2 cryAB = CryMT_EnvBRDF_AB(cryR, cryNoV);\n"
+                            "    half cryF90 = saturate(dot((half3)cryF0Lin, half3(0.3333, 0.3333, 0.3333)) / 0.02);\n"
+                            "    float3 cryMS = 1.0 + cryF0Lin * (1.0 / max(cryAB.x + cryAB.y, 0.1) - 1.0);\n"
+                            "    float3 cryEnvF = saturate((cryF0Lin * cryAB.x + (float)cryF90 * cryAB.y) * cryMS * (float)saturate((half)ReflectionAmount));\n"
+                            "    float3 cryTransW = saturate(1.0 - cryEnvF);\n"
+                            "    float3 cryAlbLin = pow(saturate((float3)pPass.cDiffuseMap.xyz * (pPass.nQuality != QUALITY_LOW ? (float3)MatDifColor.xyz : 1.0)), 2.2);\n"
+                            "    float3 cryAmbLin = pow(max((float3)pPass.pCustom.cGlassAmb * crySb, 0.0), 2.2) * (float)pPass.crymtPbr.y;\n"
+                            "    float3 cryRefrLin = 0.0;\n"
+                            "    float3 cryDiffLin = 0.0;\n"
+                            "#if %REFRACTION_MAP\n"
+                            "    cryRefrLin = pow(max((float3)pPass.cAmbientAcc.xyz, 0.0), 2.2) * cryTransW;\n"
+                            "    if (FrostedAmount > 0.001)\n"
+                            "    {\n"
+                            "      float3 cryFstTint = lerp(float3(1.0, 1.0, 1.0), cryAlbLin, saturate((float)pPass.pCustom.fTintAmnt));\n"
+                            "      cryRefrLin += (cryAmbLin + max((float3)pPass.cDiffuseAcc.xyz, 0.0) * 0.35) * cryFstTint * (saturate(FrostedAmount) * 0.35) * cryTransW;\n"
+                            "    }\n"
+                            "    cryDiffLin = max((float3)pPass.cDiffuseAcc.xyz, 0.0) * cryAlbLin * saturate((float)pPass.pCustom.fTintAmnt) * cryTransW;\n"
+                            "#else\n"
+                            "    cryDiffLin = (cryAmbLin + max((float3)pPass.cDiffuseAcc.xyz, 0.0)) * cryAlbLin * saturate((float)pPass.pCustom.fTintAmnt) * cryTransW;\n"
+                            "    pPass.fAlpha = saturate(max(pPass.fAlpha, max(cryEnvF.r, max(cryEnvF.g, cryEnvF.b))));\n"
+                            "#endif\n"
+                            "    half cryAo = saturate(pPass.crymtPbr.y);\n"
+                            "    half crySpecOcc = saturate(pow(max(cryNoV + cryAo, 1e-4), exp2(-16.0 * cryR - 1.0)) - 1.0 + cryAo);\n"
+                            "#if %_TT3_TCUBE\n"
+                            "    half cryBoxW = CryMT_BoxStrength(envMapSamplerCUBE, pPass.IN.vView.xyz);\n"
+                            "#else\n"
+                            "    half cryBoxW = CryMT_BoxStrength(CryMT_EnvSampler, pPass.IN.vView.xyz);\n"
+                            "#endif\n"
+                            "    half cryAmbLum = dot((float3)pPass.pCustom.cGlassAmb, float3(0.2126, 0.7152, 0.0722));\n"
+                            "    half crySkyLum = max(dot((float3)g_PS_SkyColor.xyz, float3(0.2126, 0.7152, 0.0722)), 0.05);\n"
+                            "    half cryMacroOcc = lerp(clamp(cryAmbLum / crySkyLum, 0.15, 1.0), 1.0, cryBoxW);\n"
+                            "    crySpecOcc *= lerp(cryMacroOcc, 1.0, 0.25);\n"
+                            "    float3 cryEnvLin = pow(max((float3)pPass.cEnvironment.xyz, 0.0), 2.2) * cryEnvF * (float)crySpecOcc;\n"
+                            "    float3 crySpecLin = max((float3)pPass.cSpecularAcc.xyz, 0.0);\n"
+                            "    cFinal.xyz = (half3)pow(max(cryRefrLin + cryDiffLin + crySpecLin + cryEnvLin, 0.0), 1.0 / 2.2);\n"
+                            "    return;\n"
+                            "  }\n"
+                            "#endif\n") &&
                     Replace(glass, "pixout GlassPS(vert2FragGeneral IN)\n", "pixout CryMT_GlassCore(vert2FragGeneral IN)\n") &&
                     Replace(glass, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
                             std::string(kGlassMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
@@ -8137,6 +8316,15 @@ std::wstring InstallGi()
                 "  pPass.fAlpha *= 0.5;\n"
                 "#endif\n"
                 "#endif") &&
+        Replace(glassL,
+                "  half3 cK = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * NdotLBackLight;               // 2 alu \n"
+                "  \n"
+                "  pPass.cDiffuseAcc.xyz += cDiffuse.xyz * cK.xyz;                                                   // 1 alu\n"
+                "  pPass.cSpecularAcc.xyz += cSpecular.xyz * cK.xyz;                                                 // 1 alu ",
+                "  half3 cKDiff = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * NdotLBackLight;\n"
+                "  half3 cKSpec = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * saturate(pLight.fNdotL);\n"
+                "  pPass.cDiffuseAcc.xyz += cDiffuse.xyz * cKDiff.xyz;\n"
+                "  pPass.cSpecularAcc.xyz += cSpecular.xyz * cKSpec.xyz;") &&
         Replace(glassL,
                 "  pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;  \n"
                 "}",

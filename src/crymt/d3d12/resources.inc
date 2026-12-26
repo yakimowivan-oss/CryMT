@@ -586,6 +586,7 @@ protected:
     {
         if (TextureCore::pbrView.load(std::memory_order_relaxed) ||
             TextureCore::pbrSkinView.load(std::memory_order_relaxed) ||
+            TextureCore::pbrGlassView.load(std::memory_order_relaxed) ||
             TextureCore::pbrEmis.load(std::memory_order_relaxed) ||
             TextureCore::pbrHqView.load(std::memory_order_relaxed))
             UnregisterPbrTexture(static_cast<TextureCore*>(this));
@@ -963,6 +964,8 @@ public:
     bool noEnv = false;      // eyes, hair, skin (Eye.cfx, Hair.cfx, HumanSkin.cfx by their own parameters): no CryMT reflection
     bool isSkin = false;     // HumanSkin.cfx (gets its own .pbr view table and CryMT_SkinLutTex)
     bool isGlass = false;    // patched Glass.cfx (CryMT_PVolSampler + kGlassMask): takes engine/room cube + CryMT_BoxDir even with %REFRACTION_MAP
+    int opticZoomSlot = -1;  // OpticScope.cfx zoomSampler texture slot
+    bool isOpticScope = false; // OpticScope.cfx pixel shader (zoomSampler + ScopeShadowing/ZoomFactor/FishEyeFactor)
     int envCubeSlot = -1, env2DSlot = -1; // envMapSamplerCUBE ($EnvironmentCubeMap) / envMapSampler ($Env): the material's env map
     int envSamplerSlot = -1;              // CryMT_EnvSampler / CryMT_WetEnvSampler / CryMT_RainEnvSampler (forced trilinear clamp)
     int envCubeSamplerSlot = -1;          // envMapSamplerCUBE (forced trilinear clamp when substituted)
@@ -1144,6 +1147,8 @@ public:
                 vfogParamSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_WaterShadowSampler") == 0)
                 waterShadowSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "zoomSampler") == 0)
+                opticZoomSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_WaterFluidSampler") == 0)
                 waterFluidSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "CryMT_WaterFluidSampler") == 0)
@@ -1228,6 +1233,14 @@ public:
                         water = var && SUCCEEDED(var->GetDesc(&vd)) && vd.Name && strcmp(vd.Name, "WaterLevel") == 0;
                     }
             }
+        if (opticZoomSlot >= 0)
+        {
+            isOpticScope = true;
+            static int logged;
+            if (logged++ < 8)
+                Log("optic scope shader recognized: zoomSampler t%d, hash %016llx, srvEnd %u, cbMask %x, res: %s",
+                    opticZoomSlot, static_cast<unsigned long long>(contentHash), srvEnd, cbMask, resourceNames.c_str());
+        }
         if (water)
         {
             static int logged;
