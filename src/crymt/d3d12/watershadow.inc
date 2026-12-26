@@ -173,7 +173,8 @@
         f[65] = 1.0f;
         f[66] = s.waterShadow >= 2 ? 0.20f : 0.34f;
         f[67] = 4243.0f;
-        f[68] = 1.0f;
+        for (int c = 0; c < picked; c++)
+            f[68 + c] = static_cast<float>(2.0 * picks[c].width / 1024.0);
         const D3D12_GPU_VIRTUAL_ADDRESS metaCb = up.res->GetGPUVirtualAddress() + up.offset;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;

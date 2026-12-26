@@ -110,7 +110,7 @@ struct GiControl
     std::atomic<int> floraWet{-1};       // Wet foliage sheen in rain 1 / 0
     std::atomic<int> visorRain{-1};      // Raindrops on visor/screen under open sky 1 / 0
     std::atomic<int> weaponDof{-1};      // Optional subtle 1P Weapon DOF (default OFF) 1 / 0
-    std::atomic<int> opticCopy{1};       // World-only HDR scene copy for OpticScope zoomSampler (1 on, 0 off for A/B)
+    std::atomic<int> opticCopy{0};       // World-only HDR scene copy for OpticScope zoomSampler (off by default: 1P Z-prepass / World-1P interleave; toggle via crymt_gictl opticcopy 1/0)
     std::atomic<int> giHistRange{-1}; // the GI filter's history by the distances around 1 / 0; -1 as set (CRYMT_GI_HISTRANGE)
     std::atomic<int> gtaoRange{1};    // GTAO's history kept where its distance is among those around (the jitter's edges) 1 / 0
     std::atomic<int> gtaoClamp{-1};   // GTAO's history clamp, the current's spread x 0.1 (crymt_gictl gtaoclamp; -1: 15)

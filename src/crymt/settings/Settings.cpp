@@ -1341,6 +1341,77 @@ half CryMT_WaterShadow(float3 posFromEye, out half outStr, out half outFloor)
   return res;
 }
 
+// Smooth C1 3x3 quadratic B-spline PCF + normal-offset/slope bias for Glass (casted self-shadow acne + 1P cascade-0 blockiness fix).
+half CryMT_GlassShadow(float3 posFromEye, float3 geomN, float3 shadeN, float3 lightDir, half biasScale)
+{
+  float magic = CryMT_WSFloat(67.0);
+  if (magic < 4242.5 || magic > 4243.5)
+    return 1.0;
+  float count = CryMT_WSFloat(64.0);
+  float str = CryMT_WSFloat(65.0);
+  if (count < 0.5 || str <= 0.001)
+    return 1.0;
+  float3 gn = geomN;
+  float gnLen2 = dot(gn, gn);
+  gn = gnLen2 > 1e-6 ? (gn * rsqrt(gnLen2)) : shadeN;
+  if (dot(gn, shadeN) < 0.0)
+    gn = -gn;
+  float ndl = dot(gn, lightDir);
+  float3 biasN = ndl >= 0.0 ? gn : -gn;
+  float absNdl = saturate(abs(ndl));
+  float sinT = sqrt(saturate(1.0 - absNdl * absNdl));
+  half res = 1.0;
+  [loop] for (int c = 0; c < 4; c++)
+  {
+    if (c >= (int)count)
+      break;
+    float texelM = CryMT_WSFloat(68.0 + (float)c);
+    if (texelM <= 1e-5 || texelM > 2.0)
+      texelM = 0.015 * (1.0 + (float)c * 2.0);
+    float3 samplePos = posFromEye + (biasN * (texelM * (1.8 + 2.8 * sinT)) + lightDir * (texelM * 1.4)) * (float)biasScale;
+    float base = c * 16.0;
+    float4 clip = float4(
+      samplePos.x * CryMT_WSFloat(base + 0.0) + samplePos.y * CryMT_WSFloat(base + 4.0) + samplePos.z * CryMT_WSFloat(base + 8.0) + CryMT_WSFloat(base + 12.0),
+      samplePos.x * CryMT_WSFloat(base + 1.0) + samplePos.y * CryMT_WSFloat(base + 5.0) + samplePos.z * CryMT_WSFloat(base + 9.0) + CryMT_WSFloat(base + 13.0),
+      samplePos.x * CryMT_WSFloat(base + 2.0) + samplePos.y * CryMT_WSFloat(base + 6.0) + samplePos.z * CryMT_WSFloat(base + 10.0) + CryMT_WSFloat(base + 14.0),
+      samplePos.x * CryMT_WSFloat(base + 3.0) + samplePos.y * CryMT_WSFloat(base + 7.0) + samplePos.z * CryMT_WSFloat(base + 11.0) + CryMT_WSFloat(base + 15.0));
+    if (clip.w > 0)
+    {
+      float2 uv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+      if (all(uv > 0.015) && all(uv < 0.985) && clip.z > 0.0 && clip.z < 1.0)
+      {
+        float tx = (c == 1 || c == 3) ? 1024.0 : 0.0;
+        float ty = (c >= 2) ? 1024.0 : 0.0;
+        float2 t = uv * 1024.0;
+        float2 i0 = floor(t);
+        float2 f = t - i0;
+        float3 wx = float3(0.5 * (1.0 - f.x) * (1.0 - f.x), 0.75 - (f.x - 0.5) * (f.x - 0.5), 0.5 * f.x * f.x);
+        float3 wy = float3(0.5 * (1.0 - f.y) * (1.0 - f.y), 0.75 - (f.y - 0.5) * (f.y - 0.5), 0.5 * f.y * f.y);
+        float3 px = clamp(float3(i0.x - 0.5, i0.x + 0.5, i0.x + 1.5), 0.5, 1023.5);
+        float3 py = clamp(float3(i0.y - 0.5, i0.y + 0.5, i0.y + 1.5), 0.5, 1023.5);
+        float lit = 0.0;
+        lit += wy.x * (wx.x * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.x) / 2048.0, (ty + py.x) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
+                     + wx.y * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.y) / 2048.0, (ty + py.x) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
+                     + wx.z * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.z) / 2048.0, (ty + py.x) / 2049.0, 0, 0)).r ? 1.0 : 0.0));
+        lit += wy.y * (wx.x * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.x) / 2048.0, (ty + py.y) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
+                     + wx.y * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.y) / 2048.0, (ty + py.y) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
+                     + wx.z * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.z) / 2048.0, (ty + py.y) / 2049.0, 0, 0)).r ? 1.0 : 0.0));
+        lit += wy.z * (wx.x * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.x) / 2048.0, (ty + py.z) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
+                     + wx.y * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.y) / 2048.0, (ty + py.z) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
+                     + wx.z * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.z) / 2048.0, (ty + py.z) / 2049.0, 0, 0)).r ? 1.0 : 0.0));
+        if (c == (int)count - 1)
+        {
+          float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+          lit = lerp(1.0, lit, smoothstep(0.015, 0.08, edge));
+        }
+        res = (half)lit;
+        break;
+      }
+    }
+  }
+  return res;
+}
+
 // 4-step volumetric integration along the underwater ray segment in one cascade pass (compact for D3D10 CryFX compiler).
 half CryMT_WaterVolumeShadow(float3 surfRelEye, float3 rayDir, float volDepth, float fDens, float2 screenUV, out half outStr, out half outFloor)
 {
@@ -1420,6 +1491,11 @@ half CryMT_WaterVolumeShadow(float3 surfRelEye, float3 rayDir, float volDepth, f
 {
   outStr = 0;
   outFloor = 0.50;
+  return 1.0;
+}
+
+half CryMT_GlassShadow(float3 posFromEye, float3 geomN, float3 shadeN, float3 lightDir, half biasScale)
+{
   return 1.0;
 }
 #endif
@@ -6915,8 +6991,12 @@ std::wstring InstallGi()
                               "    if (nType == LT_DIRECTIONAL)\n"
                               "    {\n"
                               "      half crymtGlassVoxSun = CryMT_GIParticleSun(1.0, crymtGlassVol);\n"
-                              "      half crymtGlassWsStr = 0, crymtGlassWsFloor = 0.30;\n"
-                              "      half crymtGlassCsmSun = CryMT_WaterShadow(pPass.IN.vView.xyz, crymtGlassWsStr, crymtGlassWsFloor);\n"
+                              "#if %_RT_NEAREST\n"
+                              "      half crymtGlassBiasScale = 0.0;\n"
+                              "#else\n"
+                              "      half crymtGlassBiasScale = 1.0;\n"
+                              "#endif\n"
+                              "      half crymtGlassCsmSun = CryMT_GlassShadow(pPass.IN.vView.xyz, pPass.mTangentToWS[2], pPass.vNormal.xyz, WorldLightPos.xyz, crymtGlassBiasScale);\n"
                               "      fOcclShadow = min(crymtGlassVoxSun, crymtGlassCsmSun);\n"
                               "      crymtSpecShadow = 1.0;\n"
                               "    }\n"
