@@ -145,6 +145,7 @@ struct GiControl
     std::atomic<int> clouds{-1};           // volumetric clouds: 0 off (vanilla), 1 auto (level/material), 2 manual; -1 as CRYMT_CLOUDS
     std::atomic<int> cloudFull{-1};        // 1 full-frame (no 1/4 checkerboard), 0 1/4 temporal reprojection; -1 as CRYMT_CLOUDS_FULL
     std::atomic<int> cloudQuality{-1};     // raymarch step preset: 0 medium (32->64), 1 high (48->96, default), 2 ultra (64->128); -1 as CRYMT_CLOUDS_QUALITY
+    std::atomic<int> cloudLut{-1};         // optional 128^3 R8 3D value-noise LUT (weather stays procedural): 1 fast LUT, 0 procedural ref (default); -1 as CRYMT_CLOUDS_LUT
     std::atomic<int> cloudSteps{0};        // console debug override: 0 from quality preset / material, else 16..128 (crymt_gictl cloudsteps)
     std::atomic<int> cloudHideVanilla{-1}; // hide stock CRECloud + DistanceClouds.cfx while active: 1 auto-hide, 0 keep; -1 as CRYMT_CLOUDS_HIDEVANILLA
     std::atomic<float> cloudCoverage{-1.0f}; // manual override 0..1 (<0: preset / material)

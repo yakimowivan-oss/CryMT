@@ -583,6 +583,8 @@ void ApplyGiCtlCommand(const char* name, float value)
         g_giControl.cloudFull = v < 0 ? -1 : (v ? 1 : 0), keepGi = true;
     else if (_stricmp(name, "cloudquality") == 0) // Cloud quality preset: 0 medium (32->64), 1 high (48->96), 2 ultra (64->128), <0 env
         g_giControl.cloudQuality = v < 0 ? -1 : std::min(std::max(v, 0), 2), keepGi = true;
+    else if (_stricmp(name, "cloudlut") == 0) // Optional 128^3 R8 cloud noise LUT: 1 on, 0 procedural reference (<0: env)
+        g_giControl.cloudLut = v < 0 ? -1 : (v ? 1 : 0), keepGi = true;
     else if (_stricmp(name, "cloudsteps") == 0) // Debug ray step override: 0 preset/material, 16..128 fixed base steps
         g_giControl.cloudSteps = v <= 0 ? 0 : std::min(std::max(v, 16), 128), keepGi = true;
     else if (_stricmp(name, "cloudhide") == 0) // Hide vanilla CRECloud + DistanceClouds.cfx: 1/0 (<0: env)

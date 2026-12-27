@@ -9,7 +9,7 @@
 #include <windows.h>
 
 // Shared version and integrity check for Game\zzCryMT.pak (Settings.cpp writes CryMT_PakVersion.txt, CryMT.cpp checks it).
-constexpr uint32_t kCrymtPakVersion = 50;
+constexpr uint32_t kCrymtPakVersion = 51;
 inline constexpr const char* kCrymtPakManifestName = "CryMT_PakVersion.txt";
 
 inline uint64_t CrymtFnv1a64(const void* data, size_t len, uint64_t seed = 14695981039346656037ull)

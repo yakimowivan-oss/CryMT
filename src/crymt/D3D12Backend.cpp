@@ -2783,6 +2783,11 @@ public:
             m_cloudCubeParams->Release();
             m_cloudCubeParams = nullptr;
         }
+        if (m_cloudNoiseView)
+        {
+            m_cloudNoiseView->Release();
+            m_cloudNoiseView = nullptr;
+        }
         Bind(m_cloudSceneRtv, static_cast<Rtv12*>(nullptr));
         if (m_waterFoamLaceView)
         {

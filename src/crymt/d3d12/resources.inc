@@ -985,6 +985,7 @@ public:
     bool shadowMask = false;    // the patched ShadowMaskGen's (CryMT_JitterSampler): draws into the screen's shadow mask ...
     bool sunMask = false;       // ... with shadowMask: its sun's passes (CryMT_SSSSampler; the terrain's: varianceMapSampler0), not a lamp's
     int cloudFrameSlot = -1, cloudHistorySlot = -1, cloudMaskSlot = -1;
+    int cloudNoiseSlot = -1, cloudNoiseSamplerSlot = -1;
     bool cloudMaskPost = false;
     bool isDistanceClouds = false; // DistanceClouds.cfx (ShadeColorFromSun + AlphaSaturation)
     bool cloudMaterialFlag = false; // SkyHDR permutation with %CRYMT_VOLUMETRIC_CLOUDS (CloudCoverage CB var)
@@ -1126,6 +1127,8 @@ public:
                 envCubeSamplerSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "CryMT_WaterEnvSampler") == 0)
                 waterEnvSamplerSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_SAMPLER && b.Name && strcmp(b.Name, "CryMT_CloudNoiseSampler") == 0)
+                cloudNoiseSamplerSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_JitterSampler") == 0)
                 shadowMask = true;
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && (strcmp(b.Name, "CryMT_SSSSampler") == 0 || strcmp(b.Name, "varianceMapSampler0") == 0))
@@ -1134,6 +1137,7 @@ public:
             {
                 if (strcmp(b.Name, "CryMT_CloudFrameSampler") == 0) cloudFrameSlot = static_cast<int>(b.BindPoint);
                 if (strcmp(b.Name, "CryMT_CloudHistorySampler") == 0) cloudHistorySlot = static_cast<int>(b.BindPoint);
+                if (strcmp(b.Name, "CryMT_CloudNoiseSampler") == 0) cloudNoiseSlot = static_cast<int>(b.BindPoint);
                 if (strcmp(b.Name, "CryMT_CloudSkyMaskSampler") == 0 || strcmp(b.Name, "CryMT_CloudShaftMaskSampler") == 0)
                 {
                     cloudMaskSlot = static_cast<int>(b.BindPoint);

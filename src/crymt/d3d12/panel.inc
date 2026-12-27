@@ -118,6 +118,7 @@
     {
         static const char* const cloudModeNames[] = {"ВЫКЛ (ВАНИЛЬ)|OFF (VANILLA)", "АВТО (УРОВЕНЬ / МОД)|AUTO (LEVEL / MOD)", "РУЧНОЙ|MANUAL"};
         static const char* const cloudQualityNames[] = {"СРЕДНЕЕ (32-64)|MEDIUM (32-64)", "ВЫСОКОЕ (48-96)|HIGH (48-96)", "УЛЬТРА (64-128)|ULTRA (64-128)"};
+        static const char* const cloudNoiseNames[] = {"ПРОЦЕДУРНЫЙ (ЭТАЛОН)|PROCEDURAL (REF)", "3D LUT 128^3 (БЫСТРО)|3D LUT 128^3 (FAST)"};
         static const char* const cloudReprojNames[] = {"1/4 КАДРА (БЫСТРО)|1/4 FRAME (FAST)", "ПОЛНЫЙ КАДР|FULL FRAME"};
         static const char* const cloudVanillaNames[] = {"ОСТАВИТЬ|KEEP", "АВТО-СКРЫТИЕ|AUTO-HIDE"};
         static const char* const fullOpacity[] = {"КАК В ИГРЕ (БЛЕДНЕЮТ)|AS THE GAME (PALE)", "ИСПРАВЛЕНО|FIXED"};
@@ -871,6 +872,9 @@
             {7, "Репроекция облаков|Cloud reprojection", 0, 1, 1, true, cloudReprojNames, 0, nullptr,
              [] { return CloudFullFrame() ? 1 : 0; }, [] { return 0; },
              [](int v) { g_giControl.cloudFull = v; }, true, nullptr},
+            {7, "Шум объёма облаков|Cloud volume noise", 0, 1, 1, true, cloudNoiseNames, 0, nullptr,
+             [] { return CloudLutEnabled() ? 1 : 0; }, [] { return CloudLutBase() ? 1 : 0; },
+             [](int v) { g_giControl.cloudLut = v; }, true, nullptr},
             {7, "Ванильные облака|Vanilla clouds", 0, 1, 1, true, cloudVanillaNames, 0, nullptr,
              [] { return CloudHideVanillaEnabled() ? 1 : 0; }, [] { return 1; },
              [](int v) { g_giControl.cloudHideVanilla = v; }, true, nullptr},

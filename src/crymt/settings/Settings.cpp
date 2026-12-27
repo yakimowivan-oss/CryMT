@@ -5079,6 +5079,24 @@ sampler2D CryMT_CloudHistorySampler = sampler_state
   AddressU = Clamp;
   AddressV = Clamp;
 };
+sampler3D CryMT_CloudNoiseSampler = sampler_state
+{
+  Texture = Textures/CryMT/vfog.dds;
+  MinFilter = LINEAR;
+  MagFilter = LINEAR;
+  MipFilter = POINT;
+  AddressU = Wrap;
+  AddressV = Wrap;
+  AddressW = Wrap;
+};
+
+float CryMT_CloudNoiseLut(float3 position)
+{
+  float3 cell = floor(position);
+  float3 f = position - cell;
+  f = f * f * (3.0 - 2.0 * f);
+  return tex3Dlod(CryMT_CloudNoiseSampler, float4((cell + f) * (1.0 / 128.0) + (0.5 / 128.0), 0.0)).r;
+}
 
 float4 CryMT_CloudFrame(float i)
 {
@@ -5177,7 +5195,7 @@ float CryMT_CloudAltitude(float3 p)
 }
 
 float CryMT_CloudDensityAt(float3 p, float2 windOffset, float baseHeight, float thickness,
-  float coverage, float scale, float detail)
+  float coverage, float scale, float detail, bool useLut)
 {
   float h = (CryMT_CloudAltitude(p) - baseHeight) / thickness;
   if (h <= 0.0 || h >= 1.0) return 0.0;
@@ -5189,8 +5207,20 @@ float CryMT_CloudDensityAt(float3 p, float2 windOffset, float baseHeight, float 
 
   float3 q = float3(xy * (1.0 / 1350.0), h * 1.70 + 0.19);
   q.xy += h * float2(0.24, -0.10);
-  float mass = CryMT_CloudShape(q);
-  float billow = CryMT_CloudNoise(q.zxy * 4.12 + float3(7.5, 0.6, 9.4));
+  float mass, billow;
+  float3 billowPos = q.zxy * 4.12 + float3(7.5, 0.6, 9.4);
+  [branch]
+  if (useLut)
+  {
+    float3 oct = float3(q.y, -q.x, q.z) * 2.13 + 19.37;
+    mass = CryMT_CloudNoiseLut(q) * 0.71 + CryMT_CloudNoiseLut(oct) * 0.29;
+    billow = CryMT_CloudNoiseLut(billowPos);
+  }
+  else
+  {
+    mass = CryMT_CloudShape(q);
+    billow = CryMT_CloudNoise(billowPos);
+  }
   mass = lerp(mass, billow, 0.23);
   float top = lerp(0.30, 0.99, cover) * lerp(0.56, 1.0, smoothstep(0.23, 0.73, mass));
   float baseFloor = clamp(0.012 + (0.55 - weather) * 0.055 + (1.0 - cover) * 0.025, 0.004, 0.085);
@@ -5203,8 +5233,19 @@ float CryMT_CloudDensityAt(float3 p, float2 windOffset, float baseHeight, float 
   {
     float3 edge = q.yzx * 7.83 + float3(7.14, 3.5, 11.9);
     edge.z += windOffset.x * 0.00023;
-    float ripples = CryMT_CloudNoise(edge);
-    float wisps = CryMT_CloudNoise(edge.zxy * 2.73 + 3.6);
+    float3 wispPos = edge.zxy * 2.73 + 3.6;
+    float ripples, wisps;
+    [branch]
+    if (useLut)
+    {
+      ripples = CryMT_CloudNoiseLut(edge);
+      wisps = CryMT_CloudNoiseLut(wispPos);
+    }
+    else
+    {
+      ripples = CryMT_CloudNoise(edge);
+      wisps = CryMT_CloudNoise(wispPos);
+    }
     float erosion = lerp(ripples, wisps, 0.36);
     body -= (0.4 - 0.55 * erosion) * detail * saturate(1.0 - body * 1.65);
   }
@@ -5212,7 +5253,7 @@ float CryMT_CloudDensityAt(float3 p, float2 windOffset, float baseHeight, float 
 }
 
 float CryMT_CloudSunVisibility(float3 p, float3 sunDir, float2 windOffset, float baseHeight,
-  float thickness, float coverage, float scale, float extinction)
+  float thickness, float coverage, float scale, float extinction, bool useLut)
 {
   float opticalDepth = 0.0;
   float offset = 0.0;
@@ -5222,7 +5263,7 @@ float CryMT_CloudSunVisibility(float3 p, float3 sunDir, float2 windOffset, float
     float stepLength = 165.0 * (1.0 + i * 2.25);
     float3 samplePos = p + sunDir * (offset + stepLength * 0.5);
     opticalDepth += CryMT_CloudDensityAt(samplePos, windOffset, baseHeight, thickness,
-      coverage, scale, 0.0) * stepLength * extinction;
+      coverage, scale, 0.0, useLut) * stepLength * extinction;
     offset += stepLength;
   }
   return exp(-opticalDepth) * 0.78 + exp(-opticalDepth * 0.30) * 0.22;
@@ -5244,7 +5285,7 @@ float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 ray
   // 10: windSpeed, scale, steps, detailScale
   // 11: light, ambient, temporal, rim
   // 12: overrideMaterial, forceFullFrame, isCubePass, veilScale
-  // 13: ignCycle (0..3), debugStepsOverride (0 or 16..128), qualityScale, reserved
+  // 13: ignCycle (0..3), debugStepsOverride (0 or 16..128), qualityScale, useNoiseLut (0 or 1)
   float4 p0 = CryMT_CloudFrame(9.0);
   float4 p1 = CryMT_CloudFrame(10.0);
   float4 p2 = CryMT_CloudFrame(11.0);
@@ -5253,6 +5294,7 @@ float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 ray
   bool matValid = hasMatParams && (matP0.y > 0.0 || matP0.z > 0.0 || matP1.z > 0.0);
   bool useMat = matValid && (p3.x < 0.5);
   bool isCubePass = (p3.z > 0.5);
+  bool useLut = (p4.w > 0.5);
   bool forceFull = (p3.y > 0.5) || isCubePass;
 
   float4 c0 = useMat ? matP0 : p0;
@@ -5368,7 +5410,7 @@ float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 ray
     }
     float3 p = origin + rayDir * distance;
     float density = CryMT_CloudDensityAt(p, windOffset, baseHeight, thickness,
-      coverage, scale, detail);
+      coverage, scale, detail, useLut);
     density *= 1.0 - smoothstep(47000.0, CryMT_CloudMaxDistance, distance);
     if (density > 0.002)
     {
@@ -5378,7 +5420,7 @@ float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 ray
         if (!sunVisValid || stepLen > 300.0 || isCubePass)
         {
           cachedSunVis = CryMT_CloudSunVisibility(p, sunDir, windOffset, baseHeight,
-            thickness, coverage, scale, extinction);
+            thickness, coverage, scale, extinction, useLut);
           sunVisValid = true;
         }
         else

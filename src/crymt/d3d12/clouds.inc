@@ -38,6 +38,9 @@
     CloudSurface m_cloudPair[2];
     Srv12* m_cloudParams = nullptr;
     Srv12* m_cloudCubeParams = nullptr;
+    Srv12* m_cloudNoiseView = nullptr;
+    bool m_cloudNoiseTried = false;
+    D3D12_CPU_DESCRIPTOR_HANDLE m_cloudNoiseWrapSampler{};
     Srv12* m_cloudParamSrvNow = nullptr;
     Srv12* m_cloudRead = nullptr;
     Rtv12* m_cloudWrite = nullptr;
@@ -117,6 +120,20 @@
     static float CloudQualityZenithSteps(int q)
     {
         return q <= 0 ? 32.0f : (q >= 2 ? 64.0f : 48.0f);
+    }
+
+    static bool CloudLutBase()
+    {
+        static const bool env = CloudEnvInt("CRYMT_CLOUDS_LUT", 0) != 0;
+        return env;
+    }
+
+    static bool CloudLutEnabled()
+    {
+        const int live = g_giControl.cloudLut.load(std::memory_order_relaxed);
+        if (live >= 0)
+            return live != 0;
+        return CloudLutBase();
     }
 
     static bool CloudFullFrame()
@@ -432,7 +449,49 @@
         return true;
     }
 
-    static void PackCloudPreset(float* data, const CloudPreset& p, bool overrideMat, bool fullFrame, bool isCubePass, uint64_t frameIdx = 0)
+    void EnsureCloudNoiseLut()
+    {
+        if (m_cloudNoiseView || m_cloudNoiseTried)
+            return;
+        m_cloudNoiseTried = true;
+        constexpr UINT kN = 128;
+        std::vector<uint8_t> lut(static_cast<size_t>(kN) * kN * kN);
+        for (UINT z = 0; z < kN; ++z)
+        {
+            const float sz = static_cast<float>(z < 64 ? static_cast<int>(z) : static_cast<int>(z) - 128);
+            for (UINT y = 0; y < kN; ++y)
+            {
+                const float sy = static_cast<float>(y < 64 ? static_cast<int>(y) : static_cast<int>(y) - 128);
+                const size_t row = (static_cast<size_t>(z) * kN + y) * kN;
+                for (UINT x = 0; x < kN; ++x)
+                {
+                    const float sx = static_cast<float>(x < 64 ? static_cast<int>(x) : static_cast<int>(x) - 128);
+                    const float h = CloudHashCpu(sx + sy * 157.0f + sz * 113.0f);
+                    lut[row + x] = static_cast<uint8_t>(std::clamp(static_cast<int>(lroundf(h * 255.0f)), 0, 255));
+                }
+            }
+        }
+        D3D10_TEXTURE3D_DESC td{};
+        td.Width = td.Height = td.Depth = kN;
+        td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R8_UNORM;
+        td.Usage = D3D10_USAGE_IMMUTABLE;
+        td.BindFlags = D3D10_BIND_SHADER_RESOURCE;
+        D3D10_SUBRESOURCE_DATA init{lut.data(), kN, kN * kN};
+        ID3D10Texture3D* tex = nullptr;
+        ID3D10ShaderResourceView* view = nullptr;
+        if (SUCCEEDED(CreateTexture3D(&td, &init, &tex)) && tex)
+        {
+            if (SUCCEEDED(CreateShaderResourceView(tex, nullptr, &view)) && view)
+            {
+                m_cloudNoiseView = static_cast<Srv12*>(static_cast<ID3D10ShaderResourceView1*>(view));
+                Log("SkyHDR: 128^3 R8 cloud noise LUT ready (2.0 MB)");
+            }
+            tex->Release();
+        }
+    }
+
+    static void PackCloudPreset(float* data, const CloudPreset& p, bool overrideMat, bool fullFrame, bool isCubePass, uint64_t frameIdx = 0, bool lutActive = false)
     {
         data[36] = p.coverage;
         data[37] = p.baseHeight;
@@ -455,7 +514,7 @@
         data[52] = (fullFrame || isCubePass) ? 0.0f : static_cast<float>((frameIdx >> 2) & 3ull); // 4-refresh IGN cycle
         data[53] = (!isCubePass && dbgSteps >= 16) ? static_cast<float>(std::clamp(dbgSteps, 16, 128)) : 0.0f; // cloudsteps override
         data[54] = isCubePass ? 1.0f : (CloudQualityZenithSteps(q) / 48.0f); // quality scale for modded materials
-        data[55] = 0.0f;
+        data[55] = lutActive ? 1.0f : 0.0f;
     }
 
     void CloudProjection(float* out) const
@@ -491,7 +550,7 @@
 
     bool HasCloudViews() const
     {
-        return m_ps && (m_ps->cloudFrameSlot >= 0 || m_ps->cloudMaskSlot >= 0);
+        return m_ps && (m_ps->cloudFrameSlot >= 0 || m_ps->cloudMaskSlot >= 0 || m_ps->cloudNoiseSlot >= 0);
     }
 
     void BeginCloudDraw()
@@ -542,6 +601,10 @@
         const CloudPreset preset = EffectiveCloudParams(&overrideMat);
         if (!preset.enabled)
             return;
+        const bool wantLut = CloudLutEnabled();
+        if (wantLut)
+            EnsureCloudNoiseLut();
+        const bool lutActive = wantLut && m_cloudNoiseView != nullptr;
 
         if (m_engineCubePass)
         {
@@ -557,7 +620,7 @@
             data[7] = -1.0f; // no history
             data[32] = m_cloudWindOffset[0];
             data[33] = m_cloudWindOffset[1];
-            PackCloudPreset(data, preset, overrideMat, true, true, 0);
+            PackCloudPreset(data, preset, overrideMat, true, true, 0, lutActive);
             uint32_t ph = 2166136261u;
             const auto* pb = reinterpret_cast<const uint8_t*>(data + 36);
             for (size_t i = 0; i < 20 * sizeof(float); ++i)
@@ -608,7 +671,7 @@
             data[7] = valid ? dt : -1.0f;
             memcpy(data + 20, m_cloudRows, sizeof(m_cloudRows));
             UpdateCloudWind(dt, data + 32);
-            PackCloudPreset(data, preset, overrideMat, fullFrame, false, m_frame);
+            PackCloudPreset(data, preset, overrideMat, fullFrame, false, m_frame, lutActive);
             memcpy(m_cloudRows, rows, sizeof(m_cloudRows));
             memcpy(m_cloudEye, m_giCamPos, sizeof(m_cloudEye));
             m_cloudTime = m_giTime;
@@ -655,11 +718,13 @@
         }
     }
 
-    D3D12_CPU_DESCRIPTOR_HANDLE CloudDescriptor(int slot, D3D12_CPU_DESCRIPTOR_HANDLE fallback) const
+    D3D12_CPU_DESCRIPTOR_HANDLE CloudDescriptor(int slot, D3D12_CPU_DESCRIPTOR_HANDLE fallback)
     {
         if (slot == m_ps->cloudFrameSlot)
             return m_cloudParamSrvNow ? m_cloudParamSrvNow->cpu : g_nullSrv;
         if (slot == m_ps->cloudHistorySlot || slot == m_ps->cloudMaskSlot)
             return m_cloudRead ? m_cloudRead->cpu : g_nullSrv;
+        if (slot == m_ps->cloudNoiseSlot)
+            return (m_cloudParamSrvNow && m_cloudNoiseView) ? m_cloudNoiseView->cpu : VfogNull3d();
         return fallback;
     }

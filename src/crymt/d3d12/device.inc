@@ -1887,6 +1887,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     {
         if (m_cloudRead) Require(m_cloudRead->info, kSrvState);
         if (m_cloudParamSrvNow) Require(m_cloudParamSrvNow->info, kSrvState);
+        if (m_cloudParamSrvNow && m_cloudNoiseView && m_cloudNoiseView->info) Require(m_cloudNoiseView->info, kSrvState);
     }
     const int wfSlot = s == kPS && m_ps ? m_ps->waterFluidSlot : (s == kVS && m_vs ? m_vs->waterFluidSlot : -1);
     if (wfSlot >= 0)
@@ -2075,7 +2076,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             if (s == kPS && m_ps)
             {
                 if (cloudViews)
-                    for (int slot : {m_ps->cloudFrameSlot, m_ps->cloudHistorySlot, m_ps->cloudMaskSlot})
+                    for (int slot : {m_ps->cloudFrameSlot, m_ps->cloudHistorySlot, m_ps->cloudMaskSlot, m_ps->cloudNoiseSlot})
                         if (static_cast<UINT>(slot) < kTableSrvs)
                             src[slot] = CloudDescriptor(slot, src[slot]);
                 if (static_cast<UINT>(m_ps->postParamSlot) < kTableSrvs)
@@ -2386,11 +2387,25 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     const int foamSecSampler = (wfActive && s == kPS && m_ps && m_waterFoamBubblesView &&
                                 m_ps->foamSecSamplerSlot >= 0 && m_ps->foamSecSamplerSlot < static_cast<int>(samplerEnd))
                                    ? m_ps->foamSecSamplerSlot : -1;
+    const int cloudNoiseSampler = (s == kPS && m_ps && m_cloudParamSrvNow && m_cloudNoiseView &&
+                                   m_ps->cloudNoiseSamplerSlot >= 0 && m_ps->cloudNoiseSamplerSlot < static_cast<int>(samplerEnd))
+                                      ? m_ps->cloudNoiseSamplerSlot : -1;
     if (s == kPS && m_ps && (m_ps->foamSamplerSlot >= 0 || m_ps->foamSecSamplerSlot >= 0))
         st.samplerDirty = true;
-    if (waterSampler >= 0 || envSampler >= 0 || envCubeSampler >= 0 || wfSampler >= 0 || rfSampler >= 0 || foamSampler >= 0 || foamSecSampler >= 0)
+    if (waterSampler >= 0 || envSampler >= 0 || envCubeSampler >= 0 || wfSampler >= 0 || rfSampler >= 0 || foamSampler >= 0 || foamSecSampler >= 0 || cloudNoiseSampler >= 0)
     {
         st.samplerDirty = true;
+        if (cloudNoiseSampler >= 0 && !m_cloudNoiseWrapSampler.ptr)
+        {
+            m_cloudNoiseWrapSampler = g_samplerCpu.Alloc();
+            D3D12_SAMPLER_DESC sd{};
+            sd.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+            sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+            sd.MaxAnisotropy = 1;
+            sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+            sd.MaxLOD = 0.0f;
+            g.dev->CreateSampler(&sd, m_cloudNoiseWrapSampler);
+        }
         if ((waterSampler >= 0 || envSampler >= 0 || envCubeSampler >= 0 || wfSampler >= 0 || rfSampler >= 0) && !m_trilinearClamp.ptr)
         {
             m_trilinearClamp = g_samplerCpu.Alloc();
@@ -2491,6 +2506,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             key.ids[foamSampler] = 0xFFFFFFF1u; // m_trilinearWrap
         if (foamSecSampler >= 0)
             key.ids[foamSecSampler] = 0xFFFFFFF1u; // m_trilinearWrap
+        if (cloudNoiseSampler >= 0)
+            key.ids[cloudNoiseSampler] = 0xFFFFFFF2u; // m_cloudNoiseWrapSampler
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
         const auto found = m_samplerTables.find(key);
         if (found != m_samplerTables.end())
@@ -2525,6 +2542,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 src[foamSampler] = m_trilinearWrap;
             if (foamSecSampler >= 0)
                 src[foamSecSampler] = m_trilinearWrap;
+            if (cloudNoiseSampler >= 0)
+                src[cloudNoiseSampler] = m_cloudNoiseWrapSampler;
             const UINT count = samplerEnd;
             g.dev->CopyDescriptors(1, &cpu, &count, samplerEnd, src, nullptr, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
             m_samplerTables.emplace(key, gpu);
@@ -2532,7 +2551,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
         }
         m_list->SetGraphicsRootDescriptorTable(kRootSampler[s], gpu);
         st.samplerApplied = samplerEnd;
-        st.samplerDirty = (waterSampler >= 0 || envSampler >= 0 || envCubeSampler >= 0 || wfSampler >= 0 || rfSampler >= 0 || foamSampler >= 0 || foamSecSampler >= 0);
+        st.samplerDirty = (waterSampler >= 0 || envSampler >= 0 || envCubeSampler >= 0 || wfSampler >= 0 || rfSampler >= 0 || foamSampler >= 0 || foamSecSampler >= 0 || cloudNoiseSampler >= 0);
     }
 }
 

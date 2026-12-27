@@ -284,9 +284,9 @@ void HDROutput(out pixout o, float4 c, float d) { o.Color = c; }
                 note = ''
                 if ok:
                     asm = open(asm_path, encoding='utf-8').read()
-                    if re.search(r'(?m)^dcl_sampler s(?:[5-9]|1\d)\b', asm):
-                        ok = False; note = 'sampler > s4'
-                    elif not ('CryMT_CloudFrameSampler' in asm and 'CryMT_CloudHistorySampler' in asm and re.search(r'(?m)^dcl_output o1\b', asm) and re.search(r'(?m)^\s*loop\b', asm)):
+                    if re.search(r'(?m)^dcl_sampler s(?:[6-9]|1\d)\b', asm):
+                        ok = False; note = 'sampler > s5'
+                    elif not ('CryMT_CloudFrameSampler' in asm and 'CryMT_CloudHistorySampler' in asm and 'CryMT_CloudNoiseSampler' in asm and re.search(r'(?m)^dcl_output o1\b', asm) and re.search(r'(?m)^\s*loop\b', asm)):
                         ok = False; note = 'missing cloud resource/o1/loop'
                     elif bool(en) != ('CloudCoverage' in asm):
                         ok = False; note = 'CloudCoverage mismatch'
