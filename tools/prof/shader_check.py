@@ -369,22 +369,64 @@ void HDROutput(out pixout o, float4 c, float d) { o.Color = c; }
                     print('     ' + l)
                 bad += 1
 
-    # 4) PostEffects.cfx SunShaftsDisplayPS
+    # 4) PostEffects.cfx SunShaftsMaskGenPS
     pe = zf.read('Shaders/HWScripts/CryFX/PostEffects.cfx').decode('latin-1').replace('\r\n', '\n')
-    e0 = pe.index('float4 blendSoftLight(')
-    e1 = pe.index('////////////////// technique', e0)
+    e0 = pe.index('pixout SunShaftsMaskGenPS(vtxOutTexToTex IN)\n')
+    e1 = pe.index('pixout SunShaftsGenPS(', e0)
     pe_fn = pe[e0:e1]
-    pe_fn = pe_fn.replace('pixout SunShaftsDisplayPS(vtxOut IN)\n', cloud_trans + '\npixout CryMT_CloudSunShaftsDisplayPS(vtxOut IN)\n', 1)
+    pe_fn = pe_fn.replace('pixout SunShaftsMaskGenPS(vtxOutTexToTex IN)\n', cloud_trans + '\npixout CryMT_CloudSunShaftsMaskGenPS(vtxOutTexToTex IN)\n', 1)
     pe_fn = pe_fn.replace(
-        '  OUT.Color =  cScreen + cSunShafts.xyzz * sunShaftsParams.y * sunColor * ( 1 - cScreen );\n',
-        '  float4 finalGlow = cSunShafts.xyzz * sunShaftsParams.y * sunColor * (1 - cScreen);\n'
-        '#if D3D10\n  float cloudOpacity = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC.xy, 0, 0)).a;\n'
-        '  finalGlow.rgb *= CryMT_CloudTransmission(cloudOpacity);\n#endif\n  OUT.Color = cScreen + finalGlow;\n', 1)
-    pe_p = preamble + 'sampler2D _tex0; sampler2D _tex1;\nstruct vtxOut { float4 HPosition : SV_Position; float4 baseTC : TEXCOORD0; };\n'
+        '    half sceneDepth4 = tex2D(_tex0, IN.baseTC4.xy).r;    \n'
+        '    sceneDepth = (sceneDepth0 + sceneDepth1 + sceneDepth2 + sceneDepth3 + sceneDepth4) * 0.2;\n',
+        '    half sceneDepth4 = tex2D(_tex0, IN.baseTC4.xy).r;    \n'
+        '#if D3D10\n'
+        '    float ca0 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC0.xy, 0, 0)).a;\n'
+        '    float ca1 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC1.xy, 0, 0)).a;\n'
+        '    float ca2 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC2.xy, 0, 0)).a;\n'
+        '    float ca3 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC3.xy, 0, 0)).a;\n'
+        '    float ca4 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC4.xy, 0, 0)).a;\n'
+        '    float cw0 = ca0 >= 0.999 ? 1.0 : 0.0, ct0 = CryMT_CloudTransmission(ca0);\n'
+        '    float cw1 = ca1 >= 0.999 ? 1.0 : 0.0, ct1 = CryMT_CloudTransmission(ca1);\n'
+        '    float cw2 = ca2 >= 0.999 ? 1.0 : 0.0, ct2 = CryMT_CloudTransmission(ca2);\n'
+        '    float cw3 = ca3 >= 0.999 ? 1.0 : 0.0, ct3 = CryMT_CloudTransmission(ca3);\n'
+        '    float cw4 = ca4 >= 0.999 ? 1.0 : 0.0, ct4 = CryMT_CloudTransmission(ca4);\n'
+        '    float cwSum = cw0 + cw1 + cw2 + cw3 + cw4;\n'
+        '    float cfb = cwSum > 0.5 ? (cw0 * ct0 + cw1 * ct1 + cw2 * ct2 + cw3 * ct3 + cw4 * ct4) / cwSum : 1.0;\n'
+        '    sceneDepth0 = saturate(sceneDepth0) * (half)(cw0 > 0.5 ? ct0 : cfb);\n'
+        '    sceneDepth1 = saturate(sceneDepth1) * (half)(cw1 > 0.5 ? ct1 : cfb);\n'
+        '    sceneDepth2 = saturate(sceneDepth2) * (half)(cw2 > 0.5 ? ct2 : cfb);\n'
+        '    sceneDepth3 = saturate(sceneDepth3) * (half)(cw3 > 0.5 ? ct3 : cfb);\n'
+        '    sceneDepth4 = saturate(sceneDepth4) * (half)(cw4 > 0.5 ? ct4 : cfb);\n'
+        '#endif\n'
+        '    sceneDepth = (sceneDepth0 + sceneDepth1 + sceneDepth2 + sceneDepth3 + sceneDepth4) * 0.2;\n', 1)
+    pe_fn = pe_fn.replace(
+        '  else\n  {\n    sceneDepth = tex2D(_tex0, IN.baseTC0.xy).r;\n    scene = tex2D(_tex1, IN.baseTC0.xy);\n  }\n',
+        '  else\n  {\n    sceneDepth = tex2D(_tex0, IN.baseTC0.xy).r;\n'
+        '#if D3D10\n'
+        '    float ca0 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC0.xy, 0, 0)).a;\n'
+        '    float ct = ca0 >= 0.999 ? CryMT_CloudTransmission(ca0) : -1.0;\n'
+        '    if (ct < 0.0)\n'
+        '    {\n'
+        '      float ca1 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC1.xy, 0, 0)).a;\n'
+        '      float ca2 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC2.xy, 0, 0)).a;\n'
+        '      float ca3 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC3.xy, 0, 0)).a;\n'
+        '      float ca4 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC4.xy, 0, 0)).a;\n'
+        '      float w1 = ca1 >= 0.999 ? 1.0 : 0.0, w2 = ca2 >= 0.999 ? 1.0 : 0.0, w3 = ca3 >= 0.999 ? 1.0 : 0.0, w4 = ca4 >= 0.999 ? 1.0 : 0.0;\n'
+        '      float ws = w1 + w2 + w3 + w4;\n'
+        '      ct = ws > 0.5 ? (w1 * CryMT_CloudTransmission(ca1) + w2 * CryMT_CloudTransmission(ca2) + w3 * CryMT_CloudTransmission(ca3) + w4 * CryMT_CloudTransmission(ca4)) / ws : 1.0;\n'
+        '    }\n'
+        '    sceneDepth = saturate(sceneDepth) * (half)ct;\n'
+        '#endif\n'
+        '    scene = tex2D(_tex1, IN.baseTC0.xy);\n  }\n', 1)
+    pe_p = (preamble +
+            '#define QUALITY_HIGH 2\n'
+            'int GetShaderQuality() { return 2; }\n'
+            'sampler2D _tex0; sampler2D _tex1;\n'
+            'struct vtxOutTexToTex { float4 HPosition : SV_Position; float2 baseTC0 : TEXCOORD0; float2 baseTC1 : TEXCOORD1; float2 baseTC2 : TEXCOORD2; float2 baseTC3 : TEXCOORD3; float2 baseTC4 : TEXCOORD4; };\n')
     pe_path = os.path.join(tdir, 'crymt_check_posteffects.hlsl')
     open(pe_path, 'w', encoding='utf-8').write(pe_p + norm_cryfx(pe_fn))
-    r = subprocess.run([FXC, '/nologo', '/T', 'ps_4_0', '/Gec', '/E', 'CryMT_CloudSunShaftsDisplayPS', '/O3', '/Fo', os.devnull, pe_path], capture_output=True, text=True)
-    print(('ok   ' if r.returncode == 0 else 'FAIL ') + 'PostEffects CryMT_CloudSunShaftsDisplayPS')
+    r = subprocess.run([FXC, '/nologo', '/T', 'ps_4_0', '/Gec', '/E', 'CryMT_CloudSunShaftsMaskGenPS', '/O3', '/Fo', os.devnull, pe_path], capture_output=True, text=True)
+    print(('ok   ' if r.returncode == 0 else 'FAIL ') + 'PostEffects CryMT_CloudSunShaftsMaskGenPS')
     if r.returncode != 0:
         for l in (r.stdout + r.stderr).splitlines()[:6]:
             print('     ' + l)

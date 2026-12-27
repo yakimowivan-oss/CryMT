@@ -5073,8 +5073,8 @@ sampler2D CryMT_CloudFrameSampler = sampler_state
 sampler2D CryMT_CloudHistorySampler = sampler_state
 {
   Texture = Textures/defaults/16_grey.dds;
-  MinFilter = LINEAR;
-  MagFilter = LINEAR;
+  MinFilter = POINT;
+  MagFilter = POINT;
   MipFilter = POINT;
   AddressU = Clamp;
   AddressV = Clamp;
@@ -5110,13 +5110,27 @@ float4 CryMT_ReadCloudHistory(float3 ray, float2 interval, float2 windTravel, fl
   if (now.z <= 0.0001 || old.z <= 0.0001) return 0.0;
   float2 uv = now.xy / now.z;
   float2 prevUV = old.xy / old.z;
-  float2 border = 0.5 / frame.xy;
+  float2 border = 1.5 / max(frame.xy, 1.0);
   if (any(prevUV < border) || any(prevUV > 1.0 - border)) return 0.0;
 
+  float2 texPos = prevUV * frame.xy - 0.5;
+  float2 baseTex = floor(texPos);
+  float2 f = texPos - baseTex;
+  float2 invSize = 1.0 / max(frame.xy, 1.0);
+  float2 uv00 = (baseTex + 0.5) * invSize;
+  float4 h00 = tex2Dlod(CryMT_CloudHistorySampler, float4(uv00, 0, 0));
+  float4 h10 = tex2Dlod(CryMT_CloudHistorySampler, float4(uv00 + float2(invSize.x, 0.0), 0, 0));
+  float4 h01 = tex2Dlod(CryMT_CloudHistorySampler, float4(uv00 + float2(0.0, invSize.y), 0, 0));
+  float4 h11 = tex2Dlod(CryMT_CloudHistorySampler, float4(uv00 + invSize, 0, 0));
+  bool ok00 = h00.a >= 0.999 && h00.a <= 2.001 && all(h00.rgb >= 0.0);
+  bool ok10 = h10.a >= 0.999 && h10.a <= 2.001 && all(h10.rgb >= 0.0);
+  bool ok01 = h01.a >= 0.999 && h01.a <= 2.001 && all(h01.rgb >= 0.0);
+  bool ok11 = h11.a >= 0.999 && h11.a <= 2.001 && all(h11.rgb >= 0.0);
+  if (!(ok00 && ok10 && ok01 && ok11)) return 0.0;
+
+  float4 history = lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
   float2 tile = fmod(floor(uv * frame.xy * 0.25), 2.0);
   phaseIndex = frame.z;
-  float4 history = tex2Dlod(CryMT_CloudHistorySampler, float4(prevUV, 0, 0));
-  if (history.a < 0.999 || history.a > 2.001 || any(history.rgb < 0.0)) return 0.0;
   history.a -= 1.0;
   refresh = (tile.x + 2.0 * tile.y == frame.z) ? 1.0 : 0.0;
   return history;
@@ -5318,9 +5332,10 @@ float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 ray
 
   float3 scattered = float3(0, 0, 0);
   float transmittance = 1.0;
-  float2 noiseCell = floor(4096.0 * rayDir.xy / (1.0 + abs(rayDir.z)));
-  float jitter = frac(52.982 * frac(dot(noiseCell, float2(0.06711056, 0.00583715))) + phaseIndex * 0.25);
-  float distance = interval.x + dt * lerp(0.18, 0.82, jitter);
+  float smoothJit = CryMT_CloudNoise(float3(rayDir.xy / (1.0 + abs(rayDir.z)) * 1600.0, 3.17));
+  float sunCalm = smoothstep(0.90, 0.995, cosTheta);
+  float jitter = lerp(lerp(0.32, 0.68, smoothJit), 0.5, sunCalm);
+  float distance = interval.x + dt * jitter;
   [loop]
   for (int stepIndex = 0; stepIndex < 96; ++stepIndex)
   {
@@ -8487,21 +8502,56 @@ std::wstring InstallGi()
                             "float4\nGetVolumetricFogColorSkyLightBased( in float3 worldPos, in float3 cameraToWorldPos, in float sceneDepth )\n{\n"
                             "  return CryMT_FogWithCloudTransmission(worldPos, cameraToWorldPos, sceneDepth, 1.0);\n}\n\n"
                             "float4 \nGetVolumetricFogColorSkyLightBased( in float3 worldPos )\n") &&
-                    // PostEffects.cfx: attenuate vanilla SunShafts by cloud mask.
+                    // PostEffects.cfx: attenuate vanilla SunShafts in SunShaftsMaskGenPS (before radial blur) with sky-only mask taps.
                     Replace(postEffects,
-                            "pixout SunShaftsDisplayPS(vtxOut IN)\n",
-                            "#include \"CryMTCloudTransmission.cfi\"\n\npixout CryMT_CloudSunShaftsDisplayPS(vtxOut IN)\n") &&
+                            "pixout SunShaftsMaskGenPS(vtxOutTexToTex IN)\n",
+                            "#include \"CryMTCloudTransmission.cfi\"\n\npixout CryMT_CloudSunShaftsMaskGenPS(vtxOutTexToTex IN)\n") &&
                     Replace(postEffects,
-                            "  OUT.Color =  cScreen + cSunShafts.xyzz * sunShaftsParams.y * sunColor * ( 1 - cScreen );\n",
-                            "  float4 finalGlow = cSunShafts.xyzz * sunShaftsParams.y * sunColor * (1 - cScreen);\n"
+                            "    half sceneDepth4 = tex2D(_tex0, IN.baseTC4.xy).r;    \n"
+                            "    sceneDepth = (sceneDepth0 + sceneDepth1 + sceneDepth2 + sceneDepth3 + sceneDepth4) * 0.2;\n",
+                            "    half sceneDepth4 = tex2D(_tex0, IN.baseTC4.xy).r;    \n"
                             "#if D3D10\n"
-                            "  float cloudOpacity = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC.xy, 0, 0)).a;\n"
-                            "  finalGlow.rgb *= CryMT_CloudTransmission(cloudOpacity);\n"
+                            "    float ca0 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC0.xy, 0, 0)).a;\n"
+                            "    float ca1 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC1.xy, 0, 0)).a;\n"
+                            "    float ca2 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC2.xy, 0, 0)).a;\n"
+                            "    float ca3 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC3.xy, 0, 0)).a;\n"
+                            "    float ca4 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC4.xy, 0, 0)).a;\n"
+                            "    float cw0 = ca0 >= 0.999 ? 1.0 : 0.0, ct0 = CryMT_CloudTransmission(ca0);\n"
+                            "    float cw1 = ca1 >= 0.999 ? 1.0 : 0.0, ct1 = CryMT_CloudTransmission(ca1);\n"
+                            "    float cw2 = ca2 >= 0.999 ? 1.0 : 0.0, ct2 = CryMT_CloudTransmission(ca2);\n"
+                            "    float cw3 = ca3 >= 0.999 ? 1.0 : 0.0, ct3 = CryMT_CloudTransmission(ca3);\n"
+                            "    float cw4 = ca4 >= 0.999 ? 1.0 : 0.0, ct4 = CryMT_CloudTransmission(ca4);\n"
+                            "    float cwSum = cw0 + cw1 + cw2 + cw3 + cw4;\n"
+                            "    float cfb = cwSum > 0.5 ? (cw0 * ct0 + cw1 * ct1 + cw2 * ct2 + cw3 * ct3 + cw4 * ct4) / cwSum : 1.0;\n"
+                            "    sceneDepth0 = saturate(sceneDepth0) * (half)(cw0 > 0.5 ? ct0 : cfb);\n"
+                            "    sceneDepth1 = saturate(sceneDepth1) * (half)(cw1 > 0.5 ? ct1 : cfb);\n"
+                            "    sceneDepth2 = saturate(sceneDepth2) * (half)(cw2 > 0.5 ? ct2 : cfb);\n"
+                            "    sceneDepth3 = saturate(sceneDepth3) * (half)(cw3 > 0.5 ? ct3 : cfb);\n"
+                            "    sceneDepth4 = saturate(sceneDepth4) * (half)(cw4 > 0.5 ? ct4 : cfb);\n"
                             "#endif\n"
-                            "  OUT.Color = cScreen + finalGlow;\n") &&
+                            "    sceneDepth = (sceneDepth0 + sceneDepth1 + sceneDepth2 + sceneDepth3 + sceneDepth4) * 0.2;\n") &&
                     Replace(postEffects,
-                            "PixelShader = compile ps_Auto SunShaftsDisplayPS();",
-                            "PixelShader = compile ps_Auto CryMT_CloudSunShaftsDisplayPS();") &&
+                            "  else\n  {\n    sceneDepth = tex2D(_tex0, IN.baseTC0.xy).r;\n    scene = tex2D(_tex1, IN.baseTC0.xy);\n  }\n",
+                            "  else\n  {\n    sceneDepth = tex2D(_tex0, IN.baseTC0.xy).r;\n"
+                            "#if D3D10\n"
+                            "    float ca0 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC0.xy, 0, 0)).a;\n"
+                            "    float ct = ca0 >= 0.999 ? CryMT_CloudTransmission(ca0) : -1.0;\n"
+                            "    if (ct < 0.0)\n"
+                            "    {\n"
+                            "      float ca1 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC1.xy, 0, 0)).a;\n"
+                            "      float ca2 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC2.xy, 0, 0)).a;\n"
+                            "      float ca3 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC3.xy, 0, 0)).a;\n"
+                            "      float ca4 = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC4.xy, 0, 0)).a;\n"
+                            "      float w1 = ca1 >= 0.999 ? 1.0 : 0.0, w2 = ca2 >= 0.999 ? 1.0 : 0.0, w3 = ca3 >= 0.999 ? 1.0 : 0.0, w4 = ca4 >= 0.999 ? 1.0 : 0.0;\n"
+                            "      float ws = w1 + w2 + w3 + w4;\n"
+                            "      ct = ws > 0.5 ? (w1 * CryMT_CloudTransmission(ca1) + w2 * CryMT_CloudTransmission(ca2) + w3 * CryMT_CloudTransmission(ca3) + w4 * CryMT_CloudTransmission(ca4)) / ws : 1.0;\n"
+                            "    }\n"
+                            "    sceneDepth = saturate(sceneDepth) * (half)ct;\n"
+                            "#endif\n"
+                            "    scene = tex2D(_tex1, IN.baseTC0.xy);\n  }\n") &&
+                    Replace(postEffects,
+                            "PixelShader = compile ps_Auto SunShaftsMaskGenPS();",
+                            "PixelShader = compile ps_Auto CryMT_CloudSunShaftsMaskGenPS();") &&
                     // The GI in the fog (kVFogDecl) + cloud solar disk attenuation (CryMT_FogWithCloudTransmission).
                     (!vfogShaders ||
                     (Replace(postProcess, "void FogPassCommon (in vert2fragFog IN, out half sceneDepth, out half4 localFogColor, out half3 worldPos, out half3 cameraToWorldPos)\n",
@@ -8772,4 +8822,494 @@ std::wstring InstallGi()
                     Replace(modificator, "float _VTBending(inout float4 vPos, float4 BendInfo, inout float3 vNormal, inout float4 Color, float3 worldPos, float4 vBendDetailParams, float bendDetailBranchAmplitudeVal)",
                             "float _VTBending(inout float4 vPos, float4 BendInfo, inout float3 vNormal, inout float4 Color, float3 worldPos, float4 vBendDetailParams, float bendDetailBranchAmplitudeVal, float fTimeShift = 0)") &&
                     Replace(modificator, "  colorVariation = _DetailBending(worldPos, vPos, vNormal.xyz, vVertexInfo, vBendParams, vBendDetailParams);",
-... [truncated for diff preview]
+                            "  colorVariation = _DetailBending(worldPos, vPos, vNormal.xyz, vVertexInfo, vBendParams, vBendDetailParams, fTimeShift);") &&
+                    Replace(modificator, "void _VTModify(inout float4 inPos, float3 vNorm, float4x4 InstMatrix, streamPos IN, bool bRelativeToCam, int nType)",
+                            "void _VTModify(inout float4 inPos, float3 vNorm, float4x4 InstMatrix, streamPos IN, bool bRelativeToCam, int nType, float fTimeShift = 0, float4 vBendBefore = float4(0, 0, 0, 0), bool bBendBefore = false)") &&
+                    // The instance's main bending as it was (the CPU's wave in PI_BendInfo moves it, not the shader's time).
+                    Replace(modificator, "    vBendingInfo  = BendInfo;\n  #endif\n #endif\n    float3 worldPos = float3(InstMatrix[0].w, InstMatrix[1].w, InstMatrix[2].w);\n",
+                            "    vBendingInfo  = BendInfo;\n  #endif\n    if (bBendBefore)\n      vBendingInfo = vBendBefore; // CryMT: the instance's bending 1/60 s before, from the CPU (motion vectors)\n #endif\n    float3 worldPos = float3(InstMatrix[0].w, InstMatrix[1].w, InstMatrix[2].w);\n") &&
+                    Replace(modificator, "    _VTBending(inPos, vBendingInfo, vNorm.xyz, vColor, worldPos, vBendDetailParams, bendDetailBranchAmplitudeVal);",
+                            "    _VTBending(inPos, vBendingInfo, vNorm.xyz, vColor, worldPos, vBendDetailParams, bendDetailBranchAmplitudeVal, fTimeShift);") &&
+                    Replace(modificator, "float4 _pos_Modificators(float4x4 VPMatrix, float4x4 InstMatrix, inout streamPos IN, bool bRelativeToCam=true, bool bPrevFrame=false)",
+                            "float4 _pos_Modificators(float4x4 VPMatrix, float4x4 InstMatrix, inout streamPos IN, bool bRelativeToCam=true, bool bPrevFrame=false, float fTimeShift=0, float4 vBendBefore=float4(0, 0, 0, 0), bool bBendBefore=false)") &&
+                    Replace(modificator, "   _VTModify(InPos, vNorm, InstMatrix, IN, bRelativeToCam, nType);",
+                            "   _VTModify(InPos, vNorm, InstMatrix, IN, bRelativeToCam, nType, fTimeShift, vBendBefore, bBendBefore);") &&
+                    Replace(modificator,
+                            "float4 _SkinningPrevPosition(float2x4 SkinQuatL[MAX_NUM_BONES_PER_GROUP], float4 BoneIndices, float4 Weights, inout float4 InPos)\n"
+                            "{\n"
+                            "#if %_RT_SKELETON_SSD\n"
+                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).zyxw;\n",
+                            "float4 _SkinningPrevPosition(float2x4 SkinQuatL[MAX_NUM_BONES_PER_GROUP], float4 BoneIndices, float4 Weights, inout float4 InPos)\n"
+                            "{\n"
+                            "#if %_RT_SKELETON_SSD\n"
+                            "#ifdef D3D10\n"
+                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).xyzw;\n"
+                            "  Weights.xz = Weights.zx;\n"
+                            "#else\n"
+                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).zyxw;\n"
+                            "#endif\n") &&
+                    Replace(modificator,
+                            "float4 _SkinningPrevPosition(float2x4 SkinQuatS[MAX_NUM_BONES_PER_GROUP], float4 BoneIndices, float4 Weights, float4 BoneSpace, inout float4 InPos)\n"
+                            "{\n"
+                            "#if %_RT_SKELETON_SSD\n"
+                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).zyxw;\n",
+                            "float4 _SkinningPrevPosition(float2x4 SkinQuatS[MAX_NUM_BONES_PER_GROUP], float4 BoneIndices, float4 Weights, float4 BoneSpace, inout float4 InPos)\n"
+                            "{\n"
+                            "#if %_RT_SKELETON_SSD\n"
+                            "#ifdef D3D10\n"
+                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).xyzw;\n"
+                            "  Weights.xz = Weights.zx;\n"
+                            "#else\n"
+                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).zyxw;\n"
+                            "#endif\n") &&
+                    Replace(modificator,
+                            "    //if( bPrevFrame == false )\n"
+                            "      _SkinningPositionTangent(_g_SkinQuat, IN.BlendIndices, IN.BlendWeights, IN.BoneSpace, InPos, IN.Tangent, IN.Binormal, IN.ObjToTangentSpace);    \n"
+                            "    //else      \n"
+                            "     // _SkinningPrevPosition(_g_SkinQuat, IN.BlendIndices, IN.BlendWeights, IN.BoneSpace, InPos);    \n",
+                            "    if( bPrevFrame == false )\n"
+                            "      _SkinningPositionTangent(_g_SkinQuat, IN.BlendIndices, IN.BlendWeights, IN.BoneSpace, InPos, IN.Tangent, IN.Binormal, IN.ObjToTangentSpace);    \n"
+                            "    else      \n"
+                            "      _SkinningPrevPosition(_g_SkinQuat, IN.BlendIndices, IN.BlendWeights, IN.BoneSpace, InPos);    \n") &&
+                    Replace(modificator, "float4 Pos_VS_Terrain(float fOffsetZ, float4x4 VPMatrix, inout streamPos IN, bool bSG=false)",
+                            std::string(kBendBefore) + "float4 Pos_VS_Terrain(float fOffsetZ, float4x4 VPMatrix, inout streamPos IN, bool bSG=false)") &&
+                    // Contact shadows in the sun's mask (not the terrain's variance pass).
+                    Replace(shadowMask, "  fInShadow = (1-fInShadow) * saturate(fFadeF); //TODO: remove saturate\n",
+                            "  fInShadow = (1-fInShadow) * saturate(fFadeF); //TODO: remove saturate\n  #if !%_RT_VARIANCE_SM\n    fInShadow = max(fInShadow, CryMT_ContactShadow(IN.WS_ViewVect, SceneDepth, IN.ScreenTC.xy, IN.WPos.xy)); // CryMT: contact shadows\n  #endif\n") &&
+                    // Shoreline/river dynamic object wetting in Illum.cfx (0..0.60m wave band, rocks & pilings; +1.2m pier deck stays dry).
+                    Replace(shadeLib, "  half3 cEnvironment;    // environment map\n",
+                            "  half3 cEnvironment;    // environment map\n  half2 crymtWet;        // CryMT: shoreline/river object wetting (dark, gloss)\n  half crymtPuddle;      // CryMT: rain puddle mask (0..1)\n") &&
+                    Replace(illum, "#include \"LightmapCommon.cfi\"\n",
+                            std::string("#include \"LightmapCommon.cfi\"\n") + kGiCoreDecl + kSssCoreDecl + kRainPuddleDecl) &&
+                    Replace(illum, "sampler2D diffuseMapSampler_Decal\n",
+                            std::string("#if !%DECAL && !%CHARACTER_DECAL\n") + kRiverWetDecl + kWaterFluidDecl + "#endif\nsampler2D diffuseMapSampler_Decal\n") &&
+                    Replace(illum, "  pPass.fAlpha = fAlpha;\n}\n",
+                            "#if D3D10 && !%DECAL && !%CHARACTER_DECAL\n"
+                            "  pPass.crymtWet = CryMT_ObjWetFactor(pPass.IN.vView.xyz, pPass.vNormal.xyz);\n"
+                            "  half crymtWetMax = max(pPass.crymtWet.x, pPass.crymtWet.y);\n"
+                            "  if (crymtWetMax > 0.005)\n"
+                            "  {\n"
+                            "    half crymtGlossLuma = dot(pPass.cGlossMap.rgb, half3(0.33, 0.34, 0.33));\n"
+                            "    half crymtPorosity = saturate(1.15 - crymtGlossLuma * 0.75) * saturate(1.0 - pPass.fSpecPow / 85.0);\n"
+                            "    half crymtDarkW = pPass.crymtWet.x;\n"
+                            "    half crymtGlossW = pPass.crymtWet.y;\n"
+                            "    half3 crymtWetDiff = pow(max(pPass.cDiffuseMap.rgb, half3(1e-4, 1e-4, 1e-4)), 1.0 + 0.45 * crymtDarkW * crymtPorosity);\n"
+                            "    pPass.cDiffuseMap.rgb = lerp(pPass.cDiffuseMap.rgb, crymtWetDiff * lerp(1.0, 0.56, crymtPorosity), crymtDarkW * 0.90);\n"
+                            "    pPass.fSpecPow = lerp(pPass.fSpecPow, max(pPass.fSpecPow, 58.0), crymtGlossW * 0.85);\n"
+                            "    pPass.cGlossMap.rgb = lerp(pPass.cGlossMap.rgb, max(pPass.cGlossMap.rgb, half3(0.38, 0.38, 0.38)), crymtGlossW * 0.70);\n"
+                            "    half crymtWFr = 0.04 + 0.96 * pow(1.0 - saturate(pPass.fNdotE), 4.5);\n"
+                            "    pPass.cEnvironment.rgb *= lerp(1.0, 1.0 + crymtWFr * 2.05, crymtGlossW);\n"
+                            "  }\n"
+                            "#if !%_RT_NEAREST && !%_RT_SKINNING\n"
+                            "  {\n"
+                            "    half cryPud = 0, cryRim = 0; half2 cryRipN = 0;\n"
+                            "    float cryPDist = length(pPass.IN.vView.xyz);\n"
+                            "    CryMT_EvalRainPuddle(vfViewPos.xyz + pPass.IN.vView.xyz, pPass.mTangentToWS[2], pPass.IN.screenProj, cryPDist, cryPud, cryRim, cryRipN);\n"
+                            "    if (cryRim > 0.005)\n"
+                            "    {\n"
+                            "      pPass.cDiffuseMap.rgb *= lerp(1.0, 0.62, cryRim * (1.0 - 0.25 * cryPud));\n"
+                            "      pPass.fSpecPow = lerp(pPass.fSpecPow, max(pPass.fSpecPow, 80.0), cryRim * 0.7);\n"
+                            "    }\n"
+                            "    if (cryPud > 0.005)\n"
+                            "    {\n"
+                            "      pPass.vNormal = normalize(lerp(pPass.vNormal, normalize(half3(cryRipN.xy, 1.0)), cryPud * 0.95));\n"
+                            "      pPass.fSpecPow = lerp(pPass.fSpecPow, 2400.0, cryPud);\n"
+                            "      pPass.cGlossMap.rgb = lerp(pPass.cGlossMap.rgb, half3(1, 1, 1), cryPud);\n"
+                            "      pPass.crymtPuddle = cryPud;\n"
+                            "    }\n"
+                            "  }\n"
+                            "#endif\n"
+                            "#endif\n"
+                            "  pPass.fAlpha = fAlpha;\n}\n") &&
+                    Replace(illum, "void frag_custom_end( inout fragPass pPass, inout half3 cFinal )\n{\n      \n}\n",
+                            "void frag_custom_end( inout fragPass pPass, inout half3 cFinal )\n{\n"
+                            "#if D3D10 && !%DECAL && !%CHARACTER_DECAL && %_RT_AMBIENT\n"
+                            "  if (pPass.crymtWet.y > 0.005)\n"
+                            "  {\n"
+                            "    half crymtWNdotV = saturate(dot(pPass.vView, pPass.vNormal));\n"
+                            "    half crymtWFres = 0.03 + 0.97 * pow(1.0 - crymtWNdotV, 4.5);\n"
+                            "    half crymtWUp = saturate(pPass.vNormal.z * 0.5 + 0.55);\n"
+                            "    half3 crymtWSky = min(g_PS_SkyColor.xyz, half3(1.1, 1.1, 1.1)) * (0.38 + 0.62 * (1.0 - pPass.cShadowOcclMap.x));\n"
+                            "    cFinal += crymtWSky * (crymtWFres * pPass.crymtWet.y * crymtWUp * 0.28);\n"
+                            "  }\n"
+                            "#endif\n"
+                            "}\n");
+    if (!ok)
+        return T(L"шейдеры игры не той версии, патч не применён", L"the game's shaders differ, patch not applied");
+    std::string dds(144, '\0');
+    const unsigned int header[] = {0x20534444, 124, 0x100F, 1, 4, 16, 0, 1};
+    memcpy(&dds[0], header, sizeof(header));
+    const unsigned int pf[] = {32, 0x41, 0, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000, 0x1000};
+    memcpy(&dds[76], pf, sizeof(pf));
+    const std::wstring pak = g_game + L"Game\\" + kPak;
+    // The frame texture's placeholder: 16x1, texels 0..14 zero (no jitter, no contact shadows, no previous frame for the
+    // water without CryMT), the last 5A5A5A5A (the mark).
+    std::string jitter(192, '\0');
+    const unsigned int jheader[] = {0x20534444, 124, 0x100F, 1, 16, 64, 0, 1};
+    memcpy(&jitter[0], jheader, sizeof(jheader));
+    memcpy(&jitter[76], pf, sizeof(pf));
+    memset(&jitter[188], 0x5A, 4);
+    // The foliage mask's placeholder: 2x1, the first texel zero, the second A5A5A5A5 (the mark).
+    std::string foliage(136, '\0');
+    const unsigned int fheader[] = {0x20534444, 124, 0x100F, 1, 2, 8, 0, 1};
+    memcpy(&foliage[0], fheader, sizeof(fheader));
+    memcpy(&foliage[76], pf, sizeof(pf));
+    memset(&foliage[132], 0xA5, 4);
+    // The particles' occlusion volume placeholder: 2x1, the first texel zero (cell size 0: no change), the second 3C3C3C3C.
+    std::string pvol = foliage;
+    memset(&pvol[132], 0x3C, 4);
+    // The Forward+ test's placeholder: 2x1, the first texel zero (off), the second 6B6B6B6B.
+    std::string fplus = foliage;
+    memset(&fplus[132], 0x6B, 4);
+    // The water reflection cube's placeholder: a 2x2 cube (A8R8G8B8, 6 faces), alpha 0 everywhere (the planar reflection
+    // stays); face 0's second texel 003D3D3D (the mark).
+    std::string waterEnv(128 + 6 * 16, '\0');
+    const unsigned int wheader[] = {0x20534444, 124, 0x100F, 2, 2, 8, 0, 1};
+    memcpy(&waterEnv[0], wheader, sizeof(wheader));
+    memcpy(&waterEnv[76], pf, sizeof(pf));
+    const unsigned int wcaps[] = {0x1008, 0xFE00}; // complex texture; cube map with all six faces
+    memcpy(&waterEnv[108], wcaps, sizeof(wcaps));
+    waterEnv[128 + 4] = waterEnv[128 + 5] = waterEnv[128 + 6] = 0x3D;
+    // The depth pyramid's placeholder (the water's SSR): 2x1, red zero in both texels in either byte order (no surface),
+    // the second texel 007C007C (the mark).
+    std::string hiz = foliage;
+    memset(&hiz[132], 0, 4);
+    hiz[133] = hiz[135] = 0x7C;
+    // The previous frame's scene for the water's SSR: 2x1, the first texel zero, the second 4E4E4E4E (the mark).
+    std::string ssrPrev = foliage;
+    memset(&ssrPrev[132], 0x4E, 4);
+    // The particle layer for the water's SSR: 2x1, the first texel zero, the second 4F4F4F4F (the mark).
+    std::string ssrPart = foliage;
+    memset(&ssrPart[132], 0x4F, 4);
+    // The blur pyramid's placeholder (the water's rough SSR): 2x1, the mark 50505050; zero alpha in the first texel: the
+    // water takes the sharp scene without it.
+    std::string ssrBlur = foliage;
+    memset(&ssrBlur[132], 0x50, 4);
+    // The screen-space shadows' placeholder: 2x1, the first texel zero (no shadow), the second 005C005C (the mark: its
+    // red is zero in either byte order, as fragLib reads the whole screen from it).
+    std::string sss = foliage;
+    memset(&sss[132], 0, 4);
+    sss[133] = sss[135] = 0x5C;
+    // The .pbr companion's placeholder (Illum, CryMT_PbrSampler): 2x1, the first texel zero (alpha 0: no companion), the
+    // second 53535353 (the mark); the back end binds a material's _ra.dds in its place.
+    std::string pbr = foliage;
+    memset(&pbr[132], 0x53, 4);
+    // The RGBA32F structured runtime flags/params placeholder (CryMT_ParamsTex): 2x1, first texel zero (active=0), second 59595959.
+    std::string params = foliage;
+    memset(&params[132], 0x59, 4);
+    // Pre-integrated skin LUT placeholder: 2x1, first texel zero, second 7A7A7A7A.
+    std::string skinLut = foliage;
+    memset(&skinLut[132], 0x7A, 4);
+    // The environment reflection's placeholder: a 4x4 cube (A8R8G8B8, 6 faces), black; face 0's second texel E7000000.
+    // The GI in the fog's placeholder: a 4x1x2 volume (A8R8G8B8), all zero (the engine's fog as it is).
+    std::string vfog(128 + 32, '\0');
+    const unsigned int vheader[] = {0x20534444, 124, 0x80100F, 1, 4, 16, 2, 1}; // + DDSD_DEPTH; depth 2
+    memcpy(&vfog[0], vheader, sizeof(vheader));
+    memcpy(&vfog[76], pf, sizeof(pf));
+    const unsigned int vcaps[] = {0x1008, 0x200000}; // complex texture; volume
+    memcpy(&vfog[108], vcaps, sizeof(vcaps));
+    // Its parameters' placeholder: 2x1, all zero (no mark: the engine's fog). The back end fills the slot by name.
+    std::string vfogParams = foliage;
+    memset(&vfogParams[132], 0, 4);
+    std::string env(128 + 6 * 64, '\0');
+    const unsigned int eheader[] = {0x20534444, 124, 0x100F, 4, 4, 16, 0, 1};
+    memcpy(&env[0], eheader, sizeof(eheader));
+    memcpy(&env[76], pf, sizeof(pf));
+    const unsigned int ecaps[] = {0x1008, 0xFE00}; // complex texture; cube map with all six faces
+    memcpy(&env[108], ecaps, sizeof(ecaps));
+    env[128 + 4 + 3] = static_cast<char>(0xE7);
+    std::string foamLog;
+    std::string foamLace = LoadCustomFoamDds(L"water_foam_lace.dds", foamLog, &MakeWaterFoamLaceDds);
+    std::string foamBubbles = LoadCustomFoamDds(L"water_foam_bubbles.dds", foamLog, &MakeWaterFoamBubblesDds);
+    WriteAll(g_dir + L"cache\\water_foam_lace.dds", foamLace);
+    WriteAll(g_dir + L"cache\\water_foam_bubbles.dds", foamBubbles);
+    WriteAll(g_dir + L"cache\\gi_install_log.txt", foamLog);
+    std::vector<std::pair<std::string, std::string>> fullEntries = {
+        {"Shaders/HWScripts/CryFX/fragLib.cfi", Crlf(frag)},
+        {"Shaders/HWScripts/CryFX/Terrain.cfx", Crlf(terrain)},
+        {"Shaders/HWScripts/CryFX/ShadowMaskGen.cfx", Crlf(shadowMask)},
+        {"Shaders/HWScripts/CryFX/CommonZPass.cfi", Crlf(zpass)},
+        {"Shaders/HWScripts/CryFX/Particles.cfi", Crlf(particles)},
+        {"Shaders/HWScripts/CryFX/Metal.cfx", Crlf(metal)},
+        {"Shaders/HWScripts/CryFX/Vegetation.cfx", Crlf(vegetation)},
+        {"Shaders/HWScripts/CryFX/Water.cfx", Crlf(water)},
+        {"Shaders/HWScripts/CryFX/WaterVols.cfx", Crlf(waterVols)},
+        {"Shaders/HWScripts/CryFX/Glass.cfx", Crlf(glass)},
+        {"Shaders/HWScripts/CryFX/FrozenLayerWip.cfx", Crlf(frozenLayer)},
+        {"Shaders/HWScripts/CryFX/Ice.cfx", Crlf(ice)},
+        {"Shaders/HWScripts/CryFX/ModificatorVT.cfi", Crlf(modificator)},
+        {"Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi", Crlf(motionBlur)},
+        {"Shaders/HWScripts/CryFX/PostProcess.cfx", Crlf(postProcess)},
+        {"Shaders/HWScripts/CryFX/HumanSkin.cfx", Crlf(skin)},
+        {"Shaders/HWScripts/CryFX/Eye.cfx", Crlf(eye)},
+        {"Shaders/HWScripts/CryFX/WaterSurface.cfx", Crlf(waterSurface)},
+        {"Shaders/HWScripts/CryFX/shadeLib.cfi", Crlf(shadeLib)},
+        {"Shaders/HWScripts/CryFX/Illum.cfx", Crlf(illum)},
+        {"Shaders/HWScripts/CryFX/Cloth.cfx", Crlf(cloth)},
+        {"Shaders/HWScripts/CryFX/WetLayer.cfx", Crlf(wet)},
+        {"Shaders/HWScripts/CryFX/CommonRainPass.cfi", Crlf(rainPass)},
+        {"Shaders/HWScripts/CryFX/AmbientOcclusion.cfx", Crlf(ao)},
+        {"Shaders/HWScripts/CryFX/FogVolume.cfx", Crlf(fogVol)},
+        {"Shaders/HWScripts/CryFX/WaterVolume.cfx", Crlf(waterVolume)},
+        {"Shaders/HWScripts/CryFX/CommonCausticsPass.cfi", Crlf(causticsPass)},
+        {"Shaders/HWScripts/CryFX/CryMTCloudTransmission.cfi", Crlf(kCloudTransmissionCfi)},
+        {"Shaders/HWScripts/CryFX/CryMTVolumetricClouds.cfi", Crlf(kVolumetricCloudsCfi)},
+        {"Shaders/HWScripts/CryFX/SkyHDR.cfx", Crlf(skyHdr)},
+        {"Shaders/SkyHDR.ext", Crlf(skyHdrExt)},
+        {"Shaders/HWScripts/CryFX/Stars.cfx", Crlf(stars)},
+        {"Shaders/HWScripts/CryFX/VolumetricFog.cfi", Crlf(volFog)},
+        {"Shaders/HWScripts/CryFX/PostEffects.cfx", Crlf(postEffects)},
+        {"Textures/CryMT/vfog.dds", vfog},
+        {"Textures/CryMT/vfogp.dds", vfogParams},
+        {"Textures/CryMT/waterenv.dds", waterEnv},
+        {"Textures/CryMT/hiz.dds", hiz},
+        {"Textures/CryMT/ssrprev.dds", ssrPrev},
+        {"Textures/CryMT/ssrpart.dds", ssrPart},
+        {"Textures/CryMT/ssrblur.dds", ssrBlur},
+        {"Textures/CryMT/env.dds", env},
+        {"Textures/CryMT/gi.dds", dds},
+        {"Textures/CryMT/jitter.dds", jitter},
+        {"Textures/CryMT/foliage.dds", foliage},
+        {"Textures/CryMT/pvol.dds", pvol},
+        {"Textures/CryMT/fplus.dds", fplus},
+        {"Textures/CryMT/sss.dds", sss},
+        {"Textures/CryMT/pbr.dds", pbr},
+        {"Textures/CryMT/params.dds", params},
+        {"Textures/CryMT/skinlut.dds", skinLut},
+        {"Textures/CryMT/water_foam_lace.dds", foamLace},
+        {"Textures/CryMT/water_foam_bubbles.dds", foamBubbles}};
+    AppendCryMtSdkHeaders(fullEntries, true);
+    fullEntries.push_back({kCrymtPakManifestName, CrymtFormatPakManifest("full", CrymtHashPakEntries(fullEntries))});
+    if (!WriteStoredZip(pak, fullEntries))
+        return T(L"не удалось записать Game\\zzCryMT.pak", L"could not write Game\\zzCryMT.pak");
+    // The presets' paks (the user, 2026-11-18: the presets other than Full keep the game's own shaders); the loader
+    // (DbgHelpProxy PlacePak) puts the right one in Game\ at each start: CryMT\paks\zzCryMT.pak = this whole one (the GI,
+    // Full), zzCryMT_dlaa.pak = MT + DLAA's: the game's own sources with only what DLAA needs - the bias mask (the ocean,
+    // rivers' and lakes' surface, particles), the shadow mask's jitter, the exact object motion and the vegetation's
+    // bending motion (the motion blur pass, ModificatorVT and the z-prepass as in the whole pak: without the z-prepass's
+    // patch the bending motion and the bias mask were off). Vanilla, MT and MT + DX12 run without a pak.
+    std::string waterL = Lf(ReadAll(tmp + L"\\" + kWater)), waterVolsL = Lf(ReadAll(tmp + L"\\" + kWaterVols)),
+                glassL = Lf(ReadAll(tmp + L"\\" + kGlass)),
+                particlesL = Lf(ReadAll(tmp + L"\\" + kParticles)), shadowMaskL = Lf(ReadAll(tmp + L"\\" + kShadowMask));
+    const bool liteOk =
+        Replace(waterL, "pixout WaterPS(v2fWater IN)\n", "pixout CryMT_WaterCore(v2fWater IN)\n") &&
+        Replace(waterL, "//////////////////////////////// technique ////////////////\n\ntechnique Water\n",
+                std::string(kWaterMask) + "//////////////////////////////// technique ////////////////\n\ntechnique Water\n") &&
+        Replace(waterVolsL, "pixout WaterSurfacePS(v2fReflect IN)\n", "pixout CryMT_WaterVolCore(v2fReflect IN)\n") &&
+        Replace(waterVolsL, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
+                std::string(kWaterVolsMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
+        Replace(glassL,
+                "sampler2D envMapSamplerRefr\n"
+                "{\n"
+                "  Texture = $SceneTarget;\n"
+                "  MinFilter = POINT;\n"
+                "  MagFilter = POINT;\n"
+                "  MipFilter = POINT;  \n"
+                "  AddressU = Clamp;\n"
+                "  AddressV = Clamp;   \n"
+                "};\n",
+                std::string("sampler2D envMapSamplerRefr\n"
+                            "{\n"
+                            "  Texture = $SceneTarget;\n"
+                            "  MinFilter = POINT;\n"
+                            "  MagFilter = POINT;\n"
+                            "  MipFilter = POINT;  \n"
+                            "  AddressU = Clamp;\n"
+                            "  AddressV = Clamp;   \n"
+                            "};\n\n") + kGlassFrostedDecl) &&
+        Replace(glassL,
+                "#if %GRADIENT_COLORING\n\n"
+                "  float GradientMultiplier\n"
+                "  <      \n"
+                "    psregister = PS_REG_PM_5.x;\n"
+                "    string UIName = \"Gradient multiplier\";      \n"
+                "    string UIWidget = \"slider\";\n"
+                "    float UIMin = 0.0;\n"
+                "    float UIMax = 10.0;\n"
+                "    float UIStep = 0.001;\n"
+                "  > = 1.0;\n\n"
+                "#endif\n",
+                "#if %GRADIENT_COLORING\n\n"
+                "  float GradientMultiplier\n"
+                "  <      \n"
+                "    psregister = PS_REG_PM_5.x;\n"
+                "    string UIName = \"Gradient multiplier\";      \n"
+                "    string UIWidget = \"slider\";\n"
+                "    float UIMin = 0.0;\n"
+                "    float UIMax = 10.0;\n"
+                "    float UIStep = 0.001;\n"
+                "  > = 1.0;\n\n"
+                "#endif\n\n"
+                "#if %REFRACTION_MAP\n\n"
+                "  float FrostedAmount\n"
+                "  <\n"
+                "    psregister = PS_REG_PM_5.y;\n"
+                "    string UIHelp = \"Set amount of frosted refraction blur and translucent scattering\";\n"
+                "    string UIName = \"Frosted amount\";\n"
+                "    string UIWidget = \"slider\";\n"
+                "    float UIMin = 0.0;\n"
+                "    float UIMax = 1.0;\n"
+                "    float UIStep = 0.01;\n"
+                "  > = 0.0;\n\n"
+                "  float FrostedDepthRange\n"
+                "  <\n"
+                "    psregister = PS_REG_PM_5.z;\n"
+                "    string UIHelp = \"Set characteristic thickness in meters for frosted blur and absorption\";\n"
+                "    string UIName = \"Frosted depth range\";\n"
+                "    string UIWidget = \"slider\";\n"
+                "    float UIMin = 0.01;\n"
+                "    float UIMax = 2.0;\n"
+                "    float UIStep = 0.01;\n"
+                "  > = 0.15;\n\n"
+                "#endif\n") &&
+        Replace(glassL,
+                "  float2 refrNewst = (pPass.IN.screenProj.xy/pPass.IN.screenProj.w) + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl);\n"
+                "  \n"
+                "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;\n"
+                "                                \n"
+                "  // Apply tint\n"
+                "  pPass.pCustom.cRefraction *= saturate( pPass.cDiffuseMap.xyz + (1 - pPass.pCustom.fTintAmnt)) ;  ",
+                "  float2 cryBaseUV = pPass.IN.screenProj.xy / pPass.IN.screenProj.w;\n"
+                "  float2 refrNewst = clamp(cryBaseUV + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl), 0.001, 0.999);\n"
+                "  float glassZ = pPass.IN.screenProj.w;\n"
+                "  float cryIsNearest = 0.0;\n"
+                "#if %_RT_NEAREST\n"
+                "  glassZ *= PS_NearFarClipDist.z;\n"
+                "  cryIsNearest = 1.0;\n"
+                "#endif\n"
+                "#if D3D10\n"
+                "  [branch] if (FrostedAmount > 0.001)\n"
+                "  {\n"
+                "    pPass.pCustom.cRefraction = CryMT_GlassFrosted(\n"
+                "        envMapSamplerRefr, sceneDepthSamplerAO_,\n"
+                "        cryBaseUV, refrNewst, glassZ, pPass.IN.screenProj.w, pPass.cBumpMap.xy,\n"
+                "        FrostedAmount, FrostedDepthRange, pPass.cDiffuseMap.xyz, pPass.pCustom.fTintAmnt,\n"
+                "        PS_ScreenSize.xy, PS_NearFarClipDist.yz, cryIsNearest);\n"
+                "  }\n"
+                "  else\n"
+                "#endif\n"
+                "  {\n"
+                "    float bgZ = tex2D(sceneDepthSamplerAO_, refrNewst).r * PS_NearFarClipDist.y;\n"
+                "    if (bgZ < glassZ)\n"
+                "      refrNewst = clamp(cryBaseUV, 0.001, 0.999);\n"
+                "    pPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst).xyz;\n"
+                "    pPass.pCustom.cRefraction *= saturate(pPass.cDiffuseMap.xyz + (1 - pPass.pCustom.fTintAmnt));\n"
+                "  }") &&
+        Replace(glassL,
+                "#elif %REFRACTION_MAP\n"
+                "  pPass.fAlpha *= 0.5;\n"
+                "#endif",
+                "#elif %REFRACTION_MAP\n"
+                "#if D3D10\n"
+                "  pPass.fAlpha *= lerp(0.5, 1.0, saturate(FrostedAmount));\n"
+                "#else\n"
+                "  pPass.fAlpha *= 0.5;\n"
+                "#endif\n"
+                "#endif") &&
+        Replace(glassL,
+                "  half3 cK = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * NdotLBackLight;               // 2 alu \n"
+                "  \n"
+                "  pPass.cDiffuseAcc.xyz += cDiffuse.xyz * cK.xyz;                                                   // 1 alu\n"
+                "  pPass.cSpecularAcc.xyz += cSpecular.xyz * cK.xyz;                                                 // 1 alu ",
+                "  half3 cKDiff = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * NdotLBackLight;\n"
+                "  half3 cKSpec = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * saturate(pLight.fNdotL);\n"
+                "  pPass.cDiffuseAcc.xyz += cDiffuse.xyz * cKDiff.xyz;\n"
+                "  pPass.cSpecularAcc.xyz += cSpecular.xyz * cKSpec.xyz;") &&
+        Replace(glassL,
+                "  pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;  \n"
+                "}",
+                "#if %REFRACTION_MAP\n"
+                "#if D3D10\n"
+                "  [branch] if (FrostedAmount > 0.001)\n"
+                "  {\n"
+                "    half3 cryFrostedScatterTint = lerp(half3(1.0, 1.0, 1.0), saturate(pPass.cDiffuseMap.xyz), saturate(pPass.pCustom.fTintAmnt));\n"
+                "    pPass.pCustom.cRefraction.xyz += (cAmbient.xyz + pPass.cDiffuseAcc.xyz * 0.35) * cryFrostedScatterTint * (FrostedAmount * 0.35);\n"
+                "  }\n"
+                "#endif\n"
+                "#endif\n"
+                "  pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;  \n"
+                "}") &&
+        Replace(glassL, "pixout GlassPS(vert2FragGeneral IN)\n", "pixout CryMT_GlassCore(vert2FragGeneral IN)\n") &&
+        Replace(glassL, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
+                std::string(kGlassMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
+        Replace(particlesL, "pixout ParticlePS(v2f IN)\n", "pixout CryMT_ParticleCore(v2f IN)\n") &&
+        Replace(particlesL, "    PixelShader = compile ps_Auto ParticlePS() GeneralPS;    \n", "    PixelShader = compile ps_Auto CryMT_ParticlePS() GeneralPS;    \n") &&
+        Replace(particlesL, "    PixelShader = compile ps_Auto ParticlePS() GeneralPS; \n", "    PixelShader = compile ps_Auto CryMT_ParticlePS() GeneralPS; \n") &&
+        Replace(particlesL, "/////////////////////////////////\n// technique\n", std::string(kParticleMask) + "/////////////////////////////////\n// technique\n") &&
+        Replace(shadowMaskL, "float4 vBasisMagnitudes\t: PB_TempData[14];\n", std::string("float4 vBasisMagnitudes\t: PB_TempData[14];\n") + kJitterDecl) &&
+        Replace(shadowMaskL, "    P0 = CalcHomogeneousPos(SceneDepth, IN.WPos.xy);",
+                "    P0 = CalcHomogeneousPos(SceneDepth, IN.WPos.xy - CryMT_JitterPixels(IN.ScreenTC.xy)); // CryMT: the DLAA jitter");
+    const std::wstring paks = g_dir + L"paks";
+    CreateDirectoryW(paks.c_str(), nullptr);
+    std::vector<std::pair<std::string, std::string>> liteEntries = {
+        {"Shaders/HWScripts/CryFX/Water.cfx", Crlf(waterL)},
+        {"Shaders/HWScripts/CryFX/WaterVols.cfx", Crlf(waterVolsL)},
+        {"Shaders/HWScripts/CryFX/Glass.cfx", Crlf(glassL)},
+        {"Shaders/HWScripts/CryFX/Particles.cfi", Crlf(particlesL)},
+        {"Shaders/HWScripts/CryFX/ShadowMaskGen.cfx", Crlf(shadowMaskL)},
+        {"Shaders/HWScripts/CryFX/CommonZPass.cfi", Crlf(zpass)}, // the bending motion's VS, the bias mask's size (the foliage mask)
+        {"Shaders/HWScripts/CryFX/ModificatorVT.cfi", Crlf(modificator)},
+        {"Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi", Crlf(motionBlur)},
+        {"Textures/CryMT/jitter.dds", jitter},
+        {"Textures/CryMT/foliage.dds", foliage},
+        {"Textures/CryMT/sss.dds", sss}};
+    AppendCryMtSdkHeaders(liteEntries, false);
+    liteEntries.push_back({kCrymtPakManifestName, CrymtFormatPakManifest("dlaa", CrymtHashPakEntries(liteEntries))});
+    if (!liteOk || !WriteStoredZip(paks + L"\\zzCryMT_dlaa.pak", liteEntries))
+        DeleteFileW((paks + L"\\zzCryMT_dlaa.pak").c_str()); // the loader then gives DLAA the whole pak
+    std::vector<std::pair<std::string, std::string>> sdkEntries;
+    AppendCryMtSdkHeaders(sdkEntries, true);
+    if (!WriteStoredZip(paks + L"\\zzCryMT_sdk.pak", sdkEntries))
+        DeleteFileW((paks + L"\\zzCryMT_sdk.pak").c_str());
+    CopyFileW(pak.c_str(), (paks + L"\\" + kPak).c_str(), FALSE);
+    // Loose copies from earlier versions: -DEVMODE would read them before the pak.
+    DeleteFileW((g_game + L"Game\\" + kFragLib).c_str());
+    DeleteFileW((g_game + L"Game\\" + kTerrain).c_str());
+    DeleteFileW((g_game + L"Game\\" + kPlaceholder).c_str());
+    RemoveDirectoryW((g_game + L"Game\\Textures\\CryMT").c_str());
+    return {};
+}
+
+void RemoveGi(bool removePaksCache)
+{
+    if (removePaksCache)
+    {
+        // The presets' paks the loader takes from (DbgHelpProxy PlacePak).
+        DeleteFileW((g_dir + L"paks\\" + kPak).c_str());
+        DeleteFileW((g_dir + L"paks\\zzCryMT_dlaa.pak").c_str());
+        DeleteFileW((g_dir + L"paks\\zzCryMT_sdk.pak").c_str());
+    }
+    if (!Exists(g_game + L"Game\\" + kPlaceholder) && !Exists(g_game + L"Game\\" + kPak))
+        return;
+    DeleteFileW((g_game + L"Game\\" + kPak).c_str());
+    DeleteFileW((g_game + L"Game\\" + kFragLib).c_str());
+    DeleteFileW((g_game + L"Game\\" + kTerrain).c_str());
+    DeleteFileW((g_game + L"Game\\" + kPlaceholder).c_str());
+    RemoveDirectoryW((g_game + L"Game\\Textures\\CryMT").c_str());
+    const std::wstring backup = g_dir + L"cache\\usershaders_backup";
+    if (Exists(backup))
+        RestoreTree(UserShaders(), backup);
+}
+
+} // namespace
+
+std::wstring CryMTInstallGiShaders(const std::wstring& dir, const std::wstring& game, bool russian)
+{
+    std::lock_guard<std::mutex> lock(g_shaderMutex);
+    g_dir = dir;
+    g_game = game;
+    g_ru = russian;
+    g_patchFailed.clear();
+    const std::wstring err = InstallGi();
+    if (!err.empty() && !g_patchFailed.empty())
+        WriteAll(g_dir + L"cache\\gi_install_error.txt", g_patchFailed);
+    return err;
+}
+
+void CryMTRemoveGiShaders(const std::wstring& dir, const std::wstring& game, bool removePaksCache)
+{
+    std::lock_guard<std::mutex> lock(g_shaderMutex);
+    g_dir = dir;
+    g_game = game;
+    RemoveGi(removePaksCache);
+}

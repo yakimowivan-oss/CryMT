@@ -59,6 +59,7 @@
     UINT m_cloudCubeW = 0, m_cloudCubeH = 0;
     uint32_t m_cloudCubeParamHash = 0;
     static inline std::atomic<bool> g_cloudSawMaterialFlag{false};
+    static inline std::atomic<bool> g_cloudShaderSeen{false};
 
     static constexpr UINT kCloudFrameTexels = 16;
 
@@ -78,11 +79,8 @@
         return static_cast<float>(atof(v));
     }
 
-    static int CloudsMode()
+    static int CloudsBaseMode()
     {
-        const int live = g_giControl.clouds.load(std::memory_order_relaxed);
-        if (live >= 0)
-            return std::clamp(live, 0, 2);
         static const int env = [] {
             char v[32] = {};
             if (!GetEnvironmentVariableA("CRYMT_CLOUDS", v, sizeof(v)) || !v[0])
@@ -91,7 +89,15 @@
         }();
         if (env >= 0)
             return env;
-        return g_cloudSawMaterialFlag.load(std::memory_order_relaxed) ? 1 : 0;
+        return (GiBase().on || g_cloudSawMaterialFlag.load(std::memory_order_relaxed)) ? 1 : 0;
+    }
+
+    static int CloudsMode()
+    {
+        const int live = g_giControl.clouds.load(std::memory_order_relaxed);
+        if (live >= 0)
+            return std::clamp(live, 0, 2);
+        return CloudsBaseMode();
     }
 
     static bool CloudFullFrame()
@@ -201,7 +207,7 @@
 
     static bool ShouldHideVanillaClouds()
     {
-        if (!CloudHideVanillaEnabled())
+        if (!CloudHideVanillaEnabled() || !g_cloudShaderSeen.load(std::memory_order_relaxed))
             return false;
         const CloudPreset p = EffectiveCloudParams();
         return p.enabled && p.coverage > 0.001f && p.density > 0.001f;
@@ -493,6 +499,7 @@
         }
 
         // PIX marker for exact GPU timing A/B (OFF vs 1/4 vs Full frame).
+        g_cloudShaderSeen.store(true, std::memory_order_relaxed);
         if (!m_cloudPassNamed)
         {
             PassName(m_engineCubePass ? "CryMT SkyHDR cube" : "CryMT SkyHDR");

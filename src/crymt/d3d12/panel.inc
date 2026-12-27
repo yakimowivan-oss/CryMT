@@ -862,7 +862,7 @@
              [] { return g_giControl.dlssCompare + 1; }, [] { return 0; }, [](int v) { g_giControl.dlssCompare = v - 1; }, true, nullptr, true},
             // Sky & Time (Tab 7)
             {7, "Объёмные облака|Volumetric clouds", 0, 2, 1, true, cloudModeNames, 0, nullptr,
-             [] { return CloudsMode(); }, [] { return 0; },
+             [] { return CloudsMode(); }, [] { return CloudsBaseMode(); },
              [](int v) { g_giControl.clouds = v; }, true, nullptr},
             {7, "Репроекция облаков|Cloud reprojection", 0, 1, 1, true, cloudReprojNames, 0, nullptr,
              [] { return CloudFullFrame() ? 1 : 0; }, [] { return 0; },

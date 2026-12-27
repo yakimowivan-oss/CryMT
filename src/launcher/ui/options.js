@@ -208,9 +208,9 @@ window.CRYMT = (function () {
          affects: L('тени на воде', 'water shadows')},
 
         // ---- sky, fog & particles
-        {id: 'clouds', section: 'fog', label: L('Объёмные облака', 'Volumetric clouds'), type: 'select', def: '0', personal: true, needs: 'gi', shaders: true, hotkey: L('Num/ ▸ Небо', 'Num/ ▸ Sky'),
+        {id: 'clouds', section: 'fog', label: L('Объёмные облака', 'Volumetric clouds'), type: 'select', def: '1', personal: true, needs: 'gi', shaders: true, hotkey: L('Num/ ▸ Небо', 'Num/ ▸ Sky'),
          choices: [{v: '0', label: L('Ваниль', 'Vanilla')}, {v: '1', label: L('Авто (объёмные)', 'Auto (volumetric)')}],
-         ini: ['Env', 'CRYMT_CLOUDS'], codec: pick({'0': null, '1': '1'}),
+         ini: ['Env', 'CRYMT_CLOUDS'], codec: zeroOff,
          hint: L('Объёмные 3D-облака прямо внутри SkyHDR с авто-пресетами под атмосферу каждого уровня ванили и поддержкой настроек материала %CRYMT_VOLUMETRIC_CLOUDS в модах и Sandbox X. Ваниль: оригинальное небо Crysis.',
                  'Volumetric 3D clouds inside SkyHDR with automatic per-level presets for stock Crysis and %CRYMT_VOLUMETRIC_CLOUDS material support for mods and Sandbox X. Vanilla: stock Crysis sky.'),
          affects: L('небо, звёзды, солнечные лучи, отражения', 'sky, stars, sun shafts, reflections'), cost: L('≈ 0.3–0.7 мс', '≈ 0.3–0.7 ms'), ms: v => (v === '1' ? 0.5 : 0)},
