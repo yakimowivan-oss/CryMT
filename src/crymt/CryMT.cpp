@@ -53,6 +53,21 @@ bool CryMTInstallParticleMergePatch();
 void CryMTParticleMergeResetStats();
 void CryMTParticleMergeWriteStats(FILE* f, double frames, double rtFlushMs, double frameAvgMs);
 void CryMTParticleNoteAddCall(int64_t ticks);
+bool FillSyncOptOn();
+bool CryMTFillSyncVerifyOn();
+void CryMTFillSyncSetMode(int mode);
+void CryMTFillSyncInitClasses();
+bool CryMTFillSyncIsFastGetter(int method);
+bool CryMTFillSyncMeshSlot57();
+void CryMTFillSyncNoteGetterFast();
+void CryMTFillSyncNoteMeshStreamFast();
+void CryMTViewVerifyNote(int slot, bool match, const char* detail);
+int CryMTPostParamFillHook(int method, uintptr_t ret, uint64_t* frame);
+void CryMTPostParamOnAsyncBegin(const uint8_t* renderer);
+void CryMTPostParamOnWaitIdle();
+void CryMTPostParamIdleSelfTest();
+void CryMTFillSyncResetStats();
+void CryMTFillSyncWriteStats(FILE* f, double frames);
 void D3DLayerFrame(void* device);
 void D3DLayerWriteStats();
 void D3DLayerResetStats();
@@ -125,6 +140,7 @@ uint64_t g_lightIdChecks;     // EF_ADDDlight ids emulated by main and checked o
 uint64_t g_lightIdMismatch;
 const char* RendererMethodName(int method);
 void WaitIdlePublic(int reason);
+void* ArenaAllocPublic(size_t bytes);
 uint64_t g_particleDeferred;      // particle emitter/container destructions queued (PatchParticleDelete)
 uint32_t g_innerFlagValue[8];     // flags of RenderWorld's inner render passes (RenderInnerHook)
 uint64_t g_innerFlagCount[8];
@@ -722,6 +738,9 @@ uint64_t g_cubeShadowListsKept, g_cubeShadowListsLost; // EnvCubeUpdate: shadow 
 uint64_t g_particleSoundSkipped; // ParticleSoundHook: particle sound updates left to main
 uint64_t g_cubeIdsAllRestored;   // EnvCubeUpdate: light ids (+0) put back after a face beyond its EF_ADDDlight ones
 uint64_t g_renderSysEventSyncs;  // RenderSysEventHook: renderer system events on main with the render thread made idle
+bool g_renderSysEventKnownSwitch = false;
+int g_renderSysEventReason = 1311;
+std::atomic<uint64_t> g_fillSyncSysEventFast{0};
 uint64_t g_flashlightLamps;      // frames x projectors near the camera (the player's flashlight) given to the GI's lamps
 uint64_t g_renderSysEvents[32];  // ... all of them on main, by event (31: 31 and above)
 uint64_t g_cubeGsmChanged;       // EnvCubeUpdate: light entities' shadow frustum pointers a face changed
@@ -848,10 +867,14 @@ bool g_fakeOwned; // fill mode: the fake holds main's view of the renderer from 
 uint64_t g_mirrorCalls;
 uint64_t g_mirrorChecks;
 uint64_t g_mirrorMismatch;
+uint64_t g_mirrorJitterDiffs;
 uint64_t g_mirrorMethodCalls; // a mirrored setter reached another renderer object (not expected)
+bool g_dlssOn;
 
 void CopyRendererToFake(const uint8_t* renderer)
 {
+    if (g_renderer && reinterpret_cast<uintptr_t>(renderer) != g_renderer)
+        return;
     memcpy(g_fake, renderer, kRendererObjectSize);
     const uintptr_t offsets[2] = {kModelViewStackOffset, kProjStackOffset};
     for (int k = 0; k < 2; k++)
@@ -866,6 +889,8 @@ void CopyRendererToFake(const uint8_t* renderer)
         *reinterpret_cast<MatrixStack**>(g_fake + offsets[k]) = &fake;
     }
     g_snapInvalid = false;
+    g_snapMatrixInvalid = false;
+    g_matrixDepth = 0;
     g_fakeOwned = true;
 }
 
@@ -950,7 +975,7 @@ bool g_meshListHooked;
 bool g_inMeshCreate;
 std::vector<uintptr_t> g_mainMeshes;
 std::vector<void*> g_rePool;
-constexpr size_t kRePoolSize = 256; // island benchmark: about 13 a frame, peaks above 96
+constexpr size_t kRePoolSize = 1024; // raised from 256 (harbor had 355 pool-empty syncs, village 1361)
 uint64_t g_mainMeshesCreated, g_mainMeshCalls, g_mainMeshHandoffs, g_terrainRebuilds, g_rePoolUsed, g_rePoolEmpty;
 bool g_terrainTexQueue;     // TerrainTexturesHook
 uint64_t g_terrainTexQueued;
@@ -1107,7 +1132,26 @@ bool MirrorMatches(const uint8_t* renderer, const MirrorExpect& e, bool viewport
     MirrorCapture(renderer, now);
     if (viewportOnly)
         return memcmp(now.viewport, e.viewport, sizeof(now.viewport)) == 0;
-    return memcmp(&now, &e, sizeof(now)) == 0;
+    if (memcmp(&now, &e, sizeof(now)) == 0)
+        return true;
+    // DLAA/TAA jitter only modifies proj[8] and proj[9] on the real renderer (ApplyJitter).
+    if (g_dlssOn && memcmp(now.camera, e.camera, sizeof(e.camera)) == 0 && memcmp(now.mv, e.mv, sizeof(e.mv)) == 0 &&
+        memcmp(now.viewport, e.viewport, sizeof(e.viewport)) == 0)
+    {
+        bool otherProjSame = true;
+        for (int k = 0; k < 16; k++)
+            if (k != 8 && k != 9 && memcmp(&now.proj[k], &e.proj[k], 4) != 0)
+            {
+                otherProjSame = false;
+                break;
+            }
+        if (otherProjSame && std::fabs(now.proj[8] - e.proj[8]) < 0.02f && std::fabs(now.proj[9] - e.proj[9]) < 0.02f)
+        {
+            g_mirrorJitterDiffs++;
+            return true;
+        }
+    }
+    return false;
 }
 int64_t g_missReason[16][2];
 uint64_t g_boundaryChecks;
@@ -1329,6 +1373,7 @@ void WriteStats()
     CryMTParticleMergeWriteStats(f, frames,
                                  g_rtEndEfTicks.load() * g_qpcToMs / frames,
                                  (g_renderSum + g_windowSum) * g_qpcToMs / frames);
+    CryMTFillSyncWriteStats(f, frames);
     fprintf(f, "rtThread=%lu\n", g_rtTid);
     if (g_topCount)
     {
@@ -1510,9 +1555,10 @@ void WriteStats()
         fprintf(f, "viewSnapshot hits=%llu checks=%llu mismatches=%llu auxDeferred=%llu\n", static_cast<unsigned long long>(g_snapHits),
                 static_cast<unsigned long long>(g_snapChecks), static_cast<unsigned long long>(g_snapMismatch),
                 static_cast<unsigned long long>(g_auxDeferred));
-        fprintf(f, "fill mirror: view setters mirrored=%llu checked=%llu mismatches=%llu other renderer objects reached=%llu\n",
+        fprintf(f, "fill mirror: view setters mirrored=%llu checked=%llu mismatches=%llu (projJitter=%llu) other renderer objects reached=%llu\n",
                 static_cast<unsigned long long>(g_mirrorCalls), static_cast<unsigned long long>(g_mirrorChecks),
-                static_cast<unsigned long long>(g_mirrorMismatch), static_cast<unsigned long long>(g_mirrorMethodCalls));
+                static_cast<unsigned long long>(g_mirrorMismatch), static_cast<unsigned long long>(g_mirrorJitterDiffs),
+                static_cast<unsigned long long>(g_mirrorMethodCalls));
         fprintf(f, "fill lights: flushes with copies=%llu light ids checked=%llu mismatches=%llu\n",
                 static_cast<unsigned long long>(g_flushLightsCopied), static_cast<unsigned long long>(g_lightIdChecks),
                 static_cast<unsigned long long>(g_lightIdMismatch));
@@ -2102,6 +2148,7 @@ uint8_t* AllocNearRendererPage()
 #include "engine/console_save.inc"
 #include "engine/locks_fences.inc"
 #include "engine/particle_merge.inc"
+#include "engine/post_param_cache.inc"
 
 namespace
 {
@@ -2416,8 +2463,6 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
                      : "shader sampler map: slot dispatch site mismatch, not patched");
         CryMTInstallParticleMergePatch();
         g_sysEventSyncAll = EnvCubeSetting("CRYMT_SYSEVENTSYNC", 2) == 1;
-        if (g_mode == 2 && EnvCubeSetting("CRYMT_SYSEVENTSYNC", 2) != 0)
-            PatchVtableSlot(kRenderSysEventVtable, 0, reinterpret_cast<uintptr_t*>(&g_origRenderSysEvent), reinterpret_cast<const void*>(&RenderSysEventHook));
         if (g_censusOn)
             InstallCensus();
         if (g_fillOn)
@@ -2427,6 +2472,22 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
                 InstallProxyHooks();
             if (!RedirectCall(kMatricesDirtyJump, kMatricesDirtyFn, reinterpret_cast<const void*>(&MatricesDirtyHook)))
                 SetupLog("fill window: matrices-dirty jump not patched");
+        }
+        // Install RenderSysEventHook AFTER InstallFillHooks so EmitFillThunk does not wrap it with WaitIdle(1311).
+        if (g_mode == 2 && EnvCubeSetting("CRYMT_SYSEVENTSYNC", 2) != 0)
+        {
+            const uintptr_t target = *reinterpret_cast<const uintptr_t*>(kRenderSysEventVtable);
+            if (target - kRenderBase < kRenderSize)
+            {
+                const auto* code = reinterpret_cast<const uint8_t*>(target);
+                // Verify 0x380E7FA0 (6156) / 0x380E8080 (Wars): sub edx,0xA at +0x11 and sub edx,2 at +0x20 (handles only 10, 12..15).
+                g_renderSysEventKnownSwitch = code[0x11] == 0x83 && code[0x12] == 0xEA && code[0x13] == 0x0A &&
+                                              code[0x20] == 0x83 && code[0x21] == 0xEA && code[0x22] == 0x02;
+                PatchVtableSlot(kRenderSysEventVtable, 0, reinterpret_cast<uintptr_t*>(&g_origRenderSysEvent),
+                                reinterpret_cast<const void*>(&RenderSysEventHook));
+            }
+            else
+                SetupLog("renderer system event vtable target outside CryRenderD3D10, not hooked");
         }
         if (g_dlssOn)
             InstallDlssHooks();

@@ -7,3 +7,4 @@ CryRenderD3D10.dll	382E9900	382EC900	manual: kCV_r_rain_maxviewdist (CV_r_rain_m
 CryRenderD3D10.dll	38065CDD	38065ECD	manual: MotionBlurGates editor check (cmp [r_MotionBlur], 5)
 CryRenderD3D10.dll	38067D93	38067F83	manual: FUN_38065C70 epilogue (skip visual Object Motion Blur)
 CryRenderD3D10.dll	3804A386	3804A706	manual: kSamplerSlotDispatch (skip BindPoint>=16 in shader sampler map to prevent &0xF overwrite of t0..t15)
+CryRenderD3D10.dll	38256B40	38258C40	manual: kRenderSysEventVtable (CSystemEventListner_Render RTTI vtable; auto-map hit string at 38258C30)

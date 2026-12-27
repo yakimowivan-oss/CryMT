@@ -339,7 +339,6 @@ bool PatchNoNullFrustums()
 // the handled events wait (CRYMT_SYSEVENTSYNC=2, the default; 1 all of them as before): harbor 66 FPS. That wait had
 // hidden a race: without it main crashed once in harbor (frame 511) in PatchNoNullFrustums's cave, a light entity's
 // shadow info (+0x2D0) null; both caves leave such a light out now (harbor, fleet, village: no crash, 3-4 left out).
-constexpr uintptr_t kRenderSysEventVtable = 0x38256B40;
 void (*g_origRenderSysEvent)(void*, int, uintptr_t, uintptr_t);
 bool g_sysEventSyncAll = false; // CRYMT_SYSEVENTSYNC 1 (all events) / 2 (the handled ones only, the default)
 void RenderSysEventHook(void* self, int event, uintptr_t wparam, uintptr_t lparam)
@@ -348,7 +347,19 @@ void RenderSysEventHook(void* self, int event, uintptr_t wparam, uintptr_t lpara
     if (main)
         g_renderSysEvents[event >= 0 && event < 31 ? event : 31]++;
     const bool handled = g_sysEventSyncAll || event == 10 || (event >= 12 && event <= 15);
-    const bool sync = handled && g_async && main;
+    if (!FillSyncOptOn())
+    {
+        if ((g_fillWindow || g_async) && main)
+            WaitIdlePublic(g_renderSysEventReason);
+    }
+    else if (!handled && g_renderSysEventKnownSwitch)
+    {
+        // Even unhandled events (e.g. event 1 every frame) write 1 then 0 to the non-atomic static reentrancy byte
+        // at 0x382E960C (Wars 0x382EC60C); skip the original call completely.
+        g_fillSyncSysEventFast.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const bool sync = (handled || !g_renderSysEventKnownSwitch) && g_async && main;
     if (sync)
     {
         WaitIdlePublic(296);

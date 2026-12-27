@@ -212,6 +212,35 @@ DWORD WINAPI RenderThreadMain(void*)
     }
 }
 
+void SyncFakeViewFromReal()
+{
+    if (!g_renderer || !g_fake)
+        return;
+    const auto* real = reinterpret_cast<const uint8_t*>(g_renderer);
+    memcpy(g_fake + kViewportOffset, real + kViewportOffset, 16);
+    memcpy(g_fake + kCameraOffset, real + kCameraOffset, kCameraBytes);
+    const uintptr_t offsets[2] = {kModelViewStackOffset, kProjStackOffset};
+    for (int k = 0; k < 2; k++)
+    {
+        const auto* rs = *reinterpret_cast<const MatrixStack* const*>(real + offsets[k]);
+        if (!rs || !rs->base || rs->capacity <= 0 || rs->depth < 0 || rs->depth >= rs->capacity)
+            continue;
+        MatrixStack& fake = g_fakeStacks[k];
+        fake = *rs;
+        g_fakeStackData[k].resize(static_cast<size_t>(rs->capacity) * 16);
+        memcpy(g_fakeStackData[k].data(), rs->base, static_cast<size_t>(rs->capacity) * 64);
+        fake.base = g_fakeStackData[k].data();
+        fake.top = fake.base + static_cast<size_t>(rs->depth) * 16;
+        *reinterpret_cast<MatrixStack**>(g_fake + offsets[k]) = &fake;
+    }
+    if (g_topJittered && g_topJitterWidth && g_topJitterHeight && (g_jitterX != 0.0f || g_jitterY != 0.0f) && g_fakeStacks[1].top)
+        ApplyJitter(g_fakeStacks[1].top, g_topJitterWidth, g_topJitterHeight, -1.0f);
+    g_snapInvalid = false;
+    g_snapMatrixInvalid = false;
+    g_matrixDepth = 0;
+    g_fakeOwned = true;
+}
+
 void RefreshShadows()
 {
     g_shadowFog = *reinterpret_cast<uint8_t*>(g_renderer + kFogFlagOffset);
@@ -221,6 +250,9 @@ void RefreshShadows()
     g_auxObject = *reinterpret_cast<uintptr_t*>(g_renderer + kAuxObjectOffset);
     if (g_auxObject)
         g_shadowAuxFlags = *reinterpret_cast<uint32_t*>(g_auxObject + kAuxFlagsOffset);
+    CryMTPostParamOnAsyncBegin(reinterpret_cast<const uint8_t*>(g_renderer));
+    if (FillSyncOptOn() && g_fillOn && g_renderer && g_fakeOwned)
+        SyncFakeViewFromReal();
 }
 
 bool g_noPump;
@@ -263,6 +295,7 @@ void WaitIdle(int reason)
     }
     if (lockDropped)
         RetakeEngineLock();
+    CryMTPostParamOnWaitIdle();
     g_pendingMeshCount = 0; // the render thread has run every queued mesh edit
     const int64_t waited = Now() - start;
     NoteFrameWait(reason, waited);
@@ -396,8 +429,12 @@ void TrackViewState(uint32_t slot, const CallFrame* f)
         g_matrixDepth--;
         break;
     case kSetViewport:
+        g_snapInvalid = true;
+        g_invalidReason = static_cast<int>(slot);
+        break;
     case kResetToDefault:
         g_snapInvalid = true;
+        g_snapMatrixInvalid = true;
         g_invalidReason = static_cast<int>(slot);
         break;
     case kBeginFrame: // measured: changes the modelview matrix every frame, never viewport, camera or projection
@@ -409,6 +446,8 @@ void TrackViewState(uint32_t slot, const CallFrame* f)
         {
             static const float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
             memcpy(g_snapMv, kIdentity, sizeof(kIdentity));
+            if (FillSyncOptOn() && g_fakeOwned && g_fakeStacks[0].top && g_fakeStacks[0].depth == 0)
+                memcpy(g_fakeStacks[0].top, kIdentity, sizeof(kIdentity));
         }
         else
         {
@@ -1099,9 +1138,9 @@ void InstallProxyHooks()
 // Fill mode view setters (SetCamera, SetViewport): run on the fake for main, then queued for the render thread
 // with a copy of the camera and what the fake ended up with, which the render thread compares after the real
 // call. The fake stays main's exact view, so the view getters never need a sync point.
-bool IsMirrored(uint32_t idx)
+bool IsMirrored(uint32_t idx, const CallFrame* f)
 {
-    return g_fakeOwned && (idx == kSetCamera || idx == kSetViewport);
+    return f->rcx == g_renderer && g_fakeOwned && (idx == kSetCamera || idx == kSetViewport);
 }
 
 uintptr_t MirrorCall(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
@@ -1111,6 +1150,9 @@ uintptr_t MirrorCall(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
     auto* expect = static_cast<MirrorExpect*>(ArenaAlloc(sizeof(MirrorExpect)));
     if ((argBytes && !arg) || !expect)
     {
+        g_fakeOwned = false;
+        g_snapInvalid = true;
+        g_snapMatrixInvalid = true;
         WaitIdle(static_cast<int>(idx));
         return reinterpret_cast<uintptr_t>(g_orig[idx]);
     }
@@ -1253,9 +1295,11 @@ uintptr_t HandleSpecial(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
         // Set2DMode and the font state push matrices only, so the viewport and camera stay valid at
         // any matrix depth.
         // In fill mode the fake gets every SetCamera/SetViewport (MirrorCall), so it stays exact after sync points.
+        if (f->rcx != g_renderer)
+            break;
         if (!(idx == kGetViewport || idx == kGetCamera
                   ? g_fakeOwned || (!g_snapInvalid && g_snapSeq.load(std::memory_order_acquire) == g_frameSeq)
-                  : SnapshotUsable()))
+                  : (FillSyncOptOn() && g_fakeOwned && !g_snapMatrixInvalid && g_matrixDepth == 0) || SnapshotUsable()))
         {
             if (g_async)
             {
@@ -1271,6 +1315,62 @@ uintptr_t HandleSpecial(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
             break;
         }
         g_snapHits++;
+        if (CryMTFillSyncVerifyOn() && g_async && FillSyncOptOn() &&
+            (idx == kProjectToScreen || idx == kUnProjectFromScreen || idx == kGetModelView || idx == kGetProjection))
+        {
+            const bool isMat = idx == kGetModelView || idx == kGetProjection;
+            float fakeMat[16] = {};
+            float fakeOut[3] = {};
+            CallFrame fakeFrame = *f;
+            fakeFrame.rcx = reinterpret_cast<uint64_t>(g_fake);
+            uint64_t fakeStack[kStackArgs];
+            memcpy(fakeStack, rbp + 6, sizeof(fakeStack));
+            if (isMat)
+                fakeFrame.rdx = reinterpret_cast<uint64_t>(fakeMat);
+            else
+            {
+                fakeStack[0] = reinterpret_cast<uint64_t>(&fakeOut[0]);
+                fakeStack[1] = reinterpret_cast<uint64_t>(&fakeOut[1]);
+                fakeStack[2] = reinterpret_cast<uint64_t>(&fakeOut[2]);
+            }
+            ReplayCall(g_orig[idx], &fakeFrame, fakeStack);
+            WaitIdle(static_cast<int>(idx));
+            const bool unjit = g_topJittered && g_topJitterWidth && g_topJitterHeight && (g_jitterX != 0.0f || g_jitterY != 0.0f);
+            float* realProj = unjit ? **reinterpret_cast<float***>(g_renderer + kProjStackOffset) : nullptr;
+            if (realProj)
+                ApplyJitter(realProj, g_topJitterWidth, g_topJitterHeight, -1.0f);
+            g_depth++;
+            ReplayCall(g_orig[idx], f, rbp + 6);
+            g_depth--;
+            if (realProj)
+                ApplyJitter(realProj, g_topJitterWidth, g_topJitterHeight, 1.0f);
+            if (isMat)
+            {
+                const float* realMat = reinterpret_cast<const float*>(f->rdx);
+                const bool ok = realMat && memcmp(fakeMat, realMat, sizeof(fakeMat)) == 0;
+                char detail[160] = {};
+                if (!ok && realMat)
+                    sprintf_s(detail, "mat diff [0]=%.5f/%.5f [8]=%.5f/%.5f [9]=%.5f/%.5f [12]=%.5f/%.5f",
+                              fakeMat[0], realMat[0], fakeMat[8], realMat[8], fakeMat[9], realMat[9], fakeMat[12], realMat[12]);
+                CryMTViewVerifyNote(static_cast<int>(idx), ok, detail);
+            }
+            else
+            {
+                const float* rx = reinterpret_cast<const float*>(rbp[6]);
+                const float* ry = reinterpret_cast<const float*>(rbp[7]);
+                const float* rz = reinterpret_cast<const float*>(rbp[8]);
+                const bool ok = rx && ry && rz &&
+                                std::fabs(fakeOut[0] - *rx) <= 1e-3f &&
+                                std::fabs(fakeOut[1] - *ry) <= 1e-3f &&
+                                std::fabs(fakeOut[2] - *rz) <= 1e-3f;
+                char detail[160] = {};
+                if (!ok && rx && ry && rz)
+                    sprintf_s(detail, "vec diff (%.4f,%.4f,%.4f) vs (%.4f,%.4f,%.4f)",
+                              fakeOut[0], fakeOut[1], fakeOut[2], *rx, *ry, *rz);
+                CryMTViewVerifyNote(static_cast<int>(idx), ok, detail);
+            }
+            return kHandled;
+        }
         f->rcx = reinterpret_cast<uint64_t>(g_fake);
         return reinterpret_cast<uintptr_t>(g_orig[idx]);
     case kGetFrameID:
@@ -1513,7 +1613,7 @@ extern "C" uintptr_t GateC(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
         return orig;
     }
 
-    if (IsMirrored(idx))
+    if (IsMirrored(idx, f))
         return MirrorCall(idx, f, rbp);
     if (g_fillWindow)
         switch (idx)
@@ -2623,6 +2723,12 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
         if (g_depth == 0 && g_mainThread)
         {
             g_otherEndEf++;
+            if (reinterpret_cast<uintptr_t>(self) == g_renderer)
+            {
+                g_fakeOwned = false;
+                g_snapInvalid = true;
+                g_snapMatrixInvalid = true;
+            }
             if (g_mode == 2)
                 WaitIdle(kEndEf3DSlot);
             // CRYMT_JITTERCHECK (diagnosis 2026-11-21): the editor's other top-level renders (previews?) with their caller,
@@ -2694,6 +2800,7 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
                 PatchDeviceVtable(device);
         const uint64_t waitBeforeEnd = g_mainWaitTicks;
         WaitIdle(295);
+        CryMTPostParamIdleSelfTest();
         FrameDetail* detail = g_frame < kMaxDetail ? &g_detail[g_frame] : nullptr;
         if (detail)
         {

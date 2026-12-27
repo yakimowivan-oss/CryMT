@@ -301,7 +301,7 @@ for mod in MODULES:
 # manual=<tsv>: module, 6156 address, other address, why - for what the matching cannot find (checked by hand).
 if opts.get('manual'):
     manual = {int(p[1], 16): (int(p[2], 16), p[3]) for p in (l.rstrip('\n').split('\t') for l in open(opts['manual'])) if len(p) >= 4}
-    results = [(m, x, manual[x][0], manual[x][1], s, w) if new is None and x in manual else (m, x, new, how, s, w)
+    results = [(m, x, manual[x][0], manual[x][1], s, w) if x in manual else (m, x, new, how, s, w)
                for m, x, new, how, s, w in results]
 out = opts.get('out')
 if out:

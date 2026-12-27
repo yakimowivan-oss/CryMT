@@ -571,6 +571,8 @@ void ApplyGiCtlCommand(const char* name, float value)
         g_giControl.voxTerrain = v != 0 ? 1 : 0, keepGi = true;
     else if (_stricmp(name, "corepin") == 0) // Live thread placement switch: 0 off, 1 primaryLP, 2 fullMask+idealLP
         CryMTCorePinSetMode(v), keepGi = true, activateGi = false;
+    else if (_stricmp(name, "fillsyncopt") == 0) // Live mid-frame fill sync switch: 0 baseline, 1 optimized
+        CryMTFillSyncSetMode(v), keepGi = true, activateGi = false;
     else
         known = false;
     if (activateGi)
@@ -772,6 +774,7 @@ void RunTestCommands()
         FocusLog("frame %llu: census counts reset", static_cast<unsigned long long>(g_frame));
         D3DLayerResetStats();
         CryMTParticleMergeResetStats();
+        CryMTFillSyncResetStats();
         g_envCubeFaces = g_envCubeTicks = g_envCubeRoomFaces = 0; // the cube's cost from here (crymt_stats "ms a render")
         return;
     }

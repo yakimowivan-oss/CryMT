@@ -258,6 +258,16 @@ extern "C" int __cdecl FillMethodHook(int method, uintptr_t ret, uint64_t* frame
     // Texture flags (+0xB8): the light code tests bit 9 of each projected texture, ~96 times a frame on harbor.
     if (target == kTextureGetFlagsFn)
         return 0;
+    if (FillSyncOptOn())
+    {
+        if (const int r = CryMTPostParamFillHook(method, ret, frame))
+            return r;
+        if (CryMTFillSyncIsFastGetter(method))
+        {
+            CryMTFillSyncNoteGetterFast();
+            return 0;
+        }
+    }
     const bool meshMethod = g_meshFirstMethod >= 0 && method >= g_meshFirstMethod && method < g_meshFirstMethod + kRenderMeshSlots;
     // Meshes main created in this fill window (the render thread has not seen them) and the one being created.
     if (meshMethod && (g_inMeshCreate || (!IsMeshMethod(method, kMeshRelease) && !g_mainMeshes.empty() && IsMainMesh(frame[3]))))
@@ -286,8 +296,25 @@ extern "C" int __cdecl FillMethodHook(int method, uintptr_t ret, uint64_t* frame
     }
     if (meshMethod && IsMeshReader(method))
         return 0;
+    if (FillSyncOptOn() && CryMTFillSyncMeshSlot57() && IsMeshMethod(method, kMeshGet128))
+    {
+        CryMTFillSyncNoteGetterFast();
+        return 0;
+    }
     if ((IsMeshMethod(method, kMeshStreamPtr) || IsMeshMethod(method, kMeshStreamPtr2)) && (frame[0] & 0xFF) == 0)
         return 0;
+    if (FillSyncOptOn() &&
+        (IsMeshMethod(method, kMeshStreamPtr10) || IsMeshMethod(method, kMeshStreamPtr12) || IsMeshMethod(method, kMeshStreamPtr13) ||
+         IsMeshMethod(method, kMeshStreamPtr14) || IsMeshMethod(method, kMeshStreamPtr15)) &&
+        (frame[0] & 0xFF) == 0)
+    {
+        const uintptr_t vc = *reinterpret_cast<const uintptr_t*>(frame[3] + 0x80);
+        if (!vc || !MeshEditPending(vc))
+        {
+            CryMTFillSyncNoteMeshStreamFast();
+            return 0;
+        }
+    }
     // Slot 36 (SetBBox(min, max), six floats at +0x130) with the box the mesh has (terrain sets it every frame).
     if (sameBox)
         return 0;
@@ -444,7 +471,7 @@ void InstallFillHooks()
             g_occlusionReadMethod = cls.first + 23;
     }
     for (const RendererClass& cls : g_rendererClasses)
-        for (int s = 0; s < cls.count && cls.vtable != kAuxVtable; s++)
+        for (int s = 0; s < cls.count && cls.vtable != kAuxVtable && cls.vtable != kRenderSysEventVtable; s++)
         {
             bool pass = false;
             for (const PassMethod& p : kPassMethods)
@@ -459,6 +486,7 @@ void InstallFillHooks()
             PatchRendererMethod(method, thunk);
             wrapped++;
         }
+    CryMTFillSyncInitClasses();
     DWORD old;
     VirtualProtect(mem, g_rendererMethods * kThunkMax, PAGE_EXECUTE_READ, &old);
     FlushInstructionCache(GetCurrentProcess(), mem, g_rendererMethods * kThunkMax);

@@ -10,7 +10,6 @@ extern bool g_timerSnap;
 namespace
 {
 const uint8_t* EngineEnv(); // defined in console_save.inc
-bool g_dlssOn;
 bool g_batchListHooked;
 uint32_t g_dlssFrame = 1;     // render thread: scenes handed over, the jitter phase
 uint32_t g_dlssSceneFrame;    // the frame whose scene was handed over

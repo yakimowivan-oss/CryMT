@@ -14,6 +14,7 @@ namespace ce2
 constexpr uintptr_t kRenderBase = 0x38000000;
 constexpr uintptr_t kRenderSize = 0xA9E000;
 constexpr uintptr_t kRendererVtable = 0x38256DB8;   // CD3D9Renderer, 222 slots
+constexpr uintptr_t kRenderSysEventVtable = 0x38256B40; // CSystemEventListner_Render, 1 slot
 constexpr uintptr_t kRenderObjectVtable = 0x38253840; // CRenderObject
 constexpr uintptr_t kRenderMeshVtable = 0x38269BC8;   // CRenderMesh, 72 slots
 constexpr uintptr_t kAuxVtable = 0x38252B28;          // CD3DRenderAuxGeom, 29 slots; overloads in reverse declaration order
@@ -359,7 +360,12 @@ enum MeshSlot : int
 {
     kMeshRelease = 1,        // 0x3815FA10, destructor at 0 references
     kMeshStreamPtr = 9,      // 0x381580D0 (stream, stride*, ?, lock): lock false only reads the system copy
+    kMeshStreamPtr10 = 10,   // 0x38158330: lock (r9b) false only reads system copy
     kMeshStreamPtr2 = 11,    // 0x381581E0, same
+    kMeshStreamPtr12 = 12,   // 0x38158530: lock (r9b) false only reads system copy
+    kMeshStreamPtr13 = 13,   // 0x38158460: lock (r9b) false only reads system copy
+    kMeshStreamPtr14 = 14,   // 0x38158600: lock (r9b) false only reads system copy
+    kMeshStreamPtr15 = 15,   // 0x381586D0: lock (r9b) false only reads system copy
     kMeshGet110 = 19,        // 0x3815A100 returns +0x110
     kMeshSetChunkRe = 25,    // 0x38157E80 sets every chunk's render element +0x10
     // 0x3815D070 (material, firstIdx, numIdx, firstVert, numVert, chunk id, flag): builds a chunk and passes it to
@@ -373,6 +379,7 @@ enum MeshSlot : int
     kMeshSetVertexContainer = 42,
     kMeshSetB0 = 43,         // 0x3815A1C0 sets the int at +0xB0 (the surface update passes the index count)
     kMeshRender = 47,
+    kMeshGet128 = 57,        // 0x38101060: mov rax, [rcx+0x128]; ret
     kMeshTriangleAreas = 59, // 0x3815FA40 triangle area sums from the system copies into the caller's struct
     kMeshRandomPoint = 60,   // 0x38160580 a random point on the mesh (renderer RNG)
 };

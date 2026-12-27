@@ -23,7 +23,7 @@ for ln in open(d + r'\crymt_detail.txt'):
         pass
 col = {n: i - 1 for i, n in enumerate(hdr)}
 per = collections.defaultdict(list)
-print('segment          frames   ms     FPS   p95   rtFlush')
+print('segment          frames   ms     FPS   p95   rtFlush waitEnd waitBar waitOth')
 for k, name in enumerate(names):
     if k not in marks or k + 1 not in marks:
         print('%-15s missing mark' % name); continue
@@ -33,16 +33,30 @@ for k, name in enumerate(names):
     if len(ms) < 30:
         print('%-15s too few frames (%d)' % (name, len(ms))); continue
     s = sorted(ms)
-    rt = [det[i][col['rtFlush']] for i in range(a, b) if i in det]
+    det_rows = [det[i] for i in range(a, b) if i in det]
+    rt = [r[col['rtFlush']] for r in det_rows]
+    we = [r[col['waitEnd']] for r in det_rows]
+    wb = [r[col['waitBarrier']] for r in det_rows]
+    wo = [r[col['waitOther']] for r in det_rows]
     m = statistics.mean(ms)
-    per[name].append(m)
-    print('%-15s %6d %6.2f %5.1f %6.2f %6.2f' % (name, len(ms), m, 1000 / m, s[int(len(s) * 0.95)], statistics.mean(rt) if rt else -1))
+    we_m = statistics.mean(we) if we else -1
+    wb_m = statistics.mean(wb) if wb else -1
+    wo_m = statistics.mean(wo) if wo else -1
+    per[name].append((m, we_m, wb_m, wo_m))
+    print('%-15s %6d %6.2f %5.1f %6.2f %6.2f  %6.2f  %6.2f  %6.2f' % (
+        name, len(ms), m, 1000 / m, s[int(len(s) * 0.95)],
+        statistics.mean(rt) if rt else -1, we_m, wb_m, wo_m))
 print('by variant (mean of segment means, spread):')
 base = None
 for name in dict.fromkeys(names):
     v = per[name]
     if not v:
         continue
-    m = statistics.mean(v)
+    ms_v = [x[0] for x in v]
+    m = statistics.mean(ms_v)
+    we_m = statistics.mean([x[1] for x in v])
+    wb_m = statistics.mean([x[2] for x in v])
+    wo_m = statistics.mean([x[3] for x in v])
     base = base if base is not None else m
-    print('  %-12s %6.2f ms %5.1f FPS  (%s)  vs first %+.2f ms' % (name, m, 1000 / m, ' '.join('%.2f' % x for x in v), m - base))
+    print('  %-12s %6.2f ms %5.1f FPS  (%s)  vs first %+.2f ms | waitEnd %.2f waitBar %.2f waitOth %.2f' % (
+        name, m, 1000 / m, ' '.join('%.2f' % x for x in ms_v), m - base, we_m, wb_m, wo_m))
