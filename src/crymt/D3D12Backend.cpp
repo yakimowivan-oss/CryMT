@@ -613,6 +613,8 @@ public:
         m_hizTriedFrame = ~0ull;
         m_sssFrame = ~0ull;
         m_sssTriedFrame = ~0ull;
+        m_cloudCameraValid = false;
+        m_cloudMaskFrame = ~0ull;
         DeferRelease(m_dlssOut);
         DeferRelease(m_dlssMvec);
         DeferRelease(m_dlssIn);
@@ -669,6 +671,7 @@ public:
 #include "d3d12/copies.inc"
 #include "d3d12/gi_settings.inc"
 #include "d3d12/targets.inc"
+#include "d3d12/clouds.inc"
 #include "d3d12/frame.inc"
 #include "d3d12/gi_setup.inc"
 #include "d3d12/sss.inc"
@@ -2768,6 +2771,19 @@ private:
 public:
     ~Device()
     {
+        for (auto& side : m_cloudPair)
+            side.Drop();
+        if (m_cloudParams)
+        {
+            m_cloudParams->Release();
+            m_cloudParams = nullptr;
+        }
+        if (m_cloudCubeParams)
+        {
+            m_cloudCubeParams->Release();
+            m_cloudCubeParams = nullptr;
+        }
+        Bind(m_cloudSceneRtv, static_cast<Rtv12*>(nullptr));
         if (m_waterFoamLaceView)
         {
             m_waterFoamLaceView->Release();
@@ -3785,6 +3801,16 @@ void Dx12PipelinesForLevel(const char* folder)
     dx12::PipelinesForLevel(folder);
 }
 
+void Dx12SetCloudLevel(const char* folder)
+{
+    dx12::Device::SetCloudLevelName(folder);
+}
+
+bool Dx12ShouldHideVanillaClouds()
+{
+    return dx12::g_device && dx12::Device::ShouldHideVanillaClouds();
+}
+
 bool Dx12WaterReplacesPlanar()
 {
     return dx12::g_device && dx12::Device::WaterCubeOn();
@@ -4130,6 +4156,10 @@ void Dx12WriteStats(FILE* f, double frames)
                 static_cast<unsigned long long>(s.opticScopeDraws), static_cast<unsigned long long>(s.opticWorldCopies),
                 static_cast<unsigned long long>(s.opticScopeSubst), static_cast<unsigned long long>(s.opticInterleaveFrames),
                 static_cast<unsigned long long>(s.opticZPassSkipped), static_cast<unsigned long long>(s.optic1pComposites));
+    if (g_device->m_cloudDraws || g_device->m_cloudCubeDraws || g_device->m_cloudDistSkipped)
+        fprintf(f, "  volumetric clouds (SkyHDR): main draws %llu, cube draws %llu, DistanceClouds skipped %llu\n",
+                static_cast<unsigned long long>(g_device->m_cloudDraws), static_cast<unsigned long long>(g_device->m_cloudCubeDraws),
+                static_cast<unsigned long long>(g_device->m_cloudDistSkipped));
     fprintf(f, "  box projection: marks %llu (data written over %llu), written into the materials' cubes %llu, cubes without a free level %llu\n",
             static_cast<unsigned long long>(s.envBoxMarks), static_cast<unsigned long long>(s.envBoxLost),
             static_cast<unsigned long long>(s.envBoxWrites), static_cast<unsigned long long>(s.envBoxNoLevel));

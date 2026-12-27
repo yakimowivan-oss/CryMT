@@ -7,6 +7,7 @@ namespace zpass
 // z-prepass sets, written to logs\mt\zpass_census.txt by WriteStats.
 void Install();
 void OnEngineLoaded(); // Cry3DEngine.dll mapped: its hooks
+bool ReadSceneWind(float (&wind)[2]); // World XY from C3DEngine::m_vWindSpeed (6156 and Wars 6729)
 void WriteStats();
 uint64_t BendBeforeCount(); // the previous vegetation bending written for the z-prepass (motion vectors)
 void BendBeforeStats(char* text, size_t size);

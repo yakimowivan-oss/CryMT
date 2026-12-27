@@ -1077,8 +1077,12 @@ using LoadLevelFn = bool(__fastcall*)(void*, const char*, const char*);
 using PostLoadLevelFn = void(__fastcall*)(void*);
 UnloadLevelFn g_origUnloadLevel;
 LoadLevelFn g_origLoadLevel;
+LoadLevelFn g_origInitLevelForEditor;
 PostLoadLevelFn g_origPostLoadLevel;
 uint64_t g_levelChanges;
+bool g_cloudHiddenSavedValid = false;
+int g_cloudHiddenSavedVal = 0;
+int* g_cloudHiddenPtr = nullptr;
 
 void BeginLevelChange()
 {
@@ -1100,6 +1104,7 @@ void __fastcall HookUnloadLevel(void* engine, bool force)
 {
     BeginLevelChange();
     g_levelChanges++;
+    Dx12SetCloudLevel("");
     g_origUnloadLevel(engine, force);
 }
 
@@ -1107,8 +1112,18 @@ bool __fastcall HookLoadLevel(void* engine, const char* folder, const char* miss
 {
     BeginLevelChange();
     Dx12PipelinesForLevel(folder);
+    Dx12SetCloudLevel(folder);
     PbrScan(); // the .pbr companions (Pbr.cpp): new imports since the last level
     return g_origLoadLevel(engine, folder, mission);
+}
+
+bool __fastcall HookInitLevelForEditor(void* engine, const char* folder, const char* mission)
+{
+    BeginLevelChange();
+    Dx12PipelinesForLevel(folder);
+    Dx12SetCloudLevel(folder);
+    PbrScan();
+    return g_origInitLevelForEditor(engine, folder, mission);
 }
 
 // The level-loading profiler (e_profile_level_loading, default 1): C3DEngine slot 173 opens a section (pushes it
@@ -1227,6 +1242,17 @@ extern "C" void ScenePush(uintptr_t ret)
                      g_cubeLightsAfter.added, g_cubeLightsAfter.total, static_cast<unsigned long long>(g_cubeLightsAfter.cams),
                      g_cubeLightsAfter.camCount, g_cubeLightsAfter.camCapacity);
     }
+    if (s->depth == 0 && GetCurrentThreadId() == g_mainThread && !g_cloudHiddenSavedValid && Dx12ShouldHideVanillaClouds())
+    {
+        if (const auto cvars3d = *reinterpret_cast<const uintptr_t*>(k3DCVarsGlobal))
+        {
+            auto* eClouds = reinterpret_cast<int*>(cvars3d + 0x23C); // e_clouds (6156 & Wars 6729)
+            g_cloudHiddenPtr = eClouds;
+            g_cloudHiddenSavedVal = *eClouds;
+            g_cloudHiddenSavedValid = true;
+            *eClouds = 0;
+        }
+    }
     s->ret[s->depth++] = ret;
 }
 
@@ -1234,6 +1260,13 @@ extern "C" uintptr_t ScenePop()
 {
     auto* s = static_cast<PreStack*>(TlsGetValue(g_sceneTls));
     const uintptr_t ret = s->ret[--s->depth];
+    if (s->depth == 0 && GetCurrentThreadId() == g_mainThread && g_cloudHiddenSavedValid)
+    {
+        if (g_cloudHiddenPtr)
+            *g_cloudHiddenPtr = g_cloudHiddenSavedVal;
+        g_cloudHiddenPtr = nullptr;
+        g_cloudHiddenSavedValid = false;
+    }
     if (g_sceneSync && GetCurrentThreadId() == g_mainThread)
         WaitIdlePublic(299);
     if (s->depth == 0 && GetCurrentThreadId() == g_mainThread)

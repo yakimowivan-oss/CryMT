@@ -49,7 +49,9 @@ const HIDDEN = new Set([
     // Stage 1 (2026-12-20): NearCS, Micro-Shadowing, soft grass SSS profile
     'SSS_NEARCS', 'SSS_NEARCS_STR', 'SSS_NEARCS_RAD', 'MICROSHADOW', 'SSS_FOLIAGE',
     // Stage 2 (2026-12-20): rain puddles, local lamp contact shadows, debanding, flora, visor rain, weapon DOF
-    'RAIN_PUDDLES', 'RAIN_FORCE', 'NEARCS_LIGHTS', 'DEBAND', 'FLORA_VAR', 'FLORA_WET', 'VISOR_RAIN', 'WEAPON_DOF'
+    'RAIN_PUDDLES', 'RAIN_FORCE', 'NEARCS_LIGHTS', 'DEBAND', 'FLORA_VAR', 'FLORA_WET', 'VISOR_RAIN', 'WEAPON_DOF',
+    // Volumetric clouds (v47)
+    'CLOUDS_HIDEVANILLA'
 ].map(k => 'CRYMT_' + k));
 // Set by the proxy from [CryMT] Mode / GI / Borderless / PauseOnFocusLoss or [Launcher].
 const FROM_MODE = new Set(['CRYMT_MODE', 'CRYMT_LEVEL', 'CRYMT_FILL', 'CRYMT_TERRAINOWN', 'CRYMT_D3D12', 'CRYMT_D3DSTREAM', 'CRYMT_DLSS',

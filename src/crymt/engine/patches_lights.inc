@@ -195,7 +195,7 @@ extern "C" uint8_t LightCamTestHook(const uint8_t* camera, const void* box, int 
 constexpr uintptr_t kCloudRecursiveCall = 0x3807E5D3, kCloudRecursiveFn = 0x3807BEE0;
 uint64_t CloudRecursiveHook(void* a, void* b, void* c, void* d)
 {
-    if (g_cubeRendering && g_cubeCloudsOff && GetCurrentThreadId() == g_rtTid)
+    if (((g_cubeRendering && g_cubeCloudsOff) || Dx12ShouldHideVanillaClouds()) && GetCurrentThreadId() == g_rtTid)
     {
         g_cubeCloudsSkipped++;
         return 0;

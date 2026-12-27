@@ -3946,7 +3946,7 @@ float CryMT_HazeDepth(float t, float reach)
   return min(t, 0.5 * reach) + b - b * b / max(reach, 0.001);
 }
 
-void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half4 localFogColor)
+void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half4 localFogColor, float skyTransmission = 1.0)
 {
   float4 params = tex2Dlod(CryMT_VFogParamSampler, float4(0.125, 0.5, 0, 0));
   if (params.w < 4241.5 || params.w > 4242.5)
@@ -3991,7 +3991,7 @@ void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half
   float cosine2 = cosine * cosine;
   float miePhase = (1.0 + cosine2) * pow(slPhaseFunctionConstants.y + slPhaseFunctionConstants.x * cosine, -1.5);
   float rayleighPhase = 0.75 * (1.0 + cosine2);
-  float3 sunPart = slHazeColPartialMieInScatter * miePhase * saturate((sceneDepth - 1) * tEngine) + slHazeColPartialRayleighInScatter * rayleighPhase;
+  float3 sunPart = slHazeColPartialMieInScatter * miePhase * (skyTransmission * saturate((sceneDepth - 1) * tEngine)) + slHazeColPartialRayleighInScatter * rayleighPhase;
   float3 fogColor = sunPart * vis.a + vfFogColor.xyz * vis.rgb;
   #if %_RT_HDR_MODE
   fogColor = min(fogColor, (float3)16384.0);
@@ -4004,7 +4004,7 @@ void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half
   localFogColor.xyz = fogColor;
 }
 #else
-void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half4 localFogColor)
+void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half4 localFogColor, float skyTransmission = 1.0)
 {
 }
 #endif
@@ -4861,6 +4861,512 @@ pixout CryMT_ClothPS(vert2FragGeneral IN)
 )";
 
 const wchar_t* kPostProcess = L"Shaders\\HWScripts\\CryFX\\PostProcess.cfx";
+const wchar_t* kSkyHdr = L"Shaders\\HWScripts\\CryFX\\SkyHDR.cfx";
+const wchar_t* kSkyHdrExt = L"Shaders\\SkyHDR.ext";
+const wchar_t* kStars = L"Shaders\\HWScripts\\CryFX\\Stars.cfx";
+const wchar_t* kVolumetricFog = L"Shaders\\HWScripts\\CryFX\\VolumetricFog.cfi";
+const wchar_t* kPostEffects = L"Shaders\\HWScripts\\CryFX\\PostEffects.cfx";
+
+// CryMT volumetric clouds (GPL-3.0, clean-room adaptation from CryMT-VolumetricClouds-v22.patch):
+// Rendered directly inside SkyHDR with 16x1 RGBA32F parameter table so both modded materials
+// (%CRYMT_VOLUMETRIC_CLOUDS, 11 Material Editor sliders) and vanilla levels (no sky.mtl edits) work.
+const char* const kCloudTransmissionCfi = R"(// SPDX-License-Identifier: GPL-3.0-only
+#ifndef CRYMT_CLOUD_TRANSMISSION_INCLUDED
+#define CRYMT_CLOUD_TRANSMISSION_INCLUDED
+#if D3D10
+
+sampler2D CryMT_CloudSkyMaskSampler = sampler_state
+{
+  Texture = Textures/defaults/16_grey.dds;
+  MinFilter = POINT;
+  MagFilter = POINT;
+  MipFilter = POINT;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
+sampler2D CryMT_CloudShaftMaskSampler = sampler_state
+{
+  Texture = Textures/defaults/16_grey.dds;
+  MinFilter = POINT;
+  MagFilter = POINT;
+  MipFilter = POINT;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
+float CryMT_CloudTransmission(float encodedOpacity)
+{
+  // SkyHDR writes 1 + opacity. Geometry, null SRVs and placeholder
+  // have alpha <= 1, so only pixels shaded by clouds attenuate light.
+  return saturate(2.0 - encodedOpacity);
+}
+#endif
+#endif
+)";
+
+const char* const kSkyHdrCloudControls = R"CRYMT(float CloudCoverage
+<
+  psregister = PS_REG_PM_3.x;
+  string UIName = "Cloud Coverage";
+  string UIWidget = "slider";
+  string UIHelp = "Volumetric clouds: Coverage";
+  float UIMin = 0.000;
+  float UIMax = 1.000;
+  float UIStep = 0.005;
+> = 0.605;
+
+float CloudBaseHeight
+<
+  psregister = PS_REG_PM_3.y;
+  string UIName = "Cloud Base height (m)";
+  string UIWidget = "slider";
+  string UIHelp = "Volumetric clouds: Base height (m)";
+  float UIMin = 200.000;
+  float UIMax = 6000.000;
+  float UIStep = 50.000;
+> = 1400.000;
+
+float CloudThickness
+<
+  psregister = PS_REG_PM_3.z;
+  string UIName = "Cloud Thickness (m)";
+  string UIWidget = "slider";
+  string UIHelp = "Volumetric clouds: Thickness (m)";
+  float UIMin = 200.000;
+  float UIMax = 7000.000;
+  float UIStep = 50.000;
+> = 2800.000;
+
+float CloudDensity
+<
+  psregister = PS_REG_PM_3.w;
+  string UIName = "Cloud Density";
+  string UIWidget = "slider";
+  string UIHelp = "Volumetric clouds: Density";
+  float UIMin = 0.000;
+  float UIMax = 8.000;
+  float UIStep = 0.050;
+> = 2.850;
+
+float CloudWindSpeed
+<
+  psregister = PS_REG_PM_4.x;
+  string UIName = "Cloud Max wind speed (m/s)";
+  string UIWidget = "slider";
+  string UIHelp = "Cloud drift speed in full scene wind";
+  float UIMin = 0.000;
+  float UIMax = 80.000;
+  float UIStep = 0.500;
+> = 13.500;
+
+float CloudScale
+<
+  psregister = PS_REG_PM_4.z;
+  string UIName = "Cloud Shape scale";
+  string UIWidget = "slider";
+  string UIHelp = "Volumetric clouds: Shape scale";
+  float UIMin = 0.200;
+  float UIMax = 3.000;
+  float UIStep = 0.010;
+> = 0.830;
+
+float CloudSteps
+<
+  psregister = PS_REG_PM_4.w;
+  string UIName = "Cloud Ray steps";
+  string UIWidget = "slider";
+  string UIHelp = "Volumetric clouds: Ray steps";
+  float UIMin = 24.000;
+  float UIMax = 96.000;
+  float UIStep = 1.000;
+> = 48.000;
+
+float CloudLight
+<
+  psregister = PS_REG_PM_5.x;
+  string UIName = "Cloud Sunlight";
+  string UIWidget = "slider";
+  string UIHelp = "Volumetric clouds: Sunlight";
+  float UIMin = 0.000;
+  float UIMax = 3.000;
+  float UIStep = 0.010;
+> = 0.740;
+
+float CloudAmbient
+<
+  psregister = PS_REG_PM_5.y;
+  string UIName = "Cloud Ambient";
+  string UIWidget = "slider";
+  string UIHelp = "Volumetric clouds: Ambient";
+  float UIMin = 0.000;
+  float UIMax = 3.000;
+  float UIStep = 0.010;
+> = 0.800;
+
+float CloudTemporal
+<
+  psregister = PS_REG_PM_5.z;
+  string UIName = "Cloud Temporal reprojection";
+  string UIWidget = "slider";
+  string UIHelp = "Volumetric clouds: Temporal reprojection";
+  float UIMin = 0.000;
+  float UIMax = 1.000;
+  float UIStep = 1.000;
+> = 1.000;
+
+float CloudRim
+<
+  psregister = PS_REG_PM_5.w;
+  string UIName = "Cloud Silver lining";
+  string UIWidget = "slider";
+  string UIHelp = "Volumetric clouds: Silver lining";
+  float UIMin = 0.000;
+  float UIMax = 2.000;
+  float UIStep = 0.010;
+> = 1.000;
+)CRYMT";
+
+const char* const kVolumetricCloudsCfi = R"(// SPDX-License-Identifier: GPL-3.0-only
+#ifndef CRYMT_VOLUMETRIC_CLOUDS_INCLUDED
+#define CRYMT_VOLUMETRIC_CLOUDS_INCLUDED
+
+// Original CryMT volumetric atmosphere. Z up, metres, linear HDR.
+// SkyHDR binds the two scattering tables and moon internally. Generate
+// three-dimensional value noise without relying on an extra texture slot.
+static const float CryMT_CloudPlanetRadius = 6371000.0;
+static const float CryMT_CloudMaxDistance = 65000.0;
+
+float CryMT_CloudNoise(float3 position)
+{
+  float3 cell = floor(position);
+  float3 f = frac(position);
+  f = f * f * (3.0 - 2.0 * f);
+  float4 corners = dot(cell, float3(1.0, 157.0, 113.0)) + float4(0, 1, 157, 158);
+  float4 a = frac(corners * 0.1031);
+  float4 b = frac((corners + 113.0) * 0.1031);
+  a *= a + 33.33;
+  b *= b + 33.33;
+  float4 n = lerp(frac(a * (a + a)), frac(b * (b + b)), f.z);
+  float2 row = lerp(n.xz, n.yw, f.x);
+  return lerp(row.x, row.y, f.y);
+}
+
+float CryMT_CloudShape(float3 position)
+{
+  float coarse = CryMT_CloudNoise(position);
+  float3 octave = float3(position.y, -position.x, position.z) * 2.13 + 19.37;
+  return coarse * 0.71 + CryMT_CloudNoise(octave) * 0.29;
+}
+
+// CryMT injects these two SRVs only on the SkyHDR draw. At other times
+// the marker is absent and the shader returns the stock sky.
+sampler2D CryMT_CloudFrameSampler = sampler_state
+{
+  Texture = Textures/defaults/16_grey.dds;
+  MinFilter = POINT;
+  MagFilter = POINT;
+  MipFilter = POINT;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+sampler2D CryMT_CloudHistorySampler = sampler_state
+{
+  Texture = Textures/defaults/16_grey.dds;
+  MinFilter = LINEAR;
+  MagFilter = LINEAR;
+  MipFilter = POINT;
+  AddressU = Clamp;
+  AddressV = Clamp;
+};
+
+float4 CryMT_CloudFrame(float i)
+{
+  return tex2Dlod(CryMT_CloudFrameSampler, float4((i + 0.5) / 16.0, 0.5, 0, 0));
+}
+
+float3 CryMT_CloudProject(float3 v, float first)
+{
+  return float3(dot(v, CryMT_CloudFrame(first).xyz),
+                dot(v, CryMT_CloudFrame(first + 1.0).xyz),
+                dot(v, CryMT_CloudFrame(first + 2.0).xyz));
+}
+
+// Reproject a point in the lower half of the layer, relative to the old
+// camera. Return zero for uncovered history, a cut, full-frame mode or cube pass.
+float4 CryMT_ReadCloudHistory(float3 ray, float2 interval, float2 windTravel, float4 frame,
+  float temporalEnabled, bool forceFullFrame, out float refresh, out float phaseIndex)
+{
+  refresh = 1.0;
+  phaseIndex = 0.0;
+  if (forceFullFrame || temporalEnabled < 0.5) return 0.0;
+  float4 change = CryMT_CloudFrame(1.0);
+  if (change.w < 0.0) return 0.0;
+
+  float3 now = CryMT_CloudProject(ray, 2.0);
+  float3 oldRay = ray * lerp(interval.x, interval.y, 0.36) + change.xyz;
+  oldRay.xy -= windTravel;
+  float3 old = CryMT_CloudProject(oldRay, 5.0);
+  if (now.z <= 0.0001 || old.z <= 0.0001) return 0.0;
+  float2 uv = now.xy / now.z;
+  float2 prevUV = old.xy / old.z;
+  float2 border = 0.5 / frame.xy;
+  if (any(prevUV < border) || any(prevUV > 1.0 - border)) return 0.0;
+
+  float2 tile = fmod(floor(uv * frame.xy * 0.25), 2.0);
+  phaseIndex = frame.z;
+  float4 history = tex2Dlod(CryMT_CloudHistorySampler, float4(prevUV, 0, 0));
+  if (history.a < 0.999 || history.a > 2.001 || any(history.rgb < 0.0)) return 0.0;
+  history.a -= 1.0;
+  refresh = (tile.x + 2.0 * tile.y == frame.z) ? 1.0 : 0.0;
+  return history;
+}
+
+bool CryMT_CloudSphere(float3 origin, float3 direction, float altitude, out float2 roots)
+{
+  float b = dot(origin, direction) + CryMT_CloudPlanetRadius * direction.z;
+  float c = dot(origin.xy, origin.xy) +
+    (origin.z - altitude) * (2.0 * CryMT_CloudPlanetRadius + origin.z + altitude);
+  float disc = b * b - c;
+  roots = float2(0, 0);
+  if (disc < 0.0) return false;
+  float d = sqrt(disc);
+  float q = -b - (b >= 0.0 ? d : -d);
+  if (abs(q) < 0.001)
+  {
+    roots = float2(-b - d, -b + d);
+    return true;
+  }
+  float r = c / q;
+  roots = float2(min(q, r), max(q, r));
+  return true;
+}
+
+bool CryMT_CloudInterval(float3 origin, float3 direction, float baseHeight,
+  float thickness, out float2 interval)
+{
+  float2 outerRoots;
+  interval = float2(0, 0);
+  if (!CryMT_CloudSphere(origin, direction, baseHeight + thickness, outerRoots))
+    return false;
+  interval = float2(max(outerRoots.x, 0.0), min(outerRoots.y, CryMT_CloudMaxDistance));
+  float2 innerRoots;
+  if (CryMT_CloudSphere(origin, direction, baseHeight, innerRoots))
+  {
+    if (innerRoots.x > interval.x)
+      interval.y = min(interval.y, innerRoots.x);
+    else if (innerRoots.y > interval.x)
+      interval.x = innerRoots.y;
+  }
+  return interval.y > interval.x;
+}
+
+float CryMT_CloudAltitude(float3 p)
+{
+  return p.z + dot(p.xy, p.xy) * (0.5 / CryMT_CloudPlanetRadius);
+}
+
+float CryMT_CloudDensityAt(float3 p, float2 windOffset, float baseHeight, float thickness,
+  float coverage, float scale, float detail)
+{
+  float h = (CryMT_CloudAltitude(p) - baseHeight) / thickness;
+  if (h <= 0.0 || h >= 1.0) return 0.0;
+
+  float2 xy = (p.xy - windOffset * (1.0 + 0.08 * h)) / scale;
+  float weather = CryMT_CloudShape(float3(xy * (1.0 / 5300.0) + float2(0.33, -0.07), 2.08));
+  float cover = smoothstep(0.0, 0.32, weather + coverage - 0.97);
+  if (cover < 0.01) return 0.0;
+
+  float3 q = float3(xy * (1.0 / 1350.0), h * 1.70 + 0.19);
+  q.xy += h * float2(0.24, -0.10);
+  float mass = CryMT_CloudShape(q);
+  float billow = CryMT_CloudNoise(q.zxy * 4.12 + float3(7.5, 0.6, 9.4));
+  mass = lerp(mass, billow, 0.23);
+  float top = lerp(0.30, 0.99, cover) * lerp(0.56, 1.0, smoothstep(0.23, 0.73, mass));
+  float profile = smoothstep(0.012, 0.094, h) * (1.0 - smoothstep(top * 0.56, top, h));
+  if (profile < 0.002) return 0.0;
+
+  float body = mass - lerp(0.59, 0.32, cover) - (1.0 - profile) * 0.22;
+  if (body <= 0.0) return 0.0;
+  if (detail > 0.0)
+  {
+    float3 edge = q.yzx * 7.83 + float3(7.14, 3.5, 11.9);
+    edge.z += windOffset.x * 0.00023;
+    float ripples = CryMT_CloudNoise(edge);
+    float wisps = CryMT_CloudNoise(edge.zxy * 2.73 + 3.6);
+    float erosion = lerp(ripples, wisps, 0.36);
+    body -= (0.4 - 0.55 * erosion) * detail * saturate(1.0 - body * 1.65);
+  }
+  return smoothstep(0.0, 0.24, body) * profile * cover;
+}
+
+float CryMT_CloudSunVisibility(float3 p, float3 sunDir, float2 windOffset, float baseHeight,
+  float thickness, float coverage, float scale, float extinction)
+{
+  float opticalDepth = 0.0;
+  float offset = 0.0;
+  [loop]
+  for (int i = 0; i < 3; ++i)
+  {
+    float stepLength = 165.0 * (1.0 + i * 2.25);
+    float3 samplePos = p + sunDir * (offset + stepLength * 0.5);
+    opticalDepth += CryMT_CloudDensityAt(samplePos, windOffset, baseHeight, thickness,
+      coverage, scale, 0.0) * stepLength * extinction;
+    offset += stepLength;
+  }
+  return exp(-opticalDepth) * 0.78 + exp(-opticalDepth * 0.30) * 0.22;
+}
+
+float CryMT_CloudPhase(float cosTheta, float g)
+{
+  float gg = g * g;
+  return (1.0 - gg) / pow(max(1.0 + gg - 2.0 * g * cosTheta, 0.025), 1.5);
+}
+
+float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 rayDir,
+  float3 sunDir, float3 sunColor, float3 skyColor, float3 aerialSky, float4 frame,
+  float4 matP0, float4 matP1, float4 matP2, bool hasMatParams, out float4 historyOut)
+{
+  historyOut = float4(0, 0, 0, 1);
+  // Extended parameter slots 9..12 packed by d3d12/clouds.inc:
+  // 9:  coverage, baseHeight, thickness, density
+  // 10: windSpeed, scale, steps, detailScale
+  // 11: light, ambient, temporal, rim
+  // 12: overrideMaterial, forceFullFrame, isCubePass, veilScale
+  float4 p0 = CryMT_CloudFrame(9.0);
+  float4 p1 = CryMT_CloudFrame(10.0);
+  float4 p2 = CryMT_CloudFrame(11.0);
+  float4 p3 = CryMT_CloudFrame(12.0);
+  bool matValid = hasMatParams && (matP0.y > 0.0 || matP0.z > 0.0 || matP1.z > 0.0);
+  bool useMat = matValid && (p3.x < 0.5);
+  bool isCubePass = (p3.z > 0.5);
+  bool forceFull = (p3.y > 0.5) || isCubePass;
+
+  float4 c0 = useMat ? matP0 : p0;
+  float4 c1 = useMat ? float4(matP1.xyz, p1.w) : p1;
+  float4 c2 = useMat ? matP2 : p2;
+
+  bool defaults = (c0.y <= 0.0 && c0.z <= 0.0 && c1.z <= 0.0);
+  float coverage = defaults ? 0.605 : saturate(c0.x);
+  float extinction = (defaults ? 2.85 : max(c0.w, 0.0)) * 0.001;
+  if (coverage <= 0.001 || extinction <= 0.000001) return background;
+
+  float baseHeight = max((defaults ? 1400.0 : c0.y), 100.0);
+  float thickness = max((defaults ? 2800.0 : c0.z), 100.0);
+  float scale = max((defaults ? 0.83 : c1.y), 0.2);
+  float2 interval;
+  if (!CryMT_CloudInterval(origin, rayDir, baseHeight, thickness, interval))
+    return background;
+
+  float2 ground;
+  if (CryMT_CloudSphere(origin, rayDir, 0.0, ground) && ground.x > 0.0)
+    interval.y = min(interval.y, ground.x);
+  if (interval.y <= interval.x) return background;
+
+  float windSpeed = defaults ? 13.5 : max(c1.x, 0.0);
+  float4 wind = CryMT_CloudFrame(8.0) * windSpeed;
+  float2 windOffset = wind.xy;
+  float temporalOn = defaults ? 1.0 : c2.z;
+  float refresh, phaseIndex;
+  float4 previous = CryMT_ReadCloudHistory(rayDir, interval, wind.zw * 1.04, frame,
+    temporalOn, forceFull, refresh, phaseIndex);
+
+  [branch]
+  if (refresh < 0.5)
+  {
+    historyOut = float4(previous.rgb, 1.0 + previous.a);
+    return max(background * (1.0 - previous.a) + previous.rgb, 0.0);
+  }
+
+  int sampleCount = isCubePass ? 16 : (int)clamp((defaults ? 48.0 : c1.z) + 0.5, 16.0, 96.0);
+  float dt = (interval.y - interval.x) / sampleCount;
+  float lod = clamp(log2(max(dt / (115.0 * scale), 1.0)), 0.0, 3.5);
+  float detail = (1.0 - smoothstep(0.8, 3.5, lod)) * saturate(p1.w);
+  float sunAltitude = smoothstep(-0.12, 0.12, sunDir.z);
+  float cosTheta = dot(rayDir, sunDir);
+  float phase = min(3.0, 0.77 * CryMT_CloudPhase(cosTheta, 0.53) +
+                         0.23 * CryMT_CloudPhase(cosTheta, -0.22));
+  float3 sunlight = max(sunColor, 0.0);
+  float brightness = max(sunlight.x, max(sunlight.y, sunlight.z));
+  float dusk = 1.0 - smoothstep(0.015, 0.40, sunDir.z);
+  float3 warm = lerp(float3(1.0, 0.985, 0.96), float3(1.0, 0.55, 0.34), dusk);
+  float3 direct = sunlight * warm * (sunAltitude * (defaults ? 0.74 : c2.x) / (1.0 + 0.32 * brightness));
+  float3 ambient = max(skyColor, 0.0) * (defaults ? 0.8 : c2.y);
+  float rim = pow(saturate(cosTheta), 14.0);
+  float3 skyFill = lerp(ambient, sunlight * 0.17, 0.32) + max(aerialSky, 0.0) * 0.055;
+
+  float4 veilLayer = 0.0;
+  float veilScale = saturate(p3.w);
+  float2 highRoots;
+  if (veilScale > 0.001 && rayDir.z > 0.045 &&
+      CryMT_CloudSphere(origin, rayDir, baseHeight + thickness + 3100.0, highRoots))
+  {
+    float highDistance = highRoots.x > 0.0 ? highRoots.x : highRoots.y;
+    if (highDistance > interval.y && highDistance < CryMT_CloudMaxDistance)
+    {
+      float2 highXY = origin.xy + rayDir.xy * highDistance - windOffset * 1.65;
+      float2 band = float2(dot(highXY, float2(0.8, 0.6)), dot(highXY, float2(-0.6, 0.8)));
+      band /= float2(11000.0, 1850.0) * scale;
+      float veil = CryMT_CloudNoise(float3(band * 0.41, 5.41));
+      band.y += veil * 1.8;
+      float fibre = CryMT_CloudShape(float3(band, 8.53));
+      float opacity = smoothstep(0.53, 0.79, fibre * 0.64 + veil * 0.36);
+      opacity *= 0.24 * coverage * veilScale * smoothstep(0.045, 0.26, rayDir.z);
+      veilLayer = float4((skyFill + direct * 0.62) * opacity, opacity);
+    }
+  }
+
+  float3 scattered = float3(0, 0, 0);
+  float transmittance = 1.0;
+  float2 noiseCell = floor(4096.0 * rayDir.xy / (1.0 + abs(rayDir.z)));
+  float jitter = frac(52.982 * frac(dot(noiseCell, float2(0.06711056, 0.00583715))) + phaseIndex * 0.25);
+  float distance = interval.x + dt * lerp(0.18, 0.82, jitter);
+  [loop]
+  for (int stepIndex = 0; stepIndex < 96; ++stepIndex)
+  {
+    if (stepIndex >= sampleCount || transmittance < 0.009) break;
+    float3 p = origin + rayDir * distance;
+    float density = CryMT_CloudDensityAt(p, windOffset, baseHeight, thickness,
+      coverage, scale, detail);
+    density *= 1.0 - smoothstep(47000.0, CryMT_CloudMaxDistance, distance);
+    if (density > 0.002)
+    {
+      float sunVis = 0.0;
+      if (sunAltitude > 0.001)
+        sunVis = CryMT_CloudSunVisibility(p, sunDir, windOffset, baseHeight,
+          thickness, coverage, scale, extinction);
+      float h = saturate((CryMT_CloudAltitude(p) - baseHeight) / thickness);
+      float3 indirect = skyFill * lerp(float3(0.19, 0.245, 0.36), float3(0.93, 0.98, 1.04), sqrt(h));
+      float powder = 1.0 - exp(-density * 3.2);
+      float sunScatter = sunVis * (0.29 + 0.25 * phase + 0.38 * rim);
+      sunScatter += (1.0 - sunVis) * (0.052 + 0.19 * h) * powder;
+      float3 lighting = indirect * (1.0 - density * 0.22) + direct * sunScatter;
+      float lining = (1.0 - powder) * sunVis * (0.14 + 0.75 * rim) * (defaults ? 1.0 : max(c2.w, 0.0));
+      lighting += direct * lining;
+
+      float segmentT = exp(-density * extinction * dt);
+      float weight = transmittance * (1.0 - segmentT);
+      float aerial = 1.0 - exp(-distance * 0.000023);
+      scattered += weight * lerp(lighting, aerialSky, aerial);
+      transmittance *= segmentT;
+    }
+    distance += dt;
+  }
+  scattered += transmittance * veilLayer.rgb;
+  transmittance *= 1.0 - veilLayer.a;
+  float4 layer = float4(max(scattered, 0.0), 1.0 - transmittance);
+  if (!forceFull && previous.a >= 0.0 && previous.a <= 1.0 && previous.a > 0.001)
+  {
+    float change = abs(previous.a - layer.a);
+    float3 bound = max(layer.rgb * 0.25, 0.001);
+    float3 clipped = clamp(previous.rgb, layer.rgb - bound, layer.rgb + bound);
+    layer.rgb = lerp(layer.rgb, clipped, 0.25 * (1.0 - smoothstep(0.03, 0.2, change)));
+  }
+  historyOut = float4(layer.rgb, 1.0 + layer.a);
+  return max(background * (1.0 - layer.a) + layer.rgb, 0.0);
+}
+#endif
+)";
 const wchar_t* kHumanSkin = L"Shaders\\HWScripts\\CryFX\\HumanSkin.cfx";
 const wchar_t* kEye = L"Shaders\\HWScripts\\CryFX\\Eye.cfx";
 const wchar_t* kWaterSurface = L"Shaders\\HWScripts\\CryFX\\WaterSurface.cfx";
@@ -5850,7 +6356,7 @@ void AppendCryMtSdkHeaders(std::vector<std::pair<std::string, std::string>>& out
                          "CryMT_PVol CryMT_PVolAt(float3 posFromCamera) { CryMT_PVol r = (CryMT_PVol)0; r.tint = 1; r.sun = 1; return r; }\r\n"
                          "half3 CryMT_GIParticleAmbient(half3 ambient, CryMT_PVol vol, half opacity) { return ambient; }\r\n"
                          "half CryMT_GIParticleSun(half engine, CryMT_PVol vol) { return engine; }\r\n"
-                         "void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half4 localFogColor) {}\r\n"
+                         "void CryMT_VFog(float2 tc, float3 cameraToWorldPos, float sceneDepth, inout half4 localFogColor, float skyTransmission = 1.0) {}\r\n"
                          "#endif\r\n");
     }
     out.emplace_back("Shaders/HWScripts/CryFX/CryMT/CryMT_ZPass.cfi",
@@ -5866,7 +6372,7 @@ std::wstring InstallGi()
         CopyTree(UserShaders(), backup);
     const std::wstring tmp = g_dir + L"cache\\shaders_src";
     SHCreateDirectoryExW(nullptr, tmp.c_str(), nullptr);
-    if (!Run(L"tar.exe -xf \"" + g_game + L"Game\\Shaders.pak\" -C \"" + tmp + L"\" Shaders/HWScripts/CryFX/fragLib.cfi Shaders/HWScripts/CryFX/Terrain.cfx Shaders/HWScripts/CryFX/ShadowMaskGen.cfx Shaders/HWScripts/CryFX/CommonZPass.cfi Shaders/HWScripts/CryFX/Particles.cfi Shaders/HWScripts/CryFX/Metal.cfx Shaders/HWScripts/CryFX/Vegetation.cfx Shaders/HWScripts/CryFX/Water.cfx Shaders/HWScripts/CryFX/WaterVols.cfx Shaders/HWScripts/CryFX/WaterVolume.cfx Shaders/HWScripts/CryFX/ModificatorVT.cfi Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi Shaders/HWScripts/CryFX/PostProcess.cfx Shaders/HWScripts/CryFX/HumanSkin.cfx Shaders/HWScripts/CryFX/Eye.cfx Shaders/HWScripts/CryFX/WaterSurface.cfx Shaders/HWScripts/CryFX/shadeLib.cfi Shaders/HWScripts/CryFX/Illum.cfx Shaders/HWScripts/CryFX/Cloth.cfx Shaders/HWScripts/CryFX/WetLayer.cfx Shaders/HWScripts/CryFX/CommonRainPass.cfi Shaders/HWScripts/CryFX/AmbientOcclusion.cfx Shaders/HWScripts/CryFX/FogVolume.cfx Shaders/HWScripts/CryFX/CommonCausticsPass.cfi Shaders/HWScripts/CryFX/Glass.cfx Shaders/HWScripts/CryFX/FrozenLayerWip.cfx Shaders/HWScripts/CryFX/Ice.cfx"))
+    if (!Run(L"tar.exe -xf \"" + g_game + L"Game\\Shaders.pak\" -C \"" + tmp + L"\" Shaders/HWScripts/CryFX/fragLib.cfi Shaders/HWScripts/CryFX/Terrain.cfx Shaders/HWScripts/CryFX/ShadowMaskGen.cfx Shaders/HWScripts/CryFX/CommonZPass.cfi Shaders/HWScripts/CryFX/Particles.cfi Shaders/HWScripts/CryFX/Metal.cfx Shaders/HWScripts/CryFX/Vegetation.cfx Shaders/HWScripts/CryFX/Water.cfx Shaders/HWScripts/CryFX/WaterVols.cfx Shaders/HWScripts/CryFX/WaterVolume.cfx Shaders/HWScripts/CryFX/ModificatorVT.cfi Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi Shaders/HWScripts/CryFX/PostProcess.cfx Shaders/HWScripts/CryFX/HumanSkin.cfx Shaders/HWScripts/CryFX/Eye.cfx Shaders/HWScripts/CryFX/WaterSurface.cfx Shaders/HWScripts/CryFX/shadeLib.cfi Shaders/HWScripts/CryFX/Illum.cfx Shaders/HWScripts/CryFX/Cloth.cfx Shaders/HWScripts/CryFX/WetLayer.cfx Shaders/HWScripts/CryFX/CommonRainPass.cfi Shaders/HWScripts/CryFX/AmbientOcclusion.cfx Shaders/HWScripts/CryFX/FogVolume.cfx Shaders/HWScripts/CryFX/CommonCausticsPass.cfi Shaders/HWScripts/CryFX/Glass.cfx Shaders/HWScripts/CryFX/FrozenLayerWip.cfx Shaders/HWScripts/CryFX/Ice.cfx Shaders/HWScripts/CryFX/SkyHDR.cfx Shaders/SkyHDR.ext Shaders/HWScripts/CryFX/Stars.cfx Shaders/HWScripts/CryFX/VolumetricFog.cfi Shaders/HWScripts/CryFX/PostEffects.cfx"))
         return T(L"не удалось распаковать Shaders.pak", L"could not unpack Shaders.pak");
     std::string frag = Lf(ReadAll(tmp + L"\\" + kFragLib)), terrain = Lf(ReadAll(tmp + L"\\" + kTerrain)),
                 shadowMask = Lf(ReadAll(tmp + L"\\" + kShadowMask)), zpass = Lf(ReadAll(tmp + L"\\" + kZPass)),
@@ -5885,7 +6391,12 @@ std::wstring InstallGi()
                 ao = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\AmbientOcclusion.cfx")),
                 fogVol = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\FogVolume.cfx")),
                 waterVolume = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\WaterVolume.cfx")),
-                causticsPass = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\CommonCausticsPass.cfi"));
+                causticsPass = Lf(ReadAll(tmp + L"\\Shaders\\HWScripts\\CryFX\\CommonCausticsPass.cfi")),
+                skyHdr = Lf(ReadAll(tmp + L"\\" + kSkyHdr)),
+                skyHdrExt = Lf(ReadAll(tmp + L"\\" + kSkyHdrExt)),
+                stars = Lf(ReadAll(tmp + L"\\" + kStars)),
+                volFog = Lf(ReadAll(tmp + L"\\" + kVolumetricFog)),
+                postEffects = Lf(ReadAll(tmp + L"\\" + kPostEffects));
     // Fill lights (Deferred_FillLight_Pass_PS, 2026-11-27, the user's miami import): the game's falloff 1 - d/R ends in a
     // visible crease at the radius; smoothstep of it (same centre and radius, no edge). Not fatal: without the line the
     // file goes in as the game has it.
@@ -7886,14 +8397,134 @@ std::wstring InstallGi()
                             "    PixelShader = compile ps_Auto CryMT_MotionBlurPassPS() MotionBlurPS;\n") &&
                     Replace(motionBlur, "    ZWriteEnable = true;\n",
                             "    ZWriteEnable = false;\n") &&
-                    // The GI in the fog (kVFogDecl): the fog pass's colour darkened by the back end's volume.
+                    // Volumetric clouds in SkyHDR (both %CRYMT_VOLUMETRIC_CLOUDS for modded materials and stock permutation for vanilla).
+                    Replace(skyHdrExt,
+                            "  Name = %BILINEAR_FP16\n",
+                            "  Name = %BILINEAR_FP16\n") &&
+                    [&]() {
+                        if (skyHdrExt.find("%CRYMT_VOLUMETRIC_CLOUDS") == std::string::npos)
+                            skyHdrExt += "\nProperty\n{\n  Name = %CRYMT_VOLUMETRIC_CLOUDS\n  Mask = 0x2\n"
+                                         "  Property    (Volumetric Clouds)\n"
+                                         "  Description (Render world-space volumetric clouds in SkyHDR)\n}\n";
+                        return true;
+                    }() &&
+                    Replace(skyHdr,
+                            "sampler2D moonSampler : register(s2);\n",
+                            "sampler2D moonSampler : register(s2);\n\n"
+                            "#if D3D10\n"
+                            "#ifdef %CRYMT_VOLUMETRIC_CLOUDS\n" + std::string(kSkyHdrCloudControls) + "\n#endif\n"
+                            "#include \"CryMTVolumetricClouds.cfi\"\n"
+                            "#endif\n") &&
+                    Replace(skyHdr,
+                            "pixout SkyHDRPS(v2f_hdr IN)\n{\n  pixout OUT;\n",
+                            "struct CryMT_CloudOutput\n{\n  float4 Color : COLOR0;\n#if D3D10\n  float4 Layer : COLOR1;\n#endif\n};\n\n"
+                            "CryMT_CloudOutput CryMT_SkyHDRPS(v2f_hdr IN)\n{\n  CryMT_CloudOutput OUT = (CryMT_CloudOutput)0;\n") &&
+                    Replace(skyHdr,
+                            "#ifndef %_RT_HDR_MODE\t\n",
+                            "#if D3D10\n"
+                            "  float4 cloudFrame = CryMT_CloudFrame(0.0);\n"
+                            "  [branch]\n"
+                            "  if (cloudFrame.w == 7492.0)\n"
+                            "  {\n"
+                            "    float mieDiffuse = pow(max(miePart_g2_1, 0.000001), -1.5);\n"
+                            "    float3 mieLobe = max(ColorMie.xyz * SkyDome_PartialMieInScatteringConst * max(miePhase - mieDiffuse, 0.0), 0.0);\n"
+                            "    float3 cloudAerialSky = max(Color.xyz - mieLobe, 0.0);\n"
+                            "    float3 cloudSky = max(cloudAerialSky, 0.0);\n"
+                            "    float cloudDaylight = max(cloudSky.r, max(cloudSky.g, cloudSky.b));\n"
+                            "#ifdef %CRYMT_VOLUMETRIC_CLOUDS\n"
+                            "    float4 cryMatP0 = float4(CloudCoverage, CloudBaseHeight, CloudThickness, CloudDensity);\n"
+                            "    float4 cryMatP1 = float4(CloudWindSpeed, CloudScale, CloudSteps, 1.0);\n"
+                            "    float4 cryMatP2 = float4(CloudLight, CloudAmbient, CloudTemporal, CloudRim);\n"
+                            "    bool cryHasMat = true;\n"
+                            "#else\n"
+                            "    float4 cryMatP0 = 0.0;\n"
+                            "    float4 cryMatP1 = 0.0;\n"
+                            "    float4 cryMatP2 = 0.0;\n"
+                            "    bool cryHasMat = false;\n"
+                            "#endif\n"
+                            "    Color.xyz = CryMT_RenderVolumetricClouds(Color.xyz, PS_WorldViewPos.xyz, skyDir,\n"
+                            "      normalize(SkyDome_SunDirection), cloudDaylight * float3(3.2, 3.1, 2.95), cloudSky * 1.32,\n"
+                            "      cloudAerialSky, cloudFrame, cryMatP0, cryMatP1, cryMatP2, cryHasMat, OUT.Layer);\n"
+                            "  }\n"
+                            "#endif\n"
+                            "#ifndef %_RT_HDR_MODE\t\n") &&
+                    Replace(skyHdr,
+                            "\tHDROutput( OUT, Color, 1 );\t\n",
+                            "\tpixout encoded;\n\tHDROutput( encoded, Color, 1 );\n\tOUT.Color = encoded.Color;\n") &&
+                    Replace(skyHdr,
+                            "    PixelShader = compile ps_Auto SkyHDRPS();\n",
+                            "    PixelShader = compile ps_Auto CryMT_SkyHDRPS();\n") &&
+                    // Stars occluded by clouds at night.
+                    Replace(stars,
+                            "struct g2f\n{\n  float4 Position  : POSITION;\n  float2 QuadPos   : TEXCOORD;\n  float4 Color     : COLOR;\n};\n",
+                            "#include \"CryMTCloudTransmission.cfi\"\n\n"
+                            "struct g2f\n{\n  float4 Position  : POSITION;\n  float2 QuadPos   : TEXCOORD;\n  float4 Color     : COLOR;\n  float4 CloudClip : TEXCOORD1;\n};\n") &&
+                    Replace(stars,
+                            "  \tOut.Color = In[0].Color;\n",
+                            "  \tOut.Color = In[0].Color;\n  \tOut.CloudClip = Out.Position;\n") &&
+                    Replace(stars,
+                            "\tHDROutput(OUT, float4(colFinal, scale), 1);\n",
+                            "#if D3D10\n"
+                            "\tfloat2 cloudUV = (IN.CloudClip.xy / IN.CloudClip.w) * float2(0.5, -0.5) + 0.5;\n"
+                            "\tfloat cloudOpacity = tex2Dlod(CryMT_CloudSkyMaskSampler, float4(cloudUV, 0, 0)).a;\n"
+                            "\tcolFinal *= CryMT_CloudTransmission(cloudOpacity);\n"
+                            "#endif\n"
+                            "\tHDROutput(OUT, float4(colFinal, scale), 1);\n") &&
+                    Replace(stars, "void StarsGS(", "void CryMT_CloudStarsGS(") &&
+                    Replace(stars, "pixout StarsPS(g2f IN)", "pixout CryMT_CloudStarsPS(g2f IN)") &&
+                    Replace(stars, "pixout StarsPS(v2f IN)", "pixout CryMT_CloudStarsPS(v2f IN)") &&
+                    Replace(stars, "GeometryShader = compile gs_4_0 StarsGS();", "GeometryShader = compile gs_4_0 CryMT_CloudStarsGS();") &&
+                    Replace(stars, "PixelShader = compile ps_Auto StarsPS();", "PixelShader = compile ps_Auto CryMT_CloudStarsPS();") &&
+                    // VolumetricFog.cfi: expose skyTransmission multiplier for the sun disk haze.
+                    Replace(volFog,
+                            "GetVolumetricFogColorSkyLightBased( in float3 worldPos, in float3 cameraToWorldPos, in float sceneDepth )\n",
+                            "CryMT_FogWithCloudTransmission( in float3 worldPos, in float3 cameraToWorldPos, in float sceneDepth, in float skyTransmission )\n") &&
+                    Replace(volFog,
+                            "slHazeColPartialMieInScatter * miePhase * saturate( ( sceneDepth - 1 ) * fog )",
+                            "slHazeColPartialMieInScatter * miePhase * (skyTransmission * saturate( ( sceneDepth - 1 ) * fog ))") &&
+                    Replace(volFog,
+                            "float4 \nGetVolumetricFogColorSkyLightBased( in float3 worldPos )\n",
+                            "float4\nGetVolumetricFogColorSkyLightBased( in float3 worldPos, in float3 cameraToWorldPos, in float sceneDepth )\n{\n"
+                            "  return CryMT_FogWithCloudTransmission(worldPos, cameraToWorldPos, sceneDepth, 1.0);\n}\n\n"
+                            "float4 \nGetVolumetricFogColorSkyLightBased( in float3 worldPos )\n") &&
+                    // PostEffects.cfx: attenuate vanilla SunShafts by cloud mask.
+                    Replace(postEffects,
+                            "pixout SunShaftsDisplayPS(vtxOut IN)\n",
+                            "#include \"CryMTCloudTransmission.cfi\"\n\npixout CryMT_CloudSunShaftsDisplayPS(vtxOut IN)\n") &&
+                    Replace(postEffects,
+                            "  OUT.Color =  cScreen + cSunShafts.xyzz * sunShaftsParams.y * sunColor * ( 1 - cScreen );\n",
+                            "  float4 finalGlow = cSunShafts.xyzz * sunShaftsParams.y * sunColor * (1 - cScreen);\n"
+                            "#if D3D10\n"
+                            "  float cloudOpacity = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC.xy, 0, 0)).a;\n"
+                            "  finalGlow.rgb *= CryMT_CloudTransmission(cloudOpacity);\n"
+                            "#endif\n"
+                            "  OUT.Color = cScreen + finalGlow;\n") &&
+                    Replace(postEffects,
+                            "PixelShader = compile ps_Auto SunShaftsDisplayPS();",
+                            "PixelShader = compile ps_Auto CryMT_CloudSunShaftsDisplayPS();") &&
+                    // The GI in the fog (kVFogDecl) + cloud solar disk attenuation (CryMT_FogWithCloudTransmission).
                     (!vfogShaders ||
                     (Replace(postProcess, "void FogPassCommon (in vert2fragFog IN, out half sceneDepth, out half4 localFogColor, out half3 worldPos, out half3 cameraToWorldPos)\n",
-                            std::string(kVFogDecl) + "void FogPassCommon (in vert2fragFog IN, out half sceneDepth, out half4 localFogColor, out half3 worldPos, out half3 cameraToWorldPos)\n") &&
+                            "#include \"CryMTCloudTransmission.cfi\"\n\n" + std::string(kVFogDecl) +
+                            "void FogPassCommon (in vert2fragFog IN, out half sceneDepth, out half4 localFogColor, out half3 worldPos, out half3 cameraToWorldPos, out float skyTransmission)\n") &&
+                    Replace(postProcess, "  localFogColor = GetVolumetricFogColor(worldPos, cameraToWorldPos, sceneDepth);\n",
+                            "  skyTransmission = 1.0;\n"
+                            "#if D3D10\n"
+                            "#if %_RT_SKYLIGHT_BASED_FOG\n"
+                            "  float cloudOpacity = tex2Dlod(CryMT_CloudSkyMaskSampler, float4(IN.baseTC.xy, 0, 0)).a;\n"
+                            "  skyTransmission = sceneDepth >= 0.999 ? CryMT_CloudTransmission(cloudOpacity) : 1.0;\n"
+                            "  localFogColor = CryMT_FogWithCloudTransmission(worldPos, cameraToWorldPos, sceneDepth, skyTransmission);\n"
+                            "#else\n"
+                            "  localFogColor = GetVolumetricFogColor(worldPos, cameraToWorldPos, sceneDepth);\n"
+                            "#endif\n"
+                            "#else\n"
+                            "  localFogColor = GetVolumetricFogColor(worldPos, cameraToWorldPos, sceneDepth);\n"
+                            "#endif\n") &&
                     Replace(postProcess, "pixout FogPassPS(vert2fragFog IN)\n", "pixout CryMT_FogPassPS(vert2fragFog IN)\n") &&
                     Replace(postProcess, "\tFogPassCommon(IN, sceneDepth, localFogColor, worldPos, cameraToWorldPos);\n\t\n\tlocalFogColor.a = 1.0 - localFogColor.a;\n",
-                            "\tFogPassCommon(IN, sceneDepth, localFogColor, worldPos, cameraToWorldPos);\n"
-                            "\tCryMT_VFog(IN.baseTC.xy, cameraToWorldPos, sceneDepth, localFogColor); // CryMT: the GI in the fog\n"
+                            "\tfloat skyTransmission = 1.0;\n"
+                            "\tFogPassCommon(IN, sceneDepth, localFogColor, worldPos, cameraToWorldPos, skyTransmission);\n"
+                            "\tCryMT_VFog(IN.baseTC.xy, cameraToWorldPos, sceneDepth, localFogColor, skyTransmission); // CryMT: GI + cloud disk in fog\n"
                             "\t\n\tlocalFogColor.a = 1.0 - localFogColor.a;\n") &&
                     Replace(postProcess, "    PixelShader = compile PROFILE_PS FogPassPS();\n", "    PixelShader = compile PROFILE_PS CryMT_FogPassPS();\n"))) &&
                     // The tone mapping to compare (kTonemapDecl): after the engine's curve, from the same exposed value.
@@ -8141,487 +8772,4 @@ std::wstring InstallGi()
                     Replace(modificator, "float _VTBending(inout float4 vPos, float4 BendInfo, inout float3 vNormal, inout float4 Color, float3 worldPos, float4 vBendDetailParams, float bendDetailBranchAmplitudeVal)",
                             "float _VTBending(inout float4 vPos, float4 BendInfo, inout float3 vNormal, inout float4 Color, float3 worldPos, float4 vBendDetailParams, float bendDetailBranchAmplitudeVal, float fTimeShift = 0)") &&
                     Replace(modificator, "  colorVariation = _DetailBending(worldPos, vPos, vNormal.xyz, vVertexInfo, vBendParams, vBendDetailParams);",
-                            "  colorVariation = _DetailBending(worldPos, vPos, vNormal.xyz, vVertexInfo, vBendParams, vBendDetailParams, fTimeShift);") &&
-                    Replace(modificator, "void _VTModify(inout float4 inPos, float3 vNorm, float4x4 InstMatrix, streamPos IN, bool bRelativeToCam, int nType)",
-                            "void _VTModify(inout float4 inPos, float3 vNorm, float4x4 InstMatrix, streamPos IN, bool bRelativeToCam, int nType, float fTimeShift = 0, float4 vBendBefore = float4(0, 0, 0, 0), bool bBendBefore = false)") &&
-                    // The instance's main bending as it was (the CPU's wave in PI_BendInfo moves it, not the shader's time).
-                    Replace(modificator, "    vBendingInfo  = BendInfo;\n  #endif\n #endif\n    float3 worldPos = float3(InstMatrix[0].w, InstMatrix[1].w, InstMatrix[2].w);\n",
-                            "    vBendingInfo  = BendInfo;\n  #endif\n    if (bBendBefore)\n      vBendingInfo = vBendBefore; // CryMT: the instance's bending 1/60 s before, from the CPU (motion vectors)\n #endif\n    float3 worldPos = float3(InstMatrix[0].w, InstMatrix[1].w, InstMatrix[2].w);\n") &&
-                    Replace(modificator, "    _VTBending(inPos, vBendingInfo, vNorm.xyz, vColor, worldPos, vBendDetailParams, bendDetailBranchAmplitudeVal);",
-                            "    _VTBending(inPos, vBendingInfo, vNorm.xyz, vColor, worldPos, vBendDetailParams, bendDetailBranchAmplitudeVal, fTimeShift);") &&
-                    Replace(modificator, "float4 _pos_Modificators(float4x4 VPMatrix, float4x4 InstMatrix, inout streamPos IN, bool bRelativeToCam=true, bool bPrevFrame=false)",
-                            "float4 _pos_Modificators(float4x4 VPMatrix, float4x4 InstMatrix, inout streamPos IN, bool bRelativeToCam=true, bool bPrevFrame=false, float fTimeShift=0, float4 vBendBefore=float4(0, 0, 0, 0), bool bBendBefore=false)") &&
-                    Replace(modificator, "   _VTModify(InPos, vNorm, InstMatrix, IN, bRelativeToCam, nType);",
-                            "   _VTModify(InPos, vNorm, InstMatrix, IN, bRelativeToCam, nType, fTimeShift, vBendBefore, bBendBefore);") &&
-                    Replace(modificator,
-                            "float4 _SkinningPrevPosition(float2x4 SkinQuatL[MAX_NUM_BONES_PER_GROUP], float4 BoneIndices, float4 Weights, inout float4 InPos)\n"
-                            "{\n"
-                            "#if %_RT_SKELETON_SSD\n"
-                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).zyxw;\n",
-                            "float4 _SkinningPrevPosition(float2x4 SkinQuatL[MAX_NUM_BONES_PER_GROUP], float4 BoneIndices, float4 Weights, inout float4 InPos)\n"
-                            "{\n"
-                            "#if %_RT_SKELETON_SSD\n"
-                            "#ifdef D3D10\n"
-                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).xyzw;\n"
-                            "  Weights.xz = Weights.zx;\n"
-                            "#else\n"
-                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).zyxw;\n"
-                            "#endif\n") &&
-                    Replace(modificator,
-                            "float4 _SkinningPrevPosition(float2x4 SkinQuatS[MAX_NUM_BONES_PER_GROUP], float4 BoneIndices, float4 Weights, float4 BoneSpace, inout float4 InPos)\n"
-                            "{\n"
-                            "#if %_RT_SKELETON_SSD\n"
-                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).zyxw;\n",
-                            "float4 _SkinningPrevPosition(float2x4 SkinQuatS[MAX_NUM_BONES_PER_GROUP], float4 BoneIndices, float4 Weights, float4 BoneSpace, inout float4 InPos)\n"
-                            "{\n"
-                            "#if %_RT_SKELETON_SSD\n"
-                            "#ifdef D3D10\n"
-                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).xyzw;\n"
-                            "  Weights.xz = Weights.zx;\n"
-                            "#else\n"
-                            "  int4 Indices = D3DCOLORtoUBYTE4( BoneIndices ).zyxw;\n"
-                            "#endif\n") &&
-                    Replace(modificator,
-                            "    //if( bPrevFrame == false )\n"
-                            "      _SkinningPositionTangent(_g_SkinQuat, IN.BlendIndices, IN.BlendWeights, IN.BoneSpace, InPos, IN.Tangent, IN.Binormal, IN.ObjToTangentSpace);    \n"
-                            "    //else      \n"
-                            "     // _SkinningPrevPosition(_g_SkinQuat, IN.BlendIndices, IN.BlendWeights, IN.BoneSpace, InPos);    \n",
-                            "    if( bPrevFrame == false )\n"
-                            "      _SkinningPositionTangent(_g_SkinQuat, IN.BlendIndices, IN.BlendWeights, IN.BoneSpace, InPos, IN.Tangent, IN.Binormal, IN.ObjToTangentSpace);    \n"
-                            "    else      \n"
-                            "      _SkinningPrevPosition(_g_SkinQuat, IN.BlendIndices, IN.BlendWeights, IN.BoneSpace, InPos);    \n") &&
-                    Replace(modificator, "float4 Pos_VS_Terrain(float fOffsetZ, float4x4 VPMatrix, inout streamPos IN, bool bSG=false)",
-                            std::string(kBendBefore) + "float4 Pos_VS_Terrain(float fOffsetZ, float4x4 VPMatrix, inout streamPos IN, bool bSG=false)") &&
-                    // Contact shadows in the sun's mask (not the terrain's variance pass).
-                    Replace(shadowMask, "  fInShadow = (1-fInShadow) * saturate(fFadeF); //TODO: remove saturate\n",
-                            "  fInShadow = (1-fInShadow) * saturate(fFadeF); //TODO: remove saturate\n  #if !%_RT_VARIANCE_SM\n    fInShadow = max(fInShadow, CryMT_ContactShadow(IN.WS_ViewVect, SceneDepth, IN.ScreenTC.xy, IN.WPos.xy)); // CryMT: contact shadows\n  #endif\n") &&
-                    // Shoreline/river dynamic object wetting in Illum.cfx (0..0.60m wave band, rocks & pilings; +1.2m pier deck stays dry).
-                    Replace(shadeLib, "  half3 cEnvironment;    // environment map\n",
-                            "  half3 cEnvironment;    // environment map\n  half2 crymtWet;        // CryMT: shoreline/river object wetting (dark, gloss)\n  half crymtPuddle;      // CryMT: rain puddle mask (0..1)\n") &&
-                    Replace(illum, "#include \"LightmapCommon.cfi\"\n",
-                            std::string("#include \"LightmapCommon.cfi\"\n") + kGiCoreDecl + kSssCoreDecl + kRainPuddleDecl) &&
-                    Replace(illum, "sampler2D diffuseMapSampler_Decal\n",
-                            std::string("#if !%DECAL && !%CHARACTER_DECAL\n") + kRiverWetDecl + kWaterFluidDecl + "#endif\nsampler2D diffuseMapSampler_Decal\n") &&
-                    Replace(illum, "  pPass.fAlpha = fAlpha;\n}\n",
-                            "#if D3D10 && !%DECAL && !%CHARACTER_DECAL\n"
-                            "  pPass.crymtWet = CryMT_ObjWetFactor(pPass.IN.vView.xyz, pPass.vNormal.xyz);\n"
-                            "  half crymtWetMax = max(pPass.crymtWet.x, pPass.crymtWet.y);\n"
-                            "  if (crymtWetMax > 0.005)\n"
-                            "  {\n"
-                            "    half crymtGlossLuma = dot(pPass.cGlossMap.rgb, half3(0.33, 0.34, 0.33));\n"
-                            "    half crymtPorosity = saturate(1.15 - crymtGlossLuma * 0.75) * saturate(1.0 - pPass.fSpecPow / 85.0);\n"
-                            "    half crymtDarkW = pPass.crymtWet.x;\n"
-                            "    half crymtGlossW = pPass.crymtWet.y;\n"
-                            "    half3 crymtWetDiff = pow(max(pPass.cDiffuseMap.rgb, half3(1e-4, 1e-4, 1e-4)), 1.0 + 0.45 * crymtDarkW * crymtPorosity);\n"
-                            "    pPass.cDiffuseMap.rgb = lerp(pPass.cDiffuseMap.rgb, crymtWetDiff * lerp(1.0, 0.56, crymtPorosity), crymtDarkW * 0.90);\n"
-                            "    pPass.fSpecPow = lerp(pPass.fSpecPow, max(pPass.fSpecPow, 58.0), crymtGlossW * 0.85);\n"
-                            "    pPass.cGlossMap.rgb = lerp(pPass.cGlossMap.rgb, max(pPass.cGlossMap.rgb, half3(0.38, 0.38, 0.38)), crymtGlossW * 0.70);\n"
-                            "    half crymtWFr = 0.04 + 0.96 * pow(1.0 - saturate(pPass.fNdotE), 4.5);\n"
-                            "    pPass.cEnvironment.rgb *= lerp(1.0, 1.0 + crymtWFr * 2.05, crymtGlossW);\n"
-                            "  }\n"
-                            "#if !%_RT_NEAREST && !%_RT_SKINNING\n"
-                            "  {\n"
-                            "    half cryPud = 0, cryRim = 0; half2 cryRipN = 0;\n"
-                            "    float cryPDist = length(pPass.IN.vView.xyz);\n"
-                            "    CryMT_EvalRainPuddle(vfViewPos.xyz + pPass.IN.vView.xyz, pPass.mTangentToWS[2], pPass.IN.screenProj, cryPDist, cryPud, cryRim, cryRipN);\n"
-                            "    if (cryRim > 0.005)\n"
-                            "    {\n"
-                            "      pPass.cDiffuseMap.rgb *= lerp(1.0, 0.62, cryRim * (1.0 - 0.25 * cryPud));\n"
-                            "      pPass.fSpecPow = lerp(pPass.fSpecPow, max(pPass.fSpecPow, 80.0), cryRim * 0.7);\n"
-                            "    }\n"
-                            "    if (cryPud > 0.005)\n"
-                            "    {\n"
-                            "      pPass.vNormal = normalize(lerp(pPass.vNormal, normalize(half3(cryRipN.xy, 1.0)), cryPud * 0.95));\n"
-                            "      pPass.fSpecPow = lerp(pPass.fSpecPow, 2400.0, cryPud);\n"
-                            "      pPass.cGlossMap.rgb = lerp(pPass.cGlossMap.rgb, half3(1, 1, 1), cryPud);\n"
-                            "      pPass.crymtPuddle = cryPud;\n"
-                            "    }\n"
-                            "  }\n"
-                            "#endif\n"
-                            "#endif\n"
-                            "  pPass.fAlpha = fAlpha;\n}\n") &&
-                    Replace(illum, "void frag_custom_end( inout fragPass pPass, inout half3 cFinal )\n{\n      \n}\n",
-                            "void frag_custom_end( inout fragPass pPass, inout half3 cFinal )\n{\n"
-                            "#if D3D10 && !%DECAL && !%CHARACTER_DECAL && %_RT_AMBIENT\n"
-                            "  if (pPass.crymtWet.y > 0.005)\n"
-                            "  {\n"
-                            "    half crymtWNdotV = saturate(dot(pPass.vView, pPass.vNormal));\n"
-                            "    half crymtWFres = 0.03 + 0.97 * pow(1.0 - crymtWNdotV, 4.5);\n"
-                            "    half crymtWUp = saturate(pPass.vNormal.z * 0.5 + 0.55);\n"
-                            "    half3 crymtWSky = min(g_PS_SkyColor.xyz, half3(1.1, 1.1, 1.1)) * (0.38 + 0.62 * (1.0 - pPass.cShadowOcclMap.x));\n"
-                            "    cFinal += crymtWSky * (crymtWFres * pPass.crymtWet.y * crymtWUp * 0.28);\n"
-                            "  }\n"
-                            "#endif\n"
-                            "}\n");
-    if (!ok)
-        return T(L"шейдеры игры не той версии, патч не применён", L"the game's shaders differ, patch not applied");
-    std::string dds(144, '\0');
-    const unsigned int header[] = {0x20534444, 124, 0x100F, 1, 4, 16, 0, 1};
-    memcpy(&dds[0], header, sizeof(header));
-    const unsigned int pf[] = {32, 0x41, 0, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000, 0x1000};
-    memcpy(&dds[76], pf, sizeof(pf));
-    const std::wstring pak = g_game + L"Game\\" + kPak;
-    // The frame texture's placeholder: 16x1, texels 0..14 zero (no jitter, no contact shadows, no previous frame for the
-    // water without CryMT), the last 5A5A5A5A (the mark).
-    std::string jitter(192, '\0');
-    const unsigned int jheader[] = {0x20534444, 124, 0x100F, 1, 16, 64, 0, 1};
-    memcpy(&jitter[0], jheader, sizeof(jheader));
-    memcpy(&jitter[76], pf, sizeof(pf));
-    memset(&jitter[188], 0x5A, 4);
-    // The foliage mask's placeholder: 2x1, the first texel zero, the second A5A5A5A5 (the mark).
-    std::string foliage(136, '\0');
-    const unsigned int fheader[] = {0x20534444, 124, 0x100F, 1, 2, 8, 0, 1};
-    memcpy(&foliage[0], fheader, sizeof(fheader));
-    memcpy(&foliage[76], pf, sizeof(pf));
-    memset(&foliage[132], 0xA5, 4);
-    // The particles' occlusion volume placeholder: 2x1, the first texel zero (cell size 0: no change), the second 3C3C3C3C.
-    std::string pvol = foliage;
-    memset(&pvol[132], 0x3C, 4);
-    // The Forward+ test's placeholder: 2x1, the first texel zero (off), the second 6B6B6B6B.
-    std::string fplus = foliage;
-    memset(&fplus[132], 0x6B, 4);
-    // The water reflection cube's placeholder: a 2x2 cube (A8R8G8B8, 6 faces), alpha 0 everywhere (the planar reflection
-    // stays); face 0's second texel 003D3D3D (the mark).
-    std::string waterEnv(128 + 6 * 16, '\0');
-    const unsigned int wheader[] = {0x20534444, 124, 0x100F, 2, 2, 8, 0, 1};
-    memcpy(&waterEnv[0], wheader, sizeof(wheader));
-    memcpy(&waterEnv[76], pf, sizeof(pf));
-    const unsigned int wcaps[] = {0x1008, 0xFE00}; // complex texture; cube map with all six faces
-    memcpy(&waterEnv[108], wcaps, sizeof(wcaps));
-    waterEnv[128 + 4] = waterEnv[128 + 5] = waterEnv[128 + 6] = 0x3D;
-    // The depth pyramid's placeholder (the water's SSR): 2x1, red zero in both texels in either byte order (no surface),
-    // the second texel 007C007C (the mark).
-    std::string hiz = foliage;
-    memset(&hiz[132], 0, 4);
-    hiz[133] = hiz[135] = 0x7C;
-    // The previous frame's scene for the water's SSR: 2x1, the first texel zero, the second 4E4E4E4E (the mark).
-    std::string ssrPrev = foliage;
-    memset(&ssrPrev[132], 0x4E, 4);
-    // The particle layer for the water's SSR: 2x1, the first texel zero, the second 4F4F4F4F (the mark).
-    std::string ssrPart = foliage;
-    memset(&ssrPart[132], 0x4F, 4);
-    // The blur pyramid's placeholder (the water's rough SSR): 2x1, the mark 50505050; zero alpha in the first texel: the
-    // water takes the sharp scene without it.
-    std::string ssrBlur = foliage;
-    memset(&ssrBlur[132], 0x50, 4);
-    // The screen-space shadows' placeholder: 2x1, the first texel zero (no shadow), the second 005C005C (the mark: its
-    // red is zero in either byte order, as fragLib reads the whole screen from it).
-    std::string sss = foliage;
-    memset(&sss[132], 0, 4);
-    sss[133] = sss[135] = 0x5C;
-    // The .pbr companion's placeholder (Illum, CryMT_PbrSampler): 2x1, the first texel zero (alpha 0: no companion), the
-    // second 53535353 (the mark); the back end binds a material's _ra.dds in its place.
-    std::string pbr = foliage;
-    memset(&pbr[132], 0x53, 4);
-    // The RGBA32F structured runtime flags/params placeholder (CryMT_ParamsTex): 2x1, first texel zero (active=0), second 59595959.
-    std::string params = foliage;
-    memset(&params[132], 0x59, 4);
-    // Pre-integrated skin LUT placeholder: 2x1, first texel zero, second 7A7A7A7A.
-    std::string skinLut = foliage;
-    memset(&skinLut[132], 0x7A, 4);
-    // The environment reflection's placeholder: a 4x4 cube (A8R8G8B8, 6 faces), black; face 0's second texel E7000000.
-    // The GI in the fog's placeholder: a 4x1x2 volume (A8R8G8B8), all zero (the engine's fog as it is).
-    std::string vfog(128 + 32, '\0');
-    const unsigned int vheader[] = {0x20534444, 124, 0x80100F, 1, 4, 16, 2, 1}; // + DDSD_DEPTH; depth 2
-    memcpy(&vfog[0], vheader, sizeof(vheader));
-    memcpy(&vfog[76], pf, sizeof(pf));
-    const unsigned int vcaps[] = {0x1008, 0x200000}; // complex texture; volume
-    memcpy(&vfog[108], vcaps, sizeof(vcaps));
-    // Its parameters' placeholder: 2x1, all zero (no mark: the engine's fog). The back end fills the slot by name.
-    std::string vfogParams = foliage;
-    memset(&vfogParams[132], 0, 4);
-    std::string env(128 + 6 * 64, '\0');
-    const unsigned int eheader[] = {0x20534444, 124, 0x100F, 4, 4, 16, 0, 1};
-    memcpy(&env[0], eheader, sizeof(eheader));
-    memcpy(&env[76], pf, sizeof(pf));
-    const unsigned int ecaps[] = {0x1008, 0xFE00}; // complex texture; cube map with all six faces
-    memcpy(&env[108], ecaps, sizeof(ecaps));
-    env[128 + 4 + 3] = static_cast<char>(0xE7);
-    std::string foamLog;
-    std::string foamLace = LoadCustomFoamDds(L"water_foam_lace.dds", foamLog, &MakeWaterFoamLaceDds);
-    std::string foamBubbles = LoadCustomFoamDds(L"water_foam_bubbles.dds", foamLog, &MakeWaterFoamBubblesDds);
-    WriteAll(g_dir + L"cache\\water_foam_lace.dds", foamLace);
-    WriteAll(g_dir + L"cache\\water_foam_bubbles.dds", foamBubbles);
-    WriteAll(g_dir + L"cache\\gi_install_log.txt", foamLog);
-    std::vector<std::pair<std::string, std::string>> fullEntries = {
-        {"Shaders/HWScripts/CryFX/fragLib.cfi", Crlf(frag)},
-        {"Shaders/HWScripts/CryFX/Terrain.cfx", Crlf(terrain)},
-        {"Shaders/HWScripts/CryFX/ShadowMaskGen.cfx", Crlf(shadowMask)},
-        {"Shaders/HWScripts/CryFX/CommonZPass.cfi", Crlf(zpass)},
-        {"Shaders/HWScripts/CryFX/Particles.cfi", Crlf(particles)},
-        {"Shaders/HWScripts/CryFX/Metal.cfx", Crlf(metal)},
-        {"Shaders/HWScripts/CryFX/Vegetation.cfx", Crlf(vegetation)},
-        {"Shaders/HWScripts/CryFX/Water.cfx", Crlf(water)},
-        {"Shaders/HWScripts/CryFX/WaterVols.cfx", Crlf(waterVols)},
-        {"Shaders/HWScripts/CryFX/Glass.cfx", Crlf(glass)},
-        {"Shaders/HWScripts/CryFX/FrozenLayerWip.cfx", Crlf(frozenLayer)},
-        {"Shaders/HWScripts/CryFX/Ice.cfx", Crlf(ice)},
-        {"Shaders/HWScripts/CryFX/ModificatorVT.cfi", Crlf(modificator)},
-        {"Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi", Crlf(motionBlur)},
-        {"Shaders/HWScripts/CryFX/PostProcess.cfx", Crlf(postProcess)},
-        {"Shaders/HWScripts/CryFX/HumanSkin.cfx", Crlf(skin)},
-        {"Shaders/HWScripts/CryFX/Eye.cfx", Crlf(eye)},
-        {"Shaders/HWScripts/CryFX/WaterSurface.cfx", Crlf(waterSurface)},
-        {"Shaders/HWScripts/CryFX/shadeLib.cfi", Crlf(shadeLib)},
-        {"Shaders/HWScripts/CryFX/Illum.cfx", Crlf(illum)},
-        {"Shaders/HWScripts/CryFX/Cloth.cfx", Crlf(cloth)},
-        {"Shaders/HWScripts/CryFX/WetLayer.cfx", Crlf(wet)},
-        {"Shaders/HWScripts/CryFX/CommonRainPass.cfi", Crlf(rainPass)},
-        {"Shaders/HWScripts/CryFX/AmbientOcclusion.cfx", Crlf(ao)},
-        {"Shaders/HWScripts/CryFX/FogVolume.cfx", Crlf(fogVol)},
-        {"Shaders/HWScripts/CryFX/WaterVolume.cfx", Crlf(waterVolume)},
-        {"Shaders/HWScripts/CryFX/CommonCausticsPass.cfi", Crlf(causticsPass)},
-        {"Textures/CryMT/vfog.dds", vfog},
-        {"Textures/CryMT/vfogp.dds", vfogParams},
-        {"Textures/CryMT/waterenv.dds", waterEnv},
-        {"Textures/CryMT/hiz.dds", hiz},
-        {"Textures/CryMT/ssrprev.dds", ssrPrev},
-        {"Textures/CryMT/ssrpart.dds", ssrPart},
-        {"Textures/CryMT/ssrblur.dds", ssrBlur},
-        {"Textures/CryMT/env.dds", env},
-        {"Textures/CryMT/gi.dds", dds},
-        {"Textures/CryMT/jitter.dds", jitter},
-        {"Textures/CryMT/foliage.dds", foliage},
-        {"Textures/CryMT/pvol.dds", pvol},
-        {"Textures/CryMT/fplus.dds", fplus},
-        {"Textures/CryMT/sss.dds", sss},
-        {"Textures/CryMT/pbr.dds", pbr},
-        {"Textures/CryMT/params.dds", params},
-        {"Textures/CryMT/skinlut.dds", skinLut},
-        {"Textures/CryMT/water_foam_lace.dds", foamLace},
-        {"Textures/CryMT/water_foam_bubbles.dds", foamBubbles}};
-    AppendCryMtSdkHeaders(fullEntries, true);
-    fullEntries.push_back({kCrymtPakManifestName, CrymtFormatPakManifest("full", CrymtHashPakEntries(fullEntries))});
-    if (!WriteStoredZip(pak, fullEntries))
-        return T(L"не удалось записать Game\\zzCryMT.pak", L"could not write Game\\zzCryMT.pak");
-    // The presets' paks (the user, 2026-11-18: the presets other than Full keep the game's own shaders); the loader
-    // (DbgHelpProxy PlacePak) puts the right one in Game\ at each start: CryMT\paks\zzCryMT.pak = this whole one (the GI,
-    // Full), zzCryMT_dlaa.pak = MT + DLAA's: the game's own sources with only what DLAA needs - the bias mask (the ocean,
-    // rivers' and lakes' surface, particles), the shadow mask's jitter, the exact object motion and the vegetation's
-    // bending motion (the motion blur pass, ModificatorVT and the z-prepass as in the whole pak: without the z-prepass's
-    // patch the bending motion and the bias mask were off). Vanilla, MT and MT + DX12 run without a pak.
-    std::string waterL = Lf(ReadAll(tmp + L"\\" + kWater)), waterVolsL = Lf(ReadAll(tmp + L"\\" + kWaterVols)),
-                glassL = Lf(ReadAll(tmp + L"\\" + kGlass)),
-                particlesL = Lf(ReadAll(tmp + L"\\" + kParticles)), shadowMaskL = Lf(ReadAll(tmp + L"\\" + kShadowMask));
-    const bool liteOk =
-        Replace(waterL, "pixout WaterPS(v2fWater IN)\n", "pixout CryMT_WaterCore(v2fWater IN)\n") &&
-        Replace(waterL, "//////////////////////////////// technique ////////////////\n\ntechnique Water\n",
-                std::string(kWaterMask) + "//////////////////////////////// technique ////////////////\n\ntechnique Water\n") &&
-        Replace(waterVolsL, "pixout WaterSurfacePS(v2fReflect IN)\n", "pixout CryMT_WaterVolCore(v2fReflect IN)\n") &&
-        Replace(waterVolsL, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
-                std::string(kWaterVolsMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
-        Replace(glassL,
-                "sampler2D envMapSamplerRefr\n"
-                "{\n"
-                "  Texture = $SceneTarget;\n"
-                "  MinFilter = POINT;\n"
-                "  MagFilter = POINT;\n"
-                "  MipFilter = POINT;  \n"
-                "  AddressU = Clamp;\n"
-                "  AddressV = Clamp;   \n"
-                "};\n",
-                std::string("sampler2D envMapSamplerRefr\n"
-                            "{\n"
-                            "  Texture = $SceneTarget;\n"
-                            "  MinFilter = POINT;\n"
-                            "  MagFilter = POINT;\n"
-                            "  MipFilter = POINT;  \n"
-                            "  AddressU = Clamp;\n"
-                            "  AddressV = Clamp;   \n"
-                            "};\n\n") + kGlassFrostedDecl) &&
-        Replace(glassL,
-                "#if %GRADIENT_COLORING\n\n"
-                "  float GradientMultiplier\n"
-                "  <      \n"
-                "    psregister = PS_REG_PM_5.x;\n"
-                "    string UIName = \"Gradient multiplier\";      \n"
-                "    string UIWidget = \"slider\";\n"
-                "    float UIMin = 0.0;\n"
-                "    float UIMax = 10.0;\n"
-                "    float UIStep = 0.001;\n"
-                "  > = 1.0;\n\n"
-                "#endif\n",
-                "#if %GRADIENT_COLORING\n\n"
-                "  float GradientMultiplier\n"
-                "  <      \n"
-                "    psregister = PS_REG_PM_5.x;\n"
-                "    string UIName = \"Gradient multiplier\";      \n"
-                "    string UIWidget = \"slider\";\n"
-                "    float UIMin = 0.0;\n"
-                "    float UIMax = 10.0;\n"
-                "    float UIStep = 0.001;\n"
-                "  > = 1.0;\n\n"
-                "#endif\n\n"
-                "#if %REFRACTION_MAP\n\n"
-                "  float FrostedAmount\n"
-                "  <\n"
-                "    psregister = PS_REG_PM_5.y;\n"
-                "    string UIHelp = \"Set amount of frosted refraction blur and translucent scattering\";\n"
-                "    string UIName = \"Frosted amount\";\n"
-                "    string UIWidget = \"slider\";\n"
-                "    float UIMin = 0.0;\n"
-                "    float UIMax = 1.0;\n"
-                "    float UIStep = 0.01;\n"
-                "  > = 0.0;\n\n"
-                "  float FrostedDepthRange\n"
-                "  <\n"
-                "    psregister = PS_REG_PM_5.z;\n"
-                "    string UIHelp = \"Set characteristic thickness in meters for frosted blur and absorption\";\n"
-                "    string UIName = \"Frosted depth range\";\n"
-                "    string UIWidget = \"slider\";\n"
-                "    float UIMin = 0.01;\n"
-                "    float UIMax = 2.0;\n"
-                "    float UIStep = 0.01;\n"
-                "  > = 0.15;\n\n"
-                "#endif\n") &&
-        Replace(glassL,
-                "  float2 refrNewst = (pPass.IN.screenProj.xy/pPass.IN.screenProj.w) + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl);\n"
-                "  \n"
-                "\tpPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst ).xyz;\n"
-                "                                \n"
-                "  // Apply tint\n"
-                "  pPass.pCustom.cRefraction *= saturate( pPass.cDiffuseMap.xyz + (1 - pPass.pCustom.fTintAmnt)) ;  ",
-                "  float2 cryBaseUV = pPass.IN.screenProj.xy / pPass.IN.screenProj.w;\n"
-                "  float2 refrNewst = clamp(cryBaseUV + (pPass.cBumpMap.xy * pPass.pCustom.fRefrBumpScl), 0.001, 0.999);\n"
-                "  float glassZ = pPass.IN.screenProj.w;\n"
-                "  float cryIsNearest = 0.0;\n"
-                "#if %_RT_NEAREST\n"
-                "  glassZ *= PS_NearFarClipDist.z;\n"
-                "  cryIsNearest = 1.0;\n"
-                "#endif\n"
-                "#if D3D10\n"
-                "  [branch] if (FrostedAmount > 0.001)\n"
-                "  {\n"
-                "    pPass.pCustom.cRefraction = CryMT_GlassFrosted(\n"
-                "        envMapSamplerRefr, sceneDepthSamplerAO_,\n"
-                "        cryBaseUV, refrNewst, glassZ, pPass.IN.screenProj.w, pPass.cBumpMap.xy,\n"
-                "        FrostedAmount, FrostedDepthRange, pPass.cDiffuseMap.xyz, pPass.pCustom.fTintAmnt,\n"
-                "        PS_ScreenSize.xy, PS_NearFarClipDist.yz, cryIsNearest);\n"
-                "  }\n"
-                "  else\n"
-                "#endif\n"
-                "  {\n"
-                "    float bgZ = tex2D(sceneDepthSamplerAO_, refrNewst).r * PS_NearFarClipDist.y;\n"
-                "    if (bgZ < glassZ)\n"
-                "      refrNewst = clamp(cryBaseUV, 0.001, 0.999);\n"
-                "    pPass.pCustom.cRefraction = tex2D(envMapSamplerRefr, refrNewst).xyz;\n"
-                "    pPass.pCustom.cRefraction *= saturate(pPass.cDiffuseMap.xyz + (1 - pPass.pCustom.fTintAmnt));\n"
-                "  }") &&
-        Replace(glassL,
-                "#elif %REFRACTION_MAP\n"
-                "  pPass.fAlpha *= 0.5;\n"
-                "#endif",
-                "#elif %REFRACTION_MAP\n"
-                "#if D3D10\n"
-                "  pPass.fAlpha *= lerp(0.5, 1.0, saturate(FrostedAmount));\n"
-                "#else\n"
-                "  pPass.fAlpha *= 0.5;\n"
-                "#endif\n"
-                "#endif") &&
-        Replace(glassL,
-                "  half3 cK = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * NdotLBackLight;               // 2 alu \n"
-                "  \n"
-                "  pPass.cDiffuseAcc.xyz += cDiffuse.xyz * cK.xyz;                                                   // 1 alu\n"
-                "  pPass.cSpecularAcc.xyz += cSpecular.xyz * cK.xyz;                                                 // 1 alu ",
-                "  half3 cKDiff = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * NdotLBackLight;\n"
-                "  half3 cKSpec = pLight.fOcclShadow * pLight.fFallOff * pLight.cFilter * saturate(pLight.fNdotL);\n"
-                "  pPass.cDiffuseAcc.xyz += cDiffuse.xyz * cKDiff.xyz;\n"
-                "  pPass.cSpecularAcc.xyz += cSpecular.xyz * cKSpec.xyz;") &&
-        Replace(glassL,
-                "  pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;  \n"
-                "}",
-                "#if %REFRACTION_MAP\n"
-                "#if D3D10\n"
-                "  [branch] if (FrostedAmount > 0.001)\n"
-                "  {\n"
-                "    half3 cryFrostedScatterTint = lerp(half3(1.0, 1.0, 1.0), saturate(pPass.cDiffuseMap.xyz), saturate(pPass.pCustom.fTintAmnt));\n"
-                "    pPass.pCustom.cRefraction.xyz += (cAmbient.xyz + pPass.cDiffuseAcc.xyz * 0.35) * cryFrostedScatterTint * (FrostedAmount * 0.35);\n"
-                "  }\n"
-                "#endif\n"
-                "#endif\n"
-                "  pPass.cAmbientAcc.xyz = pPass.pCustom.cRefraction.xyz;  \n"
-                "}") &&
-        Replace(glassL, "pixout GlassPS(vert2FragGeneral IN)\n", "pixout CryMT_GlassCore(vert2FragGeneral IN)\n") &&
-        Replace(glassL, "//////////////////////////////// technique ////////////////\n\ntechnique General\n",
-                std::string(kGlassMask) + "//////////////////////////////// technique ////////////////\n\ntechnique General\n") &&
-        Replace(particlesL, "pixout ParticlePS(v2f IN)\n", "pixout CryMT_ParticleCore(v2f IN)\n") &&
-        Replace(particlesL, "    PixelShader = compile ps_Auto ParticlePS() GeneralPS;    \n", "    PixelShader = compile ps_Auto CryMT_ParticlePS() GeneralPS;    \n") &&
-        Replace(particlesL, "    PixelShader = compile ps_Auto ParticlePS() GeneralPS; \n", "    PixelShader = compile ps_Auto CryMT_ParticlePS() GeneralPS; \n") &&
-        Replace(particlesL, "/////////////////////////////////\n// technique\n", std::string(kParticleMask) + "/////////////////////////////////\n// technique\n") &&
-        Replace(shadowMaskL, "float4 vBasisMagnitudes\t: PB_TempData[14];\n", std::string("float4 vBasisMagnitudes\t: PB_TempData[14];\n") + kJitterDecl) &&
-        Replace(shadowMaskL, "    P0 = CalcHomogeneousPos(SceneDepth, IN.WPos.xy);",
-                "    P0 = CalcHomogeneousPos(SceneDepth, IN.WPos.xy - CryMT_JitterPixels(IN.ScreenTC.xy)); // CryMT: the DLAA jitter");
-    const std::wstring paks = g_dir + L"paks";
-    CreateDirectoryW(paks.c_str(), nullptr);
-    std::vector<std::pair<std::string, std::string>> liteEntries = {
-        {"Shaders/HWScripts/CryFX/Water.cfx", Crlf(waterL)},
-        {"Shaders/HWScripts/CryFX/WaterVols.cfx", Crlf(waterVolsL)},
-        {"Shaders/HWScripts/CryFX/Glass.cfx", Crlf(glassL)},
-        {"Shaders/HWScripts/CryFX/Particles.cfi", Crlf(particlesL)},
-        {"Shaders/HWScripts/CryFX/ShadowMaskGen.cfx", Crlf(shadowMaskL)},
-        {"Shaders/HWScripts/CryFX/CommonZPass.cfi", Crlf(zpass)}, // the bending motion's VS, the bias mask's size (the foliage mask)
-        {"Shaders/HWScripts/CryFX/ModificatorVT.cfi", Crlf(modificator)},
-        {"Shaders/HWScripts/CryFX/CommonMotionBlurPass.cfi", Crlf(motionBlur)},
-        {"Textures/CryMT/jitter.dds", jitter},
-        {"Textures/CryMT/foliage.dds", foliage},
-        {"Textures/CryMT/sss.dds", sss}};
-    AppendCryMtSdkHeaders(liteEntries, false);
-    liteEntries.push_back({kCrymtPakManifestName, CrymtFormatPakManifest("dlaa", CrymtHashPakEntries(liteEntries))});
-    if (!liteOk || !WriteStoredZip(paks + L"\\zzCryMT_dlaa.pak", liteEntries))
-        DeleteFileW((paks + L"\\zzCryMT_dlaa.pak").c_str()); // the loader then gives DLAA the whole pak
-    std::vector<std::pair<std::string, std::string>> sdkEntries;
-    AppendCryMtSdkHeaders(sdkEntries, true);
-    if (!WriteStoredZip(paks + L"\\zzCryMT_sdk.pak", sdkEntries))
-        DeleteFileW((paks + L"\\zzCryMT_sdk.pak").c_str());
-    CopyFileW(pak.c_str(), (paks + L"\\" + kPak).c_str(), FALSE);
-    // Loose copies from earlier versions: -DEVMODE would read them before the pak.
-    DeleteFileW((g_game + L"Game\\" + kFragLib).c_str());
-    DeleteFileW((g_game + L"Game\\" + kTerrain).c_str());
-    DeleteFileW((g_game + L"Game\\" + kPlaceholder).c_str());
-    RemoveDirectoryW((g_game + L"Game\\Textures\\CryMT").c_str());
-    return {};
-}
-
-void RemoveGi(bool removePaksCache)
-{
-    if (removePaksCache)
-    {
-        // The presets' paks the loader takes from (DbgHelpProxy PlacePak).
-        DeleteFileW((g_dir + L"paks\\" + kPak).c_str());
-        DeleteFileW((g_dir + L"paks\\zzCryMT_dlaa.pak").c_str());
-        DeleteFileW((g_dir + L"paks\\zzCryMT_sdk.pak").c_str());
-    }
-    if (!Exists(g_game + L"Game\\" + kPlaceholder) && !Exists(g_game + L"Game\\" + kPak))
-        return;
-    DeleteFileW((g_game + L"Game\\" + kPak).c_str());
-    DeleteFileW((g_game + L"Game\\" + kFragLib).c_str());
-    DeleteFileW((g_game + L"Game\\" + kTerrain).c_str());
-    DeleteFileW((g_game + L"Game\\" + kPlaceholder).c_str());
-    RemoveDirectoryW((g_game + L"Game\\Textures\\CryMT").c_str());
-    const std::wstring backup = g_dir + L"cache\\usershaders_backup";
-    if (Exists(backup))
-        RestoreTree(UserShaders(), backup);
-}
-
-} // namespace
-
-std::wstring CryMTInstallGiShaders(const std::wstring& dir, const std::wstring& game, bool russian)
-{
-    std::lock_guard<std::mutex> lock(g_shaderMutex);
-    g_dir = dir;
-    g_game = game;
-    g_ru = russian;
-    g_patchFailed.clear();
-    const std::wstring err = InstallGi();
-    if (!err.empty() && !g_patchFailed.empty())
-        WriteAll(g_dir + L"cache\\gi_install_error.txt", g_patchFailed);
-    return err;
-}
-
-void CryMTRemoveGiShaders(const std::wstring& dir, const std::wstring& game, bool removePaksCache)
-{
-    std::lock_guard<std::mutex> lock(g_shaderMutex);
-    g_dir = dir;
-    g_game = game;
-    RemoveGi(removePaksCache);
-}
+... [truncated for diff preview]

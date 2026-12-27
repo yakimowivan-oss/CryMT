@@ -11,6 +11,8 @@ bool Dx12WaterReplacesPlanar();                 // ... the water's reflection is
 void Dx12EngineEnvCube(ID3D10Resource* cube);   // ... this one (null: none)
 void Dx12DumpEngineCube();                      // ... as one picture at the next present (logs\play\cube_*_envcube.bmp)
 void Dx12PipelinesForLevel(const char* folder); // ... a level load: its pipelines created ahead, new ones noted for it
+void Dx12SetCloudLevel(const char* folder);
+bool Dx12ShouldHideVanillaClouds();
 void Dx12VoxSnap(const char* name);             // D3D12Backend.cpp: the voxel grid to logs/play/voxsnap_<name>.bin
 void Dx12EngineEnvCubeFov(float tanHalf);       // ... its faces' field of view (tan of the half angle; 1 = 90 degrees)
 float g_envCubePos[3];

@@ -575,6 +575,34 @@ void ApplyGiCtlCommand(const char* name, float value)
         CryMTFillSyncSetMode(v), keepGi = true, activateGi = false;
     else if (_stricmp(name, "gpuopt") == 0) // Live native-res MatSSR tile early-outs: 0 baseline, 1 optimized
         g_giControl.gpuOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
+    else if (_stricmp(name, "clouds") == 0) // Volumetric clouds: 0 off, 1 auto (level/material), 2 manual (<0: env)
+        g_giControl.clouds = v < 0 ? -1 : std::min(std::max(v, 0), 2), keepGi = true;
+    else if (_stricmp(name, "cloudfull") == 0) // Full-frame clouds (no 1/4 checkerboard): 1/0 (<0: env)
+        g_giControl.cloudFull = v < 0 ? -1 : (v ? 1 : 0), keepGi = true;
+    else if (_stricmp(name, "cloudhide") == 0) // Hide vanilla CRECloud + DistanceClouds.cfx: 1/0 (<0: env)
+        g_giControl.cloudHideVanilla = v < 0 ? -1 : (v ? 1 : 0), keepGi = true;
+    else if (_stricmp(name, "cloudcov") == 0) // Cloud coverage 0..1 (or 1..100%), <0 resets to preset/material
+        g_giControl.cloudCoverage = value < 0.0f ? -1.0f : std::min(std::max(value > 1.0f ? value * 0.01f : value, 0.0f), 1.0f), keepGi = true;
+    else if (_stricmp(name, "cloudbase") == 0) // Cloud base height m (200..6000), <0 resets
+        g_giControl.cloudBase = value < 0.0f ? -1.0f : std::min(std::max(value, 200.0f), 6000.0f), keepGi = true;
+    else if (_stricmp(name, "cloudthick") == 0) // Cloud thickness m (200..7000), <0 resets
+        g_giControl.cloudThick = value < 0.0f ? -1.0f : std::min(std::max(value, 200.0f), 7000.0f), keepGi = true;
+    else if (_stricmp(name, "clouddens") == 0) // Cloud density/extinction per km (0..8), <0 resets
+        g_giControl.cloudDensity = value < 0.0f ? -1.0f : std::min(std::max(value, 0.0f), 8.0f), keepGi = true;
+    else if (_stricmp(name, "cloudlight") == 0) // Cloud sunlight multiplier (0..3), <0 resets
+        g_giControl.cloudLight = value < 0.0f ? -1.0f : std::min(std::max(value, 0.0f), 3.0f), keepGi = true;
+    else if (_stricmp(name, "cloudwind") == 0) // Cloud max wind speed m/s (0..80), <0 resets
+        g_giControl.cloudWind = value < 0.0f ? -1.0f : std::min(std::max(value, 0.0f), 80.0f), keepGi = true;
+    else if (_stricmp(name, "cloudreset") == 0) // Clear all manual cloud overrides back to auto preset/material
+    {
+        g_giControl.cloudCoverage = -1.0f;
+        g_giControl.cloudBase = -1.0f;
+        g_giControl.cloudThick = -1.0f;
+        g_giControl.cloudDensity = -1.0f;
+        g_giControl.cloudLight = -1.0f;
+        g_giControl.cloudWind = -1.0f;
+        keepGi = true;
+    }
     else if (_stricmp(name, "fpslimit") == 0) // Live frame limiter override for benchmarks (0 = uncapped, 10..1000 = cap)
     {
         g_fpsLimitAuto = false;

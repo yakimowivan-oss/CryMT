@@ -142,6 +142,15 @@ struct GiControl
     std::atomic<int> vfogHaze{-1};  // ... the near air's share of light taken, percent (0 none); -1 as CRYMT_VFOG_HAZE
     std::atomic<int> vfogSamples{-1}; // ... the sun's shadow samples per cell (1, 4, 8); -1 as CRYMT_VFOG_SAMPLES
     std::atomic<int> vfogVolumes{-1}; // local FogVolume volumetric GI & sun shadows (0 off, 1 on, 2 strong); -1 as CRYMT_VFOG_VOLUMES
+    std::atomic<int> clouds{-1};           // volumetric clouds: 0 off (vanilla), 1 auto (level/material), 2 manual; -1 as CRYMT_CLOUDS
+    std::atomic<int> cloudFull{-1};        // 1 full-frame (no 1/4 checkerboard), 0 1/4 temporal reprojection; -1 as CRYMT_CLOUDS_FULL
+    std::atomic<int> cloudHideVanilla{-1}; // hide stock CRECloud + DistanceClouds.cfx while active: 1 auto-hide, 0 keep; -1 as CRYMT_CLOUDS_HIDEVANILLA
+    std::atomic<float> cloudCoverage{-1.0f}; // manual override 0..1 (<0: preset / material)
+    std::atomic<float> cloudBase{-1.0f};     // manual base height m, 200..6000 (<0: preset / material)
+    std::atomic<float> cloudThick{-1.0f};    // manual thickness m, 200..7000 (<0: preset / material)
+    std::atomic<float> cloudDensity{-1.0f};  // manual extinction/km, 0..8 (<0: preset / material)
+    std::atomic<float> cloudLight{-1.0f};    // manual sunlight scale, 0..3 (<0: preset / material)
+    std::atomic<float> cloudWind{-1.0f};     // manual max wind speed m/s, 0..80 (<0: preset / material)
     std::atomic<int> ssms{-1};        // Screen Space Multiple Scattering (after OCASM/SSMS) 1 / 0; -1 as CRYMT_SSMS
     std::atomic<int> ssmsStrength{-1}; // ... strength, percent; -1 as CRYMT_SSMS_STRENGTH
     std::atomic<int> ssmsRadius{-1};   // ... blur radius blend, percent; -1 as CRYMT_SSMS_RADIUS

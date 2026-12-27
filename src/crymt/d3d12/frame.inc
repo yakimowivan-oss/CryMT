@@ -1208,6 +1208,10 @@
                 DropSunMap(s);
         GiCamera(info);
         m_giInScene = info->valid != 0;
+        if (info->reset || !info->valid)
+            m_cloudCameraValid = false;
+        if (info->reset)
+            m_cloudMaskFrame = ~0ull;
         // A frame whose GI pass did not run leaves its draws: dropped with the first camera of the next frame. Not at
         // every camera: the engine sets the main camera again within a frame (before the z-prepass, the general pass,
         // after the water), and that dropped the z-prepass draws recorded before it - CryMT's own z-prepass draws the

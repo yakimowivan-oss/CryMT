@@ -78,8 +78,8 @@ def check_fraglib_no_pcustom():
 
     # Collect C++ string constants (raw R"(...)" and adjacent "..." literals) named k*.
     consts = {}
-    for m in re.finditer(r'const\s+char\s*\*\s*(?:const\s+)?(k\w+)\s*=\s*R"\((.*?)\)";', src, re.S):
-        consts[m.group(1)] = m.group(2)
+    for m in re.finditer(r'const\s+char\s*\*\s*(?:const\s+)?(k\w+)\s*=\s*R"([A-Z0-9_]*)\((.*?)\)\2";', src, re.S):
+        consts[m.group(1)] = m.group(3)
 
     def read_call_end(text, open_paren):
         i = open_paren + 1
@@ -137,7 +137,7 @@ def check_fraglib_no_pcustom():
                     if pat.search(l):
                         print('     ' + l.strip()[:140])
                 bad += 1
-    for m in re.finditer(r'\bReplace\s*\(\s*(frag|glass|frozenLayer|ice)\s*,', src):
+    for m in re.finditer(r'\bReplace\s*\(\s*(frag|glass|frozenLayer|ice|skyHdr|stars|volFog|postEffects|postProcess)\s*,', src):
         target = m.group(1)
         end = read_call_end(src, m.start() + m.group(0).find('('))
         call = src[m.start():end]
@@ -155,8 +155,240 @@ def check_fraglib_no_pcustom():
                     if pat_defined.search(l):
                         print('     ' + l.strip()[:140])
                 bad += 1
+    for kname in ('kCloudTransmissionCfi', 'kVolumetricCloudsCfi', 'kSkyHdrCloudControls'):
+        if kname not in consts:
+            print(f'FAIL missing {kname} in Settings.cpp')
+            bad += 1
+            continue
+        depth = 0
+        for ln in consts[kname].splitlines():
+            s = re.sub(r'//.*', '', ln).strip()
+            if re.match(r'^#\s*(if|ifdef|ifndef)\b', s):
+                depth += 1
+            elif re.match(r'^#\s*endif\b', s):
+                depth -= 1
+                if depth < 0:
+                    print(f'FAIL negative #if depth in {kname}')
+                    bad += 1
+                    break
+        if depth != 0:
+            print(f'FAIL unbalanced #if/#endif ({depth}) in {kname}')
+            bad += 1
     if not bad:
-        print('ok   fragLib no pCustom. / no CryFX defined()')
+        print('ok   fragLib no pCustom. / no CryFX defined() / cloud #if balanced')
+    return bad
+
+def _extract_settings_raw(name):
+    src = open(os.path.join(SRC, 'settings', 'Settings.cpp'), encoding='utf-8').read()
+    m = re.search(r'const\s+char\s*\*\s*(?:const\s+)?' + re.escape(name) + r'\s*=\s*R"([A-Z0-9_]*)\((.*?)\n\)\1";', src, re.S)
+    if not m:
+        raise RuntimeError(f'Missing {name} in Settings.cpp')
+    return m.group(2) + '\n'
+
+def check_cloud_cryfx():
+    """Compiles the patched CryFX shaders for volumetric clouds (SkyHDR, Stars, PostProcess/Fog, PostEffects)."""
+    import zipfile
+    pak = r'D:\Games\Crysis\Game\Shaders.pak'
+    if not os.path.exists(pak):
+        print('skip cloud CryFX check (Shaders.pak not found)')
+        return 0
+    bad = 0
+    zf = zipfile.ZipFile(pak)
+    cloud_trans = _extract_settings_raw('kCloudTransmissionCfi')
+    cloud_cfi = _extract_settings_raw('kVolumetricCloudsCfi')
+    cloud_ctrls = _extract_settings_raw('kSkyHdrCloudControls')
+    vfog_decl = _extract_settings_raw('kVFogDecl')
+
+    def norm_cryfx(s):
+        s = s.replace('\r\n', '\n')
+        s = re.sub(r'%([A-Za-z_][A-Za-z_0-9]*)', r'FLAG_\1', s)
+        s = re.sub(r'(?s)sampler2D\s+(\w+)\s*=\s*sampler_state\s*\{.*?\};', r'sampler2D \1;', s)
+        s = re.sub(r'(?s)sampler3D\s+(\w+)\s*=\s*sampler_state\s*\{.*?\};', r'sampler3D \1;', s)
+        s = re.sub(r'(?s)sampler2D\s+(\w+)\s*\n?\s*\{\s*.*?\};', r'sampler2D \1;', s)
+        return s
+
+    preamble = """#define D3D10 1
+#define half float
+#define half2 float2
+#define half3 float3
+#define half4 float4
+#define PROFILE_PS ps_4_0
+float4 PS_WorldViewPos;
+float4 PS_NearFarClipDist;
+float4 vfViewPos;
+float4 vfParams;
+float3 vfFogColor;
+float3 slHazeColPartialRayleighInScatter;
+float3 slHazeColPartialMieInScatter;
+float3 slSunDirection;
+float3 slPhaseFunctionConstants;
+float4 miscCamFront;
+float4 g_PS_SunColor;
+float4 sunShaftsParams;
+struct pixout { float4 Color : SV_Target0; };
+void DebugOutput(out float4 c, float4 p) { c = p; }
+void HDROutput(out pixout o, float4 c, float d) { o.Color = c; }
+"""
+    tdir = tempfile.gettempdir()
+
+    # 1) SkyHDR (8 permutations)
+    sky = zf.read('Shaders/HWScripts/CryFX/SkyHDR.cfx').decode('latin-1').replace('\r\n', '\n')
+    sky = sky.replace(
+        'sampler2D moonSampler : register(s2);\n',
+        'sampler2D moonSampler : register(s2);\n\n#if D3D10\n#ifdef %CRYMT_VOLUMETRIC_CLOUDS\n' +
+        cloud_ctrls + '\n#endif\n' + cloud_cfi + '\n#endif\n', 1)
+    sky = sky.replace(
+        'pixout SkyHDRPS(v2f_hdr IN)\n{\n  pixout OUT;\n',
+        'struct CryMT_CloudOutput\n{\n  float4 Color : COLOR0;\n#if D3D10\n  float4 Layer : COLOR1;\n#endif\n};\n\n'
+        'CryMT_CloudOutput CryMT_SkyHDRPS(v2f_hdr IN)\n{\n  CryMT_CloudOutput OUT = (CryMT_CloudOutput)0;\n', 1)
+    sky = sky.replace(
+        '#ifndef %_RT_HDR_MODE\t\n',
+        '#if D3D10\n  float4 cloudFrame = CryMT_CloudFrame(0.0);\n  [branch]\n  if (cloudFrame.w == 7492.0)\n  {\n'
+        '    float mieDiffuse = pow(max(miePart_g2_1, 0.000001), -1.5);\n'
+        '    float3 mieLobe = max(ColorMie.xyz * SkyDome_PartialMieInScatteringConst * max(miePhase - mieDiffuse, 0.0), 0.0);\n'
+        '    float3 cloudAerialSky = max(Color.xyz - mieLobe, 0.0);\n'
+        '    float3 cloudSky = max(cloudAerialSky, 0.0);\n'
+        '    float cloudDaylight = max(cloudSky.r, max(cloudSky.g, cloudSky.b));\n'
+        '#ifdef %CRYMT_VOLUMETRIC_CLOUDS\n'
+        '    float4 cryMatP0 = float4(CloudCoverage, CloudBaseHeight, CloudThickness, CloudDensity);\n'
+        '    float4 cryMatP1 = float4(CloudWindSpeed, CloudScale, CloudSteps, 1.0);\n'
+        '    float4 cryMatP2 = float4(CloudLight, CloudAmbient, CloudTemporal, CloudRim);\n'
+        '    bool cryHasMat = true;\n#else\n'
+        '    float4 cryMatP0 = 0.0; float4 cryMatP1 = 0.0; float4 cryMatP2 = 0.0; bool cryHasMat = false;\n#endif\n'
+        '    Color.xyz = CryMT_RenderVolumetricClouds(Color.xyz, PS_WorldViewPos.xyz, skyDir,\n'
+        '      normalize(SkyDome_SunDirection), cloudDaylight * float3(3.2, 3.1, 2.95), cloudSky * 1.32,\n'
+        '      cloudAerialSky, cloudFrame, cryMatP0, cryMatP1, cryMatP2, cryHasMat, OUT.Layer);\n  }\n#endif\n#ifndef %_RT_HDR_MODE\t\n', 1)
+    sky = sky.replace('\tHDROutput( OUT, Color, 1 );\t\n', '\tpixout encoded;\n\tHDROutput( encoded, Color, 1 );\n\tOUT.Color = encoded.Color;\n', 1)
+    sky = sky[:sky.index('//=============================================================================')]
+    sky = re.sub(r'(?s)v2f_hdr\s+SkyHDRVS\(a2v IN\).*?\n\}\s*', '', sky)
+    sky = re.sub(r'(?m)^\s*#include "(Common|ModificatorVT)\.cfi"\s*$', '', sky)
+    sky = re.sub(r'(?s)float\s+Script\s*:\s*STANDARDSGLOBAL\s*<.*?>;', '', sky)
+    sky = re.sub(r'(?m)^float4\s+TFactor\s*:\s*PB_TFactor\s*;', '', sky)
+    sky = re.sub(r'(?s)(float\s+Cloud\w+)\s*<[^>]+>\s*=', r'\1 =', sky)
+    sky = sky.replace('float4 Color : COLOR0;', 'float4 Color : SV_Target0;').replace('float4 Layer : COLOR1;', 'float4 Layer : SV_Target1;')
+    sky = norm_cryfx(sky)
+    sky_path = os.path.join(tdir, 'crymt_check_skyhdr.hlsl')
+    open(sky_path, 'w', encoding='utf-8').write(preamble + '\n' + sky)
+    for en in (0, 1):
+        for hdr in (0, 1):
+            for bil in (0, 1):
+                asm_path = os.path.join(tdir, f'crymt_sky_{en}_{hdr}_{bil}.asm')
+                cmd = [FXC, '/nologo', '/T', 'ps_4_0', '/Gec', '/E', 'CryMT_SkyHDRPS', '/O3', '/Fo', os.devnull, '/Fc', asm_path]
+                if en: cmd += ['/D', 'FLAG_CRYMT_VOLUMETRIC_CLOUDS=1']
+                if hdr: cmd += ['/D', 'FLAG__RT_HDR_MODE=1']
+                if bil: cmd += ['/D', 'FLAG_BILINEAR_FP16=1']
+                cmd.append(sky_path)
+                r = subprocess.run(cmd, capture_output=True, text=True)
+                ok = r.returncode == 0
+                note = ''
+                if ok:
+                    asm = open(asm_path, encoding='utf-8').read()
+                    if re.search(r'(?m)^dcl_sampler s(?:[5-9]|1\d)\b', asm):
+                        ok = False; note = 'sampler > s4'
+                    elif not ('CryMT_CloudFrameSampler' in asm and 'CryMT_CloudHistorySampler' in asm and re.search(r'(?m)^dcl_output o1\b', asm) and re.search(r'(?m)^\s*loop\b', asm)):
+                        ok = False; note = 'missing cloud resource/o1/loop'
+                    elif bool(en) != ('CloudCoverage' in asm):
+                        ok = False; note = 'CloudCoverage mismatch'
+                print(('ok   ' if ok else 'FAIL ') + f'SkyHDR en={en} hdr={hdr} bil={bil}' + (f' ({note})' if note else ''))
+                if r.returncode != 0:
+                    for l in (r.stdout + r.stderr).splitlines()[:6]:
+                        print('     ' + l)
+                bad += not ok
+
+    # 2) Stars.cfx
+    stars = zf.read('Shaders/HWScripts/CryFX/Stars.cfx').decode('latin-1').replace('\r\n', '\n')
+    stars = stars.replace(
+        'struct g2f\n{\n  float4 Position  : POSITION;\n  float2 QuadPos   : TEXCOORD;\n  float4 Color     : COLOR;\n};\n',
+        cloud_trans + '\nstruct g2f\n{\n  float4 Position  : SV_Position;\n  float2 QuadPos   : TEXCOORD0;\n  float4 Color     : COLOR0;\n  float4 CloudClip : TEXCOORD1;\n};\n', 1)
+    stars = stars.replace('  \tOut.Color = In[0].Color;\n', '  \tOut.Color = In[0].Color;\n  \tOut.CloudClip = Out.Position;\n', 1)
+    stars = stars.replace(
+        '\tHDROutput(OUT, float4(colFinal, scale), 1);\n',
+        '#if D3D10\n\tfloat2 cloudUV = (IN.CloudClip.xy / IN.CloudClip.w) * float2(0.5, -0.5) + 0.5;\n'
+        '\tfloat cloudOpacity = tex2Dlod(CryMT_CloudSkyMaskSampler, float4(cloudUV, 0, 0)).a;\n'
+        '\tcolFinal *= CryMT_CloudTransmission(cloudOpacity);\n#endif\n\tHDROutput(OUT, float4(colFinal, scale), 1);\n', 1)
+    stars = stars.replace('void StarsGS(', 'void CryMT_CloudStarsGS(').replace('pixout StarsPS(', 'pixout CryMT_CloudStarsPS(')
+    stars = stars[:stars.index('\ntechnique Stars')]
+    stars = re.sub(r'(?m)^\s*#include "(Common|ModificatorVT)\.cfi"\s*$', '', stars)
+    stars = re.sub(r'(?s)float\s+Script\s*:\s*STANDARDSGLOBAL\s*<.*?>;', '', stars)
+    stars = stars.replace('float4 Position  : POSITION;\n  float4 Color     : COLOR;\n  float2 PSize     : TEXCOORD;',
+                          'float4 Position  : SV_Position;\n  float4 Color     : COLOR0;\n  float2 PSize     : TEXCOORD0;')
+    stars = norm_cryfx(stars)
+    stars_p = preamble + 'float4 _pos_Common(float4 p) { return p; }\nfloat4 GetInputColor(float4 c) { return c; }\n'
+    stars_path = os.path.join(tdir, 'crymt_check_stars.hlsl')
+    open(stars_path, 'w', encoding='utf-8').write(stars_p + stars)
+    for entry, tgt in (('CryMT_CloudStarsGS', 'gs_4_0'), ('CryMT_CloudStarsPS', 'ps_4_0')):
+        r = subprocess.run([FXC, '/nologo', '/T', tgt, '/Gec', '/E', entry, '/O3', '/Fo', os.devnull, stars_path], capture_output=True, text=True)
+        print(('ok   ' if r.returncode == 0 else 'FAIL ') + f'Stars {entry} ({tgt})')
+        if r.returncode != 0:
+            for l in (r.stdout + r.stderr).splitlines()[:6]:
+                print('     ' + l)
+            bad += 1
+
+    # 3) VolumetricFog.cfi + PostProcess FogPassPS (4 permutations)
+    vf = zf.read('Shaders/HWScripts/CryFX/VolumetricFog.cfi').decode('latin-1').replace('\r\n', '\n')
+    vf = vf.replace('GetVolumetricFogColorSkyLightBased( in float3 worldPos, in float3 cameraToWorldPos, in float sceneDepth )\n',
+                    'CryMT_FogWithCloudTransmission( in float3 worldPos, in float3 cameraToWorldPos, in float sceneDepth, in float skyTransmission )\n', 1)
+    vf = vf.replace('slHazeColPartialMieInScatter * miePhase * saturate( ( sceneDepth - 1 ) * fog )',
+                    'slHazeColPartialMieInScatter * miePhase * (skyTransmission * saturate( ( sceneDepth - 1 ) * fog ))', 1)
+    vf = vf.replace('float4 \nGetVolumetricFogColorSkyLightBased( in float3 worldPos )\n',
+                    'float4\nGetVolumetricFogColorSkyLightBased( in float3 worldPos, in float3 cameraToWorldPos, in float sceneDepth )\n{\n'
+                    '  return CryMT_FogWithCloudTransmission(worldPos, cameraToWorldPos, sceneDepth, 1.0);\n}\n\n'
+                    'float4 \nGetVolumetricFogColorSkyLightBased( in float3 worldPos )\n', 1)
+    vf = re.sub(r'(?m)^float[34]\s+(vfViewPos|vfParams|vfFogColor|slHazeCol\w+|slSunDirection|slPhaseFunctionConstants|miscCamFront)\s*:[^;]+;', '', vf)
+    pp = zf.read('Shaders/HWScripts/CryFX/PostProcess.cfx').decode('latin-1').replace('\r\n', '\n')
+    s0 = pp.index('void FogPassCommon (')
+    s1 = pp.index('float4 LightningPos;')
+    pp_fog = pp[s0:s1]
+    pp_fog = pp_fog.replace('void FogPassCommon (in vert2fragFog IN, out half sceneDepth, out half4 localFogColor, out half3 worldPos, out half3 cameraToWorldPos)\n',
+                            cloud_trans + '\n' + vfog_decl +
+                            'void FogPassCommon (in vert2fragFog IN, out half sceneDepth, out half4 localFogColor, out half3 worldPos, out half3 cameraToWorldPos, out float skyTransmission)\n', 1)
+    pp_fog = pp_fog.replace('  localFogColor = GetVolumetricFogColor(worldPos, cameraToWorldPos, sceneDepth);\n',
+                            '  skyTransmission = 1.0;\n#if D3D10\n#if %_RT_SKYLIGHT_BASED_FOG\n'
+                            '  float cloudOpacity = tex2Dlod(CryMT_CloudSkyMaskSampler, float4(IN.baseTC.xy, 0, 0)).a;\n'
+                            '  skyTransmission = sceneDepth >= 0.999 ? CryMT_CloudTransmission(cloudOpacity) : 1.0;\n'
+                            '  localFogColor = CryMT_FogWithCloudTransmission(worldPos, cameraToWorldPos, sceneDepth, skyTransmission);\n'
+                            '#else\n  localFogColor = GetVolumetricFogColor(worldPos, cameraToWorldPos, sceneDepth);\n#endif\n#else\n'
+                            '  localFogColor = GetVolumetricFogColor(worldPos, cameraToWorldPos, sceneDepth);\n#endif\n', 1)
+    pp_fog = pp_fog.replace('pixout FogPassPS(vert2fragFog IN)\n', 'pixout CryMT_FogPassPS(vert2fragFog IN)\n', 1)
+    pp_fog = pp_fog.replace('\tFogPassCommon(IN, sceneDepth, localFogColor, worldPos, cameraToWorldPos);\n\t\n\tlocalFogColor.a = 1.0 - localFogColor.a;\n',
+                            '\tfloat skyTransmission = 1.0;\n\tFogPassCommon(IN, sceneDepth, localFogColor, worldPos, cameraToWorldPos, skyTransmission);\n'
+                            '\tCryMT_VFog(IN.baseTC.xy, cameraToWorldPos, sceneDepth, localFogColor, skyTransmission);\n\t\n\tlocalFogColor.a = 1.0 - localFogColor.a;\n', 1)
+    fog_p = preamble + 'sampler2D zMap;\nstruct vert2fragFog { float4 HPosition : SV_Position; float4 baseTC : TEXCOORD0; float4 CamVec : TEXCOORD1; };\n'
+    fog_path = os.path.join(tdir, 'crymt_check_fogpass.hlsl')
+    open(fog_path, 'w', encoding='utf-8').write(fog_p + norm_cryfx(vf + '\n' + pp_fog))
+    for sky_fog in (0, 1):
+        for hdr in (0, 1):
+            cmd = [FXC, '/nologo', '/T', 'ps_4_0', '/Gec', '/E', 'CryMT_FogPassPS', '/O3', '/Fo', os.devnull]
+            if sky_fog: cmd += ['/D', 'FLAG__RT_SKYLIGHT_BASED_FOG=1']
+            if hdr: cmd += ['/D', 'FLAG__RT_HDR_MODE=1']
+            cmd.append(fog_path)
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            print(('ok   ' if r.returncode == 0 else 'FAIL ') + f'PostProcess CryMT_FogPassPS skyfog={sky_fog} hdr={hdr}')
+            if r.returncode != 0:
+                for l in (r.stdout + r.stderr).splitlines()[:6]:
+                    print('     ' + l)
+                bad += 1
+
+    # 4) PostEffects.cfx SunShaftsDisplayPS
+    pe = zf.read('Shaders/HWScripts/CryFX/PostEffects.cfx').decode('latin-1').replace('\r\n', '\n')
+    e0 = pe.index('float4 blendSoftLight(')
+    e1 = pe.index('////////////////// technique', e0)
+    pe_fn = pe[e0:e1]
+    pe_fn = pe_fn.replace('pixout SunShaftsDisplayPS(vtxOut IN)\n', cloud_trans + '\npixout CryMT_CloudSunShaftsDisplayPS(vtxOut IN)\n', 1)
+    pe_fn = pe_fn.replace(
+        '  OUT.Color =  cScreen + cSunShafts.xyzz * sunShaftsParams.y * sunColor * ( 1 - cScreen );\n',
+        '  float4 finalGlow = cSunShafts.xyzz * sunShaftsParams.y * sunColor * (1 - cScreen);\n'
+        '#if D3D10\n  float cloudOpacity = tex2Dlod(CryMT_CloudShaftMaskSampler, float4(IN.baseTC.xy, 0, 0)).a;\n'
+        '  finalGlow.rgb *= CryMT_CloudTransmission(cloudOpacity);\n#endif\n  OUT.Color = cScreen + finalGlow;\n', 1)
+    pe_p = preamble + 'sampler2D _tex0; sampler2D _tex1;\nstruct vtxOut { float4 HPosition : SV_Position; float4 baseTC : TEXCOORD0; };\n'
+    pe_path = os.path.join(tdir, 'crymt_check_posteffects.hlsl')
+    open(pe_path, 'w', encoding='utf-8').write(pe_p + norm_cryfx(pe_fn))
+    r = subprocess.run([FXC, '/nologo', '/T', 'ps_4_0', '/Gec', '/E', 'CryMT_CloudSunShaftsDisplayPS', '/O3', '/Fo', os.devnull, pe_path], capture_output=True, text=True)
+    print(('ok   ' if r.returncode == 0 else 'FAIL ') + 'PostEffects CryMT_CloudSunShaftsDisplayPS')
+    if r.returncode != 0:
+        for l in (r.stdout + r.stderr).splitlines()[:6]:
+            print('     ' + l)
+        bad += 1
     return bad
 
 def main():
@@ -169,6 +401,7 @@ def main():
     if args and args[0] == 'all':
         bad = sum(check(n, e, t) for n, (e, t) in ALL.items())
         bad += check_fraglib_no_pcustom()
+        bad += check_cloud_cryfx()
     else:
         bad = check(args[0], args[1:], target)
     sys.exit(1 if bad else 0)

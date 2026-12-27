@@ -130,7 +130,7 @@
         if (v != m_ps)
         {
             const auto env = [](const PS12* p) {
-                return p && (p->envCubeSlot >= 0 || p->env2DSlot >= 0 || p->envSamplerSlot >= 0 || p->envCubeSamplerSlot >= 0 ||
+                return p && (p->cloudFrameSlot >= 0 || p->cloudMaskSlot >= 0 || p->envCubeSlot >= 0 || p->env2DSlot >= 0 || p->envSamplerSlot >= 0 || p->envCubeSamplerSlot >= 0 ||
                              p->pbrSlot >= 0 || p->pbrEmisSlot >= 0 || p->skinLutSlot >= 0 || p->paramsSlot >= 0 ||
                              p->foamSlot >= 0 || p->foamSecSlot >= 0 || p->waterFluidSlot >= 0 || p->riverFluidSlot >= 0);
             };
@@ -687,6 +687,12 @@
 
     void AfterDraw()
     {
+        if (m_cloudDrawing)
+        {
+            m_cloudCameraValid = true;
+            m_cloudMaskFrame = m_frame;
+        }
+        EndCloudDraw();
         if (m_vs && m_vs->motionBlur && m_rtv[0])
         {
             m_ombTarget = static_cast<TextureCore*>(m_rtv[0]->info);

@@ -19,7 +19,7 @@ window.CRYMT = (function () {
         {id: 'aa', label: L('Сглаживание', 'Anti-aliasing')},
         {id: 'gi', label: L('Освещение (GI)', 'Lighting (GI)')},
         {id: 'water', label: L('Вода и реки', 'Water & rivers')},
-        {id: 'fog', label: L('Туман и частицы', 'Fog & particles')},
+        {id: 'fog', label: L('Небо, туман и частицы', 'Sky, fog & particles')},
         {id: 'pbr', label: L('PBR и отражения', 'PBR & reflections')},
         {id: 'ao', label: L('Затенение и тени', 'Occlusion & shadows')},
         {id: 'engine', label: L('Движок', 'Engine')},
@@ -207,7 +207,18 @@ window.CRYMT = (function () {
                  'Projects sun shadows from cliffs, trees, buildings and bridges onto ocean and river surfaces.'),
          affects: L('тени на воде', 'water shadows')},
 
-        // ---- fog & particles
+        // ---- sky, fog & particles
+        {id: 'clouds', section: 'fog', label: L('Объёмные облака', 'Volumetric clouds'), type: 'select', def: '0', personal: true, needs: 'gi', shaders: true, hotkey: L('Num/ ▸ Небо', 'Num/ ▸ Sky'),
+         choices: [{v: '0', label: L('Ваниль', 'Vanilla')}, {v: '1', label: L('Авто (объёмные)', 'Auto (volumetric)')}],
+         ini: ['Env', 'CRYMT_CLOUDS'], codec: pick({'0': null, '1': '1'}),
+         hint: L('Объёмные 3D-облака прямо внутри SkyHDR с авто-пресетами под атмосферу каждого уровня ванили и поддержкой настроек материала %CRYMT_VOLUMETRIC_CLOUDS в модах и Sandbox X. Ваниль: оригинальное небо Crysis.',
+                 'Volumetric 3D clouds inside SkyHDR with automatic per-level presets for stock Crysis and %CRYMT_VOLUMETRIC_CLOUDS material support for mods and Sandbox X. Vanilla: stock Crysis sky.'),
+         affects: L('небо, звёзды, солнечные лучи, отражения', 'sky, stars, sun shafts, reflections'), cost: L('≈ 0.3–0.7 мс', '≈ 0.3–0.7 ms'), ms: v => (v === '1' ? 0.5 : 0)},
+        {id: 'cloudFull', section: 'fog', label: L('Облака в полном кадре', 'Full-frame clouds'), type: 'toggle', def: false, needs: 'clouds', expert: true, hotkey: L('Num/ ▸ Небо', 'Num/ ▸ Sky'),
+         ini: ['Env', 'CRYMT_CLOUDS_FULL'], codec: defOff,
+         hint: L('Отключает 1/4 шахматную репроекцию и считает объёмные облака каждый кадр целиком (убирает лёгкую гребёнку при ураганном ветре под DLAA, но дороже по GPU).',
+                 'Disables 1/4 checkerboard reprojection and marches volumetric clouds at full resolution every frame (avoids edge stepping in strong wind under DLAA at higher GPU cost).'),
+         affects: L('чёткость быстрых облаков', 'fast cloud edge clarity')},
         {id: 'vfogVolumes', section: 'fog', label: L('Объёмный туман', 'Volumetric fog'), type: 'select', def: '1', personal: true, needs: 'gi',
          choices: [{v: '0', label: L('Выкл', 'Off')}, {v: '1', label: L('Вкл', 'On')}],
          ini: ['Env', 'CRYMT_VFOG_VOLUMES'], codec: zeroOff,
@@ -409,7 +420,7 @@ window.CRYMT = (function () {
 
     const KEY_INFO = {
         'Num /': L('Открывает или скрывает панель CryMT в углу экрана (при включённом NumLock).', 'Toggles the CryMT in-game panel in the corner (keep NumLock on).'),
-        'Num 7': L('Переключает на предыдущую вкладку панели (GI, AO, Воксели, Отражения, PBR, Вода, Движок, Время).', 'Switches to the previous panel tab (GI, AO, Voxels, Reflections, PBR, Water, Engine, Time).'),
+        'Num 7': L('Переключает на предыдущую вкладку панели (GI, AO, Воксели, Отражения, PBR, Вода, Движок, Небо).', 'Switches to the previous panel tab (GI, AO, Voxels, Reflections, PBR, Water, Engine, Sky).'),
         'Num 9': L('Переключает на следующую вкладку панели.', 'Switches to the next panel tab.'),
         'Num 8': L('Перемещает курсор на строку вверх (при удержании повторяется).', 'Moves selection up (repeats when held).'),
         'Num 2': L('Перемещает курсор на строку вниз (при удержании повторяется).', 'Moves selection down (repeats when held).'),

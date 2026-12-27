@@ -506,6 +506,7 @@
         c[22] = hazeDensity;
         c[23] = hazeReach;
         c[24] = sunStr;
+        c[25] = CloudSunTransmission();
 
         Require(depthInfo, kSrvState);
         Require(&m_globalFogRays, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

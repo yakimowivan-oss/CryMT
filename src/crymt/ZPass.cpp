@@ -4230,6 +4230,29 @@ void MotionBlurStats(char* text, size_t size)
              g_mbLastF.load(std::memory_order_relaxed));
 }
 
+bool ReadSceneWind(float (&wind)[2])
+{
+    static const bool supported = [] {
+        const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"Cry3DEngine.dll"));
+        if (!base)
+            return false;
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        return nt->OptionalHeader.ImageBase == base;
+    }();
+    HMODULE engineModule = nullptr;
+    if (!supported ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(ce2::k3DEngineGlobal), &engineModule))
+        return false;
+    const auto engine = *reinterpret_cast<const uintptr_t*>(ce2::k3DEngineGlobal);
+    if (!engine || *reinterpret_cast<const uintptr_t*>(engine) != ce2::k3DEngineVtable)
+        return false;
+    constexpr uintptr_t kSceneWindOffset = 0x7C; // C3DEngine::m_vWindSpeed (identical in 6156 and Wars 6729)
+    memcpy(wind, reinterpret_cast<const void*>(engine + kSceneWindOffset), sizeof(wind));
+    return std::isfinite(wind[0]) && std::isfinite(wind[1]);
+}
+
 void OnEngineLoaded()
 {
     InstallProcHooks();

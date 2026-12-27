@@ -984,6 +984,10 @@ public:
     UINT fogOffset[6] = {};
     bool shadowMask = false;    // the patched ShadowMaskGen's (CryMT_JitterSampler): draws into the screen's shadow mask ...
     bool sunMask = false;       // ... with shadowMask: its sun's passes (CryMT_SSSSampler; the terrain's: varianceMapSampler0), not a lamp's
+    int cloudFrameSlot = -1, cloudHistorySlot = -1, cloudMaskSlot = -1;
+    bool cloudMaskPost = false;
+    bool isDistanceClouds = false; // DistanceClouds.cfx (ShadeColorFromSun + AlphaSaturation)
+    bool cloudMaterialFlag = false; // SkyHDR permutation with %CRYMT_VOLUMETRIC_CLOUDS (CloudCoverage CB var)
     int vfogSlot = -1;      // the patched fog pass's CryMT_VFogSampler texture slot (RunVfog's volume goes there)
     int fogVolSlot = -1;    // the patched FogVolume shader's CryMT_FogVolSampler texture slot (RunVfog's local volume)
     int globalFogRaysSlot = -1; // half-res global fog solar visibility (CryMT_GlobalFogRaysSampler)
@@ -1126,6 +1130,16 @@ public:
                 shadowMask = true;
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && (strcmp(b.Name, "CryMT_SSSSampler") == 0 || strcmp(b.Name, "varianceMapSampler0") == 0))
                 sunMask = true;
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name)
+            {
+                if (strcmp(b.Name, "CryMT_CloudFrameSampler") == 0) cloudFrameSlot = static_cast<int>(b.BindPoint);
+                if (strcmp(b.Name, "CryMT_CloudHistorySampler") == 0) cloudHistorySlot = static_cast<int>(b.BindPoint);
+                if (strcmp(b.Name, "CryMT_CloudSkyMaskSampler") == 0 || strcmp(b.Name, "CryMT_CloudShaftMaskSampler") == 0)
+                {
+                    cloudMaskSlot = static_cast<int>(b.BindPoint);
+                    cloudMaskPost = strcmp(b.Name, "CryMT_CloudShaftMaskSampler") == 0;
+                }
+            }
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_VFogSampler") == 0)
                 vfogSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_FogVolSampler") == 0)
@@ -1300,6 +1314,7 @@ public:
             "invObjSpaceMatrix", "eyePosInOS", "eyePosInOSx2", "eyePosInWS", "cameraFrontVector", "PS_NearFarClipDist",
             "globalDensity", "heightFallOffBasePoint", "heightFallOffDirScaled"};
         bool hasFogDensity = false, hasFogPlane = false, hasShallowWaterLevel = false;
+        bool hasShadeColorFromSun = false, hasAlphaSaturation = false, hasCloudCoverage = false;
         for (UINT i = 0; i < d.ConstantBuffers; i++)
             if (ID3D10ShaderReflectionConstantBuffer* cb = r->GetConstantBufferByIndex(i))
             {
@@ -1325,6 +1340,13 @@ public:
                             hasFogPlane = true;
                         else if (strcmp(vd.Name, "cFogColorShallowWaterLevel") == 0)
                             hasShallowWaterLevel = true;
+                        // CryFX packs scalar PS_REG_PM_* params into combined vector names (e.g. __0Attenuation__1StepSize__2AlphaSaturation__3SunColorMultiplier).
+                        if (strstr(vd.Name, "ShadeColorFromSun") != nullptr)
+                            hasShadeColorFromSun = true;
+                        if (strstr(vd.Name, "AlphaSaturation") != nullptr)
+                            hasAlphaSaturation = true;
+                        if (strstr(vd.Name, "CloudCoverage") != nullptr)
+                            hasCloudCoverage = true;
                         if (slot >= 0)
                         {
                             for (int k = 0; k < 6; k++)
@@ -1352,6 +1374,8 @@ public:
                 }
             }
         waterVolInto = (waterShadowSlot >= 0) && hasFogDensity && !hasFogPlane && !hasShallowWaterLevel;
+        isDistanceClouds = std::is_same_v<I, ID3D10PixelShader> && hasShadeColorFromSun && hasAlphaSaturation;
+        cloudMaterialFlag = std::is_same_v<I, ID3D10PixelShader> && hasCloudCoverage;
         r->Release();
     }
 };

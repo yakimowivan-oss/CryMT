@@ -638,9 +638,10 @@ ID3D12PipelineState* Device::Pso(bool indexed)
             p.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_RED;
         }
     }
-    else if (numRtv >= 2 && k.rtv[0] == DXGI_FORMAT_R16G16B16A16_FLOAT && k.rtv[1] == DXGI_FORMAT_R16G16B16A16_FLOAT && m_vs->motionBlur)
+    else if (numRtv >= 2 && k.rtv[0] == DXGI_FORMAT_R16G16B16A16_FLOAT && k.rtv[1] == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+             (m_vs->motionBlur || (m_ps && m_ps->cloudFrameSlot >= 0)))
     {
-        // Exact object motion (BindObjectMotion) beside the motion blur target: written as it is.
+        // Both exact object motion and the SkyHDR history need an unblended second target.
         r.blend.IndependentBlendEnable = TRUE;
         r.blend.RenderTarget[1] = r.blend.RenderTarget[0];
         r.blend.RenderTarget[1].BlendEnable = FALSE;
@@ -782,11 +783,15 @@ ID3D12PipelineState* Device::Pso(bool indexed)
 // A submission while applying (a ring ran out) starts a new list with nothing set, so applying starts over.
 bool Device::Apply(bool indexed)
 {
+    EndCloudDraw(); // also covers a previous draw skipped by a pending pipeline
     for (int attempt = 0; attempt < 3; attempt++)
     {
         const uint64_t serial = g_mainSerial;
         if (!ApplyOnce(indexed))
+        {
+            EndCloudDraw();
             return false;
+        }
         if (serial == g_mainSerial)
             return true;
     }
@@ -1053,6 +1058,11 @@ bool Device::ApplyOnce(bool indexed)
         m_stats.skippedDraws++;
         return false;
     }
+    if (m_ps && m_ps->isDistanceClouds && ShouldHideVanillaClouds())
+    {
+        m_cloudDistSkipped++;
+        return false;
+    }
     uint8_t wantOpticOm = 0, wantOpticDepth = 0;
     const bool opticSep = OpticSepActive();
     const bool opticZPass1P = opticSep && m_dsv && m_dsv->info && !m_dsv->info->buffer &&
@@ -1178,7 +1188,7 @@ bool Device::ApplyOnce(bool indexed)
         m_rtv[0]->samples == 1)
         BindObjectMotion();
     // Water and particles (the patched pixel shaders write DLSS's bias mask in SV_Target1) into the scene's colour.
-    if (wantOpticOm != 1 && wantOpticOm != 4 && wantOpticOm != 3 && m_ps && m_ps->writesTarget1 && (!m_ps->writesTarget2 || m_ps->particleLayer) && !(m_vs && m_vs->motionBlur) && m_rtv[0] && !m_rtv[1] &&
+    if (wantOpticOm != 1 && wantOpticOm != 4 && wantOpticOm != 3 && m_ps && m_ps->cloudFrameSlot < 0 && m_ps->writesTarget1 && (!m_ps->writesTarget2 || m_ps->particleLayer) && !(m_vs && m_vs->motionBlur) && m_rtv[0] && !m_rtv[1] &&
         m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT && m_rtv[0]->samples == 1 && m_foliageW &&
         static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_foliageW && static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH)
         BindBiasMask();
@@ -1236,6 +1246,8 @@ bool Device::ApplyOnce(bool indexed)
             }
         }
     }
+    if (!m_cloudDrawing && HasCloudViews())
+        BeginCloudDraw();
     if (m_glowList && m_rtv[0])
     {
         m_glowTarget = m_rtv[0]->info;
@@ -1870,6 +1882,12 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     if (s == kPS && m_ps && m_ps->waterShadowSlot >= 0 && m_waterShadowFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
         m_rtv[0]->info == m_waterShadowTarget && m_waterShadow.res && !isBoundOutput(&m_waterShadow))
         Require(&m_waterShadow, kSrvState);
+    const bool cloudViews = s == kPS && HasCloudViews();
+    if (cloudViews)
+    {
+        if (m_cloudRead) Require(m_cloudRead->info, kSrvState);
+        if (m_cloudParamSrvNow) Require(m_cloudParamSrvNow->info, kSrvState);
+    }
     const int wfSlot = s == kPS && m_ps ? m_ps->waterFluidSlot : (s == kVS && m_vs ? m_vs->waterFluidSlot : -1);
     if (wfSlot >= 0)
     {
@@ -2056,6 +2074,10 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             }
             if (s == kPS && m_ps)
             {
+                if (cloudViews)
+                    for (int slot : {m_ps->cloudFrameSlot, m_ps->cloudHistorySlot, m_ps->cloudMaskSlot})
+                        if (static_cast<UINT>(slot) < kTableSrvs)
+                            src[slot] = CloudDescriptor(slot, src[slot]);
                 if (static_cast<UINT>(m_ps->postParamSlot) < kTableSrvs)
                     src[m_ps->postParamSlot] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
                 if (m_ps->postParamSlot >= 0 && m_ps->baseMapSlot >= 0 && m_ps->baseMapSlot != m_ps->postParamSlot &&
@@ -2226,6 +2248,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     fillBound(i, v);
                 else
                     src[i] = g_nullSrv;
+                if (cloudViews)
+                    src[i] = CloudDescriptor(static_cast<int>(i), src[i]);
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->postParamSlot)
                     src[i] = m_postParamSrv.ptr ? m_postParamSrv : g_nullSrv;
                 if (s == kPS && m_ps && m_ps->postParamSlot >= 0 && m_ps->baseMapSlot >= 0 && m_ps->baseMapSlot != m_ps->postParamSlot &&

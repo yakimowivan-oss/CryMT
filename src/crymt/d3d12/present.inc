@@ -736,6 +736,7 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
     if (g_statsResetAsked.exchange(false))
     {
         m_stats = Stats{};
+        m_cloudDraws = m_cloudCubeDraws = m_cloudDistSkipped = 0;
         std::fill(m_passTicks.begin(), m_passTicks.end(), 0);
         m_passStampsDropped = 0;
         memset(g_renames, 0, sizeof(g_renames));

@@ -2222,6 +2222,7 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         if (g_mode == 2)
         {
             PatchVtableSlot(k3DEngineVtable, 7, reinterpret_cast<uintptr_t*>(&g_origLoadLevel), reinterpret_cast<const void*>(&HookLoadLevel));
+            PatchVtableSlot(k3DEngineVtable, 8, reinterpret_cast<uintptr_t*>(&g_origInitLevelForEditor), reinterpret_cast<const void*>(&HookInitLevelForEditor));
             PatchVtableSlot(k3DEngineVtable, 9, reinterpret_cast<uintptr_t*>(&g_origUnloadLevel), reinterpret_cast<const void*>(&HookUnloadLevel));
             PatchVtableSlot(k3DEngineVtable, 10, reinterpret_cast<uintptr_t*>(&g_origPostLoadLevel), reinterpret_cast<const void*>(&HookPostLoadLevel));
             const auto* slots = reinterpret_cast<const uintptr_t*>(k3DEngineVtable);

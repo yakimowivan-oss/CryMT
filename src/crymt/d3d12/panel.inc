@@ -65,7 +65,7 @@
     static const char* PanelTabName(int t)
     {
         static const char* const names[kPanelTabs] = {"GI|GI", "AO|AO", "Воксели|Voxels", "Отражения|Reflections",
-                                                      "PBR|PBR", "Вода|Water", "Движок|Engine", "Время|Time"};
+                                                      "PBR|PBR", "Вода|Water", "Движок|Engine", "Небо|Sky"};
         return names[t];
     }
     static bool EnvDefaultOn() { return EnvModeBase() == 1; }
@@ -116,6 +116,9 @@
     }
     static const std::vector<PanelItem>& PanelItems()
     {
+        static const char* const cloudModeNames[] = {"ВЫКЛ (ВАНИЛЬ)|OFF (VANILLA)", "АВТО (УРОВЕНЬ / МОД)|AUTO (LEVEL / MOD)", "РУЧНОЙ|MANUAL"};
+        static const char* const cloudReprojNames[] = {"1/4 КАДРА (БЫСТРО)|1/4 FRAME (FAST)", "ПОЛНЫЙ КАДР|FULL FRAME"};
+        static const char* const cloudVanillaNames[] = {"ОСТАВИТЬ|KEEP", "АВТО-СКРЫТИЕ|AUTO-HIDE"};
         static const char* const fullOpacity[] = {"КАК В ИГРЕ (БЛЕДНЕЮТ)|AS THE GAME (PALE)", "ИСПРАВЛЕНО|FIXED"};
         static const char* const onOff[] = {"ВЫКЛ|OFF", "ВКЛ|ON"};
         static const char* const glowAaModes[] = {"ВЫКЛ|OFF", "ТЕМПОРАЛЬНЫЙ (КЛАМП)|TEMPORAL (CLAMPED)", "ПРОСТРАНСТВЕННЫЙ (БЕЗ ШЛЕЙФОВ)|SPATIAL (NO TRAILS)"};
@@ -857,7 +860,64 @@
             // A second DLSS with another model on the right half (each half its own history; DLAA's cost twice).
             {6, "Сравнить модели (слева/справа)|Compare models (left/right)", 0, 6, 1, true, dlssCompare, 0, nullptr,
              [] { return g_giControl.dlssCompare + 1; }, [] { return 0; }, [](int v) { g_giControl.dlssCompare = v - 1; }, true, nullptr, true},
-            // Time (Tab 7)
+            // Sky & Time (Tab 7)
+            {7, "Объёмные облака|Volumetric clouds", 0, 2, 1, true, cloudModeNames, 0, nullptr,
+             [] { return CloudsMode(); }, [] { return 0; },
+             [](int v) { g_giControl.clouds = v; }, true, nullptr},
+            {7, "Репроекция облаков|Cloud reprojection", 0, 1, 1, true, cloudReprojNames, 0, nullptr,
+             [] { return CloudFullFrame() ? 1 : 0; }, [] { return 0; },
+             [](int v) { g_giControl.cloudFull = v; }, true, nullptr},
+            {7, "Ванильные облака|Vanilla clouds", 0, 1, 1, true, cloudVanillaNames, 0, nullptr,
+             [] { return CloudHideVanillaEnabled() ? 1 : 0; }, [] { return 1; },
+             [](int v) { g_giControl.cloudHideVanilla = v; }, true, nullptr},
+            {7, "Покрытие облаками|Cloud coverage", 0, 50, 1, false, nullptr, 2.0f, "%.0f %%",
+             [] { return std::clamp(static_cast<int>(lroundf(EffectiveCloudParams().coverage * 50.0f)), 0, 50); },
+             [] { return std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).coverage * 50.0f)), 0, 50); },
+             [](int v) {
+                 const int def = std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).coverage * 50.0f)), 0, 50);
+                 g_giControl.cloudCoverage = (v == def) ? -1.0f : (v * 0.02f);
+                 if (v != def && CloudsMode() == 0) g_giControl.clouds = 1;
+             }, true, nullptr},
+            {7, "Высота базы|Cloud base height", 4, 120, 1, false, nullptr, 50.0f, "%.0f m",
+             [] { return std::clamp(static_cast<int>(lroundf(EffectiveCloudParams().baseHeight / 50.0f)), 4, 120); },
+             [] { return std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).baseHeight / 50.0f)), 4, 120); },
+             [](int v) {
+                 const int def = std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).baseHeight / 50.0f)), 4, 120);
+                 g_giControl.cloudBase = (v == def) ? -1.0f : (v * 50.0f);
+                 if (v != def && CloudsMode() == 0) g_giControl.clouds = 1;
+             }, true, nullptr},
+            {7, "Толщина слоя|Cloud thickness", 4, 140, 2, false, nullptr, 50.0f, "%.0f m",
+             [] { return std::clamp(static_cast<int>(lroundf(EffectiveCloudParams().thickness / 50.0f)), 4, 140); },
+             [] { return std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).thickness / 50.0f)), 4, 140); },
+             [](int v) {
+                 const int def = std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).thickness / 50.0f)), 4, 140);
+                 g_giControl.cloudThick = (v == def) ? -1.0f : (v * 50.0f);
+                 if (v != def && CloudsMode() == 0) g_giControl.clouds = 1;
+             }, true, nullptr},
+            {7, "Плотность облаков|Cloud density", 0, 80, 2, false, nullptr, 0.1f, "%.1f",
+             [] { return std::clamp(static_cast<int>(lroundf(EffectiveCloudParams().density * 10.0f)), 0, 80); },
+             [] { return std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).density * 10.0f)), 0, 80); },
+             [](int v) {
+                 const int def = std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).density * 10.0f)), 0, 80);
+                 g_giControl.cloudDensity = (v == def) ? -1.0f : (v * 0.1f);
+                 if (v != def && CloudsMode() == 0) g_giControl.clouds = 1;
+             }, true, nullptr},
+            {7, "Свет солнца в облаках|Cloud sunlight", 0, 30, 1, false, nullptr, 0.1f, "%.2f",
+             [] { return std::clamp(static_cast<int>(lroundf(EffectiveCloudParams().light * 10.0f)), 0, 30); },
+             [] { return std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).light * 10.0f)), 0, 30); },
+             [](int v) {
+                 const int def = std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).light * 10.0f)), 0, 30);
+                 g_giControl.cloudLight = (v == def) ? -1.0f : (v * 0.1f);
+                 if (v != def && CloudsMode() == 0) g_giControl.clouds = 1;
+             }, true, nullptr},
+            {7, "Скорость ветра облаков|Cloud wind speed", 0, 80, 2, false, nullptr, 1.0f, "%.0f m/s",
+             [] { return std::clamp(static_cast<int>(lroundf(EffectiveCloudParams().windSpeed)), 0, 80); },
+             [] { return std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).windSpeed)), 0, 80); },
+             [](int v) {
+                 const int def = std::clamp(static_cast<int>(lroundf(CloudPresetForLevel(GetCloudLevelName().c_str()).windSpeed)), 0, 80);
+                 g_giControl.cloudWind = (v == def) ? -1.0f : static_cast<float>(v);
+                 if (v != def && CloudsMode() == 0) g_giControl.clouds = 1;
+             }, true, nullptr},
             {7, "Время суток|Time of day", 0, 47, 2, true, nullptr, 0, nullptr,
              [] { const float t = g_giControl.timeOfDay; return t < 0 ? 0 : static_cast<int>(lroundf(t * 2.0f)) % 48; },
              [] { return static_cast<int>(lroundf(g_giControl.startTime * 2.0f)) % 48; },
@@ -980,6 +1040,13 @@
             notes.push_back(ru ? "дальние каскады теней перерисовываются реже" : "far shadow cascades redrawn less often");
         if (tab == 7)
         {
+            const std::string lvl = GetCloudLevelName();
+            const CloudPreset cp = CloudPresetForLevel(lvl.c_str());
+            char cbuf[128];
+            snprintf(cbuf, sizeof(cbuf), ru ? "Пресет уровня '%s': %s" : "Level preset '%s': %s",
+                     lvl.empty() ? "default" : lvl.c_str(),
+                     !cp.enabled ? (ru ? "выкл" : "off") : (ru ? "вкл" : "on"));
+            notes.push_back(cbuf);
             const int start = static_cast<int>(g_giControl.startTime * 60.0f + 0.5f) % (24 * 60);
             char buf[96];
             snprintf(buf, sizeof(buf), ru ? "Num5 на времени: %02d:%02d" : "Num5 on the time: %02d:%02d", start / 60, start % 60);

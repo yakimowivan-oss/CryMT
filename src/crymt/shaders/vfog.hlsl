@@ -365,7 +365,7 @@ cbuffer GlobalFogRayCB : register(b4)
   float4 gFog;       // level vfParams
   float4 gProj;      // xy 1/proj._11, 1/proj._22; zw shiftU, shiftV
   float4 gParams;    // x farZ, y reach (128 m), z hazeDensity, w hazeReach
-  float4 gSunParams; // x vfogSun strength
+  float4 gSunParams; // x vfogSun strength, y world cloud sun transmission (1.0 when clouds off)
 };
 
 [numthreads(8, 8, 1)]
@@ -407,6 +407,7 @@ void globalFogRays(uint3 id : SV_DispatchThreadID)
     float tMid = lerp(t0, t1, jitter);
     float sh = SunShadow(dir * tMid);
     sh = (sh < 0.0) ? 1.0 : lerp(1.0, saturate(sh), gSunParams.x);
+    sh *= gSunParams.y;
     tauEnginePrev = max(FogExponentP(dir * t1, gFog), tauEnginePrev);
     float tau1 = max(tauEnginePrev + gParams.z * HazeDepth(t1, gParams.w), tauPrev);
     float dtau = tau1 - tauPrev;
