@@ -600,7 +600,7 @@
              [] { return GiBase().skinPbr ? 1 : 0; }, [](int v) { g_giControl.skinPbr = v; }, true, nullptr},
             {4, "Просвечивание кожи (SSS)|Skin translucency (SSS)", 0, 200, 25, false, nullptr, 1.0f, "%.0f%%",
              [] { return std::min(std::max(g_giControl.skinTrans.load(), 0), 200); },
-             [] { return 0; }, [](int v) { g_giControl.skinTrans = v; }, true, nullptr},
+             [] { return 50; }, [](int v) { g_giControl.skinTrans = v; }, true, nullptr},
             {4, "PBR: свечение (.pbr)|PBR: emissive (.pbr)", 0, 1, 1, true, onOff, 0, nullptr,
              [] { return PbrEmisOn() ? 1 : 0; }, [] { return PbrFilesOn() && PbrEmisBase() ? 1 : 0; },
              [](int v) { g_giControl.pbrEmis = v; }, true, nullptr},
