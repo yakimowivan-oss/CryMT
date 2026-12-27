@@ -548,6 +548,20 @@ ID3D12PipelineState* Device::Pso(bool indexed)
         samples = 1;
         quality = 0;
     }
+    else if (m_opticOmMode == 4)
+    {
+        numRtv = 5;
+        k.rtv[0] = m_optic1pColor.format;
+        k.rtv[1] = DXGI_FORMAT_UNKNOWN;
+        k.rtv[2] = DXGI_FORMAT_UNKNOWN;
+        k.rtv[3] = m_optic1pRefl[0].format;
+        k.rtv[4] = m_optic1pRefl[1].format;
+        for (UINT i = 5; i < 8; i++)
+            k.rtv[i] = DXGI_FORMAT_UNKNOWN;
+        k.dsv = m_optic1pDsvFmt;
+        samples = 1;
+        quality = 0;
+    }
     k.numRtv = static_cast<uint8_t>(numRtv);
     k.samples = static_cast<uint8_t>(samples);
     k.quality = static_cast<uint8_t>(quality);
@@ -1124,9 +1138,20 @@ bool Device::ApplyOnce(bool indexed)
                 RunOptic1pLighting();
                 PassNameEnd();
             }
+            const bool want1pRefl = m_ps && m_ps->reflOut && MatSsrMode() > 0 && (m_ps->wetLayer || !isBlended);
+            if (want1pRefl)
+                ClearOptic1pReflIfNeeded(opticRt);
             if (m_optic1pColor.res && m_optic1pDepth.res)
             {
-                wantOpticOm = 1;
+                if (want1pRefl && m_optic1pRefl[0].res && m_optic1pRefl[1].res)
+                {
+                    wantOpticOm = 4;
+                    m_optic1pReflHasDrawsFrame = m_frame;
+                }
+                else
+                {
+                    wantOpticOm = 1;
+                }
                 wantOpticDepth = isTransp1P ? 2 : 1;
                 m_optic1pHasDrawsFrame = m_frame;
                 m_optic1pRedirDraws++;
@@ -1153,21 +1178,21 @@ bool Device::ApplyOnce(bool indexed)
         m_rtv[0]->samples == 1)
         BindObjectMotion();
     // Water and particles (the patched pixel shaders write DLSS's bias mask in SV_Target1) into the scene's colour.
-    if (wantOpticOm != 1 && wantOpticOm != 3 && m_ps && m_ps->writesTarget1 && (!m_ps->writesTarget2 || m_ps->particleLayer) && !(m_vs && m_vs->motionBlur) && m_rtv[0] && !m_rtv[1] &&
+    if (wantOpticOm != 1 && wantOpticOm != 4 && wantOpticOm != 3 && m_ps && m_ps->writesTarget1 && (!m_ps->writesTarget2 || m_ps->particleLayer) && !(m_vs && m_vs->motionBlur) && m_rtv[0] && !m_rtv[1] &&
         m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT && m_rtv[0]->samples == 1 && m_foliageW &&
         static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_foliageW && static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH)
         BindBiasMask();
     // The particles' layer for the water's SSR (SV_Target2) beside the bias mask.
-    if (wantOpticOm != 1 && wantOpticOm != 3 && m_ps && m_ps->particleLayer && m_biasRtv && m_rtv[1] == m_biasRtv && !m_rtv[2])
+    if (wantOpticOm != 1 && wantOpticOm != 4 && wantOpticOm != 3 && m_ps && m_ps->particleLayer && m_biasRtv && m_rtv[1] == m_biasRtv && !m_rtv[2])
         BindParticleLayer();
     // The materials' reflection targets (their SSR, SV_Target3 and 4) beside the scene's colour, for opaque draws;
     // any other draw: off again.
-    if (wantOpticOm != 1 && wantOpticOm != 3 && m_ps && m_ps->reflOut && !m_engineCubePass && m_rtv[0] && !m_rtv[1] && !m_rtv[2] && m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+    if (wantOpticOm != 1 && wantOpticOm != 4 && wantOpticOm != 3 && m_ps && m_ps->reflOut && !m_engineCubePass && m_rtv[0] && !m_rtv[1] && !m_rtv[2] && m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
         m_rtv[0]->samples == 1 && m_foliageW && static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_foliageW &&
         static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH && (m_ps->wetLayer || !(m_blend && m_blend->d12.RenderTarget[0].BlendEnable)) &&
         MatSsrMode() > 0)
         BindReflTargets();
-    else if (wantOpticOm == 1 || wantOpticOm == 3)
+    else if (wantOpticOm == 1 || wantOpticOm == 4 || wantOpticOm == 3)
     {
         UnbindReflTargets();
     }
@@ -1254,7 +1279,7 @@ bool Device::ApplyOnce(bool indexed)
                     {
                         char buf[128];
                         snprintf(buf, sizeof(buf), " first1P(vpMaxD=%.2f,blend=%d,ps=%016llx,redir=%d)",
-                                 vpMaxD, isBlended ? 1 : 0, static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0), wantOpticOm == 1 ? 1 : 0);
+                                 vpMaxD, isBlended ? 1 : 0, static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0), (wantOpticOm == 1 || wantOpticOm == 4) ? 1 : 0);
                         m_opticTrace += buf;
                     }
                 }
@@ -1307,7 +1332,7 @@ bool Device::ApplyOnce(bool indexed)
     }
     if (m_opticDepthMode != m_opticDepthApplied)
         m_psoDirty = true;
-    const bool wantOptic1pLit = (wantOpticOm == 1 || wantOpticOm == 2) && m_optic1pLitFrame == m_frame &&
+    const bool wantOptic1pLit = (wantOpticOm == 1 || wantOpticOm == 2 || wantOpticOm == 4) && m_optic1pLitFrame == m_frame &&
                                 m_optic1pGi.res && m_optic1pShadow.res && m_optic1pSss.res;
     if (wantOptic1pLit != m_optic1pLitApplied)
         m_stage[kPS].srvDirty = true;
@@ -1376,6 +1401,20 @@ bool Device::ApplyOnce(bool indexed)
         if (m_omDirty)
         {
             m_list->OMSetRenderTargets(0, nullptr, FALSE, &m_optic1pDepthDsv);
+            m_omDirty = false;
+        }
+    }
+    else if (m_opticOmMode == 4)
+    {
+        numRtv = 5;
+        Require(&m_optic1pColor, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        Require(&m_optic1pRefl[0], D3D12_RESOURCE_STATE_RENDER_TARGET);
+        Require(&m_optic1pRefl[1], D3D12_RESOURCE_STATE_RENDER_TARGET);
+        Require(&m_optic1pDepth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (m_omDirty)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv[5] = {m_optic1pColorRtv, m_nullRtv, m_nullRtv, m_optic1pReflRtv[0], m_optic1pReflRtv[1]};
+            m_list->OMSetRenderTargets(5, rtv, FALSE, &m_optic1pDepthDsv);
             m_omDirty = false;
         }
     }
@@ -1920,7 +1959,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                           !isBoundOutput(&m_opticWorldTex);
     if (opticSub)
         Require(&m_opticWorldTex, kSrvState);
-    const bool optic1pLit = s == kPS && (m_opticOmMode == 1 || m_opticOmMode == 2) &&
+    const bool optic1pLit = s == kPS && (m_opticOmMode == 1 || m_opticOmMode == 2 || m_opticOmMode == 4) &&
                             m_optic1pLitFrame == m_frame && m_optic1pGi.res && m_optic1pShadow.res && m_optic1pSss.res;
     if (optic1pLit)
     {

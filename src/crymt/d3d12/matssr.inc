@@ -734,15 +734,29 @@
     // Before the scene's fog pass (m_rtv[0]: the scene's colour): the depth pyramid if the water has not made it yet, the
     // blurred previous scene, then the full-screen pass added onto the scene. nearestOnly: the late pass for the
     // materials drawn after it (the first-person weapon and hands), their pixels only.
-    void RunMatSsr(bool nearestOnly = false, bool late = false)
+    void RunMatSsr(bool nearestOnly = false, bool late = false,
+                   Rtv12* sceneOverride = nullptr,
+                   TextureCore* reflOverride0 = nullptr, TextureCore* reflOverride1 = nullptr,
+                   D3D12_CPU_DESCRIPTOR_HANDLE reflSrv0 = {}, D3D12_CPU_DESCRIPTOR_HANDLE reflSrv1 = {})
     {
         UnbindReflTargets(); // read now
-        Rtv12* scene = m_rtv[0];
-        if (!scene || !m_reflSrv[0] || !m_reflSrv[1] || !m_ssrPrevOn || !m_ssrPrevRes || !m_ssrPrevSrv.ptr || !m_jitterCpu.ptr || !EnvEngineOn() ||
+        Rtv12* scene = sceneOverride ? sceneOverride : m_rtv[0];
+        const bool useOpticRefl = reflOverride0 && reflOverride1 && reflSrv0.ptr && reflSrv1.ptr;
+        if (useOpticRefl)
+        {
+            if (!m_reflTex[0] && (m_reflW != reflOverride0->width || m_reflH != reflOverride0->height))
+            {
+                m_reflW = reflOverride0->width;
+                m_reflH = reflOverride0->height;
+            }
+            if (m_reflW != reflOverride0->width || m_reflH != reflOverride0->height)
+                return;
+        }
+        if (!scene || (!useOpticRefl && (!m_reflSrv[0] || !m_reflSrv[1])) || !m_ssrPrevOn || !m_ssrPrevRes || !m_ssrPrevSrv.ptr || !m_jitterCpu.ptr || !EnvEngineOn() ||
             !m_ldrCubeReady || !m_ldrCubeSrv.ptr)
         {
             m_stats.matSsrSkipped++;
-            if (!scene || !m_reflSrv[0] || !m_reflSrv[1])
+            if (!scene || (!useOpticRefl && (!m_reflSrv[0] || !m_reflSrv[1])))
                 m_stats.matSsrSkipNoRefl++;
             else if (!m_ssrPrevOn || !m_ssrPrevSrv.ptr || !m_jitterCpu.ptr)
                 m_stats.matSsrSkipNoPrev++;
@@ -767,6 +781,7 @@
         const bool blur = m_ssrBlurFrame == m_frame && m_ssrBlurSrv.ptr;
         const bool smooth = MatSsrSmooth() != 0;
         const bool giOk = Gi().on && m_giRunFrame == m_frame && m_giCpu.ptr != 0;
+        const bool useOpticGi = useOpticRefl && m_optic1pLitFrame == m_frame && m_optic1pGi.res && m_optic1pGiSrv.ptr;
         const bool camGiOk = giOk && m_giCam != nullptr;
         const bool conesOk = giOk && m_voxValid && Gi().voxelMix > 0 && Gi().voxelMix < 4 && m_vox[0] && m_voxDir[0] && m_voxL1[0];
         const bool voxSpecOn = conesOk && MatSsrVoxel() != 0 && m_matSsrCs[3] != nullptr && m_ssrVox.res != nullptr;
@@ -849,10 +864,10 @@
         {
             const bool isVox = (pass == 4);
             const D3D12_CPU_DESCRIPTOR_HANDLE base[18] = {
-                m_reflSrv[0]->cpu, m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv,
+                useOpticRefl ? reflSrv0 : m_reflSrv[0]->cpu, useOpticRefl ? reflSrv1 : m_reflSrv[1]->cpu, m_hizSrv, m_jitterCpu, m_ssrPrevSrv, m_ldrCubeSrv,
                 blur ? m_ssrBlurSrv : m_ssrPrevSrv,
                 pass == 0 ? g_nullSrv : (pass == 3 || isVox) ? finalSrv : pass == 2 ? resolvedSrv : m_ssrHitSrv[0],
-                giOk ? m_giCpu : g_nullSrv, poolSrv,
+                useOpticGi ? m_optic1pGiSrv : (giOk ? m_giCpu : g_nullSrv), poolSrv,
                 (pass >= 1) ? m_ssrDistSrv : g_nullSrv,
                 (pass == 0 && bendOk) ? m_bendSrv->cpu : g_nullSrv,
                 pass == 2 ? m_ssrHitHistSrv[prevHist] : g_nullSrv,
@@ -913,8 +928,10 @@
             for (UINT u = 0; u < 3; u++)
                 g.dev->CopyDescriptorsSimple(1, dstAt(54 + u), uavs[u], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
-        Require(m_reflSrv[0]->info, kSrvState);
-        Require(m_reflSrv[1]->info, kSrvState);
+        Require(useOpticRefl ? static_cast<ResourceInfo*>(reflOverride0) : m_reflSrv[0]->info, kSrvState);
+        Require(useOpticRefl ? static_cast<ResourceInfo*>(reflOverride1) : m_reflSrv[1]->info, kSrvState);
+        if (useOpticGi)
+            Require(&m_optic1pGi, kSrvState);
         Require(&m_hiz, kSrvState);
         Require(&m_ldrCube, kSrvState);
         if (poolReady)
@@ -977,7 +994,7 @@
             m_ssrHistCur = curHist;
             m_ssrHistFrame = m_frame;
         }
-        if (m_ssrDumpWanted && !nearestOnly && m_matSsrLateFrame != m_frame) // the capture: k, the direction, the hits (<tag>_reflk.f16 ...)
+        if (m_ssrDumpWanted && !nearestOnly && !useOpticRefl && m_matSsrLateFrame != m_frame) // the capture: k, the direction, the hits (<tag>_reflk.f16 ...)
         {
             TextureCore* hit = wantTemporal ? &m_ssrHitHist[curHist] : &m_ssrHit[smooth ? 1 : 0];
             Require(m_reflSrv[0]->info, D3D12_RESOURCE_STATE_COPY_SOURCE);
