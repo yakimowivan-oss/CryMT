@@ -2625,6 +2625,7 @@ sampler2D CryMT_GISampler = sampler_state
 // slot 3: (envShapeWeak, suitScale, pomOff, leafAoKeepSsao)
 // slot 4: (rainPuddlesOn, floraVarOn, floraWetOn, rainWet)
 // slot 5: (rainPhase8, giControlMask, giControlStartM, matSsrOn)
+// slot 6: (skinTrans, 0, 0, 0)
 Texture2D CryMT_ParamsTex : register(t20);
 
 float4 CryMT_Param(int slot)
@@ -3338,6 +3339,12 @@ bool CryMT_SkinPbrOn()
   return CryMT_Param(0).x > 0.5 && CryMT_Param(2).z > 0.5;
 }
 
+// SkinPBR view-dependent backlighting translucency scale (0 = off, preserves frozen v34 baseline).
+float CryMT_SkinTrans()
+{
+  return CryMT_Param(0).x > 0.5 ? max(CryMT_Param(6).x, 0.0) : 0.0;
+}
+
 // Analytical Micro-Shadowing mode (Jimenez, SIGGRAPH 2016): 0=OFF, 1=MICRO+GTAO, 2=1P GI WRAP SAFE, 3=1P GI WRAP RAW.
 int CryMT_MicroShadowMode()
 {
@@ -3423,6 +3430,11 @@ bool CryMT_TruePbrOn()
 bool CryMT_SkinPbrOn()
 {
   return false;
+}
+
+float CryMT_SkinTrans()
+{
+  return 0.0;
 }
 
 int CryMT_MicroShadowMode()
@@ -3517,7 +3529,7 @@ half CryMT_PbrStockBrightness(float2 uv)
 half3 CryMT_LightPbrFlags(half mark)
 {
   if (mark > 1.5)
-    return half3(CryMT_SkinPbrOn() ? 1 : 0, 0, 0);
+    return CryMT_SkinPbrOn() ? half3(1, (half)CryMT_SkinTrans(), 1) : half3(0, 0, 0);
   if (mark < 0.5)
     return 0;
   return half3(CryMT_PBROff(64) ? 0 : 1, CryMT_PBROff(128) ? 0 : 1, CryMT_PBROff(32) ? 0 : 1);
@@ -4198,6 +4210,15 @@ const char* const kPbrPreSetup = R"(
     pPass.crymtSkinCurv = clamp(length(fwidth(cryNg)) / max(length(fwidth(pPass.IN.vView.xyz)), 1e-4) * 0.020, 0.0, 0.85);
   }
   pPass.crymtLightPbr.xyz = CryMT_LightPbrFlags(pPass.crymtLightPbr.w);
+  if (pPass.crymtLightPbr.w > 1.5 && pPass.crymtLightPbr.x > 0.5 && pPass.crymtLightPbr.y > 0.001)
+  {
+    half crySkinRoof = CryMT_RoofMask(pPass.IN.screenProj);
+    half crySkinOpen = saturate(1.0 - crySkinRoof * 1.4);
+    half4 crySkinGi = CryMT_GI(pPass.IN.screenProj);
+    if (CryMT_GIFlags(crySkinGi.w) > 0.5)
+      crySkinOpen *= saturate(1.0 - smoothstep(0.45, 0.95, CryMT_GIShare(crySkinGi.w)) * 0.75);
+    pPass.crymtLightPbr.z = crySkinOpen;
+  }
 #endif
 )";
 // CryMT: Illum's roughness from its .pbr companion (CryMT_PbrRA) at full precision: in True PBR v2 mode computes r_aa and
@@ -5720,6 +5741,7 @@ void AppendCryMtSdkHeaders(std::vector<std::pair<std::string, std::string>>& out
                          "bool CryMT_PBRLiteOff() { return true; }\r\n"
                          "bool CryMT_TruePbrOn() { return false; }\r\n"
                          "bool CryMT_SkinPbrOn() { return false; }\r\n"
+                         "float CryMT_SkinTrans() { return 0.0; }\r\n"
                          "int CryMT_MicroShadowMode() { return 0; }\r\n"
                          "bool CryMT_MicroShadowOn() { return false; }\r\n"
                          "half CryMT_MicroShadow(half ao, half NdotL) { return 1.0; }\r\n"
@@ -8003,6 +8025,18 @@ std::wstring InstallGi()
                               "      ? float3(1.0, 1.0, 1.0)\n"
                               "      : saturate((float3)pPass.cGlossMap.xyz * (pPass.nQuality != QUALITY_LOW ? (float3)MatSpecColor.xyz : 1.0) * 2.0 * (float)pPass.pCustom.fSpecularMultiplier);\n"
                               "    float3 cDiff_lin = skDiffLight_lin * ((float3)skinDiff_k * (float3)skinShadow_k * saturate(1.0 - (float3)skF_k) * skFall);\n"
+                              "    if (pPass.crymtLightPbr.y > 0.001)\n"
+                              "    {\n"
+                              "      half3 transN = normalize(lerp(skinNsmooth, skinNdetail, 0.35));\n"
+                              "      half3 transH = normalize(pLight.vLight.xyz + transN * 0.30);\n"
+                              "      half backLit = pow(saturate(dot(pPass.vView.xyz, -transH)), 3.5);\n"
+                              "      half backMask = saturate((0.35 - cryRawNdotL) / 0.65);\n"
+                              "      float sssMul = max((float)pPass.pCustom.fSubsurfaceMultiplier, 1e-4);\n"
+                              "      float3 sssTex = saturate((float3)pPass.pCustom.cSubsurfaceMap.xyz / sssMul);\n"
+                              "      float3 sssCol_lin = pow(sssTex, 2.2) * (sssMul * 0.5);\n"
+                              "      float transShadow = (pLight.nType == LT_DIRECTIONAL) ? max((float)sh, 0.35 * (float)pPass.crymtLightPbr.z) : (float)sh;\n"
+                              "      cDiff_lin += skDiffLight_lin * (sssCol_lin * ((float)backLit * (float)backMask * transShadow * skFall * (float)pPass.crymtLightPbr.y * 2.5));\n"
+                              "    }\n"
                               "    float3 cSpec_lin = skSpecLight_lin * ((float)dvDual * (float3)skF_k * skSpecMask_k * (float)NoL * 3.14159265 * (float)sh * skFall);\n"
                               "    pPass.cDiffuseAcc.xyz += (half3)cDiff_lin;\n"
                               "    pPass.cSpecularAcc.xyz += (half3)cSpec_lin;\n"

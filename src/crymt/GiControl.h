@@ -195,6 +195,7 @@ struct GiControl
     std::atomic<int> pbrFiles{-1}; // the .pbr companions' maps (Illum) 1 / 0; -1 as CRYMT_PBR_FILES
     std::atomic<int> truePbr{-1};  // True PBR v2 for .pbr materials 1 / 0; -1 as CRYMT_TRUEPBR (1)
     std::atomic<int> skinPbr{-1};  // Pre-integrated skin SSS + dual-lobe GGX 1 / 0; -1 as CRYMT_SKINPBR (1)
+    std::atomic<int> skinTrans{0}; // SkinPBR view-dependent backlighting translucency, percent (0..200; 0 off by default to preserve v34 baseline)
     std::atomic<int> pbrEmis{-1};  // .pbr emissive (_emis.dds / scalar value) on Illum: 1 / 0; -1 as CRYMT_PBR_EMISSIVE (1)
     std::atomic<int> pbrEmisScale{-1}; // .pbr emissive nits->HDR scale percent (100 = 0.01 HDR/nit); -1 as CRYMT_PBR_EMISSIVE_SCALE (100)
     std::atomic<int> taaFeedback{-1}, taaGamma{-1}, taaSharpen{-1}; // TAA tuning, percent; -1 as CRYMT_TAA_*

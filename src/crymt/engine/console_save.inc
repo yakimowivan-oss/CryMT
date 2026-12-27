@@ -370,6 +370,8 @@ void ApplyGiCtlCommand(const char* name, float value)
         g_giControl.truePbr = v ? 1 : 0, keepGi = true;
     else if (_stricmp(name, "skinpbr") == 0) // Pre-integrated skin SSS + dual-lobe GGX 1 / 0
         g_giControl.skinPbr = v ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "skintrans") == 0) // SkinPBR view-dependent backlighting translucency, percent (0..200; 0 off)
+        g_giControl.skinTrans = std::min(std::max(v, 0), 200), keepGi = true;
     else if (_stricmp(name, "pbremis") == 0) // .pbr emissive (_emis.dds / scalar value) on Illum 1 / 0
         g_giControl.pbrEmis = v ? 1 : 0, keepGi = true;
     else if (_stricmp(name, "pbremisscale") == 0) // .pbr emissive nits->HDR scale percent (100 = 0.01 HDR/nit)

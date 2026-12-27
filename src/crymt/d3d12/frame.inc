@@ -356,6 +356,8 @@
         data[21] = static_cast<float>(giMask);
         data[22] = giStartM;
         data[23] = matSsrOn ? 1.0f : 0.0f;
+        // slot 6: skinTranslucency (0..2.0, default 0 = off), reserved x3
+        data[24] = std::min(std::max(g_giControl.skinTrans.load(), 0), 200) * 0.01f;
 
         if (!m_paramsValid || memcmp(data, m_paramsLast, sizeof(data)) != 0)
         {
