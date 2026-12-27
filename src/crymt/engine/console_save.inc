@@ -569,6 +569,8 @@ void ApplyGiCtlCommand(const char* name, float value)
         g_giControl.giNormBilat = v != 0 ? 1 : 0, keepGi = true;
     else if (_stricmp(name, "voxterrain") == 0) // CTerrain 256x256 heightmap injection into voxels 1 / off 0
         g_giControl.voxTerrain = v != 0 ? 1 : 0, keepGi = true;
+    else if (_stricmp(name, "corepin") == 0) // Live thread placement switch: 0 off, 1 primaryLP, 2 fullMask+idealLP
+        CryMTCorePinSetMode(v), keepGi = true, activateGi = false;
     else
         known = false;
     if (activateGi)

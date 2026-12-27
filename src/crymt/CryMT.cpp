@@ -46,6 +46,7 @@ using namespace ce2;
 void Dx12PbrStats(uint64_t* binds, int* materials); // D3D12Backend.cpp: the .pbr companions bound
 void Dx12PbrEmisStats(uint64_t* binds, int* materials); // D3D12Backend.cpp: .pbr emissive bound
 void D3DLayerOnDll(const wchar_t* name, size_t chars, uintptr_t base);
+void CryMTCorePinSetMode(int mode);
 void CryMTCorePinWriteStats(FILE* f);
 void CryMTParticleMergeInit();
 bool CryMTInstallParticleMergePatch();

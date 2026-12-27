@@ -1,5 +1,13 @@
 // CryMT engine layer: O(1) hash-table replacement for MergeParticleObject (0x38103600 in 6156, 0x38103850 in Wars 6729)
 // called from EF_AddParticlesToScene (0x38104840 / 0x38104A90).
+//
+// Exhaustive PE xref check (all sections .text/.rdata/.data):
+//   - Crysis 6156:     0x38103600 has ONLY one code xref: 0x38104861 (call inside EF_AddParticlesToScene).
+//                      (.rdata hits 0x3829F340/0x3829F378 are chained UNWIND_INFO entries [0x103600, 0x10364A].)
+//   - Crysis Wars 6729: 0x38103850 has ONLY one code xref: 0x38104AB1 (call inside EF_AddParticlesToScene).
+//                      (.rdata hits 0x382A1488/0x382A14C0 are chained UNWIND_INFO entries [0x103850, 0x10389A].)
+//   - kFrameIdOffset = 0x291E8 (CD3D9Renderer::GetFrameID(false), slot 128) is identical in both 6156 and Wars 6729.
+//
 // Clean-room reverse engineering of shipped CryRenderD3D10.dll:
 //   - If obj == nullptr: return nullptr.
 //   - Pass 1 (pointer identity): if obj is already in rd->m_MergedObjs (rd+0x14210), return obj immediately
@@ -13,8 +21,17 @@
 //   - On miss: append obj to rd->m_MergedObjs (rd+0x14210), return obj.
 // Float edge cases:
 //   - +0.0f (0x00000000) and -0.0f (0x80000000) both yield ZF==1 in ucomiss -> normalized to 0.
+//   - When MXCSR.DAZ (0x0040) is set, denormals ((b & 0x7F800000u) == 0u) behave as 0.0f in hardware ucomiss ->
+//     normalized to 0; switching DAZ triggers a clean table reset and reindex.
 //   - Any NaN yields ZF==1 in ucomiss against ANY float when JP is not tested -> exact linear fallback whenever
 //     the input object or any already-indexed object in the current pass contains a NaN in one of the 5 float fields.
+// OOM safety:
+//   - EnsureInit/GrowPtr/GrowKey/InsertPtr/InsertKeyFirst/Sync all return bool and bail out BEFORE probing if
+//     capacity cannot grow (prevents infinite loops on VirtualAlloc failure or capacity overflow).
+//   - When OOM occurs, falls back cleanly to original kMergeParticleObjFn(rd, obj).
+// Frame/recursion boundary safety:
+//   - Tracks rd->m_nFrameID (+0x291E8) so a new frame always resets the table even if count == 1 and data[0] == firstPtr.
+//   - Nested recursions (water/cubemap/scope) within the same frame keep the same +0x291E8 and never clear m_MergedObjs.
 // Controls:
 //   - CRYMT_PARTICLE_MERGE=1 (default: hash table) | 0 (original linear function, timed for profiling / A/B).
 //   - CRYMT_PARTICLE_VERIFY=1 (runs both hash decision and original function on every call and asserts exact match).
@@ -40,6 +57,9 @@ std::atomic<uint64_t> g_partPtrHits{0};
 std::atomic<uint64_t> g_partFieldMerges{0};
 std::atomic<uint64_t> g_partUniqueAdded{0};
 std::atomic<uint64_t> g_partNanFallbacks{0};
+std::atomic<uint64_t> g_partOomFallbacks{0};
+std::atomic<uint64_t> g_partDazResets{0};
+std::atomic<uint64_t> g_partFrameResets{0};
 std::atomic<uint32_t> g_partPeakMerged{0};
 std::atomic<uint64_t> g_partMergeTsc{0};
 std::atomic<uint64_t> g_partAddRtCalls{0};
@@ -48,6 +68,7 @@ std::atomic<uint64_t> g_partVerifyCalls{0};
 std::atomic<uint64_t> g_partVerifyMismatches{0};
 uint64_t g_partTscStart = 0;
 int64_t g_partQpcStart = 0;
+char g_partSelfTest[96] = "not run";
 
 struct ParticleKey
 {
@@ -64,8 +85,10 @@ inline bool PartIsNanBits(uint32_t b)
     return (b & 0x7FFFFFFFu) > 0x7F800000u;
 }
 
-inline uint32_t PartNormFloatBits(uint32_t b)
+inline uint32_t PartNormFloatBits(uint32_t b, bool daz)
 {
+    if (daz)
+        return ((b & 0x7F800000u) == 0u) ? 0u : b;
     return ((b & 0x7FFFFFFFu) == 0u) ? 0u : b;
 }
 
@@ -83,12 +106,12 @@ inline uint16_t PartReadU16(const uint8_t* p, size_t off)
     return v;
 }
 
-inline bool PartUcomissZf1(uint32_t a, uint32_t b)
+inline bool PartUcomissZf1(uint32_t a, uint32_t b, bool daz)
 {
-    return PartIsNanBits(a) || PartIsNanBits(b) || PartNormFloatBits(a) == PartNormFloatBits(b);
+    return PartIsNanBits(a) || PartIsNanBits(b) || PartNormFloatBits(a, daz) == PartNormFloatBits(b, daz);
 }
 
-inline ParticleKey PartExtractKey(const uint8_t* obj)
+inline ParticleKey PartExtractKey(const uint8_t* obj, bool daz)
 {
     const uint16_t f_ce = PartReadU16(obj, 0xCE);
     const uint16_t f_d0 = PartReadU16(obj, 0xD0);
@@ -109,11 +132,11 @@ inline ParticleKey PartExtractKey(const uint8_t* obj)
            (static_cast<uint64_t>(f_10) << 48);
     k.w1 = static_cast<uint64_t>(f_8c) |
            (static_cast<uint64_t>(f_c0) << 32);
-    k.w2 = static_cast<uint64_t>(PartNormFloatBits(r_c4)) |
-           (static_cast<uint64_t>(PartNormFloatBits(r_44)) << 32);
-    k.w3 = static_cast<uint64_t>(PartNormFloatBits(r_48)) |
-           (static_cast<uint64_t>(PartNormFloatBits(r_4c)) << 32);
-    k.w4 = PartNormFloatBits(r_50);
+    k.w2 = static_cast<uint64_t>(PartNormFloatBits(r_c4, daz)) |
+           (static_cast<uint64_t>(PartNormFloatBits(r_44, daz)) << 32);
+    k.w3 = static_cast<uint64_t>(PartNormFloatBits(r_48, daz)) |
+           (static_cast<uint64_t>(PartNormFloatBits(r_4c, daz)) << 32);
+    k.w4 = PartNormFloatBits(r_50, daz);
     k.hasNan = PartIsNanBits(r_c4) || PartIsNanBits(r_44) || PartIsNanBits(r_48) ||
                PartIsNanBits(r_4c) || PartIsNanBits(r_50);
     return k;
@@ -144,7 +167,7 @@ inline uint64_t PartHashPtr(const uint8_t* p)
     return PartMix64(reinterpret_cast<uintptr_t>(p));
 }
 
-inline bool PartObjectsMatchExact(const uint8_t* cand, const uint8_t* obj)
+inline bool PartObjectsMatchExact(const uint8_t* cand, const uint8_t* obj, bool daz)
 {
     if (PartReadU16(cand, 0xCE) != PartReadU16(obj, 0xCE))
         return false;
@@ -154,19 +177,19 @@ inline bool PartObjectsMatchExact(const uint8_t* cand, const uint8_t* obj)
         return false;
     if (PartReadU32(cand, 0xC0) != PartReadU32(obj, 0xC0))
         return false;
-    if (!PartUcomissZf1(PartReadU32(obj, 0xC4), PartReadU32(cand, 0xC4)))
+    if (!PartUcomissZf1(PartReadU32(obj, 0xC4), PartReadU32(cand, 0xC4), daz))
         return false;
     if (((PartReadU32(cand, 0x10) ^ PartReadU32(obj, 0x10)) & 0xC020u) != 0u)
         return false;
     if (PartReadU16(cand, 0x0E) != PartReadU16(obj, 0x0E))
         return false;
-    if (!PartUcomissZf1(PartReadU32(obj, 0x44), PartReadU32(cand, 0x44)))
+    if (!PartUcomissZf1(PartReadU32(obj, 0x44), PartReadU32(cand, 0x44), daz))
         return false;
-    if (!PartUcomissZf1(PartReadU32(obj, 0x48), PartReadU32(cand, 0x48)))
+    if (!PartUcomissZf1(PartReadU32(obj, 0x48), PartReadU32(cand, 0x48), daz))
         return false;
-    if (!PartUcomissZf1(PartReadU32(obj, 0x4C), PartReadU32(cand, 0x4C)))
+    if (!PartUcomissZf1(PartReadU32(obj, 0x4C), PartReadU32(cand, 0x4C), daz))
         return false;
-    if (!PartUcomissZf1(PartReadU32(obj, 0x50), PartReadU32(cand, 0x50)))
+    if (!PartUcomissZf1(PartReadU32(obj, 0x50), PartReadU32(cand, 0x50), daz))
         return false;
     return true;
 }
@@ -195,9 +218,13 @@ struct ParticleMergeTable
 {
     uint8_t* lastRd = nullptr;
     uint8_t* firstPtr = nullptr;
+    uint32_t lastFrameId = 0xFFFFFFFFu;
     uint32_t indexedCount = 0;
     uint32_t gen = 1;
     bool hasNan = false;
+    bool lastDaz = false;
+    bool oomPoisoned = false;
+    bool simulateGrowFail = false;
 
     PartPtrSlot* ptrSlots = nullptr;
     uint32_t ptrCap = 0;
@@ -207,148 +234,182 @@ struct ParticleMergeTable
     uint32_t keyCap = 0;
     uint32_t keyUsed = 0;
 
-    void EnsureInit()
+    bool EnsureInit()
     {
         if (!ptrSlots)
         {
-            ptrCap = 8192;
-            ptrSlots = static_cast<PartPtrSlot*>(VirtualAlloc(nullptr, ptrCap * sizeof(PartPtrSlot), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            const uint32_t cap = 8192;
+            auto* mem = static_cast<PartPtrSlot*>(VirtualAlloc(nullptr, cap * sizeof(PartPtrSlot), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (!mem)
+                return false;
+            ptrSlots = mem;
+            ptrCap = cap;
         }
         if (!keySlots)
         {
-            keyCap = 8192;
-            keySlots = static_cast<PartKeySlot*>(VirtualAlloc(nullptr, keyCap * sizeof(PartKeySlot), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            const uint32_t cap = 8192;
+            auto* mem = static_cast<PartKeySlot*>(VirtualAlloc(nullptr, cap * sizeof(PartKeySlot), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (!mem)
+                return false;
+            keySlots = mem;
+            keyCap = cap;
         }
+        return true;
     }
 
-    void GrowPtr()
+    bool GrowPtr()
     {
-        const uint32_t newCap = ptrCap * 2;
-        auto* n = static_cast<PartPtrSlot*>(VirtualAlloc(nullptr, newCap * sizeof(PartPtrSlot), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (simulateGrowFail || ptrCap == 0 || ptrCap >= (1u << 24))
+            return false;
+        const uint32_t newCap = ptrCap * 2u;
+        auto* n = static_cast<PartPtrSlot*>(VirtualAlloc(nullptr, static_cast<size_t>(newCap) * sizeof(PartPtrSlot), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         if (!n)
-            return;
-        const uint32_t mask = newCap - 1;
+            return false;
+        const uint32_t mask = newCap - 1u;
         for (uint32_t i = 0; i < ptrCap; i++)
         {
             if (ptrSlots[i].gen != gen)
                 continue;
             uint32_t idx = static_cast<uint32_t>(PartHashPtr(ptrSlots[i].ptr)) & mask;
             while (n[idx].gen == gen)
-                idx = (idx + 1) & mask;
+                idx = (idx + 1u) & mask;
             n[idx] = ptrSlots[i];
         }
         VirtualFree(ptrSlots, 0, MEM_RELEASE);
         ptrSlots = n;
         ptrCap = newCap;
+        return true;
     }
 
-    void GrowKey()
+    bool GrowKey()
     {
-        const uint32_t newCap = keyCap * 2;
-        auto* n = static_cast<PartKeySlot*>(VirtualAlloc(nullptr, newCap * sizeof(PartKeySlot), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (simulateGrowFail || keyCap == 0 || keyCap >= (1u << 23))
+            return false;
+        const uint32_t newCap = keyCap * 2u;
+        auto* n = static_cast<PartKeySlot*>(VirtualAlloc(nullptr, static_cast<size_t>(newCap) * sizeof(PartKeySlot), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
         if (!n)
-            return;
-        const uint32_t mask = newCap - 1;
+            return false;
+        const uint32_t mask = newCap - 1u;
         for (uint32_t i = 0; i < keyCap; i++)
         {
             if (keySlots[i].gen != gen)
                 continue;
             uint32_t idx = static_cast<uint32_t>(keySlots[i].hash) & mask;
             while (n[idx].gen == gen)
-                idx = (idx + 1) & mask;
+                idx = (idx + 1u) & mask;
             n[idx] = keySlots[i];
         }
         VirtualFree(keySlots, 0, MEM_RELEASE);
         keySlots = n;
         keyCap = newCap;
+        return true;
     }
 
-    void Reset(uint8_t* rd)
+    bool Reset(uint8_t* rd, uint32_t frameId, bool daz)
     {
-        EnsureInit();
+        if (!EnsureInit())
+        {
+            oomPoisoned = true;
+            return false;
+        }
         gen++;
         if (gen == 0)
         {
             gen = 1;
-            if (ptrSlots)
-                memset(ptrSlots, 0, ptrCap * sizeof(PartPtrSlot));
-            if (keySlots)
-                memset(keySlots, 0, keyCap * sizeof(PartKeySlot));
+            memset(ptrSlots, 0, static_cast<size_t>(ptrCap) * sizeof(PartPtrSlot));
+            memset(keySlots, 0, static_cast<size_t>(keyCap) * sizeof(PartKeySlot));
         }
         lastRd = rd;
         firstPtr = nullptr;
+        lastFrameId = frameId;
+        lastDaz = daz;
         indexedCount = 0;
         ptrUsed = 0;
         keyUsed = 0;
         hasNan = false;
+        oomPoisoned = false;
+        return true;
     }
 
     bool FindPtr(const uint8_t* obj) const
     {
         if (!ptrSlots || ptrUsed == 0)
             return false;
-        const uint32_t mask = ptrCap - 1;
+        const uint32_t mask = ptrCap - 1u;
         uint32_t idx = static_cast<uint32_t>(PartHashPtr(obj)) & mask;
-        while (ptrSlots[idx].gen == gen)
+        for (uint32_t probe = 0; probe < ptrCap && ptrSlots[idx].gen == gen; probe++)
         {
             if (ptrSlots[idx].ptr == obj)
                 return true;
-            idx = (idx + 1) & mask;
+            idx = (idx + 1u) & mask;
         }
         return false;
     }
 
-    void InsertPtr(uint8_t* obj)
+    bool InsertPtr(uint8_t* obj)
     {
         if (!ptrSlots)
-            return;
-        if ((ptrUsed + 1u) * 2u > ptrCap)
-            GrowPtr();
-        const uint32_t mask = ptrCap - 1;
+            return false;
+        if (simulateGrowFail || (ptrUsed + 1u) * 2u > ptrCap)
+        {
+            if (!GrowPtr())
+                return false;
+        }
+        const uint32_t mask = ptrCap - 1u;
         uint32_t idx = static_cast<uint32_t>(PartHashPtr(obj)) & mask;
-        while (ptrSlots[idx].gen == gen)
+        for (uint32_t probe = 0; probe < ptrCap && ptrSlots[idx].gen == gen; probe++)
         {
             if (ptrSlots[idx].ptr == obj)
-                return;
-            idx = (idx + 1) & mask;
+                return true;
+            idx = (idx + 1u) & mask;
         }
+        if (ptrSlots[idx].gen == gen)
+            return false;
         ptrSlots[idx].gen = gen;
         ptrSlots[idx].ptr = obj;
         ptrUsed++;
+        return true;
     }
 
     uint8_t* FindKey(const ParticleKey& k, uint64_t h) const
     {
         if (!keySlots || keyUsed == 0)
             return nullptr;
-        const uint32_t mask = keyCap - 1;
+        const uint32_t mask = keyCap - 1u;
         uint32_t idx = static_cast<uint32_t>(h) & mask;
-        while (keySlots[idx].gen == gen)
+        for (uint32_t probe = 0; probe < keyCap && keySlots[idx].gen == gen; probe++)
         {
             const PartKeySlot& s = keySlots[idx];
             if (s.hash == h && s.w0 == k.w0 && s.w1 == k.w1 && s.w2 == k.w2 && s.w3 == k.w3 && s.w4 == k.w4)
                 return s.firstObj;
-            idx = (idx + 1) & mask;
+            idx = (idx + 1u) & mask;
         }
         return nullptr;
     }
 
     // Preserves "first match wins": never overwrites an existing entry with the same key.
-    void InsertKeyFirst(const ParticleKey& k, uint64_t h, uint8_t* obj)
+    bool InsertKeyFirst(const ParticleKey& k, uint64_t h, uint8_t* obj)
     {
-        if (!keySlots || k.hasNan)
-            return;
-        if ((keyUsed + 1u) * 2u > keyCap)
-            GrowKey();
-        const uint32_t mask = keyCap - 1;
+        if (k.hasNan)
+            return true;
+        if (!keySlots)
+            return false;
+        if (simulateGrowFail || (keyUsed + 1u) * 2u > keyCap)
+        {
+            if (!GrowKey())
+                return false;
+        }
+        const uint32_t mask = keyCap - 1u;
         uint32_t idx = static_cast<uint32_t>(h) & mask;
-        while (keySlots[idx].gen == gen)
+        for (uint32_t probe = 0; probe < keyCap && keySlots[idx].gen == gen; probe++)
         {
             const PartKeySlot& s = keySlots[idx];
             if (s.hash == h && s.w0 == k.w0 && s.w1 == k.w1 && s.w2 == k.w2 && s.w3 == k.w3 && s.w4 == k.w4)
-                return;
-            idx = (idx + 1) & mask;
+                return true;
+            idx = (idx + 1u) & mask;
         }
+        if (keySlots[idx].gen == gen)
+            return false;
         PartKeySlot& s = keySlots[idx];
         s.w0 = k.w0;
         s.w1 = k.w1;
@@ -359,14 +420,32 @@ struct ParticleMergeTable
         s.firstObj = obj;
         s.hash = h;
         keyUsed++;
+        return true;
     }
 
-    void Sync(uint8_t* rd, uint8_t* const* data, uint32_t count)
+    bool Sync(uint8_t* rd, uint8_t* const* data, uint32_t count, uint32_t frameId, bool daz)
     {
-        if (count == 0 || rd != lastRd || count < indexedCount || (indexedCount > 0 && (!data || data[0] != firstPtr)))
-            Reset(rd);
-        if (indexedCount < count && data)
+        const bool frameChanged = (frameId != lastFrameId);
+        const bool dazChanged = (daz != lastDaz);
+        if (count == 0 || rd != lastRd || frameChanged || dazChanged || count < indexedCount ||
+            (indexedCount > 0 && (!data || data[0] != firstPtr)))
         {
+            if (frameChanged && lastFrameId != 0xFFFFFFFFu)
+                g_partFrameResets.fetch_add(1, std::memory_order_relaxed);
+            if (dazChanged && lastFrameId != 0xFFFFFFFFu)
+                g_partDazResets.fetch_add(1, std::memory_order_relaxed);
+            if (!Reset(rd, frameId, daz))
+                return false;
+        }
+        if (oomPoisoned)
+            return false;
+        if (indexedCount < count)
+        {
+            if (!data)
+            {
+                oomPoisoned = true;
+                return false;
+            }
             if (indexedCount == 0)
                 firstPtr = data[0];
             for (uint32_t i = indexedCount; i < count; i++)
@@ -374,15 +453,23 @@ struct ParticleMergeTable
                 uint8_t* e = data[i];
                 if (!e)
                     continue;
-                InsertPtr(e);
-                const ParticleKey ek = PartExtractKey(e);
+                if (!InsertPtr(e))
+                {
+                    oomPoisoned = true;
+                    return false;
+                }
+                const ParticleKey ek = PartExtractKey(e, daz);
                 if (ek.hasNan)
                     hasNan = true;
-                else
-                    InsertKeyFirst(ek, PartHashKey(ek), e);
+                else if (!InsertKeyFirst(ek, PartHashKey(ek), e))
+                {
+                    oomPoisoned = true;
+                    return false;
+                }
             }
             indexedCount = count;
         }
+        return true;
     }
 };
 
@@ -432,11 +519,23 @@ uint8_t* __fastcall MergeParticleObjectHook(uint8_t* rd, uint8_t* obj)
         return ret;
     }
 
+    const bool daz = (_mm_getcsr() & 0x0040u) != 0u;
+    const uint32_t frameId = PartReadU32(rd, kFrameIdOffset);
+
     AcquireSRWLockExclusive(&g_partMergeLock);
     uint8_t* const* data = nullptr;
     memcpy(&data, rd + kRdMergedParticleObjects, sizeof(data));
     const uint32_t count = PartReadU32(rd, kRdMergedParticleObjects + 8);
-    g_partTable.Sync(rd, data, count);
+
+    if (!g_partTable.Sync(rd, data, count, frameId, daz))
+    {
+        g_partOomFallbacks.fetch_add(1, std::memory_order_relaxed);
+        ReleaseSRWLockExclusive(&g_partMergeLock);
+        uint8_t* ret = reinterpret_cast<MergeParticleFn>(kMergeParticleObjFn)(rd, obj);
+        PartUpdatePeak(PartReadU32(rd, kRdMergedParticleObjects + 8));
+        g_partMergeTsc.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
+        return ret;
+    }
 
     uint8_t* decisionRet = obj;
     bool expectAddMerged = false;
@@ -453,7 +552,7 @@ uint8_t* __fastcall MergeParticleObjectHook(uint8_t* rd, uint8_t* obj)
     }
     else
     {
-        objKey = PartExtractKey(obj);
+        objKey = PartExtractKey(obj, daz);
         haveKey = true;
         uint8_t* match = nullptr;
         if (g_partTable.hasNan || objKey.hasNan)
@@ -462,7 +561,7 @@ uint8_t* __fastcall MergeParticleObjectHook(uint8_t* rd, uint8_t* obj)
             g_partNanFallbacks.fetch_add(1, std::memory_order_relaxed);
             for (uint32_t j = 0; j < count; j++)
             {
-                if (PartObjectsMatchExact(data[j], obj))
+                if (PartObjectsMatchExact(data[j], obj, daz))
                 {
                     match = data[j];
                     break;
@@ -514,17 +613,17 @@ uint8_t* __fastcall MergeParticleObjectHook(uint8_t* rd, uint8_t* obj)
             if (mm <= 8)
             {
                 char msg[256];
-                sprintf_s(msg, "particle verify mismatch #%llu: cnt=%u->%u(exp+%d) freed=%u->%u(exp+%d) ret=%p/%p nan=%d ok=%d%d%d%d%d",
+                sprintf_s(msg, "particle verify mismatch #%llu: cnt=%u->%u(exp+%d) freed=%u->%u(exp+%d) ret=%p/%p nan=%d daz=%d ok=%d%d%d%d%d",
                           static_cast<unsigned long long>(mm),
                           oldMerged, newMerged, expectAddMerged ? 1 : 0,
                           oldFreed, newFreed, expectAddFreed ? 1 : 0,
-                          decisionRet, origRet, usedNanFallback ? 1 : 0,
+                          decisionRet, origRet, usedNanFallback ? 1 : 0, daz ? 1 : 0,
                           retOk ? 1 : 0, mergedCntOk ? 1 : 0, mergedElemOk ? 1 : 0, freedCntOk ? 1 : 0, freedElemOk ? 1 : 0);
                 SetupLog(msg);
                 FocusLog("%s", msg);
             }
         }
-        g_partTable.Sync(rd, newMergedData, newMerged);
+        g_partTable.Sync(rd, newMergedData, newMerged, frameId, daz);
         PartUpdatePeak(newMerged);
         ReleaseSRWLockExclusive(&g_partMergeLock);
         g_partMergeTsc.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
@@ -543,15 +642,18 @@ uint8_t* __fastcall MergeParticleObjectHook(uint8_t* rd, uint8_t* obj)
         memcpy(&newData, rd + kRdMergedParticleObjects, sizeof(newData));
         if (count == 0 && newData)
             g_partTable.firstPtr = newData[0];
-        g_partTable.InsertPtr(obj);
-        if (haveKey)
+        bool okIns = g_partTable.InsertPtr(obj);
+        if (okIns && haveKey)
         {
             if (objKey.hasNan)
                 g_partTable.hasNan = true;
             else
-                g_partTable.InsertKeyFirst(objKey, objHash, obj);
+                okIns = g_partTable.InsertKeyFirst(objKey, objHash, obj);
         }
-        g_partTable.indexedCount = count + 1;
+        if (okIns)
+            g_partTable.indexedCount = count + 1;
+        else
+            g_partTable.oomPoisoned = true;
         PartUpdatePeak(count + 1);
     }
     else
@@ -562,6 +664,241 @@ uint8_t* __fastcall MergeParticleObjectHook(uint8_t* rd, uint8_t* obj)
     ReleaseSRWLockExclusive(&g_partMergeLock);
     g_partMergeTsc.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
     return decisionRet;
+}
+
+inline bool PartHwUcomissZf1(uint32_t aBits, uint32_t bBits)
+{
+    float a, b;
+    memcpy(&a, &aBits, 4);
+    memcpy(&b, &bBits, 4);
+    uint8_t zf = 0;
+    asm volatile("ucomiss %1, %2\n\tsete %0" : "=q"(zf) : "x"(a), "x"(b) : "cc");
+    return zf != 0;
+}
+
+inline void PartSetU32(uint8_t* p, size_t off, uint32_t v)
+{
+    memcpy(p + off, &v, 4);
+}
+
+inline void PartClearFakeRd(uint8_t* rd, uint8_t** mBuf, uint32_t mCap, uint8_t** fBuf, uint32_t fCap, uint32_t frameId)
+{
+    memcpy(rd + kRdMergedParticleObjects, &mBuf, sizeof(mBuf));
+    PartSetU32(rd, kRdMergedParticleObjects + 8, 0);
+    PartSetU32(rd, kRdMergedParticleObjects + 12, mCap);
+    memcpy(rd + kRdFreedObjects, &fBuf, sizeof(fBuf));
+    PartSetU32(rd, kRdFreedObjects + 8, 0);
+    PartSetU32(rd, kRdFreedObjects + 12, fCap);
+    PartSetU32(rd, kFrameIdOffset, frameId);
+}
+
+int CryMTParticleMergeSelfTest()
+{
+    int passed = 0;
+    const unsigned int savedCsr = _mm_getcsr();
+    const bool savedMergeOn = g_partMergeOn;
+    const bool savedVerifyOn = g_partVerifyOn;
+    g_partMergeOn = true;
+    g_partVerifyOn = false;
+
+    auto* rd = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x2A000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!rd)
+    {
+        g_partMergeOn = savedMergeOn;
+        g_partVerifyOn = savedVerifyOn;
+        return 0;
+    }
+
+    alignas(16) uint8_t objs[8][0x140];
+    memset(objs, 0, sizeof(objs));
+    uint8_t* mBuf[16] = {};
+    uint8_t* fBuf[16] = {};
+    static const size_t kFloatOffs[5] = {0xC4, 0x44, 0x48, 0x4C, 0x50};
+
+    // 1. +0.0f vs -0.0f in all 5 float fields (compare with hw ucomiss and real kMergeParticleObjFn).
+    {
+        bool ok = true;
+        _mm_setcsr(savedCsr & ~0x0040u);
+        for (int fi = 0; fi < 5; fi++)
+        {
+            memset(objs[0], 0, sizeof(objs[0]));
+            memset(objs[1], 0, sizeof(objs[1]));
+            PartSetU32(objs[0], kFloatOffs[fi], 0x00000000u);
+            PartSetU32(objs[1], kFloatOffs[fi], 0x80000000u);
+            PartClearFakeRd(rd, mBuf, 16, fBuf, 16, 10 + static_cast<uint32_t>(fi));
+            uint8_t* r0 = MergeParticleObjectHook(rd, objs[0]);
+            uint8_t* r1 = MergeParticleObjectHook(rd, objs[1]);
+            if (r0 != objs[0] || r1 != objs[0] || PartReadU32(rd, kRdFreedObjects + 8) != 1 ||
+                !PartHwUcomissZf1(0x00000000u, 0x80000000u))
+                ok = false;
+        }
+        if (ok)
+            passed++;
+    }
+
+    // 2. Denormals vs +/-0.0f and each other under DAZ=0 and DAZ=1 (verified against hw ucomiss).
+    {
+        bool ok = true;
+        static const uint32_t kDenorms[3] = {0x00000001u, 0x80000001u, 0x007FFFFFu};
+        for (int dazMode = 0; dazMode <= 1; dazMode++)
+        {
+            if (dazMode)
+                _mm_setcsr(savedCsr | 0x0040u);
+            else
+                _mm_setcsr(savedCsr & ~0x0040u);
+            for (uint32_t d : kDenorms)
+            {
+                const bool hwEqZero = PartHwUcomissZf1(0x00000000u, d);
+                memset(objs[0], 0, sizeof(objs[0]));
+                memset(objs[1], 0, sizeof(objs[1]));
+                PartSetU32(objs[0], 0xC4, 0x00000000u);
+                PartSetU32(objs[1], 0xC4, d);
+                PartClearFakeRd(rd, mBuf, 16, fBuf, 16, 30u + static_cast<uint32_t>(dazMode) * 10u + (d & 7u));
+                MergeParticleObjectHook(rd, objs[0]);
+                uint8_t* r1 = MergeParticleObjectHook(rd, objs[1]);
+                const bool hookEqZero = (r1 == objs[0]);
+                if (hookEqZero != hwEqZero || (dazMode == 0 && hookEqZero) || (dazMode == 1 && !hookEqZero))
+                    ok = false;
+            }
+            // Cross-denormal equality under DAZ=1 vs DAZ=0.
+            const bool hwCross = PartHwUcomissZf1(kDenorms[0], kDenorms[2]);
+            memset(objs[0], 0, sizeof(objs[0]));
+            memset(objs[1], 0, sizeof(objs[1]));
+            PartSetU32(objs[0], 0x44, kDenorms[0]);
+            PartSetU32(objs[1], 0x44, kDenorms[2]);
+            PartClearFakeRd(rd, mBuf, 16, fBuf, 16, 50u + static_cast<uint32_t>(dazMode));
+            MergeParticleObjectHook(rd, objs[0]);
+            uint8_t* rc = MergeParticleObjectHook(rd, objs[1]);
+            if ((rc == objs[0]) != hwCross)
+                ok = false;
+        }
+        // Check switching DAZ mid-frame resets & reindexes properly.
+        {
+            _mm_setcsr(savedCsr & ~0x0040u);
+            memset(objs[0], 0, sizeof(objs[0]));
+            memset(objs[1], 0, sizeof(objs[1]));
+            PartSetU32(objs[0], 0xC4, 0x00000000u);
+            PartSetU32(objs[1], 0xC4, 0x00000001u);
+            PartClearFakeRd(rd, mBuf, 16, fBuf, 16, 60u);
+            MergeParticleObjectHook(rd, objs[0]);
+            _mm_setcsr(savedCsr | 0x0040u);
+            uint8_t* rSwitch = MergeParticleObjectHook(rd, objs[1]);
+            if (rSwitch != objs[0])
+                ok = false;
+        }
+        _mm_setcsr(savedCsr);
+        if (ok)
+            passed++;
+    }
+
+    // 3. qNaN in each of the 5 float fields (both as cand and as incoming obj).
+    {
+        bool ok = true;
+        _mm_setcsr(savedCsr & ~0x0040u);
+        for (int fi = 0; fi < 5; fi++)
+        {
+            memset(objs[0], 0, sizeof(objs[0]));
+            memset(objs[1], 0, sizeof(objs[1]));
+            PartSetU32(objs[0], kFloatOffs[fi], 0x7FC00001u); // NaN in cand
+            PartSetU32(objs[1], kFloatOffs[fi], 0x3F800000u); // 1.0f in obj
+            PartClearFakeRd(rd, mBuf, 16, fBuf, 16, 70u + static_cast<uint32_t>(fi));
+            MergeParticleObjectHook(rd, objs[0]);
+            if (MergeParticleObjectHook(rd, objs[1]) != objs[0] || !PartHwUcomissZf1(0x7FC00001u, 0x3F800000u))
+                ok = false;
+
+            memset(objs[0], 0, sizeof(objs[0]));
+            memset(objs[1], 0, sizeof(objs[1]));
+            PartSetU32(objs[0], kFloatOffs[fi], 0x40000000u); // 2.0f in cand
+            PartSetU32(objs[1], kFloatOffs[fi], 0x7FC00001u); // NaN in obj
+            PartClearFakeRd(rd, mBuf, 16, fBuf, 16, 80u + static_cast<uint32_t>(fi));
+            MergeParticleObjectHook(rd, objs[0]);
+            if (MergeParticleObjectHook(rd, objs[1]) != objs[0])
+                ok = false;
+        }
+        if (ok)
+            passed++;
+    }
+
+    // 4. First-match-wins + Pass 1 duplicate pointer (no free-list push).
+    {
+        memset(objs[0], 0, sizeof(objs[0]));
+        memset(objs[1], 0, sizeof(objs[1]));
+        memset(objs[2], 0, sizeof(objs[2]));
+        PartSetU32(objs[0], 0xC4, 0x40400000u);
+        PartSetU32(objs[1], 0xC4, 0x40400000u);
+        PartSetU32(objs[2], 0xC4, 0x40400000u);
+        PartClearFakeRd(rd, mBuf, 16, fBuf, 16, 90u);
+        uint8_t* r0 = MergeParticleObjectHook(rd, objs[0]);
+        uint8_t* rDup = MergeParticleObjectHook(rd, objs[0]); // Pass 1
+        uint32_t freedAfterDup = PartReadU32(rd, kRdFreedObjects + 8);
+        uint8_t* r1 = MergeParticleObjectHook(rd, objs[1]); // Pass 2 -> objs[0]
+        uint8_t* r2 = MergeParticleObjectHook(rd, objs[2]); // Pass 2 -> objs[0]
+        if (r0 == objs[0] && rDup == objs[0] && freedAfterDup == 0 &&
+            r1 == objs[0] && r2 == objs[0] && PartReadU32(rd, kRdFreedObjects + 8) == 2 &&
+            PartReadU32(rd, kRdMergedParticleObjects + 8) == 1)
+            passed++;
+    }
+
+    // 5. Generation counter wrap-around (0xFFFFFFFFu -> 1).
+    {
+        g_partTable.gen = 0xFFFFFFFFu;
+        memset(objs[0], 0, sizeof(objs[0]));
+        memset(objs[1], 0, sizeof(objs[1]));
+        PartSetU32(objs[0], 0xC4, 0x41200000u);
+        PartSetU32(objs[1], 0xC4, 0x41200000u);
+        PartClearFakeRd(rd, mBuf, 16, fBuf, 16, 95u);
+        uint8_t* r0 = MergeParticleObjectHook(rd, objs[0]);
+        uint8_t* r1 = MergeParticleObjectHook(rd, objs[1]);
+        if (g_partTable.gen == 1u && r0 == objs[0] && r1 == objs[0])
+            passed++;
+    }
+
+    // 6. FrameId change (+0x291E8: 100 -> 101) with count==1 and identical data[0]==firstPtr.
+    {
+        memset(objs[0], 0, sizeof(objs[0]));
+        memset(objs[1], 0, sizeof(objs[1]));
+        PartSetU32(objs[0], 0xC4, 0x3F800000u); // 1.0f
+        PartSetU32(objs[1], 0xC4, 0x40000000u); // 2.0f
+        PartClearFakeRd(rd, mBuf, 16, fBuf, 16, 100u);
+        MergeParticleObjectHook(rd, objs[0]);
+        // Mutate objs[0] in place at new frameId with count==1 and same mBuf[0]==objs[0].
+        PartSetU32(objs[0], 0xC4, 0x40000000u); // now 2.0f!
+        PartSetU32(rd, kFrameIdOffset, 101u);
+        uint8_t* rAfter = MergeParticleObjectHook(rd, objs[1]);
+        if (rAfter == objs[0] && PartReadU32(rd, kRdFreedObjects + 8) == 1)
+            passed++;
+    }
+
+    // 7. Simulated GrowKey OOM -> clean fallback to real shipped kMergeParticleObjFn without hanging.
+    {
+        memset(objs[0], 0, sizeof(objs[0]));
+        memset(objs[1], 0, sizeof(objs[1]));
+        PartSetU32(objs[0], 0xC4, 0x40A00000u);
+        PartSetU32(objs[1], 0xC4, 0x40A00000u);
+        PartClearFakeRd(rd, mBuf, 16, fBuf, 16, 110u);
+        const uint64_t oomBefore = g_partOomFallbacks.load();
+        g_partTable.simulateGrowFail = true;
+        uint8_t* r0 = MergeParticleObjectHook(rd, objs[0]);
+        uint8_t* r1 = MergeParticleObjectHook(rd, objs[1]);
+        g_partTable.simulateGrowFail = false;
+        g_partTable.oomPoisoned = false;
+        g_partTable.lastFrameId = 0xFFFFFFFFu;
+        const uint64_t oomAfter = g_partOomFallbacks.load();
+        if (r0 == objs[0] && r1 == objs[0] && oomAfter > oomBefore && PartReadU32(rd, kRdFreedObjects + 8) == 1)
+            passed++;
+    }
+
+    VirtualFree(rd, 0, MEM_RELEASE);
+    _mm_setcsr(savedCsr);
+    g_partMergeOn = savedMergeOn;
+    g_partVerifyOn = savedVerifyOn;
+    // Reset runtime counters polluted by self-test.
+    CryMTParticleMergeResetStats();
+    g_partTable.lastFrameId = 0xFFFFFFFFu;
+    g_partTable.indexedCount = 0;
+    g_partTable.lastRd = nullptr;
+    g_partTable.oomPoisoned = false;
+    return passed;
 }
 } // namespace
 
@@ -580,11 +917,14 @@ void CryMTParticleMergeInit()
 bool CryMTInstallParticleMergePatch()
 {
     g_partPatchInstalled = RedirectCall(kAddParticlesMergeCall, kMergeParticleObjFn, reinterpret_cast<const void*>(&MergeParticleObjectHook));
-    char line[160];
-    sprintf_s(line, "particle merge patch: %s (mode=%s, verify=%d)",
+    const int stPass = CryMTParticleMergeSelfTest();
+    sprintf_s(g_partSelfTest, "%s (%d/7)", stPass == 7 ? "PASS" : "FAIL", stPass);
+    char line[220];
+    sprintf_s(line, "particle merge patch: %s (mode=%s, verify=%d) | self-test: %s",
               g_partPatchInstalled ? "installed" : "site mismatch, not patched",
               g_partMergeOn ? "hash" : "orig_timed",
-              g_partVerifyOn ? 1 : 0);
+              g_partVerifyOn ? 1 : 0,
+              g_partSelfTest);
     SetupLog(line);
     return g_partPatchInstalled;
 }
@@ -596,6 +936,9 @@ void CryMTParticleMergeResetStats()
     g_partFieldMerges.store(0, std::memory_order_relaxed);
     g_partUniqueAdded.store(0, std::memory_order_relaxed);
     g_partNanFallbacks.store(0, std::memory_order_relaxed);
+    g_partOomFallbacks.store(0, std::memory_order_relaxed);
+    g_partDazResets.store(0, std::memory_order_relaxed);
+    g_partFrameResets.store(0, std::memory_order_relaxed);
     g_partPeakMerged.store(0, std::memory_order_relaxed);
     g_partMergeTsc.store(0, std::memory_order_relaxed);
     g_partAddRtCalls.store(0, std::memory_order_relaxed);
@@ -631,13 +974,14 @@ void CryMTParticleMergeWriteStats(FILE* f, double frames, double rtFlushMs, doub
     const double pctFrame = frameAvgMs > 0.001 ? (mergeMsPerFrame * 100.0 / frameAvgMs) : 0.0;
     const double addPctFlush = rtFlushMs > 0.001 ? (addMsPerFrame * 100.0 / rtFlushMs) : 0.0;
 
-    fprintf(f, "particleMerge: mode=%s installed=%d verify=%d calls=%llu avg/f=%.1f peakN=%u "
-               "ptrHits=%llu fieldMerges=%llu unique=%llu nanFb=%llu | "
+    fprintf(f, "particleMerge: mode=%s installed=%d verify=%d selftest=%s calls=%llu avg/f=%.1f peakN=%u "
+               "ptrHits=%llu fieldMerges=%llu unique=%llu nanFb=%llu oomFb=%llu dazRes=%llu frameRes=%llu | "
                "merge=%.3f ms/f (%.2f%% rtFlush, %.2f%% frame) addParticles=%.3f ms/f (%.2f%% rtFlush, %llu calls) | "
                "verifyCalls=%llu verifyMismatches=%llu\n",
             g_partMergeOn ? "hash" : "orig",
             g_partPatchInstalled ? 1 : 0,
             g_partVerifyOn ? 1 : 0,
+            g_partSelfTest,
             static_cast<unsigned long long>(calls),
             frames > 0 ? static_cast<double>(calls) / frames : 0.0,
             g_partPeakMerged.load(),
@@ -645,6 +989,9 @@ void CryMTParticleMergeWriteStats(FILE* f, double frames, double rtFlushMs, doub
             static_cast<unsigned long long>(g_partFieldMerges.load()),
             static_cast<unsigned long long>(g_partUniqueAdded.load()),
             static_cast<unsigned long long>(g_partNanFallbacks.load()),
+            static_cast<unsigned long long>(g_partOomFallbacks.load()),
+            static_cast<unsigned long long>(g_partDazResets.load()),
+            static_cast<unsigned long long>(g_partFrameResets.load()),
             mergeMsPerFrame, pctFlush, pctFrame,
             addMsPerFrame, addPctFlush,
             static_cast<unsigned long long>(g_partAddRtCalls.load()),

@@ -4,7 +4,7 @@
 param([string]$Tag, [string[]]$Variants, [int]$Rounds = 3, [int]$Seconds = 15, [string]$Dll = 'D:\Games\Crysis-RE\build\CryMT.dll',
       [string]$Env = '', [string]$Map = 'miami', [double]$Turn = 0, [switch]$NoTeleport,
       [string]$Mode = 'dlaa', [string]$Gi = '1', [string]$GameArgs = '-mod SandboxX',
-      [string]$Place = '', [string]$Time = '18', [string]$Setup = '', [switch]$ResetLastStats)
+      [string]$Place = '', [string]$Time = '18', [string]$Setup = '', [switch]$ResetLastStats, [switch]$NormalPriority)
 . 'D:\Games\Crysis-RE\tools\prof\run_game.ps1'
 $Variants = @($Variants | ForEach-Object { $_ -split ',(?=[^,=;]+=)' } | Where-Object { $_ })
 $out = "D:\Games\Crysis-RE\logs\ab_20261127\$Tag"
@@ -51,7 +51,7 @@ foreach ($e in ($Env -split ',' | Where-Object { $_ })) { $kv = $e -split '=', 2
 $dllArg = @{}
 if ($Dll) { $dllArg['Dll'] = $Dll }
 $limit = 120 + $Rounds * $Variants.Count * ($Seconds + 4) + 60
-$r = Invoke-GameRun -Mode $Mode -Gi $Gi -Map $Map -GameArgs $GameArgs -Commands $c -Out $out -Limit $limit -Env $envs @dllArg
+$r = Invoke-GameRun -Mode $Mode -Gi $Gi -Map $Map -GameArgs $GameArgs -Commands $c -Out $out -Limit $limit -Env $envs @dllArg -NormalPriority:$NormalPriority
 "{0}: exit {1}, {2:N0} s, problem '{3}'" -f $Tag, $r.ExitCode, $r.Seconds, $r.Problem
 foreach ($f in 'crymt_frames.txt', 'crymt_detail.txt', 'crymt_focus.txt', 'crymt_stats.txt', 'd3d10_census.txt') { if (Test-Path "$mt\$f") { Copy-Item "$mt\$f" $out -Force } }
 "$start" | Set-Content "$out\focus_start.txt"
