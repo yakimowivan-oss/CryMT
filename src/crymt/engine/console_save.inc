@@ -573,6 +573,8 @@ void ApplyGiCtlCommand(const char* name, float value)
         CryMTCorePinSetMode(v), keepGi = true, activateGi = false;
     else if (_stricmp(name, "fillsyncopt") == 0) // Live mid-frame fill sync switch: 0 baseline, 1 optimized
         CryMTFillSyncSetMode(v), keepGi = true, activateGi = false;
+    else if (_stricmp(name, "particlemerge") == 0) // Live particle object merge hash table: 0 original (default), 1 hash
+        CryMTParticleMergeSetMode(v), keepGi = true, activateGi = false;
     else if (_stricmp(name, "gpuopt") == 0) // Live native-res MatSSR tile early-outs: 0 baseline, 1 optimized
         g_giControl.gpuOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
     else if (_stricmp(name, "clouds") == 0) // Volumetric clouds: 0 off, 1 auto (level/material), 2 manual (<0: env)

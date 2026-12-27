@@ -33,10 +33,11 @@
 //   - Tracks rd->m_nFrameID (+0x291E8) so a new frame always resets the table even if count == 1 and data[0] == firstPtr.
 //   - Nested recursions (water/cubemap/scope) within the same frame keep the same +0x291E8 and never clear m_MergedObjs.
 // Controls:
-//   - CRYMT_PARTICLE_MERGE=1 (default: hash table) | 0 (original linear function, timed for profiling / A/B).
+//   - CRYMT_PARTICLE_MERGE=0 (default: original function) | 1 (O(1) hash table).
 //   - CRYMT_PARTICLE_VERIFY=1 (runs both hash decision and original function on every call and asserts exact match).
 
 void CryMTParticleMergeInit();
+void CryMTParticleMergeSetMode(int mode);
 bool CryMTInstallParticleMergePatch();
 void CryMTParticleMergeResetStats();
 void CryMTParticleMergeWriteStats(FILE* f, double frames, double rtFlushMs, double frameAvgMs);
@@ -47,7 +48,7 @@ namespace
 using MergeParticleFn = uint8_t*(__fastcall*)(uint8_t* rd, uint8_t* obj);
 using TArrayAddPtrFn = void(__fastcall*)(void* tarray, void* elem);
 
-bool g_partMergeOn = true;
+std::atomic<bool> g_partMergeOn{false};
 bool g_partVerifyOn = false;
 bool g_partPatchInstalled = false;
 SRWLOCK g_partMergeLock = SRWLOCK_INIT;
@@ -510,13 +511,9 @@ uint8_t* __fastcall MergeParticleObjectHook(uint8_t* rd, uint8_t* obj)
     const uint64_t t0 = __rdtsc();
     g_partCalls.fetch_add(1, std::memory_order_relaxed);
 
-    if (!g_partMergeOn && !g_partVerifyOn)
+    if (!g_partMergeOn.load(std::memory_order_relaxed) && !g_partVerifyOn)
     {
-        uint8_t* ret = reinterpret_cast<MergeParticleFn>(kMergeParticleObjFn)(rd, obj);
-        const uint32_t cnt = PartReadU32(rd, kRdMergedParticleObjects + 8);
-        PartUpdatePeak(cnt);
-        g_partMergeTsc.fetch_add(__rdtsc() - t0, std::memory_order_relaxed);
-        return ret;
+        return reinterpret_cast<MergeParticleFn>(kMergeParticleObjFn)(rd, obj);
     }
 
     const bool daz = (_mm_getcsr() & 0x0040u) != 0u;
@@ -696,15 +693,15 @@ int CryMTParticleMergeSelfTest()
 {
     int passed = 0;
     const unsigned int savedCsr = _mm_getcsr();
-    const bool savedMergeOn = g_partMergeOn;
+    const bool savedMergeOn = g_partMergeOn.load(std::memory_order_relaxed);
     const bool savedVerifyOn = g_partVerifyOn;
-    g_partMergeOn = true;
+    g_partMergeOn.store(true, std::memory_order_relaxed);
     g_partVerifyOn = false;
 
     auto* rd = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x2A000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!rd)
     {
-        g_partMergeOn = savedMergeOn;
+        g_partMergeOn.store(savedMergeOn, std::memory_order_relaxed);
         g_partVerifyOn = savedVerifyOn;
         return 0;
     }
@@ -890,7 +887,7 @@ int CryMTParticleMergeSelfTest()
 
     VirtualFree(rd, 0, MEM_RELEASE);
     _mm_setcsr(savedCsr);
-    g_partMergeOn = savedMergeOn;
+    g_partMergeOn.store(savedMergeOn, std::memory_order_relaxed);
     g_partVerifyOn = savedVerifyOn;
     // Reset runtime counters polluted by self-test.
     CryMTParticleMergeResetStats();
@@ -905,13 +902,18 @@ int CryMTParticleMergeSelfTest()
 void CryMTParticleMergeInit()
 {
     wchar_t v[16] = {};
-    if (GetEnvironmentVariableW(L"CRYMT_PARTICLE_MERGE", v, 16) && wcscmp(v, L"0") == 0)
-        g_partMergeOn = false;
+    if (GetEnvironmentVariableW(L"CRYMT_PARTICLE_MERGE", v, 16) && wcscmp(v, L"1") == 0)
+        g_partMergeOn.store(true, std::memory_order_relaxed);
     else
-        g_partMergeOn = true;
+        g_partMergeOn.store(false, std::memory_order_relaxed);
     g_partVerifyOn = GetEnvironmentVariableW(L"CRYMT_PARTICLE_VERIFY", v, 16) && wcscmp(v, L"0") != 0;
     g_partTscStart = __rdtsc();
     g_partQpcStart = Now();
+}
+
+void CryMTParticleMergeSetMode(int mode)
+{
+    g_partMergeOn.store(mode > 0, std::memory_order_release);
 }
 
 bool CryMTInstallParticleMergePatch()
@@ -922,7 +924,7 @@ bool CryMTInstallParticleMergePatch()
     char line[220];
     sprintf_s(line, "particle merge patch: %s (mode=%s, verify=%d) | self-test: %s",
               g_partPatchInstalled ? "installed" : "site mismatch, not patched",
-              g_partMergeOn ? "hash" : "orig_timed",
+              g_partMergeOn.load(std::memory_order_relaxed) ? "hash" : "orig",
               g_partVerifyOn ? 1 : 0,
               g_partSelfTest);
     SetupLog(line);
@@ -978,7 +980,7 @@ void CryMTParticleMergeWriteStats(FILE* f, double frames, double rtFlushMs, doub
                "ptrHits=%llu fieldMerges=%llu unique=%llu nanFb=%llu oomFb=%llu dazRes=%llu frameRes=%llu | "
                "merge=%.3f ms/f (%.2f%% rtFlush, %.2f%% frame) addParticles=%.3f ms/f (%.2f%% rtFlush, %llu calls) | "
                "verifyCalls=%llu verifyMismatches=%llu\n",
-            g_partMergeOn ? "hash" : "orig",
+            g_partMergeOn.load(std::memory_order_relaxed) ? "hash" : "orig",
             g_partPatchInstalled ? 1 : 0,
             g_partVerifyOn ? 1 : 0,
             g_partSelfTest,

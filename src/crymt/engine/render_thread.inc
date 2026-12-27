@@ -212,35 +212,6 @@ DWORD WINAPI RenderThreadMain(void*)
     }
 }
 
-void SyncFakeViewFromReal()
-{
-    if (!g_renderer || !g_fake)
-        return;
-    const auto* real = reinterpret_cast<const uint8_t*>(g_renderer);
-    memcpy(g_fake + kViewportOffset, real + kViewportOffset, 16);
-    memcpy(g_fake + kCameraOffset, real + kCameraOffset, kCameraBytes);
-    const uintptr_t offsets[2] = {kModelViewStackOffset, kProjStackOffset};
-    for (int k = 0; k < 2; k++)
-    {
-        const auto* rs = *reinterpret_cast<const MatrixStack* const*>(real + offsets[k]);
-        if (!rs || !rs->base || rs->capacity <= 0 || rs->depth < 0 || rs->depth >= rs->capacity)
-            continue;
-        MatrixStack& fake = g_fakeStacks[k];
-        fake = *rs;
-        g_fakeStackData[k].resize(static_cast<size_t>(rs->capacity) * 16);
-        memcpy(g_fakeStackData[k].data(), rs->base, static_cast<size_t>(rs->capacity) * 64);
-        fake.base = g_fakeStackData[k].data();
-        fake.top = fake.base + static_cast<size_t>(rs->depth) * 16;
-        *reinterpret_cast<MatrixStack**>(g_fake + offsets[k]) = &fake;
-    }
-    if (g_topJittered && g_topJitterWidth && g_topJitterHeight && (g_jitterX != 0.0f || g_jitterY != 0.0f) && g_fakeStacks[1].top)
-        ApplyJitter(g_fakeStacks[1].top, g_topJitterWidth, g_topJitterHeight, -1.0f);
-    g_snapInvalid = false;
-    g_snapMatrixInvalid = false;
-    g_matrixDepth = 0;
-    g_fakeOwned = true;
-}
-
 void RefreshShadows()
 {
     g_shadowFog = *reinterpret_cast<uint8_t*>(g_renderer + kFogFlagOffset);
@@ -251,8 +222,6 @@ void RefreshShadows()
     if (g_auxObject)
         g_shadowAuxFlags = *reinterpret_cast<uint32_t*>(g_auxObject + kAuxFlagsOffset);
     CryMTPostParamOnAsyncBegin(reinterpret_cast<const uint8_t*>(g_renderer));
-    if (FillSyncOptOn() && g_fillOn && g_renderer && g_fakeOwned)
-        SyncFakeViewFromReal();
 }
 
 bool g_noPump;
@@ -1299,7 +1268,7 @@ uintptr_t HandleSpecial(uint32_t idx, CallFrame* f, const uintptr_t* rbp)
             break;
         if (!(idx == kGetViewport || idx == kGetCamera
                   ? g_fakeOwned || (!g_snapInvalid && g_snapSeq.load(std::memory_order_acquire) == g_frameSeq)
-                  : (FillSyncOptOn() && g_fakeOwned && !g_snapMatrixInvalid && g_matrixDepth == 0) || SnapshotUsable()))
+                  : SnapshotUsable()))
         {
             if (g_async)
             {
@@ -2725,7 +2694,6 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
             g_otherEndEf++;
             if (reinterpret_cast<uintptr_t>(self) == g_renderer)
             {
-                g_fakeOwned = false;
                 g_snapInvalid = true;
                 g_snapMatrixInvalid = true;
             }

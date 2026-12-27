@@ -49,6 +49,7 @@ void D3DLayerOnDll(const wchar_t* name, size_t chars, uintptr_t base);
 void CryMTCorePinSetMode(int mode);
 void CryMTCorePinWriteStats(FILE* f);
 void CryMTParticleMergeInit();
+void CryMTParticleMergeSetMode(int mode);
 bool CryMTInstallParticleMergePatch();
 void CryMTParticleMergeResetStats();
 void CryMTParticleMergeWriteStats(FILE* f, double frames, double rtFlushMs, double frameAvgMs);
