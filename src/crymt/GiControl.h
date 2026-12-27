@@ -262,7 +262,7 @@ struct GiControl
     std::atomic<int> cpuOpt2{1}; // CPU bundle 2: Hold L1, recorder filter, ZListOwn plain res, 2K SRV cache, StreamBind, L1 PSO/PBR (crymt_gictl cpuopt2 0/1; 1 default)
     std::atomic<int> rtOpt{1}; // RT engine hot-paths: CommitConstants, SetTexturesRT, CbWrite + SliceHeap batching (crymt_gictl rtopt 0/1; 1 default)
     std::atomic<int> fillSyncOpt{-1}; // live fill-window sync elimination (crymt_gictl fillsyncopt 0/1; -1 as CRYMT_FILLSYNC, default 1)
-    std::atomic<int> gpuOpt{-1};      // live native-res GPU tile early-outs in GI upsample & MatSSR (crymt_gictl gpuopt 0/1; -1 as CRYMT_GPUOPT, default 1)
+    std::atomic<int> gpuOpt{-1};      // live native-res MatSSR tile early-outs (crymt_gictl gpuopt 0/1; -1 as CRYMT_GPUOPT, default 1)
     std::atomic<int> cbufferVeg{-1}; // e_cbuffer vs vegetation/sprites: 0 engine, 1 skip CVegetation, 2 skip CVegetation + octree AABB pad, 3 skip octree nodes too; -1 as CRYMT_CBUFFER_VEG
     // GI quality pass switches (live A/B via crymt_gictl and panel):
     std::atomic<int> voxSky{1};        // off-screen voxels sky color from g_PS_SkyColor 1 / sun*skyFill 0

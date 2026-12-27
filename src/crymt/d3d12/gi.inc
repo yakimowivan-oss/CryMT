@@ -577,8 +577,7 @@ static bool MicroShadowOn() { return MicroShadowMode() > 0; }
                                     (g_giControl.probeInit != 0 ? (1u << 26) : 0u) |
                                     (g_giControl.probeHiRes0.load() != 0 ? (1u << 27) : 0u) |
                                     (g_giControl.voxCascFix.load() != 0 ? (1u << 28) : 0u) |
-                                    (g_giControl.giNormBilat.load() != 0 ? (1u << 29) : 0u) |
-                                    (GpuOptOn() ? (1u << 30) : 0u);
+                                    (g_giControl.giNormBilat.load() != 0 ? (1u << 29) : 0u);
         float c[kGiConstants] = {static_cast<float>(m_giFullW), static_cast<float>(m_giFullH), static_cast<float>(m_giW), static_cast<float>(m_giH),
                                  1.0f / m_giProj[0], 1.0f / m_giProj[5], m_giProj[10], m_giProj[14],
                                  m_giPrevObjMvOk ? std::max(m_objMvShutter, 1e-3f) : 0.0f, m_bendScale,
