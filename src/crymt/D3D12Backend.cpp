@@ -601,7 +601,7 @@ public:
         m_giColorFrame = ~0ull;
         m_sceneCopyFrame = ~0ull;
         m_opticCopyFrame = ~0ull;
-        m_optic1pClearedFrame = m_optic1pHasDrawsFrame = m_optic1pCompositedFrame = ~0ull;
+        m_optic1pDepthClearedFrame = m_optic1pColorClearedFrame = m_optic1pZPassFrame = m_optic1pLitFrame = m_optic1pHasDrawsFrame = m_optic1pCompositedFrame = ~0ull;
         m_ssrBlurFrame = ~0ull;
         m_ssrHistFrame = ~0ull;
         m_zMaxW = m_zMaxH = m_zPrevW = m_zPrevH = 0;
@@ -820,8 +820,9 @@ public:
         if (m_optic1pHasDrawsFrame == m_frame && m_optic1pCompositedFrame != m_frame)
         {
             Rtv12* target = (m_rtv[0] && m_rtv[0]->info == sceneColor) ? m_rtv[0] : m_sceneColorRtv;
+            Dsv12* targetDsv = (m_dsv && m_dsv->info == sceneDepth) ? m_dsv : m_sceneDepthDsv;
             if (target)
-                CompositeOptic1P(target);
+                CompositeOptic1P(target, targetDsv);
         }
         m_stats.scenes++;
         if (m_postLog)
@@ -1635,14 +1636,23 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE m_opticWorldSrv{};
     TextureCore m_optic1pColor{}, m_optic1pDepth{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_optic1pColorRtv{}, m_optic1pColorSrv{}, m_optic1pDepthDsv{}, m_optic1pDepthSrv{};
+    TextureCore m_optic1pGi{}, m_optic1pShadow{}, m_optic1pSss{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_optic1pGiSrv{}, m_optic1pGiUav{}, m_optic1pShadowSrv{}, m_optic1pShadowUav{}, m_optic1pSssSrv{}, m_optic1pSssUav{};
     DXGI_FORMAT m_optic1pDsvFmt = DXGI_FORMAT_UNKNOWN;
     ID3D12RootSignature* m_opticCompRoot = nullptr;
     ID3D12PipelineState* m_opticCompPso = nullptr;
     DXGI_FORMAT m_opticCompFmt = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT m_opticCompDsvFmt = DXGI_FORMAT_UNKNOWN;
     bool m_opticCompFailed = false;
+    ID3D12RootSignature* m_opticLitRoot = nullptr;
+    ID3D12PipelineState* m_opticLitPso = nullptr;
+    bool m_opticLitFailed = false;
     uint64_t m_opticLastSeenFrame = ~0ull, m_opticCopyFrame = ~0ull;
-    uint64_t m_optic1pClearedFrame = ~0ull, m_optic1pHasDrawsFrame = ~0ull, m_optic1pCompositedFrame = ~0ull;
+    uint64_t m_optic1pDepthClearedFrame = ~0ull, m_optic1pColorClearedFrame = ~0ull;
+    uint64_t m_optic1pZPassFrame = ~0ull, m_optic1pLitFrame = ~0ull;
+    uint64_t m_optic1pHasDrawsFrame = ~0ull, m_optic1pCompositedFrame = ~0ull;
     uint8_t m_opticOmMode = 0, m_opticOmApplied = 0, m_opticDepthMode = 0, m_opticDepthApplied = 0;
+    bool m_optic1pLitApplied = false;
     const ResourceInfo* m_opticCopySrc = nullptr;
     bool m_opticSeen1P = false, m_opticLastWas1P = false;
     bool m_opticFogBefore1P = false, m_opticFogAfter1P = false;
@@ -1651,7 +1661,8 @@ private:
     uint32_t m_opticWorldBefore1P = 0, m_optic1PDraws = 0;
     uint32_t m_opticWorldOpaqueAfter1P = 0, m_opticWorldTranspAfter1P = 0;
     uint32_t m_opticTransitions = 0, m_opticScopeDrawsFrame = 0, m_opticScopeSubstFrame = 0;
-    uint32_t m_opticZPassSkipped = 0, m_optic1pRedirDraws = 0, m_optic1pPostDraws = 0, m_opticCompositesFrame = 0;
+    uint32_t m_opticZPassSkipped = 0, m_opticZPassRedir = 0, m_opticLitRunsFrame = 0;
+    uint32_t m_optic1pRedirDraws = 0, m_optic1pPostDraws = 0, m_opticCompositesFrame = 0;
     uint32_t m_opticDetailLogs = 0, m_opticFrameLogs = 0;
     uint64_t m_opticLastSummaryFrame = ~0ull;
     bool m_opticInterleaveLogged = false;
@@ -1681,15 +1692,74 @@ private:
                m_opticLastSeenFrame != ~0ull && m_frame <= m_opticLastSeenFrame + 2 &&
                !m_engineCubePass && !m_pastScene && !m_glowList && !(m_vs && m_vs->motionBlur);
     }
-    bool EnsureOptic1pTargets(const TextureCore* rt, DXGI_FORMAT dsvFmt)
+    bool EnsureOptic1pDepth(UINT w, UINT h, DXGI_FORMAT dsvFmt)
     {
         const DXGI_FORMAT typeless = DepthTypelessFormat(dsvFmt);
-        if (!rt || !rt->res || rt->buffer || rt->samples != 1 || typeless == DXGI_FORMAT_UNKNOWN)
+        if (!w || !h || typeless == DXGI_FORMAT_UNKNOWN)
+            return false;
+        const bool depthNeed = !m_optic1pDepth.res || m_optic1pDepth.width != w ||
+                               m_optic1pDepth.height != h || m_optic1pDsvFmt != dsvFmt;
+        if (depthNeed)
+        {
+            DeferRelease(m_optic1pDepth.res);
+            m_optic1pDepth.res = nullptr;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            d.Width = w;
+            d.Height = h;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = typeless;
+            d.SampleDesc.Count = 1;
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            D3D12_CLEAR_VALUE cv{};
+            cv.Format = dsvFmt;
+            cv.DepthStencil.Depth = 1.0f;
+            cv.DepthStencil.Stencil = 0;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_optic1pDepth.res))))
+            {
+                m_optic1pDepth.res = nullptr;
+                LogLimited("optic1pdepfail", "optic 1P depth target %ux%u dsvFmt %d creation failed", w, h, static_cast<int>(dsvFmt));
+                return false;
+            }
+            m_optic1pDepth.dim = D3D10_RESOURCE_DIMENSION_TEXTURE2D;
+            m_optic1pDepth.width = w;
+            m_optic1pDepth.height = h;
+            m_optic1pDepth.depthOrArray = 1;
+            m_optic1pDepth.format = typeless;
+            m_optic1pDepth.samples = 1;
+            m_optic1pDepth.mips = 1;
+            m_optic1pDepth.state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            m_optic1pDsvFmt = dsvFmt;
+            if (!m_optic1pDepthDsv.ptr)
+                m_optic1pDepthDsv = g_dsvCpu.Alloc();
+            if (!m_optic1pDepthSrv.ptr)
+                m_optic1pDepthSrv = g_srvCpu.Alloc();
+            D3D12_DEPTH_STENCIL_VIEW_DESC dd{};
+            dd.Format = dsvFmt;
+            dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            g.dev->CreateDepthStencilView(m_optic1pDepth.res, &dd, m_optic1pDepthDsv);
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.Format = DepthSrvFormat(dsvFmt);
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sd.Texture2D.MipLevels = 1;
+            g.dev->CreateShaderResourceView(m_optic1pDepth.res, &sd, m_optic1pDepthSrv);
+            g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
+            Log("optic 1P depth target: %ux%u typeless %d dsv %d srv %d", w, h,
+                static_cast<int>(typeless), static_cast<int>(dsvFmt), static_cast<int>(sd.Format));
+        }
+        return m_optic1pDepth.res != nullptr;
+    }
+    bool EnsureOptic1pColor(const TextureCore* rt)
+    {
+        if (!rt || !rt->res || rt->buffer || rt->samples != 1)
             return false;
         const bool colorNeed = !m_optic1pColor.res || m_optic1pColor.width != rt->width ||
                                m_optic1pColor.height != rt->height || m_optic1pColor.format != rt->format;
-        const bool depthNeed = !m_optic1pDepth.res || m_optic1pDepth.width != rt->width ||
-                               m_optic1pDepth.height != rt->height || m_optic1pDsvFmt != dsvFmt;
         if (colorNeed)
         {
             DeferRelease(m_optic1pColor.res);
@@ -1707,6 +1777,10 @@ private:
             d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             D3D12_CLEAR_VALUE cv{};
             cv.Format = rt->format;
+            cv.Color[0] = 0.0f;
+            cv.Color[1] = 0.0f;
+            cv.Color[2] = 0.0f;
+            cv.Color[3] = -1.0f;
             if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv,
                                                       __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_optic1pColor.res))))
             {
@@ -1731,81 +1805,237 @@ private:
             g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
             Log("optic 1P color target: %ux%u fmt %d", rt->width, rt->height, static_cast<int>(rt->format));
         }
-        if (depthNeed)
-        {
-            DeferRelease(m_optic1pDepth.res);
-            m_optic1pDepth.res = nullptr;
+        return m_optic1pColor.res != nullptr;
+    }
+    void ClearOptic1pDepthIfNeeded(UINT w, UINT h, DXGI_FORMAT dsvFmt)
+    {
+        if (m_optic1pDepthClearedFrame == m_frame && m_optic1pDepth.res &&
+            m_optic1pDepth.width == w && m_optic1pDepth.height == h && m_optic1pDsvFmt == dsvFmt)
+            return;
+        if (!EnsureOptic1pDepth(w, h, dsvFmt))
+            return;
+        Require(&m_optic1pDepth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        FlushBarriers();
+        const D3D12_CLEAR_FLAGS flags = D3D12_CLEAR_FLAG_DEPTH | (DepthHasStencil(dsvFmt) ? D3D12_CLEAR_FLAG_STENCIL : static_cast<D3D12_CLEAR_FLAGS>(0));
+        m_list->ClearDepthStencilView(m_optic1pDepthDsv, flags, 1.0f, 0, 0, nullptr);
+        m_optic1pDepthClearedFrame = m_frame;
+    }
+    void ClearOptic1pColorIfNeeded(const TextureCore* rt)
+    {
+        if (m_optic1pColorClearedFrame == m_frame && m_optic1pColor.res &&
+            m_optic1pColor.width == rt->width && m_optic1pColor.height == rt->height &&
+            m_optic1pColor.format == rt->format)
+            return;
+        if (!EnsureOptic1pColor(rt))
+            return;
+        Require(&m_optic1pColor, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        FlushBarriers();
+        static const FLOAT kClear[4] = {0.0f, 0.0f, 0.0f, -1.0f};
+        m_list->ClearRenderTargetView(m_optic1pColorRtv, kClear, 0, nullptr);
+        m_optic1pColorClearedFrame = m_frame;
+    }
+    bool EnsureOptic1pLitTargets(UINT w, UINT h)
+    {
+        if (!w || !h)
+            return false;
+        const auto ensureOne = [&](TextureCore& t, D3D12_CPU_DESCRIPTOR_HANDLE& srv, D3D12_CPU_DESCRIPTOR_HANDLE& uav,
+                                   DXGI_FORMAT fmt, const char* label) -> bool {
+            if (t.res && t.width == w && t.height == h && t.format == fmt)
+                return true;
+            DeferRelease(t.res);
+            t.res = nullptr;
             D3D12_HEAP_PROPERTIES hp{};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_RESOURCE_DESC d{};
             d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            d.Width = rt->width;
-            d.Height = rt->height;
+            d.Width = w;
+            d.Height = h;
             d.DepthOrArraySize = 1;
             d.MipLevels = 1;
-            d.Format = typeless;
+            d.Format = fmt;
             d.SampleDesc.Count = 1;
-            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            D3D12_CLEAR_VALUE cv{};
-            cv.Format = dsvFmt;
-            cv.DepthStencil.Depth = 1.0f;
-            cv.DepthStencil.Stencil = 0;
-            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv,
-                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_optic1pDepth.res))))
+            d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&t.res))))
             {
-                m_optic1pDepth.res = nullptr;
-                LogLimited("optic1pdepfail", "optic 1P depth target %ux%u dsvFmt %d creation failed", rt->width, rt->height, static_cast<int>(dsvFmt));
+                t.res = nullptr;
+                LogLimited(label, "%s %ux%u fmt %d creation failed", label, w, h, static_cast<int>(fmt));
                 return false;
             }
-            m_optic1pDepth.dim = D3D10_RESOURCE_DIMENSION_TEXTURE2D;
-            m_optic1pDepth.width = rt->width;
-            m_optic1pDepth.height = rt->height;
-            m_optic1pDepth.depthOrArray = 1;
-            m_optic1pDepth.format = typeless;
-            m_optic1pDepth.samples = 1;
-            m_optic1pDepth.mips = 1;
-            m_optic1pDepth.state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-            m_optic1pDsvFmt = dsvFmt;
-            if (!m_optic1pDepthDsv.ptr)
-                m_optic1pDepthDsv = g_dsvCpu.Alloc();
-            if (!m_optic1pDepthSrv.ptr)
-                m_optic1pDepthSrv = g_srvCpu.Alloc();
-            D3D12_DEPTH_STENCIL_VIEW_DESC dd{};
-            dd.Format = dsvFmt;
-            dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-            g.dev->CreateDepthStencilView(m_optic1pDepth.res, &dd, m_optic1pDepthDsv);
-            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
-            sd.Format = DepthSrvFormat(dsvFmt);
-            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            sd.Texture2D.MipLevels = 1;
-            g.dev->CreateShaderResourceView(m_optic1pDepth.res, &sd, m_optic1pDepthSrv);
+            t.dim = D3D10_RESOURCE_DIMENSION_TEXTURE2D;
+            t.width = w;
+            t.height = h;
+            t.depthOrArray = 1;
+            t.format = fmt;
+            t.samples = 1;
+            t.mips = 1;
+            t.state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            if (!srv.ptr)
+                srv = g_srvCpu.Alloc();
+            if (!uav.ptr)
+                uav = g_srvCpu.Alloc();
+            g.dev->CreateShaderResourceView(t.res, nullptr, srv);
+            g.dev->CreateUnorderedAccessView(t.res, nullptr, nullptr, uav);
             g_srvCpuEpoch.fetch_add(1, std::memory_order_relaxed);
-            Log("optic 1P depth target: %ux%u typeless %d dsv %d srv %d", rt->width, rt->height,
-                static_cast<int>(typeless), static_cast<int>(dsvFmt), static_cast<int>(sd.Format));
+            return true;
+        };
+        return ensureOne(m_optic1pGi, m_optic1pGiSrv, m_optic1pGiUav, DXGI_FORMAT_R16G16B16A16_FLOAT, "optic1pgi") &&
+               ensureOne(m_optic1pShadow, m_optic1pShadowSrv, m_optic1pShadowUav, DXGI_FORMAT_R8G8B8A8_UNORM, "optic1pshad") &&
+               ensureOne(m_optic1pSss, m_optic1pSssSrv, m_optic1pSssUav, DXGI_FORMAT_R8G8B8A8_UNORM, "optic1psss");
+    }
+    bool EnsureOpticLitPipeline()
+    {
+        if (m_opticLitPso)
+            return true;
+        if (m_opticLitFailed)
+            return false;
+        m_opticLitFailed = true;
+        using CompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*, UINT, UINT, ID3DBlob**, ID3DBlob**);
+        HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+        auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
+        if (!compile || !g_serializeRoot)
+            return false;
+        ID3DBlob* cs = nullptr;
+        ID3DBlob* err = nullptr;
+        if (FAILED(compile(kOptic1pShader, strlen(kOptic1pShader), "CryMT_Optic1pLit", nullptr, nullptr, "optic1pLighting", "cs_5_0", 1 << 15, 0, &cs, &err)))
+        {
+            Log("optic 1P lighting cs: %s", err ? static_cast<const char*>(err->GetBufferPointer()) : "failed");
+            if (err) err->Release();
+            return false;
         }
-        return m_optic1pColor.res && m_optic1pDepth.res;
+        if (err) err->Release();
+        D3D12_DESCRIPTOR_RANGE ranges[2] = {
+            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0},
+            {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 3}};
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.ShaderRegister = 0;
+        params[0].Constants.Num32BitValues = 24;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = {2, ranges};
+        D3D12_ROOT_SIGNATURE_DESC rd{};
+        rd.NumParameters = 2;
+        rd.pParameters = params;
+        ID3DBlob* blob = nullptr;
+        ID3DBlob* rerr = nullptr;
+        HRESULT hr = g_serializeRoot(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &rerr);
+        if (SUCCEEDED(hr))
+            hr = g.dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                            reinterpret_cast<void**>(&m_opticLitRoot));
+        if (blob) blob->Release();
+        if (rerr) rerr->Release();
+        if (SUCCEEDED(hr) && m_opticLitRoot)
+        {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = m_opticLitRoot;
+            pd.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+            hr = g.dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_opticLitPso));
+        }
+        cs->Release();
+        if (FAILED(hr) || !m_opticLitPso)
+        {
+            Log("optic 1P lighting PSO failed: 0x%08x", static_cast<unsigned>(hr));
+            m_opticLitPso = nullptr;
+            return false;
+        }
+        m_opticLitFailed = false;
+        return true;
     }
-    void ClearOptic1pTargetsIfNeeded(const TextureCore* rt, DXGI_FORMAT dsvFmt)
+    bool RunOptic1pLighting()
     {
-        if (m_optic1pClearedFrame == m_frame && m_optic1pColor.res && m_optic1pDepth.res &&
-            m_optic1pColor.width == rt->width && m_optic1pColor.height == rt->height &&
-            m_optic1pColor.format == rt->format && m_optic1pDsvFmt == dsvFmt)
-            return;
-        if (!EnsureOptic1pTargets(rt, dsvFmt))
-            return;
-        Require(&m_optic1pColor, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        Require(&m_optic1pDepth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (!m_optic1pDepth.res || !m_optic1pDepthSrv.ptr || !m_giHaveCamera || m_engineCubePass)
+            return false;
+        // Checkpoint #2: ensure sun shadow cascade atlas is built for this frame before 1P shading starts.
+        if (m_waterShadowTriedFrame != m_frame && !m_engineCubePass)
+        {
+            PassName("CryMT WaterShadow (1P)");
+            RunWaterShadow();
+            PassNameEnd();
+        }
+        const UINT w = m_optic1pDepth.width, h = m_optic1pDepth.height;
+        if (!EnsureOptic1pLitTargets(w, h) || !EnsureOpticLitPipeline())
+            return false;
+        const bool giOk = (m_giRunFrame == m_frame && m_giCam != nullptr);
+        const bool wsOk = (m_waterShadowFrame == m_frame && m_waterShadow.res && m_waterShadowSrv.ptr);
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+        while (!m_srvRing.TryAlloc(6, cpu, gpu))
+        {
+            Submit();
+            WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+            PollFence();
+            m_srvRing.Reclaim();
+        }
+        g.dev->CopyDescriptorsSimple(1, cpu, m_optic1pDepthSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (giOk)
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC cd{};
+            cd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            cd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            cd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            cd.Texture2D.MipLevels = 1;
+            g.dev->CreateShaderResourceView(m_giCam, &cd, {cpu.ptr + g.srvInc});
+        }
+        else
+            g.dev->CopyDescriptorsSimple(1, {cpu.ptr + g.srvInc}, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 2 * g.srvInc}, wsOk ? m_waterShadowSrv : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 3 * g.srvInc}, m_optic1pGiUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 4 * g.srvInc}, m_optic1pShadowUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g.dev->CopyDescriptorsSimple(1, {cpu.ptr + 5 * g.srvInc}, m_optic1pSssUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        // Flush pending barriers (e.g. m_giCam back to UAV at end of RunGi) before transitioning m_giCam for SRV read.
         FlushBarriers();
-        static const FLOAT kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        m_list->ClearRenderTargetView(m_optic1pColorRtv, kZero, 0, nullptr);
-        const D3D12_CLEAR_FLAGS flags = D3D12_CLEAR_FLAG_DEPTH | (DepthHasStencil(dsvFmt) ? D3D12_CLEAR_FLAG_STENCIL : static_cast<D3D12_CLEAR_FLAGS>(0));
-        m_list->ClearDepthStencilView(m_optic1pDepthDsv, flags, 1.0f, 0, 0, nullptr);
-        m_optic1pClearedFrame = m_frame;
+        Require(&m_optic1pDepth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (wsOk)
+            Require(&m_waterShadow, kSrvState);
+        Require(&m_optic1pGi, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        Require(&m_optic1pShadow, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        Require(&m_optic1pSss, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (giOk)
+            m_barriers.push_back(Transition(m_giCam, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        FlushBarriers();
+        const GiSettings& s = Gi();
+        const int r1pMm = g_giControl.gtao1pRadius.load();
+        const float gtao1pR = std::min(std::max(r1pMm > 0 ? r1pMm * 0.001f : s.gtao1pRadius, 0.01f), 0.25f);
+        const int s1pPct = g_giControl.gtao1pStr.load();
+        const float gtao1pS = std::min(std::max(s1pPct >= 0 ? s1pPct * 0.01f : 0.95f, 0.0f), 1.5f);
+        const uint32_t mask = (s.replaceSsao ? 1u : 0u) | static_cast<uint32_t>(s.bakedOff & 30);
+        float c[24] = {};
+        c[0] = static_cast<float>(w);
+        c[1] = static_cast<float>(h);
+        c[2] = 1.0f / m_giProj[0];
+        c[3] = 1.0f / m_giProj[5];
+        c[4] = m_giProj[10];
+        c[5] = m_giProj[14];
+        c[6] = gtao1pR;
+        c[7] = gtao1pS;
+        c[8] = s.gtao * GtaoAmount();
+        c[9] = (s.replaceSsao && s.gtao > 0) ? 1.0f : 0.0f;
+        c[10] = (giOk && s.weaponGi) ? 1.0f : 0.0f;
+        c[11] = mask ? 2.0f : 0.0f;
+        float toWorld[16];
+        RigidInverse(m_giView, toWorld);
+        for (int j = 0; j < 3; j++)
+            for (int i = 0; i < 4; i++)
+                c[12 + j * 4 + i] = toWorld[i * 4 + j];
+        m_list->SetComputeRootSignature(m_opticLitRoot);
+        m_list->SetPipelineState(m_opticLitPso);
+        m_list->SetComputeRoot32BitConstants(0, 24, c, 0);
+        m_list->SetComputeRootDescriptorTable(1, gpu);
+        m_list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        if (giOk)
+            m_barriers.push_back(Transition(m_giCam, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        Require(&m_optic1pGi, kSrvState);
+        Require(&m_optic1pShadow, kSrvState);
+        Require(&m_optic1pSss, kSrvState);
+        FlushBarriers();
+        RestoreListState();
+        m_optic1pLitFrame = m_frame;
+        m_opticLitRunsFrame++;
+        return true;
     }
-    bool EnsureOpticCompPipeline(DXGI_FORMAT rtFmt)
+    bool EnsureOpticCompPipeline(DXGI_FORMAT rtFmt, DXGI_FORMAT dsvFmt)
     {
-        if (m_opticCompPso && m_opticCompFmt == rtFmt)
+        if (m_opticCompPso && m_opticCompFmt == rtFmt && m_opticCompDsvFmt == dsvFmt)
             return true;
         if (m_opticCompFailed)
             return false;
@@ -1881,7 +2111,13 @@ private:
         pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         pd.NumRenderTargets = 1;
         pd.RTVFormats[0] = rtFmt;
-        pd.DSVFormat = DXGI_FORMAT_UNKNOWN;
+        pd.DSVFormat = dsvFmt;
+        if (dsvFmt != DXGI_FORMAT_UNKNOWN)
+        {
+            pd.DepthStencilState.DepthEnable = TRUE;
+            pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        }
         pd.SampleDesc.Count = 1;
         const HRESULT hr = g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_opticCompPso));
         vs->Release();
@@ -1893,17 +2129,25 @@ private:
             return false;
         }
         m_opticCompFmt = rtFmt;
+        m_opticCompDsvFmt = dsvFmt;
         return true;
     }
-    bool CompositeOptic1P(Rtv12* targetRtv)
+    bool CompositeOptic1P(Rtv12* targetRtv, Dsv12* targetDsv)
     {
         if (!targetRtv || !targetRtv->info || targetRtv->info->buffer || !m_optic1pColor.res || !m_optic1pDepth.res ||
-            !m_optic1pColorSrv.ptr || !m_optic1pDepthSrv.ptr || m_optic1pClearedFrame != m_frame)
+            !m_optic1pColorSrv.ptr || !m_optic1pDepthSrv.ptr ||
+            m_optic1pColorClearedFrame != m_frame || m_optic1pDepthClearedFrame != m_frame)
             return false;
         const auto* rt = static_cast<const TextureCore*>(targetRtv->info);
         if (rt->width != m_optic1pColor.width || rt->height != m_optic1pColor.height || rt->samples != 1)
             return false;
-        if (!EnsureOpticCompPipeline(targetRtv->format))
+        if (targetDsv && (!targetDsv->info || targetDsv->info->buffer || !targetDsv->info->res ||
+                          static_cast<const TextureCore*>(targetDsv->info)->width != rt->width ||
+                          static_cast<const TextureCore*>(targetDsv->info)->height != rt->height ||
+                          targetDsv->samples != 1))
+            targetDsv = nullptr;
+        const DXGI_FORMAT dsvFmt = targetDsv ? targetDsv->format : DXGI_FORMAT_UNKNOWN;
+        if (!EnsureOpticCompPipeline(targetRtv->format, dsvFmt))
             return false;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
@@ -1919,6 +2163,8 @@ private:
         Require(&m_optic1pColor, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         Require(&m_optic1pDepth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         Require(targetRtv->info, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        if (targetDsv)
+            Require(targetDsv->info, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         FlushBarriers();
         m_list->SetGraphicsRootSignature(m_opticCompRoot);
         m_list->SetPipelineState(m_opticCompPso);
@@ -1927,7 +2173,7 @@ private:
         const D3D12_RECT sc{0, 0, static_cast<LONG>(rt->width), static_cast<LONG>(rt->height)};
         m_list->RSSetViewports(1, &vp);
         m_list->RSSetScissorRects(1, &sc);
-        m_list->OMSetRenderTargets(1, &targetRtv->cpu, FALSE, nullptr);
+        m_list->OMSetRenderTargets(1, &targetRtv->cpu, FALSE, targetDsv ? &targetDsv->cpu : nullptr);
         m_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_list->DrawInstanced(3, 1, 0, 0);
         RestoreListState();
@@ -2466,8 +2712,13 @@ public:
         releaseRes(m_opticWorldTex.res);
         releaseRes(m_optic1pColor.res);
         releaseRes(m_optic1pDepth.res);
+        releaseRes(m_optic1pGi.res);
+        releaseRes(m_optic1pShadow.res);
+        releaseRes(m_optic1pSss.res);
         releasePso(m_opticCompPso);
         releaseRoot(m_opticCompRoot);
+        releasePso(m_opticLitPso);
+        releaseRoot(m_opticLitRoot);
     }
     static bool ThumbAsyncOn()
     {

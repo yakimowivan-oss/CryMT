@@ -22,6 +22,7 @@ ALL = {
     'kWaterShadowShader': (['waterShadow'], 'cs_5_0'),
     'kOptic1pShader': (['vsMain'], 'vs_5_0'),
     'kOptic1pShader ': (['psMain'], 'ps_5_0'),
+    'kOptic1pShader  ': (['optic1pLighting'], 'cs_5_0'),
     'kWaterFluidShader': (['initStep', 'fluxStep', 'heightStep', 'foamStep', 'build',
                           'jfaSeed', 'jfaStep', 'jfaResolve', 'jfaNorm',
                           'nsStep', 'nsDiv', 'nsJacobi', 'nsProject', 'foamAdvectFwd'], 'cs_5_0'),

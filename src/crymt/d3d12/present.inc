@@ -470,10 +470,10 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
                 if (firstInterleave)
                     m_opticInterleaveLogged = true;
                 m_opticLastSummaryFrame = m_frame;
-                Log("optic frame %llu: draws=%u subst=%u copy=%d zSkip=%u redir1p=%u post1p=%u comp=%u | worldBefore1P=%u 1pDraws=%u worldOpaqueAfter1P=%u worldTranspAfter1P=%u transitions=%u | fogBefore1P=%d fogAfter1P=%d matSsrBefore1P=%d engCopyBefore1P=%d",
+                Log("optic frame %llu: draws=%u subst=%u copy=%d zSkip=%u zRedir=%u lit=%u redir1p=%u post1p=%u comp=%u | worldBefore1P=%u 1pDraws=%u worldOpaqueAfter1P=%u worldTranspAfter1P=%u transitions=%u | fogBefore1P=%d fogAfter1P=%d matSsrBefore1P=%d engCopyBefore1P=%d",
                     static_cast<unsigned long long>(m_frame), m_opticScopeDrawsFrame, m_opticScopeSubstFrame,
-                    m_opticCopyFrame == m_frame ? 1 : 0, m_opticZPassSkipped, m_optic1pRedirDraws,
-                    m_optic1pPostDraws, m_opticCompositesFrame, m_opticWorldBefore1P, m_optic1PDraws,
+                    m_opticCopyFrame == m_frame ? 1 : 0, m_opticZPassSkipped, m_opticZPassRedir, m_opticLitRunsFrame,
+                    m_optic1pRedirDraws, m_optic1pPostDraws, m_opticCompositesFrame, m_opticWorldBefore1P, m_optic1PDraws,
                     m_opticWorldOpaqueAfter1P, m_opticWorldTranspAfter1P, m_opticTransitions,
                     m_opticFogBefore1P ? 1 : 0, m_opticFogAfter1P ? 1 : 0,
                     m_opticMatSsrBefore1P ? 1 : 0, m_opticEngineCopyBefore1P ? 1 : 0);
@@ -488,7 +488,8 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
         m_opticFogBefore1P = m_opticFogAfter1P = m_opticMatSsrBefore1P = m_opticEngineCopyBefore1P = false;
         m_opticWorldBefore1P = m_optic1PDraws = m_opticWorldOpaqueAfter1P = m_opticWorldTranspAfter1P = 0;
         m_opticTransitions = m_opticScopeDrawsFrame = m_opticScopeSubstFrame = 0;
-        m_opticZPassSkipped = m_optic1pRedirDraws = m_optic1pPostDraws = m_opticCompositesFrame = 0;
+        m_opticZPassSkipped = m_opticZPassRedir = m_opticLitRunsFrame = 0;
+        m_optic1pRedirDraws = m_optic1pPostDraws = m_opticCompositesFrame = 0;
         m_opticTrace.clear();
         m_opticTraceActive = (m_opticLastSeenFrame != ~0ull && m_frame + 1 <= m_opticLastSeenFrame + 2 && m_opticDetailLogs < 4);
         GiApplyControl();

@@ -144,6 +144,7 @@ void Device::RestoreListState()
     m_psoApplied = nullptr;
     m_topologyDirty = m_omDirty = m_viewportDirty = m_scissorDirty = m_blendFactorDirty = m_stencilRefDirty = true;
     m_opticOmApplied = m_opticDepthApplied = 0;
+    m_optic1pLitApplied = false;
     memset(m_vbApplied, 0, sizeof(m_vbApplied));
     m_vbAppliedEnd = 0;
     m_ibApplied = {};
@@ -537,6 +538,15 @@ ID3D12PipelineState* Device::Pso(bool indexed)
     else if (m_opticOmMode == 2)
     {
         k.dsv = m_optic1pDsvFmt;
+    }
+    else if (m_opticOmMode == 3)
+    {
+        numRtv = 0;
+        for (UINT i = 0; i < 8; i++)
+            k.rtv[i] = DXGI_FORMAT_UNKNOWN;
+        k.dsv = m_optic1pDsvFmt;
+        samples = 1;
+        quality = 0;
     }
     k.numRtv = static_cast<uint8_t>(numRtv);
     k.samples = static_cast<uint8_t>(samples);
@@ -1029,16 +1039,35 @@ bool Device::ApplyOnce(bool indexed)
         m_stats.skippedDraws++;
         return false;
     }
-    if (OpticSepActive() && m_dsv && m_numViewports > 0 && m_viewports[0].MaxDepth <= 0.15f &&
-        ((m_rtv[0] && m_rtv[0]->format == DXGI_FORMAT_R32_FLOAT) ||
-         (!m_rtv[0] && m_sceneDepthDsv && m_dsv == m_sceneDepthDsv)))
+    uint8_t wantOpticOm = 0, wantOpticDepth = 0;
+    const bool opticSep = OpticSepActive();
+    const bool opticZPass1P = opticSep && m_dsv && m_dsv->info && !m_dsv->info->buffer &&
+                              m_numViewports > 0 && m_viewports[0].MaxDepth <= 0.15f &&
+                              ((m_rtv[0] && m_rtv[0]->format == DXGI_FORMAT_R32_FLOAT) ||
+                               (!m_rtv[0] && m_sceneDepthDsv && m_dsv == m_sceneDepthDsv));
+    if (opticZPass1P)
     {
-        m_opticZPassSkipped++;
-        m_stats.opticZPassSkipped++;
-        return false;
+        const auto* szTex = (m_rtv[0] && m_rtv[0]->info && !m_rtv[0]->info->buffer)
+                                ? static_cast<const TextureCore*>(m_rtv[0]->info)
+                                : static_cast<const TextureCore*>(m_dsv->info);
+        ClearOptic1pDepthIfNeeded(szTex->width, szTex->height, m_dsv->format);
+        if (m_optic1pDepth.res)
+        {
+            wantOpticOm = 3;
+            wantOpticDepth = 0;
+            m_optic1pZPassFrame = m_frame;
+            m_opticZPassRedir++;
+            m_stats.opticZPassSkipped++;
+        }
+        else
+        {
+            m_opticZPassSkipped++;
+            m_stats.opticZPassSkipped++;
+            return false;
+        }
     }
     TextureCore* opticRt = nullptr;
-    if (!m_engineCubePass && !m_pastScene && !m_glowList && !(m_vs && m_vs->motionBlur) && m_rtv[0] && m_rtv[0]->info &&
+    if (!opticZPass1P && !m_engineCubePass && !m_pastScene && !m_glowList && !(m_vs && m_vs->motionBlur) && m_rtv[0] && m_rtv[0]->info &&
         !m_rtv[0]->info->buffer)
     {
         auto* cand = static_cast<TextureCore*>(m_rtv[0]->info);
@@ -1047,7 +1076,6 @@ bool Device::ApplyOnce(bool indexed)
              (m_giFullW && cand->width == m_giFullW && cand->height == m_giFullH)))
             opticRt = cand;
     }
-    const bool opticSep = OpticSepActive();
     const bool opticIsScope = opticRt && m_ps && m_ps->isOpticScope;
     const bool opticIs1P = opticRt && m_dsv && m_numViewports > 0 && m_viewports[0].MaxDepth <= 0.15f;
     if (opticIsScope)
@@ -1061,7 +1089,10 @@ bool Device::ApplyOnce(bool indexed)
         {
             CaptureOpticWorldCopy(opticRt);
             if (m_optic1pHasDrawsFrame == m_frame && m_optic1pCompositedFrame != m_frame)
-                CompositeOptic1P(m_rtv[0]);
+            {
+                Dsv12* worldDsv = (m_dsv && m_dsv->info && !m_dsv->info->buffer) ? m_dsv : m_sceneDepthDsv;
+                CompositeOptic1P(m_rtv[0], worldDsv);
+            }
         }
         const bool copyOk = m_opticCopyFrame == m_frame && m_opticWorldTex.res && m_opticWorldSrv.ptr &&
                             g_giControl.opticCopy.load(std::memory_order_relaxed) != 0;
@@ -1079,14 +1110,20 @@ bool Device::ApplyOnce(bool indexed)
             m_opticTrace += buf;
         }
     }
-    uint8_t wantOpticOm = 0, wantOpticDepth = 0;
-    if (opticSep && opticIs1P && m_dsv->info && !m_dsv->info->buffer)
+    if (!opticZPass1P && opticSep && opticIs1P && m_dsv->info && !m_dsv->info->buffer)
     {
         const bool isBlended = m_blend && m_blend->d12.RenderTarget[0].BlendEnable;
         const bool isTransp1P = isBlended || (m_ps && (m_ps->isGlass || m_ps->refractive) && !m_ps->isOpticScope);
         if (!opticIsScope && m_optic1pCompositedFrame != m_frame)
         {
-            ClearOptic1pTargetsIfNeeded(opticRt, m_dsv->format);
+            ClearOptic1pDepthIfNeeded(opticRt->width, opticRt->height, m_dsv->format);
+            ClearOptic1pColorIfNeeded(opticRt);
+            if (m_optic1pLitFrame != m_frame && m_optic1pZPassFrame == m_frame)
+            {
+                PassName("CryMT Optic1P Lighting");
+                RunOptic1pLighting();
+                PassNameEnd();
+            }
             if (m_optic1pColor.res && m_optic1pDepth.res)
             {
                 wantOpticOm = 1;
@@ -1095,42 +1132,42 @@ bool Device::ApplyOnce(bool indexed)
                 m_optic1pRedirDraws++;
             }
         }
-        else if ((opticIsScope || m_optic1pCompositedFrame == m_frame) && m_optic1pClearedFrame == m_frame && m_optic1pDepth.res)
+        else if ((opticIsScope || m_optic1pCompositedFrame == m_frame) && m_optic1pDepthClearedFrame == m_frame && m_optic1pDepth.res)
         {
             wantOpticOm = 2;
             wantOpticDepth = opticIsScope ? (isBlended ? 2 : 1) : (isTransp1P ? 2 : 1);
             m_optic1pPostDraws++;
         }
     }
-    if (m_ps && m_rtv[0] && m_rtv[0]->format == DXGI_FORMAT_R32_FLOAT && m_dsv)
+    if (wantOpticOm != 3 && m_ps && m_rtv[0] && m_rtv[0]->format == DXGI_FORMAT_R32_FLOAT && m_dsv)
     {
         m_stats.zpassDraws++;
         if (m_ps->writesTarget1)
             m_stats.zpassTarget1++;
     }
-    if (m_ps && m_ps->writesTarget1 && m_rtv[0] && !m_rtv[1] && m_rtv[0]->format == DXGI_FORMAT_R32_FLOAT && m_rtv[0]->samples == 1)
+    if (wantOpticOm != 3 && m_ps && m_ps->writesTarget1 && m_rtv[0] && !m_rtv[1] && m_rtv[0]->format == DXGI_FORMAT_R32_FLOAT && m_rtv[0]->samples == 1)
         BindFoliageMask();
     // The patched object motion blur pass (exact object motion in SV_Target1) into its own target: its colour target is
     // RGBA16F of the scene's size too, so before the bias mask's test.
-    if (m_ps && m_ps->writesTarget1 && m_vs && m_vs->motionBlur && m_rtv[0] && !m_rtv[1] && m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+    if (wantOpticOm != 3 && m_ps && m_ps->writesTarget1 && m_vs && m_vs->motionBlur && m_rtv[0] && !m_rtv[1] && m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
         m_rtv[0]->samples == 1)
         BindObjectMotion();
     // Water and particles (the patched pixel shaders write DLSS's bias mask in SV_Target1) into the scene's colour.
-    if (wantOpticOm != 1 && m_ps && m_ps->writesTarget1 && (!m_ps->writesTarget2 || m_ps->particleLayer) && !(m_vs && m_vs->motionBlur) && m_rtv[0] && !m_rtv[1] &&
+    if (wantOpticOm != 1 && wantOpticOm != 3 && m_ps && m_ps->writesTarget1 && (!m_ps->writesTarget2 || m_ps->particleLayer) && !(m_vs && m_vs->motionBlur) && m_rtv[0] && !m_rtv[1] &&
         m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT && m_rtv[0]->samples == 1 && m_foliageW &&
         static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_foliageW && static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH)
         BindBiasMask();
     // The particles' layer for the water's SSR (SV_Target2) beside the bias mask.
-    if (wantOpticOm != 1 && m_ps && m_ps->particleLayer && m_biasRtv && m_rtv[1] == m_biasRtv && !m_rtv[2])
+    if (wantOpticOm != 1 && wantOpticOm != 3 && m_ps && m_ps->particleLayer && m_biasRtv && m_rtv[1] == m_biasRtv && !m_rtv[2])
         BindParticleLayer();
     // The materials' reflection targets (their SSR, SV_Target3 and 4) beside the scene's colour, for opaque draws;
     // any other draw: off again.
-    if (wantOpticOm != 1 && m_ps && m_ps->reflOut && !m_engineCubePass && m_rtv[0] && !m_rtv[1] && !m_rtv[2] && m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+    if (wantOpticOm != 1 && wantOpticOm != 3 && m_ps && m_ps->reflOut && !m_engineCubePass && m_rtv[0] && !m_rtv[1] && !m_rtv[2] && m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
         m_rtv[0]->samples == 1 && m_foliageW && static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_foliageW &&
         static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH && (m_ps->wetLayer || !(m_blend && m_blend->d12.RenderTarget[0].BlendEnable)) &&
         MatSsrMode() > 0)
         BindReflTargets();
-    else if (wantOpticOm == 1)
+    else if (wantOpticOm == 1 || wantOpticOm == 3)
     {
         UnbindReflTargets();
     }
@@ -1270,6 +1307,10 @@ bool Device::ApplyOnce(bool indexed)
     }
     if (m_opticDepthMode != m_opticDepthApplied)
         m_psoDirty = true;
+    const bool wantOptic1pLit = (wantOpticOm == 1 || wantOpticOm == 2) && m_optic1pLitFrame == m_frame &&
+                                m_optic1pGi.res && m_optic1pShadow.res && m_optic1pSss.res;
+    if (wantOptic1pLit != m_optic1pLitApplied)
+        m_stage[kPS].srvDirty = true;
     const uint8_t riverStencil = RiverStencilMask();
     if (riverStencil && m_dsv && (m_riverStencilClearFrame != m_frame || m_riverStencilClearDsv != m_dsv->info))
         ClearRiverStencilBits();
@@ -1325,6 +1366,16 @@ bool Device::ApplyOnce(bool indexed)
             for (UINT i = 0; i < numRtv; i++)
                 rtv[i] = m_rtv[i] ? m_rtv[i]->cpu : m_nullRtv;
             m_list->OMSetRenderTargets(numRtv, numRtv ? rtv : nullptr, FALSE, &m_optic1pDepthDsv);
+            m_omDirty = false;
+        }
+    }
+    else if (m_opticOmMode == 3)
+    {
+        numRtv = 0;
+        Require(&m_optic1pDepth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (m_omDirty)
+        {
+            m_list->OMSetRenderTargets(0, nullptr, FALSE, &m_optic1pDepthDsv);
             m_omDirty = false;
         }
     }
@@ -1396,7 +1447,10 @@ bool Device::ApplyOnce(bool indexed)
     if (m_gs)
         ApplyStage(kGS, m_gs->cbMask, m_gs->srvEnd, m_gs->samplerEnd);
     if (m_ps)
+    {
         ApplyStage(kPS, m_ps->cbMask, m_ps->srvEnd, m_ps->samplerEnd);
+        m_optic1pLitApplied = wantOptic1pLit;
+    }
 
     if (m_viewportDirty && m_numViewports)
     {
@@ -1866,6 +1920,14 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                           !isBoundOutput(&m_opticWorldTex);
     if (opticSub)
         Require(&m_opticWorldTex, kSrvState);
+    const bool optic1pLit = s == kPS && (m_opticOmMode == 1 || m_opticOmMode == 2) &&
+                            m_optic1pLitFrame == m_frame && m_optic1pGi.res && m_optic1pShadow.res && m_optic1pSss.res;
+    if (optic1pLit)
+    {
+        Require(&m_optic1pGi, kSrvState);
+        Require(&m_optic1pShadow, kSrvState);
+        Require(&m_optic1pSss, kSrvState);
+    }
     // The table always holds all bound views (and the GI slot), so a later shader reading further slots finds them.
     if (srvEnd && st.srvDirty)
     {
@@ -1878,6 +1940,10 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 if (m_cubeGiFrame == m_frame && m_cubeGiSrv.ptr)
                     h = m_cubeGiSrv; // else the placeholder
             }
+            else if (s == kPS && optic1pLit && v->info == g_giPlaceholder)
+            {
+                h = m_optic1pGiSrv;
+            }
             else if (s == kPS && m_giCpu.ptr && v->info == g_giPlaceholder)
             {
                 if (m_giSrv || m_giRunFrame + 2 >= m_frame)
@@ -1885,6 +1951,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 else
                     m_giBindStale++; // the GI log (2026-11-21: never in Sandbox X's pulsing GI)
             }
+            if (s == kPS && optic1pLit && m_shadowMaskRtv && v->info == m_shadowMaskRtv->info)
+                h = m_optic1pShadowSrv;
             if (s == kPS && !m_engineCubePass && m_paramsCpu.ptr && v->info == g_paramsPlaceholder)
                 h = m_paramsCpu;
             if (s == kPS && m_jitterCpu.ptr && v->info == g_jitterPlaceholder)
@@ -1903,7 +1971,9 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 h = pbrView->cpu;
             if (s == kPS && m_foliageSrv && v->info == g_foliagePlaceholder && !isBoundOutput(m_foliageSrv->info))
                 h = m_foliageSrv->cpu;
-            if (s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame && !isBoundOutput(&m_sss))
+            if (s == kPS && v->info == g_sssPlaceholder && optic1pLit)
+                h = m_optic1pSssSrv;
+            else if (s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame && !isBoundOutput(&m_sss))
                 h = m_sssSrv;
             if (s == kPS && v->info == g_hizPlaceholder && m_hizFrame == m_frame && !isBoundOutput(&m_hiz))
                 h = m_hizSrv;
