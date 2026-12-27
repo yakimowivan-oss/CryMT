@@ -47,6 +47,11 @@ void Dx12PbrStats(uint64_t* binds, int* materials); // D3D12Backend.cpp: the .pb
 void Dx12PbrEmisStats(uint64_t* binds, int* materials); // D3D12Backend.cpp: .pbr emissive bound
 void D3DLayerOnDll(const wchar_t* name, size_t chars, uintptr_t base);
 void CryMTCorePinWriteStats(FILE* f);
+void CryMTParticleMergeInit();
+bool CryMTInstallParticleMergePatch();
+void CryMTParticleMergeResetStats();
+void CryMTParticleMergeWriteStats(FILE* f, double frames, double rtFlushMs, double frameAvgMs);
+void CryMTParticleNoteAddCall(int64_t ticks);
 void D3DLayerFrame(void* device);
 void D3DLayerWriteStats();
 void D3DLayerResetStats();
@@ -1320,6 +1325,9 @@ void WriteStats()
     fprintf(f, "frames=%llu avgRenderMs=%.3f avgWindowMs=%.3f otherEndEfCalls=%llu slots=%d\n",
             static_cast<unsigned long long>(g_frame), g_renderSum * g_qpcToMs / frames,
             g_windowSum * g_qpcToMs / frames, static_cast<unsigned long long>(g_otherEndEf), g_slotCount);
+    CryMTParticleMergeWriteStats(f, frames,
+                                 g_rtEndEfTicks.load() * g_qpcToMs / frames,
+                                 (g_renderSum + g_windowSum) * g_qpcToMs / frames);
     fprintf(f, "rtThread=%lu\n", g_rtTid);
     if (g_topCount)
     {
@@ -2092,6 +2100,7 @@ uint8_t* AllocNearRendererPage()
 #include "engine/save_recorder.inc"
 #include "engine/console_save.inc"
 #include "engine/locks_fences.inc"
+#include "engine/particle_merge.inc"
 
 namespace
 {
@@ -2404,6 +2413,7 @@ VOID CALLBACK OnDll(ULONG reason, const LdrNotification* data, PVOID)
         SetupLog(InstallShaderSlotOverflowPatch()
                      ? "shader sampler map: t16+ slots skipped (no mod-16 overwrite of t0..t15)"
                      : "shader sampler map: slot dispatch site mismatch, not patched");
+        CryMTInstallParticleMergePatch();
         g_sysEventSyncAll = EnvCubeSetting("CRYMT_SYSEVENTSYNC", 2) == 1;
         if (g_mode == 2 && EnvCubeSetting("CRYMT_SYSEVENTSYNC", 2) != 0)
             PatchVtableSlot(kRenderSysEventVtable, 0, reinterpret_cast<uintptr_t*>(&g_origRenderSysEvent), reinterpret_cast<const void*>(&RenderSysEventHook));
@@ -2600,6 +2610,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
             CreateThread(nullptr, 0, WatchdogMain, nullptr, 0, nullptr);
         if (!g_off)
         {
+            CryMTParticleMergeInit();
             wchar_t streamVar[8] = {};
             const bool streamWanted = GetEnvironmentVariableW(L"CRYMT_D3DSTREAM", streamVar, 8) != 0 && wcscmp(streamVar, L"0") != 0;
             CryMTCorePinInit(g_mode, g_editor, streamWanted);

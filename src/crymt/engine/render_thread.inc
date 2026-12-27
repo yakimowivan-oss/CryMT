@@ -133,6 +133,8 @@ void ExecuteCommand(Command& c)
     else if (c.slot == kEndFrame)
         GpuFrameEnd();
     const int64_t end = Now();
+    if (c.slot == kAddParticles)
+        CryMTParticleNoteAddCall(end - start);
     g_rtBusyTicks.fetch_add(end - start, std::memory_order_relaxed);
     if (c.slot == kBeginFrame || c.slot == kEndFrame)
     {

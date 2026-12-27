@@ -769,6 +769,7 @@ void RunTestCommands()
     {
         FocusLog("frame %llu: census counts reset", static_cast<unsigned long long>(g_frame));
         D3DLayerResetStats();
+        CryMTParticleMergeResetStats();
         g_envCubeFaces = g_envCubeTicks = g_envCubeRoomFaces = 0; // the cube's cost from here (crymt_stats "ms a render")
         return;
     }
