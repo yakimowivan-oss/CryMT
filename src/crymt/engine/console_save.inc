@@ -573,6 +573,14 @@ void ApplyGiCtlCommand(const char* name, float value)
         CryMTCorePinSetMode(v), keepGi = true, activateGi = false;
     else if (_stricmp(name, "fillsyncopt") == 0) // Live mid-frame fill sync switch: 0 baseline, 1 optimized
         CryMTFillSyncSetMode(v), keepGi = true, activateGi = false;
+    else if (_stricmp(name, "gpuopt") == 0) // Live native-res GPU tile early-outs (GI upsample + MatSSR): 0 baseline, 1 optimized
+        g_giControl.gpuOpt = v != 0 ? 1 : 0, keepGi = true, activateGi = false;
+    else if (_stricmp(name, "fpslimit") == 0) // Live frame limiter override for benchmarks (0 = uncapped, 10..1000 = cap)
+    {
+        g_fpsLimitAuto = false;
+        g_fpsLimit = (value >= 10.0f && value <= 1000.0f) ? static_cast<double>(value) : 0.0;
+        keepGi = true, activateGi = false;
+    }
     else
         known = false;
     if (activateGi)

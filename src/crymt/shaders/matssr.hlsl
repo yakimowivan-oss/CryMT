@@ -60,7 +60,7 @@ cbuffer Constants : register(b0)
     float4 boxH[4];    // ps, the box projection: a pixel's point from s = (u w, v w, w): its offset from the camera (world) is
                        // s.x boxH[0] + s.y boxH[1] + s.z boxH[2] + boxH[3] (xyz); w unused
     float4 ssrExtra;   // x: frameIdx, y: stochasticOn (trace/resolve), z: temporalHistValid, w: camSpeed (0..1)
-    float4 ssrExtra2;  // x: bendScale (0 if no bendTex)
+    float4 ssrExtra2;  // x: bendScale (0 if no bendTex), y: gpuOpt tile early-outs (1/0)
 };
 cbuffer EnvPoolCb : register(b1)
 {
@@ -312,6 +312,12 @@ float4 Trace(int3 p, out float outDist)
     const float4 kr = LoadK(p, physical, truePbr);
     if (max(kr.r, max(kr.g, kr.b)) <= 0)
         return 0;
+    if (ssrExtra2.y > 0.5)
+    {
+        const float roughCap = truePbr ? min(maxRough, 0.50) : maxRough;
+        if (kr.a >= roughCap)
+            return 0;
+    }
     const float4 rd = reflDir.Load(p);
     // w: how far the reflection leaves above the geometric surface (the material's CryMT_ReflAbove; 0 below it or not
     // written), + 2 for the nearest objects (the first-person weapon and hands, %_RT_NEAREST: their own depth range).
@@ -521,16 +527,111 @@ void trace(uint3 id : SV_DispatchThreadID)
 
 // The traced scene and weight of a rough surface blurred together over its lobe's footprint scaled by hit distance
 // (contact hardening: sharp at base/contacts, wider in the distance), over pixels of the same surface.
+groupshared uint g_resTileActive;
 [numthreads(8, 8, 1)]
-void resolve(uint3 id : SV_DispatchThreadID)
+void resolve(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
-    if (any(id.xy >= (uint2)screenSize))
-        return;
-    const int3 p = int3(id.xy, 0);
-    const float4 h0 = hitTex.Load(p);
-    bool physical, truePbr;
-    const float4 kr = LoadK(p, physical, truePbr);
+    const bool inBounds = all(id.xy < (uint2)screenSize);
     const int2 last = int2(screenSize) - 1;
+    const int3 p = int3(min(int2(id.xy), last), 0);
+    bool physical = false, truePbr = false;
+    const float4 kr = inBounds ? LoadK(p, physical, truePbr) : 0;
+    const float kMax = max(kr.r, max(kr.g, kr.b));
+
+    if (ssrExtra2.y > 0.5)
+    {
+        if (smoothing < 0.5)
+        {
+            if (inBounds)
+                outHit[id.xy] = hitTex.Load(p);
+            return;
+        }
+        const float resolveRoughCap = maxRough + 0.1667;
+        const bool activePx = inBounds && kMax > 0.0 && kr.a < resolveRoughCap;
+        if (gi == 0u)
+            g_resTileActive = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        if (activePx)
+            InterlockedOr(g_resTileActive, 1u);
+        GroupMemoryBarrierWithGroupSync();
+        if (g_resTileActive == 0u)
+        {
+            if (inBounds)
+                outHit[id.xy] = 0;
+            return;
+        }
+        if (!inBounds)
+            return;
+        if (!activePx)
+        {
+            outHit[id.xy] = 0;
+            return;
+        }
+        const float traceRoughCap = truePbr ? min(maxRough, 0.50) : maxRough;
+        const bool selfTraced = kr.a < traceRoughCap;
+        const float4 h0 = selfTraced ? hitTex.Load(p) : 0;
+        if (min(kr.a * kr.a * 0.12 * screenSize.y, 12.0) < 0.75)
+        {
+            outHit[id.xy] = h0;
+            return;
+        }
+        float hitDist = selfTraced ? distTex.Load(p) : 1.0;
+        if (h0.a <= 0)
+        {
+            hitDist = min(min(distTex.Load(int3(clamp(p.xy + int2(2, 0), 0, last), 0)),
+                              distTex.Load(int3(clamp(p.xy - int2(2, 0), 0, last), 0))),
+                          min(distTex.Load(int3(clamp(p.xy + int2(0, 2), 0, last), 0)),
+                              distTex.Load(int3(clamp(p.xy - int2(0, 2), 0, last), 0))));
+        }
+        const float contactScale = lerp(0.15, 1.0, sqrt(saturate(hitDist)));
+        const float radius = min(kr.a * kr.a * 0.12 * screenSize.y * contactScale, 12);
+        if (radius < 0.75)
+        {
+            outHit[id.xy] = h0;
+            return;
+        }
+        const int e = (int)ceil(radius);
+        const float a0 = hitTex.Load(int3(clamp(p.xy + int2(e, 0), 0, last), 0)).a, a1 = hitTex.Load(int3(clamp(p.xy - int2(e, 0), 0, last), 0)).a;
+        const float a2 = hitTex.Load(int3(clamp(p.xy + int2(0, e), 0, last), 0)).a, a3 = hitTex.Load(int3(clamp(p.xy - int2(0, e), 0, last), 0)).a;
+        if (h0.a + a0 + a1 + a2 + a3 <= 0)
+        {
+            outHit[id.xy] = 0;
+            return;
+        }
+        const float4 rd0 = reflDir.Load(p);
+        const float3 r0 = normalize(rd0.xyz + 1e-6);
+        const float nearZ = F(7).z;
+        const bool nearest0 = rd0.w >= 1.5;
+        const float w0 = nearZ / max(hiz.Load(p), 1e-7);
+        const float rot = (!truePbr && ssrExtra.y > 0.5) ? IgnBlueNoise2(id.xy, ssrExtra.x).x * 6.2831853 : 0.0;
+        float4 sum = h0;
+        float weights = 1;
+        [unroll] for (int i = 0; i < 10; i++)
+        {
+            const float d = sqrt((i + 0.5) / 10);
+            float sn, cs;
+            sincos(i * 2.39996323 + rot, sn, cs);
+            const int3 q = int3(clamp(p.xy + int2(round(float2(cs, sn) * d * radius)), 0, last), 0);
+            const float4 kq = LoadK(q);
+            const float4 rq = reflDir.Load(q);
+            if (max(kq.r, max(kq.g, kq.b)) <= 0 || (rq.w >= 1.5) != nearest0)
+                continue;
+            const float wq = nearZ / max(hiz.Load(q), 1e-7);
+            float w = exp(-2 * d * d);
+            w *= nearest0 ? 1 : exp(-abs(wq - w0) / (0.02 * w0 + 0.03));
+            const float c = saturate(dot(r0, normalize(rq.xyz + 1e-6)));
+            w *= c * c * c * c * c * c * c * c;
+            w *= saturate(1 - abs(kq.a - kr.a) * 6);
+            sum += hitTex.Load(q) * w;
+            weights += w;
+        }
+        outHit[id.xy] = sum / weights;
+        return;
+    }
+
+    if (!inBounds)
+        return;
+    const float4 h0 = hitTex.Load(p);
     float hitDist = distTex.Load(p);
     if (h0.a <= 0)
     {
@@ -541,7 +642,7 @@ void resolve(uint3 id : SV_DispatchThreadID)
     }
     const float contactScale = lerp(0.15, 1.0, sqrt(saturate(hitDist)));
     const float radius = min(kr.a * kr.a * 0.12 * screenSize.y * contactScale, 12);
-    if (smoothing < 0.5 || radius < 0.75 || max(kr.r, max(kr.g, kr.b)) <= 0)
+    if (smoothing < 0.5 || radius < 0.75 || kMax <= 0)
     {
         outHit[id.xy] = h0;
         return;
@@ -586,14 +687,167 @@ void resolve(uint3 id : SV_DispatchThreadID)
 }
 
 // Temporal accumulation of world SSR hits/weights with 3x3 depth-weighted variance clamp and camera-cut reset.
+groupshared float4 g_tempHit[10][10];
+groupshared uint g_tempTileFlags;
 [numthreads(8, 8, 1)]
-void temporal(uint3 id : SV_DispatchThreadID)
+void temporal(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
-    if (any(id.xy >= (uint2)screenSize))
+    const bool inBounds = all(id.xy < (uint2)screenSize);
+    const int2 last = int2(screenSize) - 1;
+    const int3 p = int3(min(int2(id.xy), last), 0);
+    const float4 kr = inBounds ? LoadK(p) : 0;
+    const float kMax = max(kr.r, max(kr.g, kr.b));
+
+    if (ssrExtra2.y > 0.5)
+    {
+        if (gi == 0u)
+            g_tempTileFlags = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        if (inBounds && kMax > 0.0)
+            InterlockedOr(g_tempTileFlags, 1u);
+        GroupMemoryBarrierWithGroupSync();
+        // Cooperative 10x10 hitTex load + non-zero hit detection (skipped on empty tiles; sync stays at top-level uniform control flow).
+        const bool hasReflTile = (g_tempTileFlags & 1u) != 0u;
+        if (hasReflTile)
+        {
+            const int2 tBase = int2(gid.xy) * 8 - 1;
+            uint hitBit = 0u;
+            {
+                const int ly0 = (int)(gi / 10u);
+                const int lx0 = (int)(gi % 10u);
+                const float4 hv0 = hitTex.Load(int3(clamp(tBase + int2(lx0, ly0), 0, last), 0));
+                g_tempHit[ly0][lx0] = hv0;
+                if (any(hv0 != 0.0))
+                    hitBit = 4u;
+            }
+            if (gi < 36u)
+            {
+                const uint hIdx = gi + 64u;
+                const int ly1 = (int)(hIdx / 10u);
+                const int lx1 = (int)(hIdx % 10u);
+                const float4 hv1 = hitTex.Load(int3(clamp(tBase + int2(lx1, ly1), 0, last), 0));
+                g_tempHit[ly1][lx1] = hv1;
+                if (any(hv1 != 0.0))
+                    hitBit = 4u;
+            }
+            if (hitBit != 0u)
+                InterlockedOr(g_tempTileFlags, 4u);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (!inBounds)
+            return;
+        // Early-out #1: empty tile (no reflective pixels in the 8x8 block).
+        if (!hasReflTile)
+        {
+            outMeta[id.xy] = 0;
+            outHit[id.xy] = 0;
+            return;
+        }
+        const int tx = (int)(gi & 7u);
+        const int ty = (int)(gi >> 3u);
+        const float4 cur = g_tempHit[ty + 1][tx + 1];
+        if (kMax <= 0.0)
+        {
+            outMeta[id.xy] = 0;
+            outHit[id.xy] = cur;
+            return;
+        }
+        const float4 rd = reflDir.Load(p);
+        const float zP = hiz.Load(p);
+        const float nearZ = F(7).z;
+        const float wP = (zP > 0 && nearZ > 0) ? (nearZ / zP) : 0.0;
+        const float3 r0 = normalize(rd.xyz + 1e-6);
+        const float curDist = distTex.Load(p);
+        const float4 curMeta = float4(wP, PackOct(r0), curDist);
+        outMeta[id.xy] = curMeta;
+        if (ssrExtra.z < 0.5 || rd.w >= 1.5 || wP <= 0)
+        {
+            outHit[id.xy] = cur;
+            return;
+        }
+        // Early-out #2: zero hits across the entire 10x10 neighborhood (clamped history is identically 0).
+        if ((g_tempTileFlags & 4u) == 0u)
+        {
+            if (kr.a < maxRough + 0.1667)
+            {
+                const float2 uvP0 = (float2(id.xy) + 0.5) / screenSize;
+                const float4 s0 = float4(uvP0 * wP, wP, 1.0);
+                float2 prevUv0;
+                if (PrevUv(s0, prevUv0))
+                {
+                    const float4 histHit0 = histHitTex.SampleLevel(linearClamp, prevUv0, 0);
+                    if (histHit0.a > 1e-4 && all(isfinite(histHit0)))
+                    {
+                        const float prevW0 = dot(s0, F(10));
+                        const float4 histMeta0 = histMetaTex.SampleLevel(pointClamp, prevUv0, 0);
+                        if (histMeta0.x > 0 && abs(prevW0 - histMeta0.x) < 0.03 * prevW0 + 0.05 &&
+                            dot(r0, UnpackOct(histMeta0.yz)) > 0.90)
+                            outMeta[id.xy] = float4(wP, PackOct(r0), histMeta0.w);
+                    }
+                }
+            }
+            outHit[id.xy] = 0;
+            return;
+        }
+        const float2 uvP = (float2(id.xy) + 0.5) / screenSize;
+        const float4 s = float4(uvP * wP, wP, 1.0);
+        float2 prevUv;
+        if (!PrevUv(s, prevUv))
+        {
+            outHit[id.xy] = cur;
+            return;
+        }
+        const float prevW = dot(s, F(10));
+        const float4 histHit = histHitTex.SampleLevel(linearClamp, prevUv, 0);
+        const float4 histMeta = histMetaTex.SampleLevel(pointClamp, prevUv, 0);
+        const bool sameKind = (cur.a <= 1e-4) || (histHit.a <= 1e-4) || ((curDist > 1.5) == (histMeta.w > 1.5));
+        const bool validHist = histMeta.x > 0 && sameKind && abs(prevW - histMeta.x) < 0.03 * prevW + 0.05 &&
+                               dot(r0, UnpackOct(histMeta.yz)) > 0.90 && all(isfinite(histHit));
+        if (!validHist)
+        {
+            outHit[id.xy] = cur;
+            return;
+        }
+        if (cur.a <= 1e-4 && histHit.a > 1e-4)
+            outMeta[id.xy] = float4(wP, PackOct(r0), histMeta.w);
+        float4 m1 = 0, m2 = 0, bmin = 1e9, bmax = -1e9;
+        float wSum = 0;
+        [unroll] for (int y = -1; y <= 1; y++)
+            [unroll] for (int x = -1; x <= 1; x++)
+            {
+                float dw = 1.0;
+                if (x != 0 || y != 0)
+                {
+                    const int3 q = int3(clamp(p.xy + int2(x, y), 0, last), 0);
+                    const float zq = hiz.Load(q);
+                    const float wq = (zq > 0 && nearZ > 0) ? (nearZ / zq) : 0.0;
+                    dw = wq > 0 ? exp(-abs(wq - wP) / (0.04 * wP + 0.05)) : 0.0;
+                }
+                const float4 v = g_tempHit[ty + 1 + y][tx + 1 + x];
+                m1 += v * dw;
+                m2 += v * v * dw;
+                if (dw > 0.2)
+                {
+                    bmin = min(bmin, v);
+                    bmax = max(bmax, v);
+                }
+                wSum += dw;
+            }
+        const float4 mean = m1 / max(wSum, 1e-4);
+        const float4 sigma = sqrt(max(m2 / max(wSum, 1e-4) - mean * mean, 0.0));
+        const float gamma = lerp(1.15, 1.65, saturate(kr.a * 2.0));
+        const float4 lo = max(bmin, mean - gamma * sigma);
+        const float4 hi = min(bmax, mean + gamma * sigma);
+        const float4 clampedHist = clamp(histHit, lo, hi);
+        float hyst = lerp(0.88, 0.55, saturate(ssrExtra.w));
+        hyst *= lerp(0.70, 1.0, saturate(kr.a * 10.0));
+        outHit[id.xy] = lerp(cur, clampedHist, hyst);
         return;
-    const int3 p = int3(id.xy, 0);
+    }
+
+    if (!inBounds)
+        return;
     const float4 cur = hitTex.Load(p);
-    const float4 kr = LoadK(p);
     const float4 rd = reflDir.Load(p);
     const float zP = hiz.Load(p);
     const float nearZ = F(7).z;
@@ -602,7 +856,7 @@ void temporal(uint3 id : SV_DispatchThreadID)
     const float curDist = distTex.Load(p);
     const float4 curMeta = float4(wP, PackOct(r0), curDist);
     outMeta[id.xy] = curMeta;
-    if (ssrExtra.z < 0.5 || rd.w >= 1.5 || wP <= 0 || max(kr.r, max(kr.g, kr.b)) <= 0)
+    if (ssrExtra.z < 0.5 || rd.w >= 1.5 || wP <= 0 || kMax <= 0)
     {
         outHit[id.xy] = cur;
         return;
@@ -628,7 +882,6 @@ void temporal(uint3 id : SV_DispatchThreadID)
     }
     if (cur.a <= 1e-4 && histHit.a > 1e-4)
         outMeta[id.xy] = float4(wP, PackOct(r0), histMeta.w);
-    const int2 last = int2(screenSize) - 1;
     float4 m1 = 0, m2 = 0, bmin = 1e9, bmax = -1e9;
     float wSum = 0;
     [unroll] for (int y = -1; y <= 1; y++)

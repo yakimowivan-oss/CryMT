@@ -1858,6 +1858,7 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
 // Full-size GI for the engine's pixel shaders: depth + normal-aware 3x3 bilateral upsample (normal term disabled on foliage).
 groupshared float3 g_upPos[16][16];
 groupshared float4 g_upGiNorm[36];
+groupshared uint g_upTileFlags;
 
 float3 UpNormalAt(int2 lp)
 {
@@ -1881,88 +1882,359 @@ float3 UpNormalAt(int2 lp)
     return dot(N, pc) > 0 ? -N : N;
 }
 
+float4 EvalWeaponUpGi(int2 px, float d, float flags)
+{
+    if (((uint)options & 16) == 0 || d <= 0)
+        return float4(0, 0, 0, flags);
+    int2 lim = int2(fullSize) - 1;
+    float2 uv = (px + 0.5) / fullSize;
+    float3 P = ViewPosAt(uv, d * 10.0);
+    int2 pxR = min(px + int2(1, 0), lim), pxL = max(px - int2(1, 0), 0);
+    int2 pxD = min(px + int2(0, 1), lim), pxU = max(px - int2(0, 1), 0);
+    float dr = depthTex.Load(int3(pxR, 0)), dl = depthTex.Load(int3(pxL, 0));
+    float dd = depthTex.Load(int3(pxD, 0)), du = depthTex.Load(int3(pxU, 0));
+    bool okR = dr > 0 && dr < kWeaponDepth, okL = dl > 0 && dl < kWeaponDepth;
+    bool okD = dd > 0 && dd < kWeaponDepth, okU = du > 0 && du < kWeaponDepth;
+    float4 camGi = historyTex.Load(int3(0, 0, 0));
+    if ((okR || okL) && (okD || okU))
+    {
+        float3 pr = okR ? ViewPosAt((pxR + 0.5) / fullSize, dr * 10.0) : 0;
+        float3 pl = okL ? ViewPosAt((pxL + 0.5) / fullSize, dl * 10.0) : 0;
+        float3 pd = okD ? ViewPosAt((pxD + 0.5) / fullSize, dd * 10.0) : 0;
+        float3 pu = okU ? ViewPosAt((pxU + 0.5) / fullSize, du * 10.0) : 0;
+        float3 dx = (okR && okL) ? (abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl) : (okR ? pr - P : P - pl);
+        float3 dy = (okD && okU) ? (abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu) : (okD ? pd - P : P - pu);
+        float3 cr = cross(dx, dy);
+        float len2 = dot(cr, cr);
+        if (len2 > 1e-12)
+        {
+            float3 Nv = cr * rsqrt(len2);
+            if (dot(Nv, P) > 0)
+                Nv = -Nv;
+            float3 Ne = float3(Nv.xy, -Nv.z);
+            float3 Nw = normalize(float3(dot(Ne, toWorldX.xyz), dot(Ne, toWorldY.xyz), dot(Ne, toWorldZ.xyz)));
+            float3 n2 = Nw * Nw;
+            camGi = n2.x * historyTex.Load(int3(Nw.x >= 0 ? 1 : 2, 0, 0)) +
+                    n2.y * historyTex.Load(int3(Nw.y >= 0 ? 3 : 4, 0, 0)) +
+                    n2.z * historyTex.Load(int3(Nw.z >= 0 ? 5 : 6, 0, 0));
+        }
+    }
+    return camGi + float4(0, 0, 0, flags);
+}
+
 [numthreads(8, 8, 1)]
 void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
+    const bool gpuOpt = ((uint)options & (1u << 30)) != 0;
     const int2 uBase = int2(gid.xy) * 8 - 4;
-    [loop] for (uint uIdx = gi; uIdx < 256; uIdx += 64)
-    {
-        const int ly = (int)(uIdx >> 4);
-        const int lx = (int)(uIdx & 15);
-        const int2 fp = clamp(uBase + int2(lx, ly), 0, int2(fullSize) - 1);
-        const float dd = depthTex.Load(int3(fp, 0));
-        g_upPos[ly][lx] = (dd < kWeaponDepth || dd >= 0.99999) ? float3(0, 0, -1) : ViewPosAt((fp + 0.5) / fullSize, dd);
-    }
-    GroupMemoryBarrierWithGroupSync();
     const int f = GiScale();
     const int2 gTile0 = (int2(gid.xy) * 8) / max(f, 1) - 1;
     const bool normBilat = ((uint)options & (1u << 29)) != 0;
-    if (normBilat && f > 1)
+    const uint mask = (((uint)options & 512) ? 1u : 0u) | (((uint)options >> 10) & 30u);
+    const float flags = mask ? 2.0 : 0.0;
+
+    if (!gpuOpt)
     {
+        [loop] for (uint uIdx = gi; uIdx < 256; uIdx += 64)
+        {
+            const int ly = (int)(uIdx >> 4);
+            const int lx = (int)(uIdx & 15);
+            const int2 fp = clamp(uBase + int2(lx, ly), 0, int2(fullSize) - 1);
+            const float dd = depthTex.Load(int3(fp, 0));
+            g_upPos[ly][lx] = (dd < kWeaponDepth || dd >= 0.99999) ? float3(0, 0, -1) : ViewPosAt((fp + 0.5) / fullSize, dd);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (normBilat && f > 1)
+        {
+            if (gi < 36u)
+            {
+                const int2 gt = int2((int)(gi % 6u), (int)(gi / 6u));
+                const int2 gCoord = clamp(gTile0 + gt, 0, int2(giSize) - 1);
+                const int2 gPx = min(gCoord * f, int2(fullSize) - 1);
+                const int2 gLp = gPx - uBase;
+                float4 gn = 0;
+                if (giFoliageTex.Load(int3(gPx, 0)) <= 0.5)
+                {
+                    const float3 Ns = UpNormalAt(gLp);
+                    if (dot(Ns, Ns) > 0.5)
+                        gn = float4(Ns, 1.0);
+                }
+                g_upGiNorm[gi] = gn;
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (id.x < (uint)fullSize.x && id.y < (uint)fullSize.y)
+        {
+        float d = depthTex.Load(int3(id.xy, 0));
+        if (d < kWeaponDepth)
+        {
+            outTex[id.xy] = EvalWeaponUpGi(int2(id.xy), d, flags);
+        }
+        else if (d >= 0.99999)
+        {
+            outTex[id.xy] = 0;
+        }
+        else
+        {
+        float z = depthParams.y / (d + depthParams.x);
+        float tolerance = 0.03 * z + 0.05;
+        int2 g0 = int2(id.xy) / f;
+        int2 r = int2(id.xy) - g0 * f;
+        const bool anyLeafC = normBilat && giFoliageTex.Load(int3(id.xy, 0)) > 0.5;
+        const float3 Nc = (normBilat && !anyLeafC) ? UpNormalAt(int2(id.xy) - uBase) : 0;
+        const bool hasNc = normBilat && !anyLeafC && dot(Nc, Nc) > 0.5;
+        float4 sum = 0;
+        float weights = 0, nearest = 1e30;
+        float4 nearestValue = 0;
+        [unroll] for (int y = -1; y <= 1; y++)
+            [unroll] for (int x = -1; x <= 1; x++)
+            {
+                int2 g = clamp(g0 + int2(x, y), 0, int2(giSize) - 1);
+                float2 delta = float2(r - int2(x, y) * f);
+                float spatial = max(0, 1 - abs(delta.x) / (1.25 * f)) * max(0, 1 - abs(delta.y) / (1.25 * f));
+                if (spatial <= 0)
+                    continue;
+                float gz = distOut[g];
+                float4 v = srcTex.Load(int3(g, 0));
+                float dz = abs(gz - z);
+                float w = spatial * exp(-dz / tolerance);
+                if (hasNc)
+                {
+                    float4 gn = 0;
+                    if (f > 1)
+                    {
+                        const int2 gt = g - gTile0;
+                        if ((uint)gt.x < 6u && (uint)gt.y < 6u)
+                            gn = g_upGiNorm[gt.y * 6 + gt.x];
+                    }
+                    else
+                    {
+                        if (giFoliageTex.Load(int3(g, 0)) <= 0.5)
+                        {
+                            const float3 Ns = UpNormalAt(g - uBase);
+                            if (dot(Ns, Ns) > 0.5)
+                                gn = float4(Ns, 1.0);
+                        }
+                    }
+                    if (gn.w > 0.5)
+                    {
+                        const float nd = saturate(dot(Nc, gn.xyz));
+                        const float nd2 = nd * nd;
+                        w *= lerp(0.02, 1.0, nd2 * nd2 * nd);
+                    }
+                }
+                sum += v * w;
+                weights += w;
+                if (dz < nearest)
+                {
+                    nearest = dz;
+                    nearestValue = v;
+                }
+            }
+        outTex[id.xy] = (weights > 1e-3 ? sum / weights : nearestValue) + float4(0, 0, 0, flags);
+        }
+        }
+    }
+    else
+    {
+
+    // Native-res 8x8 tile classification (minimal LDS: original arrays + 4-byte g_upTileFlags; top-level syncs for FXC cs_5_0).
+    const bool inBounds = id.x < (uint)fullSize.x && id.y < (uint)fullSize.y;
+    const int2 lim = int2(fullSize) - 1;
+    const int2 px = min(int2(id.xy), lim);
+    const float d = depthTex.Load(int3(px, 0));
+    const bool isWorldPx = inBounds && d >= kWeaponDepth && d < 0.99999;
+    const bool anyLeafC = normBilat && isWorldPx && giFoliageTex.Load(int3(px, 0)) > 0.5;
+    if (gi == 0u)
+        g_upTileFlags = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (inBounds)
+    {
+        const uint myBit = (d < kWeaponDepth) ? 1u : (d >= 0.99999 ? 2u : (4u | (anyLeafC ? 8u : 0u)));
+        InterlockedOr(g_upTileFlags, myBit);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    const uint tf0 = g_upTileFlags;
+    const bool hasWorld = (tf0 & 4u) != 0u;
+    const bool candPlanar = hasWorld && (f == 2 || f == 4) && ((tf0 & 11u) == 0u);
+    const bool directClass2 = hasWorld && !candPlanar;
+
+    // Stage B: pure non-foliage world tiles load scalar depths first; foliage/edge tiles compute ViewPosAt directly.
+    const int tx = (int)(gi & 7u), ty = (int)(gi >> 3u);
+    const int ly0 = (int)(gi >> 4u), lx0 = (int)(gi & 15u);
+    const int ly1 = 12 + (int)(gi >> 4u), lx1 = (int)(gi & 15u);
+    const int ly2 = 4 + (int)(gi >> 3u), lx2 = ((gi & 7u) < 4u) ? (int)(gi & 3u) : (12 + (int)(gi & 3u));
+    bool gLeaf = false;
+    if (candPlanar)
+    {
+        g_upPos[ty + 4][tx + 4] = float3(0, 0, d);
+        const float hd0 = depthTex.Load(int3(clamp(uBase + int2(lx0, ly0), 0, lim), 0));
+        const float hd1 = depthTex.Load(int3(clamp(uBase + int2(lx1, ly1), 0, lim), 0));
+        const float hd2 = depthTex.Load(int3(clamp(uBase + int2(lx2, ly2), 0, lim), 0));
+        g_upPos[ly0][lx0] = float3(0, 0, hd0);
+        g_upPos[ly1][lx1] = float3(0, 0, hd1);
+        g_upPos[ly2][lx2] = float3(0, 0, hd2);
+        uint extraBits = 0u;
+        if (normBilat)
+        {
+            if (ly0 >= 1 && lx0 >= 1 && lx0 <= 14 && (hd0 < kWeaponDepth || hd0 >= 0.99999))
+                extraBits |= 16u;
+            if (ly1 <= 14 && lx1 >= 1 && lx1 <= 14 && (hd1 < kWeaponDepth || hd1 >= 0.99999))
+                extraBits |= 16u;
+            if (lx2 >= 1 && lx2 <= 14 && (hd2 < kWeaponDepth || hd2 >= 0.99999))
+                extraBits |= 16u;
+            if (gi < 36u)
+            {
+                const int2 gt = int2((int)(gi % 6u), (int)(gi / 6u));
+                const int2 gCoord = clamp(gTile0 + gt, 0, int2(giSize) - 1);
+                gLeaf = giFoliageTex.Load(int3(min(gCoord * f, lim), 0)) > 0.5;
+                if (gLeaf)
+                    extraBits |= 8u;
+            }
+        }
+        if (extraBits != 0u)
+            InterlockedOr(g_upTileFlags, extraBits);
+    }
+    else if (directClass2)
+    {
+        g_upPos[ty + 4][tx + 4] = (d < kWeaponDepth || d >= 0.99999) ? float3(0, 0, -1) : ViewPosAt((px + 0.5) / fullSize, d);
+        const int2 fp0 = clamp(uBase + int2(lx0, ly0), 0, lim);
+        const float hd0 = depthTex.Load(int3(fp0, 0));
+        g_upPos[ly0][lx0] = (hd0 < kWeaponDepth || hd0 >= 0.99999) ? float3(0, 0, -1) : ViewPosAt((fp0 + 0.5) / fullSize, hd0);
+        const int2 fp1 = clamp(uBase + int2(lx1, ly1), 0, lim);
+        const float hd1 = depthTex.Load(int3(fp1, 0));
+        g_upPos[ly1][lx1] = (hd1 < kWeaponDepth || hd1 >= 0.99999) ? float3(0, 0, -1) : ViewPosAt((fp1 + 0.5) / fullSize, hd1);
+        const int2 fp2 = clamp(uBase + int2(lx2, ly2), 0, lim);
+        const float hd2 = depthTex.Load(int3(fp2, 0));
+        g_upPos[ly2][lx2] = (hd2 < kWeaponDepth || hd2 >= 0.99999) ? float3(0, 0, -1) : ViewPosAt((fp2 + 0.5) / fullSize, hd2);
+        if (normBilat && f > 1 && gi < 36u)
+        {
+            const int2 gt = int2((int)(gi % 6u), (int)(gi / 6u));
+            gLeaf = giFoliageTex.Load(int3(min(clamp(gTile0 + gt, 0, int2(giSize) - 1) * f, lim), 0)) > 0.5;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Stage C: projective-planar second-difference check (runs only on pure non-foliage world tiles).
+    if (normBilat && candPlanar && ((g_upTileFlags & 24u) == 0u))
+    {
+        const float pxMin = min(2.0 * abs(invProj.x) / fullSize.x, 2.0 * abs(invProj.y) / fullSize.y) * abs(depthParams.y);
+        bool nonPlanar = false;
+        const int2 lp = int2(tx + 4, ty + 4);
+        const float zC = depthParams.y / (d + depthParams.x);
+        const float thr = 0.015 * pxMin / max(zC, 0.25) + 2.5e-7;
+        const float d2x1 = abs(g_upPos[lp.y][lp.x + 1].z - 2.0 * d + g_upPos[lp.y][lp.x - 1].z);
+        const float d2y1 = abs(g_upPos[lp.y + 1][lp.x].z - 2.0 * d + g_upPos[lp.y - 1][lp.x].z);
+        const float d2x2 = 0.25 * abs(g_upPos[lp.y][lp.x + 2].z - 2.0 * d + g_upPos[lp.y][lp.x - 2].z);
+        const float d2y2 = 0.25 * abs(g_upPos[lp.y + 2][lp.x].z - 2.0 * d + g_upPos[lp.y - 2][lp.x].z);
+        if (max(max(d2x1, d2y1), max(d2x2, d2y2)) > thr)
+            nonPlanar = true;
         if (gi < 36u)
         {
             const int2 gt = int2((int)(gi % 6u), (int)(gi / 6u));
-            const int2 gCoord = clamp(gTile0 + gt, 0, int2(giSize) - 1);
-            const int2 gPx = min(gCoord * f, int2(fullSize) - 1);
-            const int2 gLp = gPx - uBase;
-            float4 gn = 0;
-            if (giFoliageTex.Load(int3(gPx, 0)) <= 0.5)
+            if (f == 2 || (gt.x < 4 && gt.y < 4))
             {
-                const float3 Ns = UpNormalAt(gLp);
-                if (dot(Ns, Ns) > 0.5)
-                    gn = float4(Ns, 1.0);
+                const int2 gCoord = clamp(gTile0 + gt, 0, int2(giSize) - 1);
+                const int2 gLp = min(gCoord * f, lim) - uBase;
+                if (gLp.x >= 1 && gLp.x <= 14 && gLp.y >= 1 && gLp.y <= 14)
+                {
+                    const float dg = g_upPos[gLp.y][gLp.x].z;
+                    const float zg = depthParams.y / (dg + depthParams.x);
+                    if (abs(distOut[gCoord] - zg) > 0.012 * zg + 0.02)
+                        nonPlanar = true;
+                    const float thrg = 0.015 * pxMin / max(zg, 0.25) + 2.5e-7;
+                    const float gx = abs(g_upPos[gLp.y][gLp.x + 1].z - 2.0 * dg + g_upPos[gLp.y][gLp.x - 1].z);
+                    const float gy = abs(g_upPos[gLp.y + 1][gLp.x].z - 2.0 * dg + g_upPos[gLp.y - 1][gLp.x].z);
+                    if (max(gx, gy) > thrg)
+                        nonPlanar = true;
+                }
             }
-            g_upGiNorm[gi] = gn;
         }
-        GroupMemoryBarrierWithGroupSync();
+        if (nonPlanar)
+            InterlockedOr(g_upTileFlags, 16u);
     }
-    if (id.x >= (uint)fullSize.x || id.y >= (uint)fullSize.y)
+    GroupMemoryBarrierWithGroupSync();
+
+    // Stage D: convert planar candidate tiles to Class 2 only if Stage C detected a crease/edge/foliage sample.
+    const bool fastPlanar = candPlanar && (!normBilat || ((g_upTileFlags & 24u) == 0u));
+    const bool convertPlanarToClass2 = candPlanar && !fastPlanar;
+    if (convertPlanarToClass2)
+    {
+        [unroll] for (uint k = 0u; k < 4u; k++)
+        {
+            const uint uIdx = gi + k * 64u;
+            const int ly = (int)(uIdx >> 4);
+            const int lx = (int)(uIdx & 15);
+            const int2 fp = clamp(uBase + int2(lx, ly), 0, lim);
+            const float dd = g_upPos[ly][lx].z;
+            g_upPos[ly][lx] = (dd < kWeaponDepth || dd >= 0.99999) ? float3(0, 0, -1) : ViewPosAt((fp + 0.5) / fullSize, dd);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if ((directClass2 || convertPlanarToClass2) && normBilat && f > 1 && gi < 36u)
+    {
+        const int2 gt = int2((int)(gi % 6u), (int)(gi / 6u));
+        const int2 gCoord = clamp(gTile0 + gt, 0, int2(giSize) - 1);
+        const int2 gPx = min(gCoord * f, lim);
+        const int2 gLp = gPx - uBase;
+        float4 gn = 0;
+        if (!gLeaf)
+        {
+            const float3 Ns = UpNormalAt(gLp);
+            if (dot(Ns, Ns) > 0.5)
+                gn = float4(Ns, 1.0);
+        }
+        g_upGiNorm[gi] = gn;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!inBounds)
         return;
-    float d = depthTex.Load(int3(id.xy, 0));
-    uint mask = (((uint)options & 512) ? 1u : 0u) | (((uint)options >> 10) & 30u);
-    float flags = mask ? 2.0 : 0.0;
+    if ((tf0 & 5u) == 0u)
+    {
+        outTex[id.xy] = 0; // pure sky/OOB: must stay 0 (do not set flags=2.0)
+        return;
+    }
+    if (!hasWorld)
+    {
+        outTex[id.xy] = (d >= 0.99999) ? 0 : EvalWeaponUpGi(px, d, flags);
+        return;
+    }
+    if (fastPlanar)
+    {
+        const float z = depthParams.y / (d + depthParams.x);
+        const float invTol = 1.0 / (0.03 * z + 0.05);
+        const int2 g0 = int2(id.xy) / f;
+        const int2 r = int2(id.xy) - g0 * f;
+        float4 sum = 0;
+        float weights = 0, nearest = 1e30;
+        float4 nearestValue = 0;
+        [unroll] for (int y = -1; y <= 1; y++)
+            [unroll] for (int x = -1; x <= 1; x++)
+            {
+                const int2 g = clamp(g0 + int2(x, y), 0, int2(giSize) - 1);
+                const float2 delta = float2(r - int2(x, y) * f);
+                const float spatial = max(0, 1 - abs(delta.x) / (1.25 * f)) * max(0, 1 - abs(delta.y) / (1.25 * f));
+                if (spatial <= 0)
+                    continue;
+                const float gz = distOut[g];
+                const float4 v = srcTex.Load(int3(g, 0));
+                const float dz = abs(gz - z);
+                const float w = spatial * exp(-dz * invTol);
+                sum += v * w;
+                weights += w;
+                if (dz < nearest)
+                {
+                    nearest = dz;
+                    nearestValue = v;
+                }
+            }
+        outTex[id.xy] = (weights > 1e-3 ? sum / weights : nearestValue) + float4(0, 0, 0, flags);
+        return;
+    }
     if (d < kWeaponDepth)
     {
-        if (((uint)options & 16) == 0 || d <= 0)
-        {
-            outTex[id.xy] = float4(0, 0, 0, flags);
-            return;
-        }
-        int2 lim = int2(fullSize) - 1;
-        int2 px = int2(id.xy);
-        float2 uv = (px + 0.5) / fullSize;
-        float3 P = ViewPosAt(uv, d * 10.0);
-        int2 pxR = min(px + int2(1, 0), lim), pxL = max(px - int2(1, 0), 0);
-        int2 pxD = min(px + int2(0, 1), lim), pxU = max(px - int2(0, 1), 0);
-        float dr = depthTex.Load(int3(pxR, 0)), dl = depthTex.Load(int3(pxL, 0));
-        float dd = depthTex.Load(int3(pxD, 0)), du = depthTex.Load(int3(pxU, 0));
-        bool okR = dr > 0 && dr < kWeaponDepth, okL = dl > 0 && dl < kWeaponDepth;
-        bool okD = dd > 0 && dd < kWeaponDepth, okU = du > 0 && du < kWeaponDepth;
-        float4 camGi = historyTex.Load(int3(0, 0, 0));
-        if ((okR || okL) && (okD || okU))
-        {
-            float3 pr = okR ? ViewPosAt((pxR + 0.5) / fullSize, dr * 10.0) : 0;
-            float3 pl = okL ? ViewPosAt((pxL + 0.5) / fullSize, dl * 10.0) : 0;
-            float3 pd = okD ? ViewPosAt((pxD + 0.5) / fullSize, dd * 10.0) : 0;
-            float3 pu = okU ? ViewPosAt((pxU + 0.5) / fullSize, du * 10.0) : 0;
-            float3 dx = (okR && okL) ? (abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl) : (okR ? pr - P : P - pl);
-            float3 dy = (okD && okU) ? (abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu) : (okD ? pd - P : P - pu);
-            float3 cr = cross(dx, dy);
-            float len2 = dot(cr, cr);
-            if (len2 > 1e-12)
-            {
-                float3 Nv = cr * rsqrt(len2);
-                if (dot(Nv, P) > 0)
-                    Nv = -Nv;
-                float3 Ne = float3(Nv.xy, -Nv.z);
-                float3 Nw = normalize(float3(dot(Ne, toWorldX.xyz), dot(Ne, toWorldY.xyz), dot(Ne, toWorldZ.xyz)));
-                float3 n2 = Nw * Nw;
-                camGi = n2.x * historyTex.Load(int3(Nw.x >= 0 ? 1 : 2, 0, 0)) +
-                        n2.y * historyTex.Load(int3(Nw.y >= 0 ? 3 : 4, 0, 0)) +
-                        n2.z * historyTex.Load(int3(Nw.z >= 0 ? 5 : 6, 0, 0));
-            }
-        }
-        outTex[id.xy] = camGi + float4(0, 0, 0, flags);
+        outTex[id.xy] = EvalWeaponUpGi(px, d, flags);
         return;
     }
     if (d >= 0.99999)
@@ -1974,7 +2246,6 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
     float tolerance = 0.03 * z + 0.05;
     int2 g0 = int2(id.xy) / f;
     int2 r = int2(id.xy) - g0 * f;
-    const bool anyLeafC = normBilat && giFoliageTex.Load(int3(id.xy, 0)) > 0.5;
     const float3 Nc = (normBilat && !anyLeafC) ? UpNormalAt(int2(id.xy) - uBase) : 0;
     const bool hasNc = normBilat && !anyLeafC && dot(Nc, Nc) > 0.5;
     float4 sum = 0;
@@ -2026,6 +2297,7 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
             }
         }
     outTex[id.xy] = (weights > 1e-3 ? sum / weights : nearestValue) + float4(0, 0, 0, flags);
+    }
 }
 
 // GI for the first-person view (weapon, hands, objects held: drawn with their own camera into depth under kWeaponDepth,

@@ -45,7 +45,7 @@ const HIDDEN = new Set([
     'SSMS_STRENGTH', 'SSMS_RADIUS', 'RAIN_SMOOTH', 'WATER_FLUID_STRENGTH', 'WATER_FLUID_FOAM', 'WATERFLUID_SURF', 'WATERFLUID_SEA', 'WATERFLUID_RANGE', 'WATERFLUID_VORT', 'WATERFLUID_DAMP', 'WATERFLUID_MESH', 'RIVER_STYLE',
     'PANEL_DEBUG',
     // Thread placement (CRYMT_COREPIN=auto|off) and particle object merge hash table (CRYMT_PARTICLE_MERGE=1|0)
-    'COREPIN', 'PARTICLE_MERGE', 'FILLSYNC',
+    'COREPIN', 'PARTICLE_MERGE', 'FILLSYNC', 'GPUOPT',
     // Stage 1 (2026-12-20): NearCS, Micro-Shadowing, soft grass SSS profile
     'SSS_NEARCS', 'SSS_NEARCS_STR', 'SSS_NEARCS_RAD', 'MICROSHADOW', 'SSS_FOLIAGE',
     // Stage 2 (2026-12-20): rain puddles, local lamp contact shadows, debanding, flora, visor rain, weapon DOF

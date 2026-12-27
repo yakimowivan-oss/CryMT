@@ -129,6 +129,16 @@
         return env;
     }
     static int EnvGround() { return g_giControl.envGround >= 0 ? (g_giControl.envGround.load() != 0 ? 1 : 0) : EnvGroundBase(); }
+    static bool GpuOptBase()
+    {
+        static const bool env = MatSsrSetting(L"CRYMT_GPUOPT", 1, 0, 1) != 0;
+        return env;
+    }
+    static bool GpuOptOn()
+    {
+        const int live = g_giControl.gpuOpt.load(std::memory_order_relaxed);
+        return live >= 0 ? (live != 0) : GpuOptBase();
+    }
 
     // The first-person weapon and hands (CRYMT_MATSSR_WEAPON): 0 none, 1 exact (only directions that land on the screen),
     // 2 the screen as a probe (default: off-screen directions take the nearest screen point, blurred and weaker the
@@ -962,6 +972,7 @@
         k[34] = histValid ? 1.0f : 0.0f;
         k[35] = m_ssrCamSpeed;
         k[36] = bendOk ? std::min(std::max(m_ssrFrameDt, 0.0f), 0.1f) * 60.0f : 0.0f;
+        k[37] = GpuOptOn() ? 1.0f : 0.0f;
         m_list->SetComputeRootSignature(m_matSsrRoot);
         m_list->SetComputeRoot32BitConstants(0, 40, k, 0);
         if (poolCbGpu)
