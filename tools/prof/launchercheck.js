@@ -44,6 +44,8 @@ const HIDDEN = new Set([
     // Stage 2 (2026-12-08): internal tuning knobs (main toggles VFOG_VOLUMES, SSMS, WATER_SHADOW, WATER_FLUID, TRUEPBR, SKINPBR are now in options.js)
     'SSMS_STRENGTH', 'SSMS_RADIUS', 'RAIN_SMOOTH', 'WATER_FLUID_STRENGTH', 'WATER_FLUID_FOAM', 'WATERFLUID_SURF', 'WATERFLUID_SEA', 'WATERFLUID_RANGE', 'WATERFLUID_VORT', 'WATERFLUID_DAMP', 'WATERFLUID_MESH', 'RIVER_STYLE',
     'PANEL_DEBUG',
+    // Thread placement (CRYMT_COREPIN=auto|off)
+    'COREPIN',
     // Stage 1 (2026-12-20): NearCS, Micro-Shadowing, soft grass SSS profile
     'SSS_NEARCS', 'SSS_NEARCS_STR', 'SSS_NEARCS_RAD', 'MICROSHADOW', 'SSS_FOLIAGE',
     // Stage 2 (2026-12-20): rain puddles, local lamp contact shadows, debanding, flora, visor rain, weapon DOF

@@ -46,6 +46,7 @@ using namespace ce2;
 void Dx12PbrStats(uint64_t* binds, int* materials); // D3D12Backend.cpp: the .pbr companions bound
 void Dx12PbrEmisStats(uint64_t* binds, int* materials); // D3D12Backend.cpp: .pbr emissive bound
 void D3DLayerOnDll(const wchar_t* name, size_t chars, uintptr_t base);
+void CryMTCorePinWriteStats(FILE* f);
 void D3DLayerFrame(void* device);
 void D3DLayerWriteStats();
 void D3DLayerResetStats();
@@ -1313,6 +1314,7 @@ void WriteStats()
         return;
     const double frames = g_frame ? static_cast<double>(g_frame) : 1.0;
     fprintf(f, "%s", g_setupLog);
+    CryMTCorePinWriteStats(f);
     memfix::WriteStats(f);
     DlssWriteStats(f);
     fprintf(f, "frames=%llu avgRenderMs=%.3f avgWindowMs=%.3f otherEndEfCalls=%llu slots=%d\n",
@@ -2080,6 +2082,7 @@ uint8_t* AllocNearRendererPage()
     return page;
 }
 }
+#include "engine/core_pin.inc"
 #include "engine/render_thread.inc"
 #include "engine/env_cube.inc"
 #include "engine/flush_lights.inc"
@@ -2441,6 +2444,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
     {
         if (g_levelTls != TLS_OUT_OF_INDEXES) // per-thread render levels: a new thread is outside rendering
             SetThreadRenderLevel(-1);
+        CryMTCorePinOnThreadAttach();
         return TRUE;
     }
     if (reason == DLL_THREAD_DETACH)
@@ -2594,6 +2598,12 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
         AddVectoredExceptionHandler(1, OnException);
         if (g_mode == 2)
             CreateThread(nullptr, 0, WatchdogMain, nullptr, 0, nullptr);
+        if (!g_off)
+        {
+            wchar_t streamVar[8] = {};
+            const bool streamWanted = GetEnvironmentVariableW(L"CRYMT_D3DSTREAM", streamVar, 8) != 0 && wcscmp(streamVar, L"0") != 0;
+            CryMTCorePinInit(g_mode, g_editor, streamWanted);
+        }
         if (g_mode == 2 || g_off)
             CreateThread(nullptr, 0, TitleMain, nullptr, 0, nullptr);
         if (GetEnvironmentVariableW(L"CRYMT_HEARTBEAT", trace, 16))

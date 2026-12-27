@@ -18,6 +18,7 @@ bool CryMtPassMatrices(float* out);
 void CryMTInstallPakLog(); // CryMT.cpp: CRYMT_PAKLOG
 void CryMTForceNoMsaa();   // CryMT.cpp: MSAA is not supported with CryMT yet
 bool CryMTIsEditor();      // CryMT.cpp: CRYMT_EDITOR=1
+void CryMTCorePinStreamThread(); // CryMT.cpp: CRYMT_COREPIN=auto|off
 
 #include <immintrin.h>
 
@@ -1639,6 +1640,7 @@ void Execute(const CmdHeader* h)
 DWORD WINAPI StreamMain(void*)
 {
     g_streamTid.store(GetCurrentThreadId(), std::memory_order_release);
+    CryMTCorePinStreamThread();
     LARGE_INTEGER runStart{};
     bool running = false;
     // CRYMT_STREAMSLOW=<microseconds> (tests): the stream thread spins that long after every command, as the D3D12 debug

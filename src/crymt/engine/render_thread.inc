@@ -184,6 +184,7 @@ void ExecuteCommand(Command& c)
 
 DWORD WINAPI RenderThreadMain(void*)
 {
+    CryMTCorePinRenderThread();
     for (;;)
     {
         const uint64_t r = g_read.load(std::memory_order_relaxed);
@@ -2645,6 +2646,7 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
     if (!g_mainThread)
     {
         g_mainThread = GetCurrentThreadId();
+        CryMTCorePinConfirmMainThread(g_mainThread);
         // CryNetwork's GameSpy lookups: its import slot again, should the load-time patch have been bound over.
         if (const int hooked = HookGameSpyLookups(reinterpret_cast<uintptr_t>(GetModuleHandleW(L"CryNetwork.dll"))))
             FocusLog("frame %llu: GameSpy name lookups: %d slot hooked, %d writes so far (2: the load-time patch was bound over)",

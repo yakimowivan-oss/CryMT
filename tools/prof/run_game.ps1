@@ -28,14 +28,14 @@ public static class Desk {
   [DllImport("kernel32")] static extern bool CloseHandle(IntPtr h);
   static IntPtr desk;
   // Starts the command line on the desktop "crymt_test" (made here, kept until Close); returns the process id.
-  public static int Start(string cmd, string dir, bool hidden) {
+  public static int Start(string cmd, string dir, bool hidden, bool normalPriority = false) {
     var si = new STARTUPINFO(); si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
     uint flags = 0;
     if (hidden) {
       desk = CreateDesktopW("crymt_test", IntPtr.Zero, IntPtr.Zero, 0, 0x10000000, IntPtr.Zero);
       if (desk == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
       si.lpDesktop = "WinSta0\\crymt_test";
-      flags = 0x4000; // BELOW_NORMAL_PRIORITY_CLASS
+      flags = normalPriority ? 0u : 0x4000u; // NORMAL or BELOW_NORMAL_PRIORITY_CLASS
     }
     PROCESS_INFORMATION pi;
     if (!CreateProcessW(null, cmd, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, dir, ref si, out pi)) throw new System.ComponentModel.Win32Exception();
@@ -50,7 +50,7 @@ public static class Desk {
 function Invoke-GameRun {
     param([string]$Mode = 'dlaa', [string]$Gi = '', [string]$Map = 'village', [string]$Commands = 'crymt_waitlevel;crymt_wait 5;quit', [string]$Out = '',
           [hashtable]$Env = @{}, [string]$GameArgs = '', [switch]$Wars, [string]$Dll = '', [string]$Pak = $env:CRYMT_TESTPAK, [int]$Limit = 300, [switch]$Show,
-          [int]$Width = 2560, [int]$Height = 1440)
+          [int]$Width = 2560, [int]$Height = 1440, [switch]$NormalPriority)
     # The loader knows off / mt / dx12 / dlaa only; anything else (2026-11-27: 'full') starts the game WITHOUT CryMT, silently.
     # Full = -Mode dlaa -Gi 1.
     if ($Mode -notin 'off', 'mt', 'dx12', 'dlaa') { throw "unknown -Mode '$Mode' (off, mt, dx12, dlaa; Full = -Mode dlaa -Gi 1)" }
@@ -100,7 +100,7 @@ function Invoke-GameRun {
         if ($Dll) { Copy-Item $installed $kept -Force; Copy-Item $Dll $installed -Force }
         if ($Pak -and $Gi -eq '1' -and -not $Wars) { Copy-Item $Pak $testPak -Force }
         foreach ($e in $vars.Keys) { Set-Item "Env:$e" $vars[$e] }
-        $id = [CryMTTest.Desk]::Start("`"$g\Bin64\Crysis.exe`" $a", "$g\Bin64", (-not $Show))
+        $id = [CryMTTest.Desk]::Start("`"$g\Bin64\Crysis.exe`" $a", "$g\Bin64", (-not $Show), [bool]$NormalPriority)
         foreach ($e in $vars.Keys) { Remove-Item "Env:$e" -ErrorAction SilentlyContinue }
         $p = Get-Process -Id $id -ErrorAction SilentlyContinue
         if ($p) {
@@ -138,7 +138,7 @@ function Invoke-GameRun {
     if ($stats) { [IO.File]::WriteAllText($mark, "$((Get-Item "$mt\crymt_stats.txt").LastWriteTimeUtc.Ticks)") }
     if ($Out) {
         New-Item -ItemType Directory -Force $Out | Out-Null
-        foreach ($n in "$mt\crymt_focus.txt", "$mt\crymt_stats.txt", "$mt\d3d10_census.txt", "$mt\d3d12.txt", "$mt\zpass_census.txt", "$g\Game.log") {
+        foreach ($n in "$mt\crymt_focus.txt", "$mt\crymt_stats.txt", "$mt\crymt_frames.txt", "$mt\crymt_detail.txt", "$mt\d3d10_census.txt", "$mt\d3d12.txt", "$mt\zpass_census.txt", "$g\Game.log") {
             $f = Get-Item $n -ErrorAction SilentlyContinue
             if ($f -and $f.LastWriteTime -ge $t0) { Copy-Item $n "$Out\$($f.Name)" -Force }
         }
