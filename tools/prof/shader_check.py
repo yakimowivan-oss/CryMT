@@ -239,8 +239,9 @@ void HDROutput(out pixout o, float4 c, float d) { o.Color = c; }
         cloud_ctrls + '\n#endif\n' + cloud_cfi + '\n#endif\n', 1)
     sky = sky.replace(
         'pixout SkyHDRPS(v2f_hdr IN)\n{\n  pixout OUT;\n',
+        'struct CryMT_SkyHDRIn\n{\n#if D3D10\n  float4 WPos     : SV_POSITION;\n#else\n  float4 Position : POSITION;\n#endif\n  float2 baseTC   : TEXCOORD0;\n  float3 skyDir   : TEXCOORD1;\n  float2 moonTC   : TEXCOORD2;\n};\n\n'
         'struct CryMT_CloudOutput\n{\n  float4 Color : COLOR0;\n#if D3D10\n  float4 Layer : COLOR1;\n#endif\n};\n\n'
-        'CryMT_CloudOutput CryMT_SkyHDRPS(v2f_hdr IN)\n{\n  CryMT_CloudOutput OUT = (CryMT_CloudOutput)0;\n', 1)
+        'CryMT_CloudOutput CryMT_SkyHDRPS(CryMT_SkyHDRIn IN)\n{\n  CryMT_CloudOutput OUT = (CryMT_CloudOutput)0;\n', 1)
     sky = sky.replace(
         '#ifndef %_RT_HDR_MODE\t\n',
         '#if D3D10\n  float4 cloudFrame = CryMT_CloudFrame(0.0);\n  [branch]\n  if (cloudFrame.w == 7492.0)\n  {\n'
@@ -257,7 +258,7 @@ void HDROutput(out pixout o, float4 c, float d) { o.Color = c; }
         '    float4 cryMatP0 = 0.0; float4 cryMatP1 = 0.0; float4 cryMatP2 = 0.0; bool cryHasMat = false;\n#endif\n'
         '    Color.xyz = CryMT_RenderVolumetricClouds(Color.xyz, PS_WorldViewPos.xyz, skyDir,\n'
         '      normalize(SkyDome_SunDirection), cloudDaylight * float3(3.2, 3.1, 2.95), cloudSky * 1.32,\n'
-        '      cloudAerialSky, cloudFrame, cryMatP0, cryMatP1, cryMatP2, cryHasMat, OUT.Layer);\n  }\n#endif\n#ifndef %_RT_HDR_MODE\t\n', 1)
+        '      cloudAerialSky, cloudFrame, floor(IN.WPos.xy), cryMatP0, cryMatP1, cryMatP2, cryHasMat, OUT.Layer);\n  }\n#endif\n#ifndef %_RT_HDR_MODE\t\n', 1)
     sky = sky.replace('\tHDROutput( OUT, Color, 1 );\t\n', '\tpixout encoded;\n\tHDROutput( encoded, Color, 1 );\n\tOUT.Color = encoded.Color;\n', 1)
     sky = sky[:sky.index('//=============================================================================')]
     sky = re.sub(r'(?s)v2f_hdr\s+SkyHDRVS\(a2v IN\).*?\n\}\s*', '', sky)

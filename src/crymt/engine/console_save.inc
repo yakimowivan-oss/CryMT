@@ -581,6 +581,10 @@ void ApplyGiCtlCommand(const char* name, float value)
         g_giControl.clouds = v < 0 ? -1 : std::min(std::max(v, 0), 2), keepGi = true;
     else if (_stricmp(name, "cloudfull") == 0) // Full-frame clouds (no 1/4 checkerboard): 1/0 (<0: env)
         g_giControl.cloudFull = v < 0 ? -1 : (v ? 1 : 0), keepGi = true;
+    else if (_stricmp(name, "cloudquality") == 0) // Cloud quality preset: 0 medium (32->64), 1 high (48->96), 2 ultra (64->128), <0 env
+        g_giControl.cloudQuality = v < 0 ? -1 : std::min(std::max(v, 0), 2), keepGi = true;
+    else if (_stricmp(name, "cloudsteps") == 0) // Debug ray step override: 0 preset/material, 16..128 fixed base steps
+        g_giControl.cloudSteps = v <= 0 ? 0 : std::min(std::max(v, 16), 128), keepGi = true;
     else if (_stricmp(name, "cloudhide") == 0) // Hide vanilla CRECloud + DistanceClouds.cfx: 1/0 (<0: env)
         g_giControl.cloudHideVanilla = v < 0 ? -1 : (v ? 1 : 0), keepGi = true;
     else if (_stricmp(name, "cloudcov") == 0) // Cloud coverage 0..1 (or 1..100%), <0 resets to preset/material
@@ -603,6 +607,7 @@ void ApplyGiCtlCommand(const char* name, float value)
         g_giControl.cloudDensity = -1.0f;
         g_giControl.cloudLight = -1.0f;
         g_giControl.cloudWind = -1.0f;
+        g_giControl.cloudSteps = 0;
         keepGi = true;
     }
     else if (_stricmp(name, "fpslimit") == 0) // Live frame limiter override for benchmarks (0 = uncapped, 10..1000 = cap)

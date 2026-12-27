@@ -100,6 +100,25 @@
         return CloudsBaseMode();
     }
 
+    static int CloudQualityBase()
+    {
+        static const int env = std::clamp(CloudEnvInt("CRYMT_CLOUDS_QUALITY", 1), 0, 2);
+        return env;
+    }
+
+    static int CloudQualityMode()
+    {
+        const int live = g_giControl.cloudQuality.load(std::memory_order_relaxed);
+        if (live >= 0)
+            return std::clamp(live, 0, 2);
+        return CloudQualityBase();
+    }
+
+    static float CloudQualityZenithSteps(int q)
+    {
+        return q <= 0 ? 32.0f : (q >= 2 ? 64.0f : 48.0f);
+    }
+
     static bool CloudFullFrame()
     {
         const int live = g_giControl.cloudFull.load(std::memory_order_relaxed);
@@ -189,6 +208,10 @@
         bool overrideMat = (mode == 2);
         if (mode == 2)
             p.enabled = true;
+        p.steps = CloudQualityZenithSteps(CloudQualityMode());
+        const int dbgSteps = g_giControl.cloudSteps.load(std::memory_order_relaxed);
+        if (dbgSteps >= 16)
+            p.steps = static_cast<float>(std::clamp(dbgSteps, 16, 128));
         const float cov = g_giControl.cloudCoverage.load(std::memory_order_relaxed);
         const float base = g_giControl.cloudBase.load(std::memory_order_relaxed);
         const float thick = g_giControl.cloudThick.load(std::memory_order_relaxed);
@@ -299,7 +322,8 @@
                 const float mass = 0.77f * CloudShapeCpu(qx, qy, qz) +
                                    0.23f * CloudNoiseCpu(qz * 4.12f + 7.5f, qx * 4.12f + 0.6f, qy * 4.12f + 9.4f);
                 const float top = CloudLerpCpu(0.30f, 0.99f, cover) * CloudLerpCpu(0.56f, 1.0f, CloudSmoothCpu(0.23f, 0.73f, mass));
-                const float profile = CloudSmoothCpu(0.012f, 0.094f, h) * (1.0f - CloudSmoothCpu(top * 0.56f, top, h));
+                const float baseFloor = std::clamp(0.012f + (0.55f - weather) * 0.055f + (1.0f - cover) * 0.025f, 0.004f, 0.085f);
+                const float profile = CloudSmoothCpu(baseFloor, baseFloor + 0.082f, h) * (1.0f - CloudSmoothCpu(top * 0.56f, top, h));
                 if (profile < 0.002f) continue;
                 const float body = mass - CloudLerpCpu(0.59f, 0.32f, cover) - (1.0f - profile) * 0.22f;
                 if (body <= 0.0f) continue;
@@ -408,7 +432,7 @@
         return true;
     }
 
-    static void PackCloudPreset(float* data, const CloudPreset& p, bool overrideMat, bool fullFrame, bool isCubePass)
+    static void PackCloudPreset(float* data, const CloudPreset& p, bool overrideMat, bool fullFrame, bool isCubePass, uint64_t frameIdx = 0)
     {
         data[36] = p.coverage;
         data[37] = p.baseHeight;
@@ -426,6 +450,12 @@
         data[49] = fullFrame ? 1.0f : 0.0f;
         data[50] = isCubePass ? 1.0f : 0.0f;
         data[51] = isCubePass ? 0.0f : 1.0f; // veilScale
+        const int q = CloudQualityMode();
+        const int dbgSteps = g_giControl.cloudSteps.load(std::memory_order_relaxed);
+        data[52] = (fullFrame || isCubePass) ? 0.0f : static_cast<float>((frameIdx >> 2) & 3ull); // 4-refresh IGN cycle
+        data[53] = (!isCubePass && dbgSteps >= 16) ? static_cast<float>(std::clamp(dbgSteps, 16, 128)) : 0.0f; // cloudsteps override
+        data[54] = isCubePass ? 1.0f : (CloudQualityZenithSteps(q) / 48.0f); // quality scale for modded materials
+        data[55] = 0.0f;
     }
 
     void CloudProjection(float* out) const
@@ -527,10 +557,10 @@
             data[7] = -1.0f; // no history
             data[32] = m_cloudWindOffset[0];
             data[33] = m_cloudWindOffset[1];
-            PackCloudPreset(data, preset, overrideMat, true, true);
+            PackCloudPreset(data, preset, overrideMat, true, true, 0);
             uint32_t ph = 2166136261u;
             const auto* pb = reinterpret_cast<const uint8_t*>(data + 36);
-            for (size_t i = 0; i < 16 * sizeof(float); ++i)
+            for (size_t i = 0; i < 20 * sizeof(float); ++i)
                 ph = (ph ^ pb[i]) * 16777619u;
             if (m_cloudCubeFrame != m_frame || m_cloudCubeW != t->width || m_cloudCubeH != t->height || m_cloudCubeParamHash != ph)
             {
@@ -578,7 +608,7 @@
             data[7] = valid ? dt : -1.0f;
             memcpy(data + 20, m_cloudRows, sizeof(m_cloudRows));
             UpdateCloudWind(dt, data + 32);
-            PackCloudPreset(data, preset, overrideMat, fullFrame, false);
+            PackCloudPreset(data, preset, overrideMat, fullFrame, false, m_frame);
             memcpy(m_cloudRows, rows, sizeof(m_cloudRows));
             memcpy(m_cloudEye, m_giCamPos, sizeof(m_cloudEye));
             m_cloudTime = m_giTime;

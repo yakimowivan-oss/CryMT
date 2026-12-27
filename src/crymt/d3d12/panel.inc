@@ -117,6 +117,7 @@
     static const std::vector<PanelItem>& PanelItems()
     {
         static const char* const cloudModeNames[] = {"ВЫКЛ (ВАНИЛЬ)|OFF (VANILLA)", "АВТО (УРОВЕНЬ / МОД)|AUTO (LEVEL / MOD)", "РУЧНОЙ|MANUAL"};
+        static const char* const cloudQualityNames[] = {"СРЕДНЕЕ (32-64)|MEDIUM (32-64)", "ВЫСОКОЕ (48-96)|HIGH (48-96)", "УЛЬТРА (64-128)|ULTRA (64-128)"};
         static const char* const cloudReprojNames[] = {"1/4 КАДРА (БЫСТРО)|1/4 FRAME (FAST)", "ПОЛНЫЙ КАДР|FULL FRAME"};
         static const char* const cloudVanillaNames[] = {"ОСТАВИТЬ|KEEP", "АВТО-СКРЫТИЕ|AUTO-HIDE"};
         static const char* const fullOpacity[] = {"КАК В ИГРЕ (БЛЕДНЕЮТ)|AS THE GAME (PALE)", "ИСПРАВЛЕНО|FIXED"};
@@ -864,6 +865,9 @@
             {7, "Объёмные облака|Volumetric clouds", 0, 2, 1, true, cloudModeNames, 0, nullptr,
              [] { return CloudsMode(); }, [] { return CloudsBaseMode(); },
              [](int v) { g_giControl.clouds = v; }, true, nullptr},
+            {7, "Качество облаков|Cloud quality", 0, 2, 1, false, cloudQualityNames, 0, nullptr,
+             [] { return CloudQualityMode(); }, [] { return CloudQualityBase(); },
+             [](int v) { g_giControl.cloudQuality = v; }, true, nullptr},
             {7, "Репроекция облаков|Cloud reprojection", 0, 1, 1, true, cloudReprojNames, 0, nullptr,
              [] { return CloudFullFrame() ? 1 : 0; }, [] { return 0; },
              [](int v) { g_giControl.cloudFull = v; }, true, nullptr},

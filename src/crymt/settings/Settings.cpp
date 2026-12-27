@@ -4978,7 +4978,7 @@ float CloudSteps
   string UIWidget = "slider";
   string UIHelp = "Volumetric clouds: Ray steps";
   float UIMin = 24.000;
-  float UIMax = 96.000;
+  float UIMax = 128.000;
   float UIStep = 1.000;
 > = 48.000;
 
@@ -5095,20 +5095,17 @@ float3 CryMT_CloudProject(float3 v, float first)
 // Reproject a point in the lower half of the layer, relative to the old
 // camera. Return zero for uncovered history, a cut, full-frame mode or cube pass.
 float4 CryMT_ReadCloudHistory(float3 ray, float2 interval, float2 windTravel, float4 frame,
-  float temporalEnabled, bool forceFullFrame, out float refresh, out float phaseIndex)
+  float2 screenPos, float temporalEnabled, bool forceFullFrame, out float refresh)
 {
   refresh = 1.0;
-  phaseIndex = 0.0;
   if (forceFullFrame || temporalEnabled < 0.5) return 0.0;
   float4 change = CryMT_CloudFrame(1.0);
   if (change.w < 0.0) return 0.0;
 
-  float3 now = CryMT_CloudProject(ray, 2.0);
   float3 oldRay = ray * lerp(interval.x, interval.y, 0.36) + change.xyz;
   oldRay.xy -= windTravel;
   float3 old = CryMT_CloudProject(oldRay, 5.0);
-  if (now.z <= 0.0001 || old.z <= 0.0001) return 0.0;
-  float2 uv = now.xy / now.z;
+  if (old.z <= 0.0001) return 0.0;
   float2 prevUV = old.xy / old.z;
   float2 border = 1.5 / max(frame.xy, 1.0);
   if (any(prevUV < border) || any(prevUV > 1.0 - border)) return 0.0;
@@ -5129,8 +5126,7 @@ float4 CryMT_ReadCloudHistory(float3 ray, float2 interval, float2 windTravel, fl
   if (!(ok00 && ok10 && ok01 && ok11)) return 0.0;
 
   float4 history = lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
-  float2 tile = fmod(floor(uv * frame.xy * 0.25), 2.0);
-  phaseIndex = frame.z;
+  float2 tile = fmod(floor(screenPos * 0.25), 2.0);
   history.a -= 1.0;
   refresh = (tile.x + 2.0 * tile.y == frame.z) ? 1.0 : 0.0;
   return history;
@@ -5197,7 +5193,8 @@ float CryMT_CloudDensityAt(float3 p, float2 windOffset, float baseHeight, float 
   float billow = CryMT_CloudNoise(q.zxy * 4.12 + float3(7.5, 0.6, 9.4));
   mass = lerp(mass, billow, 0.23);
   float top = lerp(0.30, 0.99, cover) * lerp(0.56, 1.0, smoothstep(0.23, 0.73, mass));
-  float profile = smoothstep(0.012, 0.094, h) * (1.0 - smoothstep(top * 0.56, top, h));
+  float baseFloor = clamp(0.012 + (0.55 - weather) * 0.055 + (1.0 - cover) * 0.025, 0.004, 0.085);
+  float profile = smoothstep(baseFloor, baseFloor + 0.082, h) * (1.0 - smoothstep(top * 0.56, top, h));
   if (profile < 0.002) return 0.0;
 
   float body = mass - lerp(0.59, 0.32, cover) - (1.0 - profile) * 0.22;
@@ -5238,19 +5235,21 @@ float CryMT_CloudPhase(float cosTheta, float g)
 }
 
 float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 rayDir,
-  float3 sunDir, float3 sunColor, float3 skyColor, float3 aerialSky, float4 frame,
+  float3 sunDir, float3 sunColor, float3 skyColor, float3 aerialSky, float4 frame, float2 screenPos,
   float4 matP0, float4 matP1, float4 matP2, bool hasMatParams, out float4 historyOut)
 {
   historyOut = float4(0, 0, 0, 1);
-  // Extended parameter slots 9..12 packed by d3d12/clouds.inc:
+  // Extended parameter slots 9..13 packed by d3d12/clouds.inc:
   // 9:  coverage, baseHeight, thickness, density
   // 10: windSpeed, scale, steps, detailScale
   // 11: light, ambient, temporal, rim
   // 12: overrideMaterial, forceFullFrame, isCubePass, veilScale
+  // 13: ignCycle (0..3), debugStepsOverride (0 or 16..128), qualityScale, reserved
   float4 p0 = CryMT_CloudFrame(9.0);
   float4 p1 = CryMT_CloudFrame(10.0);
   float4 p2 = CryMT_CloudFrame(11.0);
   float4 p3 = CryMT_CloudFrame(12.0);
+  float4 p4 = CryMT_CloudFrame(13.0);
   bool matValid = hasMatParams && (matP0.y > 0.0 || matP0.z > 0.0 || matP1.z > 0.0);
   bool useMat = matValid && (p3.x < 0.5);
   bool isCubePass = (p3.z > 0.5);
@@ -5281,9 +5280,9 @@ float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 ray
   float4 wind = CryMT_CloudFrame(8.0) * windSpeed;
   float2 windOffset = wind.xy;
   float temporalOn = defaults ? 1.0 : c2.z;
-  float refresh, phaseIndex;
+  float refresh;
   float4 previous = CryMT_ReadCloudHistory(rayDir, interval, wind.zw * 1.04, frame,
-    temporalOn, forceFull, refresh, phaseIndex);
+    screenPos, temporalOn, forceFull, refresh);
 
   [branch]
   if (refresh < 0.5)
@@ -5292,10 +5291,17 @@ float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 ray
     return max(background * (1.0 - previous.a) + previous.rgb, 0.0);
   }
 
-  int sampleCount = isCubePass ? 16 : (int)clamp((defaults ? 48.0 : c1.z) + 0.5, 16.0, 96.0);
-  float dt = (interval.y - interval.x) / sampleCount;
-  float lod = clamp(log2(max(dt / (115.0 * scale), 1.0)), 0.0, 3.5);
-  float detail = (1.0 - smoothstep(0.8, 3.5, lod)) * saturate(p1.w);
+  float rawSteps = defaults ? 48.0 : (useMat ? c1.z * max(p4.z, 0.5) : c1.z);
+  if (p4.y >= 16.0) rawSteps = p4.y;
+  float baseSteps = clamp(rawSteps, 16.0, 128.0);
+  float horizonSteps = min(baseSteps * 2.0, 128.0);
+  float horizonFactor = pow(1.0 - saturate(rayDir.z), 2.0);
+  int sampleCount = isCubePass ? 16 : (int)clamp(lerp(baseSteps, horizonSteps, horizonFactor) + 0.5, 16.0, 128.0);
+  float invSamples = 1.0 / (float)sampleCount;
+  float span = interval.y - interval.x;
+  float stepPower = isCubePass ? 1.0 : lerp(1.0, 1.6, smoothstep(6000.0, 38000.0, span));
+  float detailScale = saturate(p1.w);
+  float invDetailRef = 1.0 / (115.0 * scale);
   float sunAltitude = smoothstep(-0.12, 0.12, sunDir.z);
   float cosTheta = dot(rayDir, sunDir);
   float phase = min(3.0, 0.77 * CryMT_CloudPhase(cosTheta, 0.53) +
@@ -5332,14 +5338,25 @@ float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 ray
 
   float3 scattered = float3(0, 0, 0);
   float transmittance = 1.0;
-  float smoothJit = CryMT_CloudNoise(float3(rayDir.xy / (1.0 + abs(rayDir.z)) * 1600.0, 3.17));
-  float sunCalm = smoothstep(0.90, 0.995, cosTheta);
-  float jitter = lerp(lerp(0.32, 0.68, smoothJit), 0.5, sunCalm);
-  float distance = interval.x + dt * jitter;
+  float ignBase = frac(52.9829189 * frac(dot(screenPos, float2(0.06711056, 0.00583715))));
+  float ignPhase = (!forceFull && previous.a > 0.001) ? (p4.x * 0.25) : 0.0;
+  float jitter = frac(ignBase + ignPhase);
   [loop]
-  for (int stepIndex = 0; stepIndex < 96; ++stepIndex)
+  for (int stepIndex = 0; stepIndex < 128; ++stepIndex)
   {
     if (stepIndex >= sampleCount || transmittance < 0.009) break;
+    float u0 = min(((float)stepIndex + jitter) * invSamples, 1.0);
+    float u1 = min(((float)stepIndex + 1.0 + jitter) * invSamples, 1.0);
+    float w0 = (u0 > 0.000001) ? pow(u0, stepPower) : 0.0;
+    float w1 = (u1 > 0.000001) ? pow(u1, stepPower) : 0.0;
+    float dist0 = interval.x + span * w0;
+    float dist1 = interval.x + span * w1;
+    float stepLen = dist1 - dist0;
+    if (stepLen <= 0.001) break;
+    float wm = pow(max(0.5 * (u0 + u1), 0.000001), stepPower);
+    float distance = interval.x + span * wm;
+    float lod = clamp(log2(max(stepLen * invDetailRef, 1.0)), 0.0, 3.5);
+    float detail = (1.0 - smoothstep(0.8, 3.5, lod)) * detailScale;
     float3 p = origin + rayDir * distance;
     float density = CryMT_CloudDensityAt(p, windOffset, baseHeight, thickness,
       coverage, scale, detail);
@@ -5359,13 +5376,12 @@ float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 ray
       float lining = (1.0 - powder) * sunVis * (0.14 + 0.75 * rim) * (defaults ? 1.0 : max(c2.w, 0.0));
       lighting += direct * lining;
 
-      float segmentT = exp(-density * extinction * dt);
+      float segmentT = exp(-density * extinction * stepLen);
       float weight = transmittance * (1.0 - segmentT);
       float aerial = 1.0 - exp(-distance * 0.000023);
       scattered += weight * lerp(lighting, aerialSky, aerial);
       transmittance *= segmentT;
     }
-    distance += dt;
   }
   scattered += transmittance * veilLayer.rgb;
   transmittance *= 1.0 - veilLayer.a;
@@ -8432,8 +8448,9 @@ std::wstring InstallGi()
                             "#endif\n") &&
                     Replace(skyHdr,
                             "pixout SkyHDRPS(v2f_hdr IN)\n{\n  pixout OUT;\n",
+                            "struct CryMT_SkyHDRIn\n{\n#if D3D10\n  float4 WPos     : SV_POSITION;\n#else\n  float4 Position : POSITION;\n#endif\n  float2 baseTC   : TEXCOORD0;\n  float3 skyDir   : TEXCOORD1;\n  float2 moonTC   : TEXCOORD2;\n};\n\n"
                             "struct CryMT_CloudOutput\n{\n  float4 Color : COLOR0;\n#if D3D10\n  float4 Layer : COLOR1;\n#endif\n};\n\n"
-                            "CryMT_CloudOutput CryMT_SkyHDRPS(v2f_hdr IN)\n{\n  CryMT_CloudOutput OUT = (CryMT_CloudOutput)0;\n") &&
+                            "CryMT_CloudOutput CryMT_SkyHDRPS(CryMT_SkyHDRIn IN)\n{\n  CryMT_CloudOutput OUT = (CryMT_CloudOutput)0;\n") &&
                     Replace(skyHdr,
                             "#ifndef %_RT_HDR_MODE\t\n",
                             "#if D3D10\n"
@@ -8459,7 +8476,7 @@ std::wstring InstallGi()
                             "#endif\n"
                             "    Color.xyz = CryMT_RenderVolumetricClouds(Color.xyz, PS_WorldViewPos.xyz, skyDir,\n"
                             "      normalize(SkyDome_SunDirection), cloudDaylight * float3(3.2, 3.1, 2.95), cloudSky * 1.32,\n"
-                            "      cloudAerialSky, cloudFrame, cryMatP0, cryMatP1, cryMatP2, cryHasMat, OUT.Layer);\n"
+                            "      cloudAerialSky, cloudFrame, floor(IN.WPos.xy), cryMatP0, cryMatP1, cryMatP2, cryHasMat, OUT.Layer);\n"
                             "  }\n"
                             "#endif\n"
                             "#ifndef %_RT_HDR_MODE\t\n") &&
