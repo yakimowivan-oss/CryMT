@@ -860,7 +860,7 @@
     }
 
     // Pre-integrated skin diffuse LUT (Penner & Borshukov, GPU Pro 2 / GDC 2011) using the 6-Gaussian skin
-    // diffusion profile (d'Eon & Irving, GPU Gems 3): u = (N.L + 1) * 0.5, v = curvature (0..0.12 mm^-1).
+    // diffusion profile (d'Eon & Irving, GPU Gems 3): u = (N.L + 1) * 0.5, v = curvature (0..0.50 mm^-1).
     void EnsureSkinLut()
     {
         if (m_skinLutView || m_skinLutTried)
@@ -898,7 +898,7 @@
         const uint16_t oneHalf = FloatToHalf(1.0f);
         for (int y = 0; y < kSize; y++)
         {
-            const float curv = ((y + 0.5f) / static_cast<float>(kSize)) * 0.12f;
+            const float curv = ((y + 0.5f) / static_cast<float>(kSize)) * 0.50f;
             const float r = 1.0f / std::max(curv, 1e-4f);
             float normR = 0.0f, normG = 0.0f, normB = 0.0f;
             for (int k = 0; k < kSteps; k++)

@@ -4315,14 +4315,16 @@ const char* const kPbrRoughness = R"(
   else if (pPass.crymtLightPbr.w > 1.5)
   {
     pPass.crymtPbr = CryMT_PbrRA(pPass.IN.baseTC.xy);
+    float crymtSkinBaseR = clamp(sqrt(sqrt(2.0 / (max(pPass.fSpecPow, 1.0) + 2.0))), 0.38, 0.75);
+    float crymtSkinOil = saturate(dot((float3)pPass.cGlossMap.xyz, float3(0.3333, 0.3333, 0.3333)) * 2.0);
     float crymtSkinR = pPass.crymtPbr.z > 0.5
-      ? clamp(pPass.crymtPbr.x, 0.12, 0.95)
-      : clamp(sqrt(sqrt(2 / (max(pPass.fSpecPow, 1) + 2))), 0.30, 0.85);
+      ? clamp(pPass.crymtPbr.x, 0.22, 0.95)
+      : clamp(lerp(max(crymtSkinBaseR, 0.68), min(crymtSkinBaseR, 0.42), crymtSkinOil), 0.38, 0.78);
     float crymtSkinInvSb = pPass.crymtPbr.z > 0.5
       ? 1.0 / clamp(CryMT_PbrStockBrightness(pPass.IN.baseTC.xy), 0.1, 1.0)
       : 1.0;
     float crymtSkinR2 = crymtSkinR * crymtSkinR;
-    float crymtSkinA2 = clamp(crymtSkinR2 * crymtSkinR2 + pPass.crymtTruePbr.w, 0.002, 1.0);
+    float crymtSkinA2 = clamp(crymtSkinR2 * crymtSkinR2 + pPass.crymtTruePbr.w, 0.004, 1.0);
     pPass.crymtTruePbr.xy = half2(pow(crymtSkinA2, 0.25), crymtSkinInvSb);
   }
 #endif
@@ -7822,7 +7824,10 @@ std::wstring InstallGi()
                               "          crymtScreenMs = 1.0 - crymtGtaoOcc * crymtAngleW * crymtWorldStr;\n"
                               "#endif\n"
                               "        }\n"
-                              "        fOcclShadow *= CryMT_MicroShadow(crymtMAo, crymtMsNdl) * crymtScreenMs;\n"
+                              "        half crymtMsMul = CryMT_MicroShadow(crymtMAo, crymtMsNdl) * crymtScreenMs;\n"
+                              "        if (crymtIsSkin > 0.5 && pPass.crymtLightPbr.x > 0.5)\n"
+                              "          crymtMsMul = lerp(1.0, crymtMsMul, 0.25);\n"
+                              "        fOcclShadow *= crymtMsMul;\n"
                               "      }\n"
                               "#endif\n"
                               "      if (nType != LT_DIRECTIONAL)\n"
@@ -7887,8 +7892,11 @@ std::wstring InstallGi()
                               "  half3 crymtSpecW;      // ... that share (towards white)\n"
                               "  half4 crymtPbr;        // CryMT: the .pbr companion (CryMT_PbrRA): x roughness, y AO, z 1 when there is one\n"
                               "  half4 crymtTruePbr;    // CryMT True PBR v2: x r_aa, y 1/stockBrightness, z isTruePbr, w specAA variance\n"
-                              "  half  crymtSkinCurv;   // CryMT: screen-space curvature for HumanSkin pre-integrated SSS\n"
-                              "  half  crymtSkinSpecMul; // CryMT: HumanSkin SpecularStrenght (copied in HumanSkin frag_custom_begin)\n") &&
+                              "  half  crymtSkinCurv;   // CryMT: geometric screen-space curvature for HumanSkin\n"
+                              "  half  crymtSkinSpecMul; // CryMT: HumanSkin SpecularStrenght (copied in HumanSkin frag_custom_begin)\n"
+                              "  half3 crymtSkinParams; // CryMT: HumanSkin (DiffusionAmount, SubsurfaceStrenght, RimStrenght)\n"
+                              "  half3 crymtSkinAlbPbr; // CryMT: HumanSkin diffuse map with gentler Melanin for linear SkinPBR\n"
+                              "  half3 crymtSkinSssTex; // CryMT: HumanSkin raw unscaled subsurface map\n") &&
                       Replace(shadeLib, "//////////////////////////////// Cook-Torrance model ////////////////////////",
                               std::string(kLightPbr) + "//////////////////////////////// Cook-Torrance model ////////////////////////") &&
                       Replace(illum, "void frag_custom_begin( inout fragPass pPass )\n{\n",
@@ -8031,17 +8039,24 @@ std::wstring InstallGi()
                                           "    float skSb = pPass.crymtPbr.z > 0.5 ? (1.0 / max((float)pPass.crymtTruePbr.y, 1e-3)) : 0.5;\n"
                                           "    float skInvSb = 1.0 / skSb;\n"
                                           "    half skR1 = pPass.crymtTruePbr.x;\n"
-                                          "    half skR2 = max(skR1 * 0.35, 0.12);\n"
+                                          "    half skR2 = clamp(skR1 * 0.55, 0.28, 0.50);\n"
                                           "    half skNoV = max(saturate(pPass.fNdotE), 1e-4);\n"
                                           "    float3 skF0_lin = pPass.crymtPbr.z > 0.5\n"
-                                          "      ? clamp(pow(saturate((float3)pPass.cGlossMap.xyz * (float3)MatSpecColor.xyz * (float)pPass.crymtTruePbr.y), 2.2), 0.02, 0.06)\n"
+                                          "      ? clamp(pow(saturate((float3)pPass.cGlossMap.xyz * (float3)MatSpecColor.xyz * (float)pPass.crymtTruePbr.y), 2.2), 0.024, 0.034)\n"
                                           "      : float3(0.028, 0.028, 0.028);\n"
+                                          "    float skF90 = saturate(dot(skF0_lin, float3(0.3333, 0.3333, 0.3333)) * 16.0);\n"
                                           "    float2 skAB1 = CryMT_EnvBRDF_AB(skR1, skNoV);\n"
                                           "    float2 skAB2 = CryMT_EnvBRDF_AB(skR2, skNoV);\n"
-                                          "    float3 skFibl_k = 0.85 * (skF0_lin * skAB1.x + skAB1.y) + 0.15 * (skF0_lin * skAB2.x + skAB2.y);\n"
-                                          "    float3 skAlb_lin = pow(max((float3)pPass.cDiffuseMap.xyz * (pPass.nQuality != QUALITY_LOW ? (float3)MatDifColor.xyz * skInvSb : 1.0), 0.0), 2.2);\n"
+                                          "    float3 skFibl_k = 0.85 * (skF0_lin * skAB1.x + skF90 * skAB1.y) + 0.15 * (skF0_lin * skAB2.x + skF90 * skAB2.y);\n"
+                                          "    float3 skAlbSrgb = max((float3)pPass.crymtSkinAlbPbr * (pPass.nQuality != QUALITY_LOW ? (float3)MatDifColor.xyz * skInvSb : 1.0), 0.0);\n"
+                                          "    float3 skAlb_lin = pow(skAlbSrgb, 2.2);\n"
+                                          "    float skDiffAmt = saturate((float)pPass.crymtSkinParams.x);\n"
+                                          "    float skRawSss = saturate((float)pPass.crymtSkinParams.y);\n"
+                                          "    float skSssAmt = saturate(skRawSss * 0.60 + saturate((skDiffAmt - 0.30) / 0.70) * 0.45);\n"
+                                          "    float3 skSssLin = pow(saturate((float3)pPass.crymtSkinSssTex), 2.2) * skRawSss;\n"
+                                          "    float3 skAmbSss = 1.0 + min(float3(0.20, 0.08, 0.04) * skSssAmt + 0.35 * skSssLin, float3(0.28, 0.14, 0.09));\n"
                                           "    float skPbrAo_k = lerp(1.0, (float)pPass.crymtPbr.y, (float)pPass.crymtPbr.z);\n"
-                                          "    float3 skAmb_lin = pow(max((float3)pPass.cAmbientAcc.xyz * skSb, 0.0), 2.2) * skPbrAo_k * saturate(1.0 - skFibl_k);\n"
+                                          "    float3 skAmb_lin = pow(max((float3)pPass.cAmbientAcc.xyz * skSb, 0.0), 2.2) * skPbrAo_k * saturate(1.0 - skFibl_k) * skAmbSss;\n"
                                           "    float3 skDiff_lin = (skAmb_lin + max((float3)pPass.cDiffuseAcc.xyz, 0.0)) * skAlb_lin;\n"
                                           "    float3 skSpec_lin = max((float3)pPass.cSpecularAcc.xyz, 0.0);\n"
                                           "#if %_RT_AMBIENT\n"
@@ -8071,10 +8086,19 @@ std::wstring InstallGi()
                                           "      float3 skEnv1_g = max((float3)texCUBElod(CryMT_EnvSampler, float4(skDir, 6.0 * skR1)).rgb, 0.0);\n"
                                           "      float3 skEnv2_g = max((float3)texCUBElod(CryMT_EnvSampler, float4(skDir, 6.0 * skR2)).rgb, 0.0);\n"
                                           "      float3 skEnv_lin = 0.85 * pow(skEnv1_g, 2.2) + 0.15 * pow(skEnv2_g, 2.2);\n"
+                                          "      float skPbrSpecMul = clamp((float)pPass.crymtSkinSpecMul / 0.35, 0.25, 1.35);\n"
                                           "      float3 skGlossMask_k = pPass.crymtPbr.z > 0.5\n"
-                                          "        ? float3(1.0, 1.0, 1.0)\n"
-                                          "        : saturate((float3)pPass.cGlossMap.rgb * (pPass.nQuality != QUALITY_LOW ? (float3)MatSpecColor.rgb : 1.0) * 2.0 * (float)pPass.crymtSkinSpecMul);\n"
+                                          "        ? float3(skPbrSpecMul, skPbrSpecMul, skPbrSpecMul)\n"
+                                          "        : saturate(max((float3)pPass.cGlossMap.rgb, 0.08) * (pPass.nQuality != QUALITY_LOW ? (float3)MatSpecColor.rgb : 1.0) * 2.0 * (float)pPass.crymtSkinSpecMul);\n"
                                           "      skSpec_lin += skEnv_lin * skFibl_k * (skSpecOcc_k * skHoriz_k * 0.75) * skGlossMask_k;\n"
+                                          "      float skFuzzStr = clamp((float)pPass.crymtSkinParams.z, 0.0, 1.6) * 0.022;\n"
+                                          "      if (skFuzzStr > 1e-4)\n"
+                                          "      {\n"
+                                          "        float skFg = 1.0 - (float)skNoV;\n"
+                                          "        float skFg2 = skFg * skFg;\n"
+                                          "        float3 skFuzzTint = lerp(float3(1.0, 0.90, 0.82), min(skAlbSrgb * 1.35, 1.0), 0.45);\n"
+                                          "        skSpec_lin += skAmb_lin * skFuzzTint * (skFuzzStr * (skFg2 * skFg2) * skAoMicro);\n"
+                                          "      }\n"
                                           "    }\n"
                                           "#endif\n"
                                           "    cFinal.xyz += (half3)pow(max(skDiff_lin + skSpec_lin, 0.0), 1.0 / 2.2);\n"
@@ -8912,7 +8936,30 @@ std::wstring InstallGi()
                               "#endif\n\n"
                               "void frag_unify_parameters( inout fragPass pPass )\n") &&
                       Replace(skin, "void frag_custom_begin(inout fragPass pPass)\n{\n",
-                              "void frag_custom_begin(inout fragPass pPass)\n{\n  pPass.crymtLightPbr.w = 2; // CryMT: HumanSkin mark\n  pPass.crymtSkinSpecMul = SpecularStrenght; // CryMT: shared copy for fragLib (pCustom is shader-specific)\n") &&
+                              "void frag_custom_begin(inout fragPass pPass)\n{\n"
+                              "  pPass.crymtLightPbr.w = 2; // CryMT: HumanSkin mark\n"
+                              "  pPass.crymtSkinSpecMul = SpecularStrenght; // CryMT: shared copy for fragLib (pCustom is shader-specific)\n"
+                              "  pPass.crymtSkinParams = half3(DiffusionAmount, saturate(pPass.IN.baseTC.z * 0.5), clamp(pPass.IN.baseTC.w * 0.25, 0.0, 2.0));\n") &&
+                      Replace(skin,
+                              "  // Pre-process skin diffuse map color\n"
+                              "  pPass.cDiffuseMap.xyz = SkinSinthesys(pPass.cDiffuseMap.xyz, Melanin);\n",
+                              "  // Pre-process skin diffuse map color (keep gentler Melanin copy for linear SkinPBR)\n"
+                              "  pPass.crymtSkinAlbPbr = SkinSinthesys(pPass.cDiffuseMap.xyz, Melanin * 0.35);\n"
+                              "  pPass.cDiffuseMap.xyz = SkinSinthesys(pPass.cDiffuseMap.xyz, Melanin);\n") &&
+                      Replace(skin,
+                              "  // Fetch sub-surface map\n"
+                              "  pPass.pCustom.cSubsurfaceMap = tex2D(subsurfaceMapSampler, pPass.IN.baseTC.xy);\n"
+                              "  // Apply sub-surface multiplier\n",
+                              "  // Fetch sub-surface map\n"
+                              "  pPass.pCustom.cSubsurfaceMap = tex2D(subsurfaceMapSampler, pPass.IN.baseTC.xy);\n"
+                              "  pPass.crymtSkinSssTex = pPass.pCustom.cSubsurfaceMap.xyz;\n"
+                              "  // Apply sub-surface multiplier\n") &&
+                      Replace(skin,
+                              "    fWrinkleDiff = saturate( 1-fWrinkleDiff*fWrinkleDiff*WrinklesDiffuseBlend );\n"
+                              "\t  pPass.cDiffuseMap.xyz *= fWrinkleDiff;\n",
+                              "    fWrinkleDiff = saturate( 1-fWrinkleDiff*fWrinkleDiff*WrinklesDiffuseBlend );\n"
+                              "\t  pPass.cDiffuseMap.xyz *= fWrinkleDiff;\n"
+                              "\t  pPass.crymtSkinAlbPbr *= fWrinkleDiff;\n") &&
                       Replace(skin,
                               "  if( pPass.nQuality == QUALITY_HIGH )\n"
                               "    pPass.cAmbientAcc.xyz += cAmbient.xyz*(1.0 + 0.5* pPass.pCustom.cSubsurfaceMap);   \n",
@@ -8932,7 +8979,8 @@ std::wstring InstallGi()
                               "  if (pPass.crymtLightPbr.x > 0.5)\n"
                               "  {\n"
                               "    half rawSss = saturate(pPass.pCustom.fSubsurfaceMultiplier * 0.5);\n"
-                              "    half sssAmt = max(lerp(0.45, 1.0, rawSss), saturate(DiffusionAmount) * 0.65);\n"
+                              "    half diffAmt = saturate(DiffusionAmount);\n"
+                              "    half sssAmt = saturate(rawSss * 0.60 + saturate((diffAmt - 0.30) / 0.70) * 0.45);\n"
                               "    half3 skinNdetail = pPass.bDiffuseBump ? normalize(pPass.vNormalDiffuse.xyz) : pPass.vNormal.xyz;\n"
                               "    float3 skinNsRaw = pPass.mTangentToWS[2];\n"
                               "    float skinNsLen2 = dot(skinNsRaw, skinNsRaw);\n"
@@ -8942,49 +8990,66 @@ std::wstring InstallGi()
                               "    half skinNdlR = dot(skinNr, pLight.vLight.xyz);\n"
                               "    half skinNdlG = dot(skinNg, pLight.vLight.xyz);\n"
                               "    half skinNdlB = cryRawNdotL;\n"
-                              "    float2 skinUvR = clamp(float2(skinNdlR * 0.5 + 0.5, pPass.crymtSkinCurv), 0.5 / 256.0, 255.5 / 256.0);\n"
-                              "    float2 skinUvG = clamp(float2(skinNdlG * 0.5 + 0.5, pPass.crymtSkinCurv), 0.5 / 256.0, 255.5 / 256.0);\n"
-                              "    float2 skinUvB = clamp(float2(skinNdlB * 0.5 + 0.5, pPass.crymtSkinCurv), 0.5 / 256.0, 255.5 / 256.0);\n"
+                              "    float skinLutV = clamp((float)pPass.crymtSkinCurv * 1.15 + 0.16 * (float)diffAmt * (float)sssAmt, 0.04, 0.98);\n"
+                              "    float3 skinWrap = float3(0.30, 0.20, 0.14) * ((float)diffAmt * (float)sssAmt);\n"
+                              "    float skinNdlRw = ((float)skinNdlR + skinWrap.r) / (1.0 + skinWrap.r);\n"
+                              "    float skinNdlGw = ((float)skinNdlG + skinWrap.g) / (1.0 + skinWrap.g);\n"
+                              "    float skinNdlBw = ((float)skinNdlB + skinWrap.b) / (1.0 + skinWrap.b);\n"
+                              "    float2 skinUvR = clamp(float2(skinNdlRw * 0.5 + 0.5, skinLutV), 0.5 / 256.0, 255.5 / 256.0);\n"
+                              "    float2 skinUvG = clamp(float2(skinNdlGw * 0.5 + 0.5, skinLutV), 0.5 / 256.0, 255.5 / 256.0);\n"
+                              "    float2 skinUvB = clamp(float2(skinNdlBw * 0.5 + 0.5, skinLutV), 0.5 / 256.0, 255.5 / 256.0);\n"
                               "    half3 skinDiff_k = half3(\n"
-                              "      CryMT_SkinLutTex.SampleLevel(CryMT_PbrSampState, skinUvR, 0).r,\n"
-                              "      CryMT_SkinLutTex.SampleLevel(CryMT_PbrSampState, skinUvG, 0).g,\n"
-                              "      CryMT_SkinLutTex.SampleLevel(CryMT_PbrSampState, skinUvB, 0).b);\n"
+                              "      CryMT_SkinLutTex.SampleLevel(CryMT_PbrSampState, skinUvR, 0).r / (1.0 + 0.28 * skinWrap.r),\n"
+                              "      CryMT_SkinLutTex.SampleLevel(CryMT_PbrSampState, skinUvG, 0).g / (1.0 + 0.28 * skinWrap.g),\n"
+                              "      CryMT_SkinLutTex.SampleLevel(CryMT_PbrSampState, skinUvB, 0).b / (1.0 + 0.28 * skinWrap.b));\n"
                               "    skinDiff_k = saturate(lerp(half3(pLight.fNdotL, pLight.fNdotL, pLight.fNdotL), skinDiff_k, sssAmt));\n"
                               "    half sh = saturate(pLight.fOcclShadow);\n"
                               "    half shMid = sh * (1.0 - sh) * 4.0;\n"
-                              "    half3 skinShadow_k = saturate(sh + half3(0.05, 0.012, 0.0) * (shMid * sssAmt));\n"
+                              "    half3 skinShadow_k = saturate(sh + half3(0.012, 0.003, 0.0) * (shMid * sssAmt));\n"
                               "    float skSb = pPass.crymtPbr.z > 0.5 ? (1.0 / max((float)pPass.crymtTruePbr.y, 1e-3)) : 0.5;\n"
                               "    float skFall = pow(saturate((float)pLight.fFallOff), 2.2);\n"
                               "    float3 skDiffLight_lin = pow(max((float3)pLight.cDiffuse.xyz * (float3)pLight.cFilter * skSb, 0.0), 2.2);\n"
                               "    float3 skSpecLight_lin = pow(max((float3)pLight.cSpecular.xyz * (float3)pLight.cFilter * skSb, 0.0), 2.2);\n"
                               "    half r1 = pPass.crymtTruePbr.x;\n"
-                              "    half r2 = max(r1 * 0.35, 0.12);\n"
+                              "    half r2 = clamp(r1 * 0.55, 0.28, 0.50);\n"
                               "    half NoV = max(saturate(pPass.fNdotE), 1e-4);\n"
                               "    half NoL = pLight.fNdotL;\n"
                               "    half VoH = saturate(dot(pPass.vView.xyz, vHalf));\n"
                               "    half dvDual = 0.85 * CryMT_GGX_DV(fNdotH, NoV, NoL, r1) + 0.15 * CryMT_GGX_DV(fNdotH, NoV, NoL, r2);\n"
                               "    float3 skF0_lin = pPass.crymtPbr.z > 0.5\n"
-                              "      ? clamp(pow(saturate((float3)pPass.cGlossMap.xyz * (float3)MatSpecColor.xyz * (float)pPass.crymtTruePbr.y), 2.2), 0.02, 0.06)\n"
+                              "      ? clamp(pow(saturate((float3)pPass.cGlossMap.xyz * (float3)MatSpecColor.xyz * (float)pPass.crymtTruePbr.y), 2.2), 0.024, 0.034)\n"
                               "      : float3(0.028, 0.028, 0.028);\n"
-                              "    half3 skF_k = CryMT_SchlickF90((half3)skF0_lin, VoH);\n"
+                              "    half skF90 = saturate(dot((half3)skF0_lin, half3(0.3333, 0.3333, 0.3333)) * 16.0);\n"
+                              "    half skFc = 1.0 - VoH;\n"
+                              "    half skFc2 = skFc * skFc;\n"
+                              "    half3 skF_k = (half3)skF0_lin + (skF90 - (half3)skF0_lin) * (skFc2 * skFc2 * skFc);\n"
+                              "    float skPbrSpecMul = clamp((float)pPass.pCustom.fSpecularMultiplier / 0.35, 0.25, 1.35);\n"
                               "    float3 skSpecMask_k = pPass.crymtPbr.z > 0.5\n"
-                              "      ? float3(1.0, 1.0, 1.0)\n"
-                              "      : saturate((float3)pPass.cGlossMap.xyz * (pPass.nQuality != QUALITY_LOW ? (float3)MatSpecColor.xyz : 1.0) * 2.0 * (float)pPass.pCustom.fSpecularMultiplier);\n"
+                              "      ? float3(skPbrSpecMul, skPbrSpecMul, skPbrSpecMul)\n"
+                              "      : saturate(max((float3)pPass.cGlossMap.xyz, 0.08) * (pPass.nQuality != QUALITY_LOW ? (float3)MatSpecColor.xyz : 1.0) * 2.0 * (float)pPass.pCustom.fSpecularMultiplier);\n"
                               "    float3 cDiff_lin = skDiffLight_lin * ((float3)skinDiff_k * (float3)skinShadow_k * saturate(1.0 - (float3)skF_k) * skFall);\n"
                               "    if (pPass.crymtLightPbr.y > 0.001)\n"
                               "    {\n"
                               "      half3 transN = normalize(lerp(skinNsmooth, skinNdetail, 0.35));\n"
                               "      half3 transH = normalize(pLight.vLight.xyz + transN * 0.30);\n"
                               "      half backLit = pow(saturate(dot(pPass.vView.xyz, -transH)), 3.5);\n"
-                              "      half backMask = saturate((0.35 - cryRawNdotL) / 0.65);\n"
-                              "      float sssMul = max((float)pPass.pCustom.fSubsurfaceMultiplier, 1e-4);\n"
-                              "      float3 sssTex = saturate((float3)pPass.pCustom.cSubsurfaceMap.xyz / sssMul);\n"
-                              "      float3 sssCol_lin = pow(sssTex, 2.2) * (sssMul * 0.5);\n"
+                              "      half backMask = saturate((0.05 - cryRawNdotL) / 0.55);\n"
+                              "      half thinCurv = smoothstep(0.18, 0.55, pPass.crymtSkinCurv);\n"
+                              "      float3 sssCol_lin = pow(saturate((float3)pPass.crymtSkinSssTex), 2.2) * (float)rawSss;\n"
                               "      float transShadow = (float)pPass.crymtLightPbr.z;\n"
                               "      float transFall = (pLight.nType == LT_DIRECTIONAL) ? skFall : pow(saturate((float)pLight.fFallOff), 1.5);\n"
-                              "      cDiff_lin += skDiffLight_lin * (sssCol_lin * ((float)backLit * (float)backMask * transShadow * transFall * (float)pPass.crymtLightPbr.y * 2.5));\n"
+                              "      cDiff_lin += skDiffLight_lin * (sssCol_lin * ((float)backLit * (float)backMask * (float)thinCurv * transShadow * transFall * (float)pPass.crymtLightPbr.y * 2.5));\n"
                               "    }\n"
                               "    float3 cSpec_lin = skSpecLight_lin * ((float)dvDual * (float3)skF_k * skSpecMask_k * (float)NoL * 3.14159265 * (float)sh * skFall);\n"
+                              "    float fuzzStr = clamp((float)pPass.crymtSkinParams.z, 0.0, 1.6) * 0.028;\n"
+                              "    if (fuzzStr > 1e-4)\n"
+                              "    {\n"
+                              "      float fuzzG = 1.0 - (float)NoV;\n"
+                              "      float fuzzG2 = fuzzG * fuzzG;\n"
+                              "      float fuzzNoL = saturate((float)cryRawNdotL * 0.65 + 0.35);\n"
+                              "      float3 fuzzTint = lerp(float3(1.0, 0.90, 0.82), saturate((float3)pPass.crymtSkinAlbPbr * 1.35), 0.45);\n"
+                              "      cSpec_lin += skDiffLight_lin * fuzzTint * (fuzzStr * (fuzzG2 * fuzzG2) * fuzzNoL * (float)sh * skFall);\n"
+                              "    }\n"
                               "    pPass.cDiffuseAcc.xyz += (half3)cDiff_lin;\n"
                               "    pPass.cSpecularAcc.xyz += (half3)cSpec_lin;\n"
                               "    return;\n"
