@@ -254,26 +254,38 @@
         return true;
     }
 
-    void RunNearSss(TextureCore* z, Srv12* foliage, TextureCore* hw, TextureCore* bendOut, UINT w, UINT h, int mode, bool sunOn)
+    void RunNearSss(TextureCore* z, Srv12* foliage, TextureCore* hw, TextureCore* bendOut, UINT w, UINT h, int mode, bool sunOn, bool only1P = false)
     {
         if (!hw || !EnsureNearSssPipeline())
             return;
-        const bool resized = !m_nearHist[0].res || m_nearHist[0].width != w || m_nearHist[0].height != h;
+        TextureCore* const histTex = only1P ? m_optic1pNearHist : m_nearHist;
+        D3D12_CPU_DESCRIPTOR_HANDLE* const histSrv = only1P ? m_optic1pNearHistSrv : m_nearHistSrv;
+        D3D12_CPU_DESCRIPTOR_HANDLE* const histUav = only1P ? m_optic1pNearHistUav : m_nearHistUav;
+        const bool resized = !histTex[0].res || histTex[0].width != w || histTex[0].height != h;
         if (!EnsureNearTex(m_nearRaw, m_nearRawSrv, m_nearRawUav, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
-            !EnsureNearTex(m_nearHist[0], m_nearHistSrv[0], m_nearHistUav[0], w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
-            !EnsureNearTex(m_nearHist[1], m_nearHistSrv[1], m_nearHistUav[1], w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
+            !EnsureNearTex(histTex[0], histSrv[0], histUav[0], w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
+            !EnsureNearTex(histTex[1], histSrv[1], histUav[1], w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) ||
             !EnsureNearTex(m_nearPing[0], m_nearPingSrv[0], m_nearPingUav[0], w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
             !EnsureNearTex(m_nearPing[1], m_nearPingSrv[1], m_nearPingUav[1], w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
             !EnsureSssTmpTex(w, h))
             return;
         if (resized)
-            m_nearHistValid = false;
+        {
+            if (only1P)
+                m_optic1pNearHistFrame = ~0ull;
+            else
+                m_nearHistValid = false;
+        }
 
-        const bool resetHist = !m_sssHavePrev || !m_nearHistValid ||
-                               CameraJump(m_sssView, m_sssCamPos, m_sssPrevView, m_sssPrevCamPos) > 5.0 ||
-                               ViewTurnCos(m_sssView, m_sssPrevView) < 0.7071;
+        const bool resetHist = only1P
+            ? ((m_optic1pNearHistFrame == ~0ull) || (m_optic1pNearHistFrame + 1 != m_frame) ||
+               CameraJump(m_sssView, m_sssCamPos, m_optic1pNearPrevView, m_optic1pNearPrevCamPos) > 5.0 ||
+               ViewTurnCos(m_sssView, m_optic1pNearPrevView) < 0.7071)
+            : (!m_sssHavePrev || !m_nearHistValid ||
+               CameraJump(m_sssView, m_sssCamPos, m_sssPrevView, m_sssPrevCamPos) > 5.0 ||
+               ViewTurnCos(m_sssView, m_sssPrevView) < 0.7071);
         float reproj[16] = {};
-        if (!resetHist)
+        if (!only1P && !resetHist)
             ReprojDouble(m_sssView, m_sssCamPos, m_sssPrevView, m_sssPrevCamPos, m_sssPrevProj, reproj);
 
         // Sun direction in RH view space (-Z forward), matching frame.inc row-vector convention.
@@ -356,10 +368,10 @@
             }
         }
 
-        const int curIdx = m_nearHistIdx;
+        const int curIdx = only1P ? m_optic1pNearHistIdx : m_nearHistIdx;
         const int prevIdx = curIdx ^ 1;
         const float farM = m_sssFar > 0.0f ? m_sssFar : 1000.0f;
-        const bool haveRoof = m_voxRoof != nullptr && m_voxValid;
+        const bool haveRoof = !only1P && m_voxRoof != nullptr && m_voxValid;
         const float vs0 = Gi().voxelSize;
         const float invGrid0 = haveRoof && vs0 > 1e-4f ? 1.0f / (vs0 * static_cast<float>(kVoxN)) : 0.0f;
         const uint32_t visCnt = std::min<uint32_t>(m_giVisAreaCount, 4u);
@@ -405,8 +417,8 @@
         cb.params[1] = NearCsRadius();
         cb.params[2] = m_sssShift[0];
         cb.params[3] = m_sssShift[1];
-        cb.prevParams[0] = m_sssPrevShift[0];
-        cb.prevParams[1] = m_sssPrevShift[1];
+        cb.prevParams[0] = only1P ? m_optic1pNearPrevShift[0] : m_sssPrevShift[0];
+        cb.prevParams[1] = only1P ? m_optic1pNearPrevShift[1] : m_sssPrevShift[1];
         cb.prevParams[2] = static_cast<float>(m_frame & 1023u);
         memcpy(cb.reproj, reproj, sizeof(cb.reproj));
         cb.voxRoofParams[0] = eye[0];
@@ -421,9 +433,9 @@
         const UINT aoScale = Gi().gtaoFull ? 1u : 2u;
         const UINT aoW = (w + aoScale - 1u) / aoScale;
         const UINT aoH = (h + aoScale - 1u) / aoScale;
-        const bool haveAo = Gi().on && Gi().replaceSsao && Gi().gtao > 0 && m_giFullW == w && m_giFullH == h &&
+        const bool haveAo = !only1P && Gi().on && Gi().replaceSsao && Gi().gtao > 0 && m_giFullW == w && m_giFullH == h &&
                             m_aoHist[m_aoCur] && m_aoHistState[m_aoCur] == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        const bool prevObjMvOk = g_objectMotion && m_objMvSrv && m_objMvSrv->info &&
+        const bool prevObjMvOk = !only1P && g_objectMotion && m_objMvSrv && m_objMvSrv->info &&
                                  m_objMvFrame != ~0ull && m_objMvFrame + 1 == m_frame &&
                                  m_objMvW == w && m_objMvH == h;
         cb.voxGridMin0[3] = haveAo ? (Gi().gtao * GtaoAmount()) : 0.0f;
@@ -482,7 +494,9 @@
         }
 
         const UINT cbSize = (sizeof(NearSssCB) + 255u) & ~255u;
-        const int numPasses = (mode == 2) ? 2 : 4; // trace + (raw) OR trace + temporal + 2x atrous
+        const uint32_t only1pFlag = only1P ? 16u : 0u;
+        const int atrousPasses = only1P ? 1 : 2;
+        const int numPasses = (mode == 2) ? 2 : (2 + atrousPasses); // trace + (raw) OR trace + temporal + atrous
         const UploadAlloc cbUp = FrameUpload(cbSize * static_cast<UINT>(numPasses), 256);
         if (!cbUp.cpu)
             return;
@@ -503,6 +517,7 @@
             m_objMvSrv->Refresh();
             Require(m_objMvSrv->info, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
+        Require(hw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(&m_sssTmp, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Require(bendOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (haveRoof)
@@ -545,7 +560,10 @@
                                    D3D12_CPU_DESCRIPTOR_HANDLE u1) -> D3D12_GPU_DESCRIPTOR_HANDLE {
             const D3D12_CPU_DESCRIPTOR_HANDLE c{descCpu.ptr + static_cast<SIZE_T>(passIdx * 12) * g.srvInc};
             const D3D12_GPU_DESCRIPTOR_HANDLE gp{descGpu.ptr + static_cast<SIZE_T>(passIdx * 12) * g.srvInc};
-            g.dev->CreateShaderResourceView(z->res, &zsd, c);
+            if (z && z->res)
+                g.dev->CreateShaderResourceView(z->res, &zsd, c);
+            else
+                g.dev->CopyDescriptorsSimple(1, c, g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CopyDescriptorsSimple(1, {c.ptr + g.srvInc}, foliage ? foliage->cpu : g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             g.dev->CreateShaderResourceView(hw->res, &hsd, {c.ptr + 2 * g.srvInc});
             g.dev->CopyDescriptorsSimple(1, {c.ptr + 3 * g.srvInc}, t3, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -568,11 +586,11 @@
 
         // 1. nearTrace -> m_nearRaw
         Require(&m_nearRaw, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Require(&m_nearHist[curIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        Require(&histTex[curIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         FlushBarriers();
         m_list->SetPipelineState(m_nearTracePso);
-        m_list->SetComputeRootConstantBufferView(0, writeCb(0, 0));
-        m_list->SetComputeRootDescriptorTable(1, fillTable(0, g_nullSrv, g_nullSrv, g_nullSrv, m_nearRawUav, m_nearHistUav[curIdx]));
+        m_list->SetComputeRootConstantBufferView(0, writeCb(0, only1pFlag));
+        m_list->SetComputeRootDescriptorTable(1, fillTable(0, g_nullSrv, g_nullSrv, g_nullSrv, m_nearRawUav, histUav[curIdx]));
         m_list->Dispatch(gx, gy, 1);
 
         if (mode == 2)
@@ -580,59 +598,77 @@
             // Raw NearCS (no denoiser): copy NearRaw -> BendOut directly with 4..6m blend + roofMask.
             Require(&m_nearRaw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             Require(&m_nearPing[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            Require(&m_nearHist[prevIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Require(&histTex[prevIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             FlushBarriers();
             m_list->SetPipelineState(m_nearAtrousPso);
-            m_list->SetComputeRootConstantBufferView(0, writeCb(1, 2u | 4u));
-            m_list->SetComputeRootDescriptorTable(1, fillTable(1, m_nearRawSrv, g_nullSrv, m_sssTmpSrv, m_nearPingUav[0], m_nearHistUav[prevIdx]));
+            m_list->SetComputeRootConstantBufferView(0, writeCb(1, 2u | 4u | only1pFlag));
+            m_list->SetComputeRootDescriptorTable(1, fillTable(1, m_nearRawSrv, g_nullSrv, m_sssTmpSrv, m_nearPingUav[0], histUav[prevIdx]));
             m_list->Dispatch(gx, gy, 1);
         }
         else
         {
-            // 2. nearTemporal: m_nearRaw + m_nearHist[prevIdx] -> m_nearHist[curIdx] + m_nearPing[0]
+            // 2. nearTemporal: m_nearRaw + histTex[prevIdx] -> histTex[curIdx] + m_nearPing[0]
             Require(&m_nearRaw, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Require(&m_nearHist[prevIdx], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Require(&m_nearHist[curIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Require(&histTex[prevIdx], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Require(&histTex[curIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             Require(&m_nearPing[0], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             FlushBarriers();
             m_list->SetPipelineState(m_nearTempPso);
-            m_list->SetComputeRootConstantBufferView(0, writeCb(1, resetHist ? 8u : 1u));
-            m_list->SetComputeRootDescriptorTable(1, fillTable(1, m_nearRawSrv, m_nearHistSrv[prevIdx], g_nullSrv, m_nearPingUav[0], m_nearHistUav[curIdx]));
+            m_list->SetComputeRootConstantBufferView(0, writeCb(1, (resetHist ? 8u : 1u) | only1pFlag));
+            m_list->SetComputeRootDescriptorTable(1, fillTable(1, m_nearRawSrv, histSrv[prevIdx], g_nullSrv, m_nearPingUav[0], histUav[curIdx]));
             m_list->Dispatch(gx, gy, 1);
 
-            // 3. Fast 2-pass A-Trous (step 1 -> 2, final pass writes bendOut RGBA8)
-            Require(&m_nearHist[curIdx], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Require(&m_nearHist[prevIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            // 3. Fast 2-pass A-Trous (step 1 -> 2, final pass writes bendOut RGBA8; 1 pass for only1P since step 2 is skipped)
+            Require(&histTex[curIdx], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Require(&histTex[prevIdx], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             static const int kSteps[2] = {1, 2};
             m_list->SetPipelineState(m_nearAtrousPso);
-            for (int p = 0; p < 2; p++)
+            for (int p = 0; p < atrousPasses; p++)
             {
                 const int srcP = p & 1;
                 const int dstP = srcP ^ 1;
-                const bool finalP = (p == 1);
+                const bool finalP = (p == atrousPasses - 1);
                 Require(&m_nearPing[srcP], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 Require(&m_nearPing[dstP], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 FlushBarriers();
-                m_list->SetComputeRootConstantBufferView(0, writeCb(2 + p, (finalP ? 2u : 0u) | (static_cast<uint32_t>(kSteps[p]) << 8)));
+                m_list->SetComputeRootConstantBufferView(0, writeCb(2 + p, (finalP ? 2u : 0u) | (static_cast<uint32_t>(kSteps[p]) << 8) | only1pFlag));
                 m_list->SetComputeRootDescriptorTable(
-                    1, fillTable(2 + p, m_nearPingSrv[srcP], m_nearHistSrv[curIdx], finalP ? m_sssTmpSrv : g_nullSrv,
-                                 m_nearPingUav[dstP], m_nearHistUav[prevIdx]));
+                    1, fillTable(2 + p, m_nearPingSrv[srcP], histSrv[curIdx], finalP ? m_sssTmpSrv : g_nullSrv,
+                                 m_nearPingUav[dstP], histUav[prevIdx]));
                 m_list->Dispatch(gx, gy, 1);
             }
-            m_nearHistIdx = prevIdx;
-            m_nearHistValid = true;
+            if (only1P)
+            {
+                m_optic1pNearHistIdx = prevIdx;
+                m_optic1pNearHistFrame = m_frame;
+            }
+            else
+            {
+                m_nearHistIdx = prevIdx;
+                m_nearHistValid = true;
+            }
         }
 
         if (haveRoof)
             m_barriers.push_back(Transition(m_voxRoof, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
 
-        memcpy(m_sssPrevView, m_sssView, sizeof(m_sssPrevView));
-        memcpy(m_sssPrevProj, m_sssProj, sizeof(m_sssPrevProj));
-        memcpy(m_sssPrevCamPos, m_sssCamPos, sizeof(m_sssPrevCamPos));
-        m_sssPrevShift[0] = m_sssShift[0];
-        m_sssPrevShift[1] = m_sssShift[1];
-        m_sssHavePrev = true;
-        m_stats.nearSssRuns++;
+        if (only1P)
+        {
+            memcpy(m_optic1pNearPrevView, m_sssView, sizeof(m_optic1pNearPrevView));
+            memcpy(m_optic1pNearPrevCamPos, m_sssCamPos, sizeof(m_optic1pNearPrevCamPos));
+            m_optic1pNearPrevShift[0] = m_sssShift[0];
+            m_optic1pNearPrevShift[1] = m_sssShift[1];
+        }
+        else
+        {
+            memcpy(m_sssPrevView, m_sssView, sizeof(m_sssPrevView));
+            memcpy(m_sssPrevProj, m_sssProj, sizeof(m_sssPrevProj));
+            memcpy(m_sssPrevCamPos, m_sssCamPos, sizeof(m_sssPrevCamPos));
+            m_sssPrevShift[0] = m_sssShift[0];
+            m_sssPrevShift[1] = m_sssShift[1];
+            m_sssHavePrev = true;
+            m_stats.nearSssRuns++;
+        }
     }
 
     // Bend's screen-space shadows for the sun from the frame's z-prepass depth (its R32F target: view depth / far), before

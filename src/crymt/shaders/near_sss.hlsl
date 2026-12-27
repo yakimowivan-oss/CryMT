@@ -434,6 +434,12 @@ void nearTrace(uint3 id : SV_DispatchThreadID)
         return;
     }
 
+    if ((asuint(PrevParams.w) & 16u) != 0u)
+    {
+        NearOutRG[p] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
     const float mark = NearFoliage.Load(int3(p, 0));
     const float z0 = WorldDist(p);
     const float maxZ = localOn ? 24.0 : 6.5;
@@ -618,6 +624,7 @@ void nearAtrous(uint3 id : SV_DispatchThreadID)
     const uint packed = asuint(PrevParams.w);
     const bool finalPass = (packed & 2u) != 0u;
     const bool skipFilter = (packed & 4u) != 0u;
+    const bool only1P = (packed & 16u) != 0u;
     const int stepSize = max((int)(packed >> 8), 1);
 
     const float signedZ = skipFilter ? NearRawIn.Load(int3(p, 0)).z : NearHistIn.Load(int3(p, 0)).z;
@@ -625,6 +632,11 @@ void nearAtrous(uint3 id : SV_DispatchThreadID)
     {
         if (finalPass)
         {
+            if (only1P)
+            {
+                NearSssOut[p] = NearBendIn.Load(int3(p, 0));
+                return;
+            }
             const float zW = WorldDist(p);
             float roof = 0.0;
             if (zW > 0.02 && zW < 120.0)
@@ -654,7 +666,7 @@ void nearAtrous(uint3 id : SV_DispatchThreadID)
 
     if (!skipFilter && !(is1P && stepSize > 1))
     {
-        const float mark0 = NearFoliage.Load(int3(p, 0));
+        const float mark0 = is1P ? 0.0 : NearFoliage.Load(int3(p, 0));
         const bool isSkin0 = !is1P && (mark0 > 0.2 && mark0 < 0.4);
         const float2 varDenom = (is1P ? 1.0 : 1.5) * sqrt(max(center.zw, 1e-4)) + (is1P ? 0.035 : (isSkin0 ? 0.06 : 0.045));
         const float zScale = is1P ? (0.010 * curZ + 0.002) : (0.032 * curZ + 0.014);
@@ -672,7 +684,7 @@ void nearAtrous(uint3 id : SV_DispatchThreadID)
                 const float zqSigned = NearHistIn.Load(int3(q, 0)).z;
                 if (zqSigned == 0.0 || (zqSigned < 0.0) != is1P)
                     continue;
-                const float mq = NearFoliage.Load(int3(q, 0));
+                const float mq = is1P ? 0.0 : NearFoliage.Load(int3(q, 0));
                 const bool isSkinQ = !is1P && (mq > 0.2 && mq < 0.4);
                 if (isSkinQ != isSkin0)
                     continue;
@@ -693,7 +705,8 @@ void nearAtrous(uint3 id : SV_DispatchThreadID)
     if (finalPass)
     {
         const bool sunOn = LocalMeta.z > 0.5;
-        float outSun = NearBendIn.Load(int3(p, 0)).r;
+        const float4 baseSss = NearBendIn.Load(int3(p, 0));
+        float outSun = baseSss.r;
         if (sunOn)
         {
             if (is1P)
@@ -710,6 +723,11 @@ void nearAtrous(uint3 id : SV_DispatchThreadID)
                 outSun = 0.0;
         }
         const float outLocal = LocalMeta.y > 0.5 ? saturate(filteredOcc.y) : 0.0;
+        if (only1P)
+        {
+            NearSssOut[p] = float4(outSun, outLocal, baseSss.b, baseSss.a);
+            return;
+        }
         float roof = 0.0;
         if (is1P)
         {

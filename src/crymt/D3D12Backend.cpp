@@ -1639,6 +1639,11 @@ private:
     D3D12_CPU_DESCRIPTOR_HANDLE m_optic1pColorRtv{}, m_optic1pColorSrv{}, m_optic1pDepthDsv{}, m_optic1pDepthSrv{};
     TextureCore m_optic1pGi{}, m_optic1pShadow{}, m_optic1pSss{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_optic1pGiSrv{}, m_optic1pGiUav{}, m_optic1pShadowSrv{}, m_optic1pShadowUav{}, m_optic1pSssSrv{}, m_optic1pSssUav{};
+    TextureCore m_optic1pNearHist[2]{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_optic1pNearHistSrv[2]{}, m_optic1pNearHistUav[2]{};
+    int m_optic1pNearHistIdx = 0;
+    uint64_t m_optic1pNearHistFrame = ~0ull;
+    float m_optic1pNearPrevView[16] = {}, m_optic1pNearPrevCamPos[4] = {}, m_optic1pNearPrevShift[2] = {};
     TextureCore m_optic1pRefl[2]{};
     D3D12_CPU_DESCRIPTOR_HANDLE m_optic1pReflRtv[2]{}, m_optic1pReflSrv[2]{};
     uint64_t m_optic1pReflClearedFrame = ~0ull, m_optic1pReflHasDrawsFrame = ~0ull, m_optic1pReflAppliedFrame = ~0ull;
@@ -2092,6 +2097,15 @@ private:
         m_list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         if (giOk)
             m_barriers.push_back(Transition(m_giCam, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        const int nearCsMode = NearCsMode();
+        const bool sunCs1p = s.contactShadows && s.sss && m_sssSun && nearCsMode > 0;
+        const bool localCs1p = LocalCsOn();
+        if (sunCs1p || localCs1p)
+        {
+            PassName("CryMT Optic1P NearCS");
+            RunNearSss(nullptr, nullptr, &m_optic1pDepth, &m_optic1pSss, w, h, nearCsMode > 0 ? nearCsMode : 1, sunCs1p, true);
+            PassNameEnd();
+        }
         Require(&m_optic1pGi, kSrvState);
         Require(&m_optic1pShadow, kSrvState);
         Require(&m_optic1pSss, kSrvState);
@@ -2792,6 +2806,8 @@ public:
         releaseRes(m_optic1pGi.res);
         releaseRes(m_optic1pShadow.res);
         releaseRes(m_optic1pSss.res);
+        releaseRes(m_optic1pNearHist[0].res);
+        releaseRes(m_optic1pNearHist[1].res);
         releaseRes(m_optic1pRefl[0].res);
         releaseRes(m_optic1pRefl[1].res);
         releasePso(m_opticCompPso);
