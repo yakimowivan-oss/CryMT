@@ -105,7 +105,7 @@
 
     static int CloudQualityBase()
     {
-        static const int env = std::clamp(CloudEnvInt("CRYMT_CLOUDS_QUALITY", 1), 0, 2);
+        static const int env = std::clamp(CloudEnvInt("CRYMT_CLOUDS_QUALITY", 0), 0, 2);
         return env;
     }
 
@@ -124,7 +124,7 @@
 
     static bool CloudLutBase()
     {
-        static const bool env = CloudEnvInt("CRYMT_CLOUDS_LUT", 0) != 0;
+        static const bool env = CloudEnvInt("CRYMT_CLOUDS_LUT", 1) != 0;
         return env;
     }
 

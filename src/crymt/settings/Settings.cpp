@@ -5194,8 +5194,8 @@ float CryMT_CloudAltitude(float3 p)
   return p.z + dot(p.xy, p.xy) * (0.5 / CryMT_CloudPlanetRadius);
 }
 
-float CryMT_CloudDensityAt(float3 p, float2 windOffset, float baseHeight, float thickness,
-  float coverage, float scale, float detail, bool useLut)
+float CryMT_CloudDensityAtLut(float3 p, float2 windOffset, float baseHeight, float thickness,
+  float coverage, float scale, float detail)
 {
   float h = (CryMT_CloudAltitude(p) - baseHeight) / thickness;
   if (h <= 0.0 || h >= 1.0) return 0.0;
@@ -5207,20 +5207,9 @@ float CryMT_CloudDensityAt(float3 p, float2 windOffset, float baseHeight, float 
 
   float3 q = float3(xy * (1.0 / 1350.0), h * 1.70 + 0.19);
   q.xy += h * float2(0.24, -0.10);
-  float mass, billow;
-  float3 billowPos = q.zxy * 4.12 + float3(7.5, 0.6, 9.4);
-  [branch]
-  if (useLut)
-  {
-    float3 oct = float3(q.y, -q.x, q.z) * 2.13 + 19.37;
-    mass = CryMT_CloudNoiseLut(q) * 0.71 + CryMT_CloudNoiseLut(oct) * 0.29;
-    billow = CryMT_CloudNoiseLut(billowPos);
-  }
-  else
-  {
-    mass = CryMT_CloudShape(q);
-    billow = CryMT_CloudNoise(billowPos);
-  }
+  float3 oct = float3(q.y, -q.x, q.z) * 2.13 + 19.37;
+  float mass = CryMT_CloudNoiseLut(q) * 0.71 + CryMT_CloudNoiseLut(oct) * 0.29;
+  float billow = CryMT_CloudNoiseLut(q.zxy * 4.12 + float3(7.5, 0.6, 9.4));
   mass = lerp(mass, billow, 0.23);
   float top = lerp(0.30, 0.99, cover) * lerp(0.56, 1.0, smoothstep(0.23, 0.73, mass));
   float baseFloor = clamp(0.012 + (0.55 - weather) * 0.055 + (1.0 - cover) * 0.025, 0.004, 0.085);
@@ -5233,27 +5222,16 @@ float CryMT_CloudDensityAt(float3 p, float2 windOffset, float baseHeight, float 
   {
     float3 edge = q.yzx * 7.83 + float3(7.14, 3.5, 11.9);
     edge.z += windOffset.x * 0.00023;
-    float3 wispPos = edge.zxy * 2.73 + 3.6;
-    float ripples, wisps;
-    [branch]
-    if (useLut)
-    {
-      ripples = CryMT_CloudNoiseLut(edge);
-      wisps = CryMT_CloudNoiseLut(wispPos);
-    }
-    else
-    {
-      ripples = CryMT_CloudNoise(edge);
-      wisps = CryMT_CloudNoise(wispPos);
-    }
+    float ripples = CryMT_CloudNoiseLut(edge);
+    float wisps = CryMT_CloudNoiseLut(edge.zxy * 2.73 + 3.6);
     float erosion = lerp(ripples, wisps, 0.36);
     body -= (0.4 - 0.55 * erosion) * detail * saturate(1.0 - body * 1.65);
   }
   return smoothstep(0.0, 0.24, body) * profile * cover;
 }
 
-float CryMT_CloudSunVisibility(float3 p, float3 sunDir, float2 windOffset, float baseHeight,
-  float thickness, float coverage, float scale, float extinction, bool useLut)
+float CryMT_CloudSunVisibilityLut(float3 p, float3 sunDir, float2 windOffset, float baseHeight,
+  float thickness, float coverage, float scale, float extinction)
 {
   float opticalDepth = 0.0;
   float offset = 0.0;
@@ -5262,11 +5240,83 @@ float CryMT_CloudSunVisibility(float3 p, float3 sunDir, float2 windOffset, float
   {
     float stepLength = 165.0 * (1.0 + i * 2.25);
     float3 samplePos = p + sunDir * (offset + stepLength * 0.5);
-    opticalDepth += CryMT_CloudDensityAt(samplePos, windOffset, baseHeight, thickness,
-      coverage, scale, 0.0, useLut) * stepLength * extinction;
+    opticalDepth += CryMT_CloudDensityAtLut(samplePos, windOffset, baseHeight, thickness,
+      coverage, scale, 0.0) * stepLength * extinction;
     offset += stepLength;
   }
   return exp(-opticalDepth) * 0.78 + exp(-opticalDepth * 0.30) * 0.22;
+}
+
+float CryMT_CloudDensityAtAlu(float3 p, float2 windOffset, float baseHeight, float thickness,
+  float coverage, float scale, float detail)
+{
+  float h = (CryMT_CloudAltitude(p) - baseHeight) / thickness;
+  if (h <= 0.0 || h >= 1.0) return 0.0;
+
+  float2 xy = (p.xy - windOffset * (1.0 + 0.08 * h)) / scale;
+  float weather = CryMT_CloudShape(float3(xy * (1.0 / 5300.0) + float2(0.33, -0.07), 2.08));
+  float cover = smoothstep(0.0, 0.32, weather + coverage - 0.97);
+  if (cover < 0.01) return 0.0;
+
+  float3 q = float3(xy * (1.0 / 1350.0), h * 1.70 + 0.19);
+  q.xy += h * float2(0.24, -0.10);
+  float mass = CryMT_CloudShape(q);
+  float billow = CryMT_CloudNoise(q.zxy * 4.12 + float3(7.5, 0.6, 9.4));
+  mass = lerp(mass, billow, 0.23);
+  float top = lerp(0.30, 0.99, cover) * lerp(0.56, 1.0, smoothstep(0.23, 0.73, mass));
+  float baseFloor = clamp(0.012 + (0.55 - weather) * 0.055 + (1.0 - cover) * 0.025, 0.004, 0.085);
+  float profile = smoothstep(baseFloor, baseFloor + 0.082, h) * (1.0 - smoothstep(top * 0.56, top, h));
+  if (profile < 0.002) return 0.0;
+
+  float body = mass - lerp(0.59, 0.32, cover) - (1.0 - profile) * 0.22;
+  if (body <= 0.0) return 0.0;
+  if (detail > 0.0 && body < 0.6061)
+  {
+    float3 edge = q.yzx * 7.83 + float3(7.14, 3.5, 11.9);
+    edge.z += windOffset.x * 0.00023;
+    float ripples = CryMT_CloudNoise(edge);
+    float wisps = CryMT_CloudNoise(edge.zxy * 2.73 + 3.6);
+    float erosion = lerp(ripples, wisps, 0.36);
+    body -= (0.4 - 0.55 * erosion) * detail * saturate(1.0 - body * 1.65);
+  }
+  return smoothstep(0.0, 0.24, body) * profile * cover;
+}
+
+float CryMT_CloudSunVisibilityAlu(float3 p, float3 sunDir, float2 windOffset, float baseHeight,
+  float thickness, float coverage, float scale, float extinction)
+{
+  float opticalDepth = 0.0;
+  float offset = 0.0;
+  [loop]
+  for (int i = 0; i < 3; ++i)
+  {
+    float stepLength = 165.0 * (1.0 + i * 2.25);
+    float3 samplePos = p + sunDir * (offset + stepLength * 0.5);
+    opticalDepth += CryMT_CloudDensityAtAlu(samplePos, windOffset, baseHeight, thickness,
+      coverage, scale, 0.0) * stepLength * extinction;
+    offset += stepLength;
+  }
+  return exp(-opticalDepth) * 0.78 + exp(-opticalDepth * 0.30) * 0.22;
+}
+
+void CryMT_AccumCloudStep(float3 p, float density, float sunVis, float baseHeight, float thickness,
+  float extinction, float stepLen, float distance, float phase, float rim, float rimScale,
+  float3 skyFill, float3 direct, float3 aerialSky, inout float3 scattered, inout float transmittance)
+{
+  float h = saturate((CryMT_CloudAltitude(p) - baseHeight) / thickness);
+  float3 indirect = skyFill * lerp(float3(0.19, 0.245, 0.36), float3(0.93, 0.98, 1.04), sqrt(h));
+  float powder = 1.0 - exp(-density * 3.2);
+  float sunScatter = sunVis * (0.29 + 0.25 * phase + 0.38 * rim);
+  sunScatter += (1.0 - sunVis) * (0.052 + 0.19 * h) * powder;
+  float3 lighting = indirect * (1.0 - density * 0.22) + direct * sunScatter;
+  float lining = (1.0 - powder) * sunVis * (0.14 + 0.75 * rim) * rimScale;
+  lighting += direct * lining;
+
+  float segmentT = exp(-density * extinction * stepLen);
+  float weight = transmittance * (1.0 - segmentT);
+  float aerial = 1.0 - exp(-distance * 0.000023);
+  scattered += weight * lerp(lighting, aerialSky, aerial);
+  transmittance *= segmentT;
 }
 
 float CryMT_CloudPhase(float cosTheta, float g)
@@ -5388,65 +5438,110 @@ float3 CryMT_RenderVolumetricClouds(float3 background, float3 origin, float3 ray
   float dist0 = interval.x + span * (u0 * (stepLinear + stepCurve * u0));
   bool sunVisValid = false;
   float cachedSunVis = 0.0;
-  [loop]
-  for (int stepIndex = 0; stepIndex < 128; ++stepIndex)
+  float rimScale = defaults ? 1.0 : max(c2.w, 0.0);
+  [branch]
+  if (useLut)
   {
-    if (stepIndex >= sampleCount || transmittance < 0.009) break;
-    float u1 = min(((float)stepIndex + 1.0 + jitter) * invSamples, 1.0);
-    float dist1 = interval.x + span * (u1 * (stepLinear + stepCurve * u1));
-    float stepLen = dist1 - dist0;
-    if (stepLen <= 0.001) break;
-    float distance = 0.5 * (dist0 + dist1);
-    dist0 = dist1;
-    float detail = 0.0;
-    if (detailScale > 0.001 && distance < 16500.0 && transmittance > 0.25)
+    [loop]
+    for (int stepIndex = 0; stepIndex < 128; ++stepIndex)
     {
-      float effStep = max(stepLen, distance * 0.055) * invDetailRef;
-      float lodT = saturate(((effStep - 1.741) / (effStep + 2.65)) * 1.4588);
-      float lodFade = 1.0 - lodT * lodT * (3.0 - 2.0 * lodT);
-      detail = lodFade * (1.0 - smoothstep(10500.0, 16500.0, distance)) *
-               smoothstep(0.25, 0.55, transmittance) * detailScale;
-      if (detail < 0.02) detail = 0.0;
-    }
-    float3 p = origin + rayDir * distance;
-    float density = CryMT_CloudDensityAt(p, windOffset, baseHeight, thickness,
-      coverage, scale, detail, useLut);
-    density *= 1.0 - smoothstep(47000.0, CryMT_CloudMaxDistance, distance);
-    if (density > 0.002)
-    {
-      float sunVis = 0.0;
-      if (sunAltitude > 0.001)
+      if (stepIndex >= sampleCount || transmittance < 0.009) break;
+      float u1 = min(((float)stepIndex + 1.0 + jitter) * invSamples, 1.0);
+      float dist1 = interval.x + span * (u1 * (stepLinear + stepCurve * u1));
+      float stepLen = dist1 - dist0;
+      if (stepLen <= 0.001) break;
+      float distance = 0.5 * (dist0 + dist1);
+      dist0 = dist1;
+      float detail = 0.0;
+      if (detailScale > 0.001 && distance < 16500.0 && transmittance > 0.25)
       {
-        if (!sunVisValid || stepLen > 300.0 || isCubePass)
-        {
-          cachedSunVis = CryMT_CloudSunVisibility(p, sunDir, windOffset, baseHeight,
-            thickness, coverage, scale, extinction, useLut);
-          sunVisValid = true;
-        }
-        else
-        {
-          sunVisValid = false;
-        }
-        sunVis = cachedSunVis;
+        float effStep = max(stepLen, distance * 0.055) * invDetailRef;
+        float lodT = saturate(((effStep - 1.741) / (effStep + 2.65)) * 1.4588);
+        float lodFade = 1.0 - lodT * lodT * (3.0 - 2.0 * lodT);
+        detail = lodFade * (1.0 - smoothstep(10500.0, 16500.0, distance)) *
+                 smoothstep(0.25, 0.55, transmittance) * detailScale;
+        if (detail < 0.02) detail = 0.0;
       }
-      float h = saturate((CryMT_CloudAltitude(p) - baseHeight) / thickness);
-      float3 indirect = skyFill * lerp(float3(0.19, 0.245, 0.36), float3(0.93, 0.98, 1.04), sqrt(h));
-      float powder = 1.0 - exp(-density * 3.2);
-      float sunScatter = sunVis * (0.29 + 0.25 * phase + 0.38 * rim);
-      sunScatter += (1.0 - sunVis) * (0.052 + 0.19 * h) * powder;
-      float3 lighting = indirect * (1.0 - density * 0.22) + direct * sunScatter;
-      float lining = (1.0 - powder) * sunVis * (0.14 + 0.75 * rim) * (defaults ? 1.0 : max(c2.w, 0.0));
-      lighting += direct * lining;
-
-      float segmentT = exp(-density * extinction * stepLen);
-      float weight = transmittance * (1.0 - segmentT);
-      float aerial = 1.0 - exp(-distance * 0.000023);
-      scattered += weight * lerp(lighting, aerialSky, aerial);
-      transmittance *= segmentT;
+      float3 p = origin + rayDir * distance;
+      float density = CryMT_CloudDensityAtLut(p, windOffset, baseHeight, thickness,
+        coverage, scale, detail);
+      density *= 1.0 - smoothstep(47000.0, CryMT_CloudMaxDistance, distance);
+      if (density > 0.002)
+      {
+        float sunVis = 0.0;
+        if (sunAltitude > 0.001)
+        {
+          if (!sunVisValid || stepLen > 300.0 || isCubePass)
+          {
+            cachedSunVis = CryMT_CloudSunVisibilityLut(p, sunDir, windOffset, baseHeight,
+              thickness, coverage, scale, extinction);
+            sunVisValid = true;
+          }
+          else
+          {
+            sunVisValid = false;
+          }
+          sunVis = cachedSunVis;
+        }
+        CryMT_AccumCloudStep(p, density, sunVis, baseHeight, thickness, extinction, stepLen, distance,
+          phase, rim, rimScale, skyFill, direct, aerialSky, scattered, transmittance);
+      }
+      else
+      {
+        sunVisValid = false;
+      }
     }
-    else
+  }
+  else
+  {
+    [loop]
+    for (int stepIndex = 0; stepIndex < 128; ++stepIndex)
     {
-      sunVisValid = false;
+      if (stepIndex >= sampleCount || transmittance < 0.009) break;
+      float u1 = min(((float)stepIndex + 1.0 + jitter) * invSamples, 1.0);
+      float dist1 = interval.x + span * (u1 * (stepLinear + stepCurve * u1));
+      float stepLen = dist1 - dist0;
+      if (stepLen <= 0.001) break;
+      float distance = 0.5 * (dist0 + dist1);
+      dist0 = dist1;
+      float detail = 0.0;
+      if (detailScale > 0.001 && distance < 16500.0 && transmittance > 0.25)
+      {
+        float effStep = max(stepLen, distance * 0.055) * invDetailRef;
+        float lodT = saturate(((effStep - 1.741) / (effStep + 2.65)) * 1.4588);
+        float lodFade = 1.0 - lodT * lodT * (3.0 - 2.0 * lodT);
+        detail = lodFade * (1.0 - smoothstep(10500.0, 16500.0, distance)) *
+                 smoothstep(0.25, 0.55, transmittance) * detailScale;
+        if (detail < 0.02) detail = 0.0;
+      }
+      float3 p = origin + rayDir * distance;
+      float density = CryMT_CloudDensityAtAlu(p, windOffset, baseHeight, thickness,
+        coverage, scale, detail);
+      density *= 1.0 - smoothstep(47000.0, CryMT_CloudMaxDistance, distance);
+      if (density > 0.002)
+      {
+        float sunVis = 0.0;
+        if (sunAltitude > 0.001)
+        {
+          if (!sunVisValid || stepLen > 300.0 || isCubePass)
+          {
+            cachedSunVis = CryMT_CloudSunVisibilityAlu(p, sunDir, windOffset, baseHeight,
+              thickness, coverage, scale, extinction);
+            sunVisValid = true;
+          }
+          else
+          {
+            sunVisValid = false;
+          }
+          sunVis = cachedSunVis;
+        }
+        CryMT_AccumCloudStep(p, density, sunVis, baseHeight, thickness, extinction, stepLen, distance,
+          phase, rim, rimScale, skyFill, direct, aerialSky, scattered, transmittance);
+      }
+      else
+      {
+        sunVisValid = false;
+      }
     }
   }
   scattered += transmittance * veilLayer.rgb;
