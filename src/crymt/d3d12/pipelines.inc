@@ -69,7 +69,7 @@ struct PsoKey
     uint32_t vs, gs, ps, layout, blend, depth, raster, sampleMask;
     DXGI_FORMAT rtv[8];
     DXGI_FORMAT dsv;
-    uint8_t numRtv, topologyType, stripCut, samples, quality, riverStencil, pad[2];
+    uint8_t numRtv, topologyType, stripCut, samples, quality, riverStencil, optic1pDepth, pad;
 
     bool operator==(const PsoKey& o) const
     {
@@ -274,7 +274,7 @@ struct Stats
     uint64_t engineCubeHdrRuns;                   // faces taken into the HDR copy (RunCubeUpdate)
     uint64_t truePbrHdrCubeDraws;                 // PS draws that bound m_hdrPrefCube (True PBR v2)
     uint64_t glassTruePbrDraws;                   // Glass PS draws that bound m_hdrPrefCube (True PBR v2 Glass)
-    uint64_t opticScopeDraws, opticWorldCopies, opticScopeSubst, opticInterleaveFrames; // OpticScope world-only copy stats
+    uint64_t opticScopeDraws, opticWorldCopies, opticScopeSubst, opticInterleaveFrames, opticZPassSkipped, optic1pComposites; // OpticScope world-only copy stats
     uint64_t envBoxMarks, envBoxLost, envBoxWrites, envBoxNoLevel; // box projection: marks, their data written over, written into
                                                                    // the materials' cubes, encodes whose cube had no free level
     uint64_t hizRuns; // RunHiz: frames whose depth pyramid was built (the water's SSR)

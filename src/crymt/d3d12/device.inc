@@ -143,6 +143,7 @@ void Device::RestoreListState()
     m_psoDirty = true;
     m_psoApplied = nullptr;
     m_topologyDirty = m_omDirty = m_viewportDirty = m_scissorDirty = m_blendFactorDirty = m_stencilRefDirty = true;
+    m_opticOmApplied = m_opticDepthApplied = 0;
     memset(m_vbApplied, 0, sizeof(m_vbApplied));
     m_vbAppliedEnd = 0;
     m_ibApplied = {};
@@ -517,18 +518,33 @@ ID3D12PipelineState* Device::Pso(bool indexed)
             numRtv = i + 1;
             k.rtv[i] = m_rtv[i]->format;
         }
-    k.numRtv = static_cast<uint8_t>(numRtv);
     k.dsv = m_dsv ? m_dsv->format : DXGI_FORMAT_UNKNOWN;
     UINT samples = 1, quality = 0;
     if (numRtv && m_rtv[0])
         samples = m_rtv[0]->samples, quality = m_rtv[0]->quality;
     else if (m_dsv)
         samples = m_dsv->samples, quality = m_dsv->quality;
+    if (m_opticOmMode == 1)
+    {
+        numRtv = 1;
+        k.rtv[0] = m_optic1pColor.format;
+        for (UINT i = 1; i < 8; i++)
+            k.rtv[i] = DXGI_FORMAT_UNKNOWN;
+        k.dsv = m_optic1pDsvFmt;
+        samples = 1;
+        quality = 0;
+    }
+    else if (m_opticOmMode == 2)
+    {
+        k.dsv = m_optic1pDsvFmt;
+    }
+    k.numRtv = static_cast<uint8_t>(numRtv);
     k.samples = static_cast<uint8_t>(samples);
     k.quality = static_cast<uint8_t>(quality);
     k.topologyType = static_cast<uint8_t>(TopologyType(m_topology));
     k.stripCut = StripTopology(m_topology) ? (m_ibFormat == DXGI_FORMAT_R32_UINT ? 2 : 1) : 0;
     k.riverStencil = RiverStencilMask();
+    k.optic1pDepth = m_opticDepthMode;
 
     // A level load (PipelinesForLevel) bumps the epoch: the map starts over, so every pipeline drawn on the new level is
     // looked up in the store once and noted for it (a pipeline the previous level made would not be).
@@ -630,6 +646,18 @@ ID3D12PipelineState* Device::Pso(bool indexed)
     SetDepth(r.depth, m_depth ? m_depth->d12 : Depth12From(kDefaultDepth));
     if (!m_dsv)
         r.depth.DepthEnable = r.depth.StencilEnable = FALSE;
+    else if (k.optic1pDepth == 1)
+    {
+        r.depth.DepthEnable = TRUE;
+        r.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        r.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    }
+    else if (k.optic1pDepth == 2)
+    {
+        r.depth.DepthEnable = TRUE;
+        r.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        r.depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    }
     else if (k.riverStencil)
     {
         r.depth.StencilEnable = TRUE;
@@ -1001,6 +1029,79 @@ bool Device::ApplyOnce(bool indexed)
         m_stats.skippedDraws++;
         return false;
     }
+    if (OpticSepActive() && m_dsv && m_numViewports > 0 && m_viewports[0].MaxDepth <= 0.15f &&
+        ((m_rtv[0] && m_rtv[0]->format == DXGI_FORMAT_R32_FLOAT) ||
+         (!m_rtv[0] && m_sceneDepthDsv && m_dsv == m_sceneDepthDsv)))
+    {
+        m_opticZPassSkipped++;
+        m_stats.opticZPassSkipped++;
+        return false;
+    }
+    TextureCore* opticRt = nullptr;
+    if (!m_engineCubePass && !m_pastScene && !m_glowList && !(m_vs && m_vs->motionBlur) && m_rtv[0] && m_rtv[0]->info &&
+        !m_rtv[0]->info->buffer)
+    {
+        auto* cand = static_cast<TextureCore*>(m_rtv[0]->info);
+        if (cand->format == DXGI_FORMAT_R16G16B16A16_FLOAT && cand->samples == 1 && cand->width >= 640 && cand->height >= 360 &&
+            (SceneColourLike(cand) || (m_sceneColorRtv && cand == m_sceneColorRtv->info) ||
+             (m_giFullW && cand->width == m_giFullW && cand->height == m_giFullH)))
+            opticRt = cand;
+    }
+    const bool opticSep = OpticSepActive();
+    const bool opticIsScope = opticRt && m_ps && m_ps->isOpticScope;
+    const bool opticIs1P = opticRt && m_dsv && m_numViewports > 0 && m_viewports[0].MaxDepth <= 0.15f;
+    if (opticIsScope)
+    {
+        const float vpMaxD = m_numViewports > 0 ? m_viewports[0].MaxDepth : 1.0f;
+        const bool isBlended = m_blend && m_blend->d12.RenderTarget[0].BlendEnable;
+        m_opticLastSeenFrame = m_frame;
+        m_opticScopeDrawsFrame++;
+        m_stats.opticScopeDraws++;
+        if (opticSep && m_opticCopyFrame != m_frame)
+        {
+            CaptureOpticWorldCopy(opticRt);
+            if (m_optic1pHasDrawsFrame == m_frame && m_optic1pCompositedFrame != m_frame)
+                CompositeOptic1P(m_rtv[0]);
+        }
+        const bool copyOk = m_opticCopyFrame == m_frame && m_opticWorldTex.res && m_opticWorldSrv.ptr &&
+                            g_giControl.opticCopy.load(std::memory_order_relaxed) != 0;
+        if (copyOk)
+            m_stage[kPS].srvDirty = true;
+        if (m_opticTraceActive && m_opticTrace.size() < 2048)
+        {
+            const Srv12* zv = m_ps->opticZoomSlot >= 0 && m_ps->opticZoomSlot < static_cast<int>(kTableSrvs)
+                                  ? m_stage[kPS].srv[m_ps->opticZoomSlot]
+                                  : nullptr;
+            char buf[160];
+            snprintf(buf, sizeof(buf), " OpticScope(vpMaxD=%.2f,blend=%d,zoomSlot=t%d,zoomSrc=%p,copyOk=%d)",
+                     vpMaxD, isBlended ? 1 : 0, m_ps->opticZoomSlot,
+                     zv ? static_cast<const void*>(zv->info) : nullptr, copyOk ? 1 : 0);
+            m_opticTrace += buf;
+        }
+    }
+    uint8_t wantOpticOm = 0, wantOpticDepth = 0;
+    if (opticSep && opticIs1P && m_dsv->info && !m_dsv->info->buffer)
+    {
+        const bool isBlended = m_blend && m_blend->d12.RenderTarget[0].BlendEnable;
+        const bool isTransp1P = isBlended || (m_ps && (m_ps->isGlass || m_ps->refractive) && !m_ps->isOpticScope);
+        if (!opticIsScope && m_optic1pCompositedFrame != m_frame)
+        {
+            ClearOptic1pTargetsIfNeeded(opticRt, m_dsv->format);
+            if (m_optic1pColor.res && m_optic1pDepth.res)
+            {
+                wantOpticOm = 1;
+                wantOpticDepth = isTransp1P ? 2 : 1;
+                m_optic1pHasDrawsFrame = m_frame;
+                m_optic1pRedirDraws++;
+            }
+        }
+        else if ((opticIsScope || m_optic1pCompositedFrame == m_frame) && m_optic1pClearedFrame == m_frame && m_optic1pDepth.res)
+        {
+            wantOpticOm = 2;
+            wantOpticDepth = opticIsScope ? (isBlended ? 2 : 1) : (isTransp1P ? 2 : 1);
+            m_optic1pPostDraws++;
+        }
+    }
     if (m_ps && m_rtv[0] && m_rtv[0]->format == DXGI_FORMAT_R32_FLOAT && m_dsv)
     {
         m_stats.zpassDraws++;
@@ -1015,20 +1116,24 @@ bool Device::ApplyOnce(bool indexed)
         m_rtv[0]->samples == 1)
         BindObjectMotion();
     // Water and particles (the patched pixel shaders write DLSS's bias mask in SV_Target1) into the scene's colour.
-    if (m_ps && m_ps->writesTarget1 && (!m_ps->writesTarget2 || m_ps->particleLayer) && !(m_vs && m_vs->motionBlur) && m_rtv[0] && !m_rtv[1] &&
+    if (wantOpticOm != 1 && m_ps && m_ps->writesTarget1 && (!m_ps->writesTarget2 || m_ps->particleLayer) && !(m_vs && m_vs->motionBlur) && m_rtv[0] && !m_rtv[1] &&
         m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT && m_rtv[0]->samples == 1 && m_foliageW &&
         static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_foliageW && static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH)
         BindBiasMask();
     // The particles' layer for the water's SSR (SV_Target2) beside the bias mask.
-    if (m_ps && m_ps->particleLayer && m_biasRtv && m_rtv[1] == m_biasRtv && !m_rtv[2])
+    if (wantOpticOm != 1 && m_ps && m_ps->particleLayer && m_biasRtv && m_rtv[1] == m_biasRtv && !m_rtv[2])
         BindParticleLayer();
     // The materials' reflection targets (their SSR, SV_Target3 and 4) beside the scene's colour, for opaque draws;
     // any other draw: off again.
-    if (m_ps && m_ps->reflOut && !m_engineCubePass && m_rtv[0] && !m_rtv[1] && !m_rtv[2] && m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+    if (wantOpticOm != 1 && m_ps && m_ps->reflOut && !m_engineCubePass && m_rtv[0] && !m_rtv[1] && !m_rtv[2] && m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
         m_rtv[0]->samples == 1 && m_foliageW && static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_foliageW &&
         static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH && (m_ps->wetLayer || !(m_blend && m_blend->d12.RenderTarget[0].BlendEnable)) &&
         MatSsrMode() > 0)
         BindReflTargets();
+    else if (wantOpticOm == 1)
+    {
+        UnbindReflTargets();
+    }
     else
     {
         // The materials drawn after the main pass (the first-person weapon and hands, the wet layer): their own pass
@@ -1080,116 +1185,91 @@ bool Device::ApplyOnce(bool indexed)
         if (m_dsv)
             m_note.late3D++;
     }
-    if (!m_engineCubePass && !m_pastScene && !m_glowList && !(m_vs && m_vs->motionBlur) && m_rtv[0] && m_rtv[0]->info &&
-        !m_rtv[0]->info->buffer)
+    if (opticRt)
     {
-        auto* opticRt = static_cast<TextureCore*>(m_rtv[0]->info);
-        if (opticRt->format == DXGI_FORMAT_R16G16B16A16_FLOAT && opticRt->samples == 1 && opticRt->width >= 640 && opticRt->height >= 360 &&
-            (SceneColourLike(opticRt) || (m_sceneColorRtv && opticRt == m_sceneColorRtv->info) ||
-             (m_giFullW && opticRt->width == m_giFullW && opticRt->height == m_giFullH)))
+        if (m_ps && m_ps->vfogSlot >= 0)
         {
-            if (m_ps && m_ps->vfogSlot >= 0)
+            if (!m_opticSeen1P)
+                m_opticFogBefore1P = true;
+            else
+                m_opticFogAfter1P = true;
+            if (m_opticTraceActive && m_opticTrace.size() < 2048)
+            {
+                char buf[64];
+                snprintf(buf, sizeof(buf), " FogPass(after1P=%d)", m_opticSeen1P ? 1 : 0);
+                m_opticTrace += buf;
+            }
+        }
+        if (m_dsv)
+        {
+            const float vpMaxD = m_numViewports > 0 ? m_viewports[0].MaxDepth : 1.0f;
+            const bool is1P = m_numViewports > 0 && vpMaxD < 0.5f;
+            const bool isBlended = m_blend && m_blend->d12.RenderTarget[0].BlendEnable;
+            const bool zWrite = !m_depth || m_depth->d12.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
+            if (is1P)
             {
                 if (!m_opticSeen1P)
-                    m_opticFogBefore1P = true;
-                else
-                    m_opticFogAfter1P = true;
-                if (m_opticTraceActive && m_opticTrace.size() < 2048)
                 {
-                    char buf[64];
-                    snprintf(buf, sizeof(buf), " FogPass(after1P=%d)", m_opticSeen1P ? 1 : 0);
-                    m_opticTrace += buf;
+                    m_opticSeen1P = true;
+                    m_opticLastWas1P = true;
+                    m_opticTransitions++;
+                    if (m_opticTraceActive && m_opticTrace.size() < 2048)
+                    {
+                        char buf[128];
+                        snprintf(buf, sizeof(buf), " first1P(vpMaxD=%.2f,blend=%d,ps=%016llx,redir=%d)",
+                                 vpMaxD, isBlended ? 1 : 0, static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0), wantOpticOm == 1 ? 1 : 0);
+                        m_opticTrace += buf;
+                    }
                 }
+                else if (!m_opticLastWas1P)
+                {
+                    m_opticLastWas1P = true;
+                    m_opticTransitions++;
+                    if (m_opticTraceActive && m_opticTrace.size() < 2048)
+                    {
+                        char buf[96];
+                        snprintf(buf, sizeof(buf), " ->1P(ps=%016llx,blend=%d)",
+                                 static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0), isBlended ? 1 : 0);
+                        m_opticTrace += buf;
+                    }
+                }
+                m_optic1PDraws++;
             }
-            if (m_dsv)
+            else
             {
-                const float vpMaxD = m_numViewports > 0 ? m_viewports[0].MaxDepth : 1.0f;
-                const bool is1P = m_numViewports > 0 && vpMaxD < 0.5f;
-                const bool isBlended = m_blend && m_blend->d12.RenderTarget[0].BlendEnable;
-                const bool zWrite = !m_depth || m_depth->d12.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
-                if (is1P)
-                {
-                    if (!m_opticSeen1P)
-                    {
-                        m_opticSeen1P = true;
-                        m_opticLastWas1P = true;
-                        m_opticTransitions++;
-                        int copied = 0;
-                        if (m_opticLastSeenFrame != ~0ull && m_frame <= m_opticLastSeenFrame + 2 &&
-                            g_giControl.opticCopy.load(std::memory_order_relaxed) != 0 && m_opticCopyFrame != m_frame)
-                            copied = CaptureOpticWorldCopy(opticRt) ? 1 : 0;
-                        if (m_opticTraceActive && m_opticTrace.size() < 2048)
-                        {
-                            char buf[128];
-                            snprintf(buf, sizeof(buf), " first1P(vpMaxD=%.2f,blend=%d,ps=%016llx,copy=%d)",
-                                     vpMaxD, isBlended ? 1 : 0, static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0), copied);
-                            m_opticTrace += buf;
-                        }
-                    }
-                    else if (!m_opticLastWas1P)
-                    {
-                        m_opticLastWas1P = true;
-                        m_opticTransitions++;
-                        if (m_opticTraceActive && m_opticTrace.size() < 2048)
-                        {
-                            char buf[96];
-                            snprintf(buf, sizeof(buf), " ->1P(ps=%016llx,blend=%d)",
-                                     static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0), isBlended ? 1 : 0);
-                            m_opticTrace += buf;
-                        }
-                    }
-                    m_optic1PDraws++;
-                }
+                if (!m_opticSeen1P)
+                    m_opticWorldBefore1P++;
                 else
                 {
-                    if (!m_opticSeen1P)
-                        m_opticWorldBefore1P++;
+                    if (m_opticLastWas1P)
+                    {
+                        m_opticLastWas1P = false;
+                        m_opticTransitions++;
+                        if (m_opticTraceActive && m_opticTrace.size() < 2048)
+                        {
+                            char buf[112];
+                            snprintf(buf, sizeof(buf), " ->WorldAfter1P(blend=%d,zWrite=%d,ps=%016llx)",
+                                     isBlended ? 1 : 0, zWrite ? 1 : 0, static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0));
+                            m_opticTrace += buf;
+                        }
+                    }
+                    if (isBlended)
+                        m_opticWorldTranspAfter1P++;
                     else
-                    {
-                        if (m_opticLastWas1P)
-                        {
-                            m_opticLastWas1P = false;
-                            m_opticTransitions++;
-                            if (m_opticTraceActive && m_opticTrace.size() < 2048)
-                            {
-                                char buf[112];
-                                snprintf(buf, sizeof(buf), " ->WorldAfter1P(blend=%d,zWrite=%d,ps=%016llx)",
-                                         isBlended ? 1 : 0, zWrite ? 1 : 0, static_cast<unsigned long long>(m_ps ? m_ps->contentHash : 0));
-                                m_opticTrace += buf;
-                            }
-                        }
-                        if (isBlended)
-                            m_opticWorldTranspAfter1P++;
-                        else
-                            m_opticWorldOpaqueAfter1P++;
-                    }
-                }
-            }
-            if (m_ps && m_ps->isOpticScope)
-            {
-                const float vpMaxD = m_numViewports > 0 ? m_viewports[0].MaxDepth : 1.0f;
-                const bool isBlended = m_blend && m_blend->d12.RenderTarget[0].BlendEnable;
-                const bool copyOk = m_opticCopyFrame == m_frame && m_opticWorldTex.res && m_opticWorldSrv.ptr &&
-                                    g_giControl.opticCopy.load(std::memory_order_relaxed) != 0;
-                m_opticLastSeenFrame = m_frame;
-                m_opticScopeDrawsFrame++;
-                m_stats.opticScopeDraws++;
-                if (copyOk)
-                    m_stage[kPS].srvDirty = true;
-                if (m_opticTraceActive && m_opticTrace.size() < 2048)
-                {
-                    const Srv12* zv = m_ps->opticZoomSlot >= 0 && m_ps->opticZoomSlot < static_cast<int>(kTableSrvs)
-                                          ? m_stage[kPS].srv[m_ps->opticZoomSlot]
-                                          : nullptr;
-                    char buf[160];
-                    snprintf(buf, sizeof(buf), " OpticScope(vpMaxD=%.2f,blend=%d,zoomSlot=t%d,zoomSrc=%p,copyOk=%d)",
-                             vpMaxD, isBlended ? 1 : 0, m_ps->opticZoomSlot,
-                             zv ? static_cast<const void*>(zv->info) : nullptr, copyOk ? 1 : 0);
-                    m_opticTrace += buf;
+                        m_opticWorldOpaqueAfter1P++;
                 }
             }
         }
     }
+    m_opticOmMode = wantOpticOm;
+    m_opticDepthMode = wantOpticDepth;
+    if (m_opticOmMode != m_opticOmApplied)
+    {
+        m_omDirty = true;
+        m_psoDirty = true;
+    }
+    if (m_opticDepthMode != m_opticDepthApplied)
+        m_psoDirty = true;
     const uint8_t riverStencil = RiverStencilMask();
     if (riverStencil && m_dsv && (m_riverStencilClearFrame != m_frame || m_riverStencilClearDsv != m_dsv->info))
         ClearRiverStencilBits();
@@ -1219,22 +1299,56 @@ bool Device::ApplyOnce(bool indexed)
 
     // Output: states every draw (copies and clears move them), bindings when changed.
     UINT numRtv = 0;
-    for (UINT i = 0; i < 8; i++)
-        if (m_rtv[i])
-        {
-            numRtv = i + 1;
-            Require(m_rtv[i]->info, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        }
-    if (m_dsv)
-        Require(m_dsv->info, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-    if (m_omDirty)
+    if (m_opticOmMode == 1)
     {
-        D3D12_CPU_DESCRIPTOR_HANDLE rtv[8];
-        for (UINT i = 0; i < numRtv; i++)
-            rtv[i] = m_rtv[i] ? m_rtv[i]->cpu : m_nullRtv;
-        m_list->OMSetRenderTargets(numRtv, numRtv ? rtv : nullptr, FALSE, m_dsv ? &m_dsv->cpu : nullptr);
-        m_omDirty = false;
+        numRtv = 1;
+        Require(&m_optic1pColor, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        Require(&m_optic1pDepth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (m_omDirty)
+        {
+            m_list->OMSetRenderTargets(1, &m_optic1pColorRtv, FALSE, &m_optic1pDepthDsv);
+            m_omDirty = false;
+        }
     }
+    else if (m_opticOmMode == 2)
+    {
+        for (UINT i = 0; i < 8; i++)
+            if (m_rtv[i])
+            {
+                numRtv = i + 1;
+                Require(m_rtv[i]->info, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            }
+        Require(&m_optic1pDepth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (m_omDirty)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv[8];
+            for (UINT i = 0; i < numRtv; i++)
+                rtv[i] = m_rtv[i] ? m_rtv[i]->cpu : m_nullRtv;
+            m_list->OMSetRenderTargets(numRtv, numRtv ? rtv : nullptr, FALSE, &m_optic1pDepthDsv);
+            m_omDirty = false;
+        }
+    }
+    else
+    {
+        for (UINT i = 0; i < 8; i++)
+            if (m_rtv[i])
+            {
+                numRtv = i + 1;
+                Require(m_rtv[i]->info, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            }
+        if (m_dsv)
+            Require(m_dsv->info, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        if (m_omDirty)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv[8];
+            for (UINT i = 0; i < numRtv; i++)
+                rtv[i] = m_rtv[i] ? m_rtv[i]->cpu : m_nullRtv;
+            m_list->OMSetRenderTargets(numRtv, numRtv ? rtv : nullptr, FALSE, m_dsv ? &m_dsv->cpu : nullptr);
+            m_omDirty = false;
+        }
+    }
+    m_opticOmApplied = m_opticOmMode;
+    m_opticDepthApplied = m_opticDepthMode;
 
     // Vertex and index buffers: views compared with the applied ones (dynamic buffers rename under the same binding).
     const UINT vbEnd = m_layout ? m_layout->slotEnd : 0;
