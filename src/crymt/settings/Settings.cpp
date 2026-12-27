@@ -1412,6 +1412,64 @@ half CryMT_GlassShadow(float3 posFromEye, float3 geomN, float3 shadeN, float3 li
   return res;
 }
 
+// Physical CSM thickness-based sunlight transmittance for SkinPBR backlighting translucency.
+// Returns [0..1] transmittance from light-space depth difference (meters), or -1.0 when atlas unavailable.
+half CryMT_SkinSunTrans(float3 posFromEye)
+{
+  float magic = CryMT_WSFloat(67.0);
+  if (magic < 4242.5 || magic > 4243.5)
+    return -1.0;
+  float count = CryMT_WSFloat(64.0);
+  if (count < 0.5)
+    return -1.0;
+  half res = -1.0;
+  [loop] for (int c = 0; c < 4; c++)
+  {
+    if (c >= (int)count)
+      break;
+    float lightFar = CryMT_WSFloat(72.0 + (float)c);
+    float biasM = CryMT_WSFloat(76.0 + (float)c);
+    if (lightFar <= 1.0)
+      continue;
+    float base = c * 16.0;
+    float4 clip = float4(
+      posFromEye.x * CryMT_WSFloat(base + 0.0) + posFromEye.y * CryMT_WSFloat(base + 4.0) + posFromEye.z * CryMT_WSFloat(base + 8.0) + CryMT_WSFloat(base + 12.0),
+      posFromEye.x * CryMT_WSFloat(base + 1.0) + posFromEye.y * CryMT_WSFloat(base + 5.0) + posFromEye.z * CryMT_WSFloat(base + 9.0) + CryMT_WSFloat(base + 13.0),
+      posFromEye.x * CryMT_WSFloat(base + 2.0) + posFromEye.y * CryMT_WSFloat(base + 6.0) + posFromEye.z * CryMT_WSFloat(base + 10.0) + CryMT_WSFloat(base + 14.0),
+      posFromEye.x * CryMT_WSFloat(base + 3.0) + posFromEye.y * CryMT_WSFloat(base + 7.0) + posFromEye.z * CryMT_WSFloat(base + 11.0) + CryMT_WSFloat(base + 15.0));
+    if (clip.w > 0)
+    {
+      float2 uv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+      if (all(uv > 0.015) && all(uv < 0.985) && clip.z > -0.05 && clip.z < 1.0)
+      {
+        float tx = (c == 1 || c == 3) ? 1024.0 : 0.0;
+        float ty = (c >= 2) ? 1024.0 : 0.0;
+        float curM = clip.z * lightFar + biasM;
+        float2 uv0 = clamp(uv + float2( 0.65,  0.25) / 1024.0, 0.5 / 1024.0, 1023.5 / 1024.0);
+        float2 uv1 = clamp(uv + float2(-0.25,  0.65) / 1024.0, 0.5 / 1024.0, 1023.5 / 1024.0);
+        float2 uv2 = clamp(uv + float2(-0.65, -0.25) / 1024.0, 0.5 / 1024.0, 1023.5 / 1024.0);
+        float2 uv3 = clamp(uv + float2( 0.25, -0.65) / 1024.0, 0.5 / 1024.0, 1023.5 / 1024.0);
+        float d0 = tex2Dlod(CryMT_WaterShadowSampler, float4((tx + uv0.x * 1024.0) / 2048.0, (ty + uv0.y * 1024.0) / 2049.0, 0, 0)).r;
+        float d1 = tex2Dlod(CryMT_WaterShadowSampler, float4((tx + uv1.x * 1024.0) / 2048.0, (ty + uv1.y * 1024.0) / 2049.0, 0, 0)).r;
+        float d2 = tex2Dlod(CryMT_WaterShadowSampler, float4((tx + uv2.x * 1024.0) / 2048.0, (ty + uv2.y * 1024.0) / 2049.0, 0, 0)).r;
+        float d3 = tex2Dlod(CryMT_WaterShadowSampler, float4((tx + uv3.x * 1024.0) / 2048.0, (ty + uv3.y * 1024.0) / 2049.0, 0, 0)).r;
+        float t0 = max(curM - d0 * lightFar, 0.0);
+        float t1 = max(curM - d1 * lightFar, 0.0);
+        float t2 = max(curM - d2 * lightFar, 0.0);
+        float t3 = max(curM - d3 * lightFar, 0.0);
+        float acc = 0.0;
+        acc += (d0 >= 0.9999) ? 1.0 : (exp(-t0 * 24.0) * (1.0 - smoothstep(0.08, 0.22, t0)));
+        acc += (d1 >= 0.9999) ? 1.0 : (exp(-t1 * 24.0) * (1.0 - smoothstep(0.08, 0.22, t1)));
+        acc += (d2 >= 0.9999) ? 1.0 : (exp(-t2 * 24.0) * (1.0 - smoothstep(0.08, 0.22, t2)));
+        acc += (d3 >= 0.9999) ? 1.0 : (exp(-t3 * 24.0) * (1.0 - smoothstep(0.08, 0.22, t3)));
+        res = (half)(acc * 0.25);
+        break;
+      }
+    }
+  }
+  return res;
+}
+
 // 4-step volumetric integration along the underwater ray segment in one cascade pass (compact for D3D10 CryFX compiler).
 half CryMT_WaterVolumeShadow(float3 surfRelEye, float3 rayDir, float volDepth, float fDens, float2 screenUV, out half outStr, out half outFloor)
 {
@@ -1497,6 +1555,11 @@ half CryMT_WaterVolumeShadow(float3 surfRelEye, float3 rayDir, float volDepth, f
 half CryMT_GlassShadow(float3 posFromEye, float3 geomN, float3 shadeN, float3 lightDir, half biasScale)
 {
   return 1.0;
+}
+
+half CryMT_SkinSunTrans(float3 posFromEye)
+{
+  return -1.0;
 }
 #endif
 #endif
@@ -4210,15 +4273,6 @@ const char* const kPbrPreSetup = R"(
     pPass.crymtSkinCurv = clamp(length(fwidth(cryNg)) / max(length(fwidth(pPass.IN.vView.xyz)), 1e-4) * 0.020, 0.0, 0.85);
   }
   pPass.crymtLightPbr.xyz = CryMT_LightPbrFlags(pPass.crymtLightPbr.w);
-  if (pPass.crymtLightPbr.w > 1.5 && pPass.crymtLightPbr.x > 0.5 && pPass.crymtLightPbr.y > 0.001)
-  {
-    half crySkinRoof = CryMT_RoofMask(pPass.IN.screenProj);
-    half crySkinOpen = saturate(1.0 - crySkinRoof * 1.4);
-    half4 crySkinGi = CryMT_GI(pPass.IN.screenProj);
-    if (CryMT_GIFlags(crySkinGi.w) > 0.5)
-      crySkinOpen *= saturate(1.0 - smoothstep(0.45, 0.95, CryMT_GIShare(crySkinGi.w)) * 0.75);
-    pPass.crymtLightPbr.z = crySkinOpen;
-  }
 #endif
 )";
 // CryMT: Illum's roughness from its .pbr companion (CryMT_PbrRA) at full precision: in True PBR v2 mode computes r_aa and
@@ -6806,7 +6860,7 @@ std::wstring InstallGi()
                             "      pPass.crymtEnvCube = half4(pPass.cEnvironment, sqrt(sqrt(2 / (pPass.fSpecPow + 2)))); // CryMT materials SSR") &&
                     Replace(frag, "#include \"CommonRAM.cfi\"\n",
                             std::string("#include \"CommonRAM.cfi\"\n") + kEnvSamplerDecl + kGiCoreDecl + kSssCoreDecl + kFPlusDecl + kPbrLite + kEnvBoxDecl + kRainPuddleDecl +
-                                "#ifdef CRYMT_IS_GLASS\n" + kPVolDecl + kWaterShadowDecl + "#endif\n") && // PBR-lite before frag_final_composition (its Fresnel)
+                                "#ifdef CRYMT_IS_GLASS\n" + kPVolDecl + kWaterShadowDecl + "#endif\n#ifdef CRYMT_IS_SKIN\n" + kWaterShadowDecl + "#endif\n") && // PBR-lite before frag_final_composition (its Fresnel)
                     Replace(frag, "  frag_quality_setup( pPass );\n",
                             "  frag_quality_setup( pPass );\n"
                             "#ifdef CRYMT_IS_GLASS\n"
@@ -7070,6 +7124,38 @@ std::wstring InstallGi()
                               "#endif\n"
                               "      if (nType != LT_DIRECTIONAL)\n"
                               "        fOcclShadow *= (1.0 - CryMT_LocalContactShadow(pPass.IN.screenProj) * 0.85);\n"
+                              "#ifdef CRYMT_IS_SKIN\n"
+                              "      if (pPass.crymtLightPbr.x > 0.5 && pPass.crymtLightPbr.y > 0.001)\n"
+                              "      {\n"
+                              "        if (nType == LT_DIRECTIONAL)\n"
+                              "        {\n"
+                              "          half crySunT = CryMT_SkinSunTrans(pPass.IN.vView.xyz);\n"
+                              "          pPass.crymtLightPbr.z = crySunT >= 0.0 ? max(fOcclShadow, crySunT) : fOcclShadow;\n"
+                              "        }\n"
+                              "        else\n"
+                              "        {\n"
+                              "          half cryLocVis = saturate(1.0 - dot(crymtMask, ShadowChanMask));\n"
+                              "          if (cryLocVis < 0.99 && dot(ShadowChanMask, half4(1, 1, 1, 1)) > 0.01)\n"
+                              "          {\n"
+                              "            float2 cryScrUv = pPass.IN.screenProj.xy / max(pPass.IN.screenProj.w, 1e-4);\n"
+                              "            float cryDist = max(length(pPass.IN.vView.xyz), 0.7);\n"
+                              "            float cryRad = clamp(0.032 / cryDist, 0.006, 0.036);\n"
+                              "            float2 cryRx = float2(cryRad * 0.56, 0.0);\n"
+                              "            float2 cryRy = float2(0.0, cryRad);\n"
+                              "            float2 cryRd = float2(cryRad * 0.40, cryRad * 0.70);\n"
+                              "            half cryNb = 0.0;\n"
+                              "            cryNb = max(cryNb, saturate(1.0 - dot(tex2Dlod(shadowOccludeMapSampler, float4(cryScrUv + cryRx, 0, 0)), ShadowChanMask)));\n"
+                              "            cryNb = max(cryNb, saturate(1.0 - dot(tex2Dlod(shadowOccludeMapSampler, float4(cryScrUv - cryRx, 0, 0)), ShadowChanMask)));\n"
+                              "            cryNb = max(cryNb, saturate(1.0 - dot(tex2Dlod(shadowOccludeMapSampler, float4(cryScrUv + cryRy, 0, 0)), ShadowChanMask)));\n"
+                              "            cryNb = max(cryNb, saturate(1.0 - dot(tex2Dlod(shadowOccludeMapSampler, float4(cryScrUv - cryRy, 0, 0)), ShadowChanMask)));\n"
+                              "            cryNb = max(cryNb, saturate(1.0 - dot(tex2Dlod(shadowOccludeMapSampler, float4(cryScrUv + cryRd, 0, 0)), ShadowChanMask)));\n"
+                              "            cryNb = max(cryNb, saturate(1.0 - dot(tex2Dlod(shadowOccludeMapSampler, float4(cryScrUv - cryRd, 0, 0)), ShadowChanMask)));\n"
+                              "            cryLocVis = max(cryLocVis, cryNb * 0.65);\n"
+                              "          }\n"
+                              "          pPass.crymtLightPbr.z = cryLocVis;\n"
+                              "        }\n"
+                              "      }\n"
+                              "#endif\n"
                               "#endif\n"
                               "#endif\n"
                               "      pLight.fOcclShadow = fOcclShadow;\n      pLight.cSpecular.xyz *= crymtSpecShadow; // CryMT PBR-lite: no highlight in shadow\n") &&
@@ -7961,6 +8047,7 @@ std::wstring InstallGi()
                     Replace(skin, "#include \"CommonZPass.cfi\"\n", std::string("#include \"CommonZPass.cfi\"\n") + kSkinZPass) &&
                     (!pbrLight ||
                      (Replace(skin, "void frag_unify_parameters( inout fragPass pPass )\n",
+                              "#define CRYMT_IS_SKIN 1\n"
                               "#if D3D10\n"
                               "Texture2D CryMT_SkinLutTex : register(t21);\n"
                               "#endif\n\n"
@@ -8034,8 +8121,9 @@ std::wstring InstallGi()
                               "      float sssMul = max((float)pPass.pCustom.fSubsurfaceMultiplier, 1e-4);\n"
                               "      float3 sssTex = saturate((float3)pPass.pCustom.cSubsurfaceMap.xyz / sssMul);\n"
                               "      float3 sssCol_lin = pow(sssTex, 2.2) * (sssMul * 0.5);\n"
-                              "      float transShadow = (pLight.nType == LT_DIRECTIONAL) ? max((float)sh, 0.35 * (float)pPass.crymtLightPbr.z) : (float)sh;\n"
-                              "      cDiff_lin += skDiffLight_lin * (sssCol_lin * ((float)backLit * (float)backMask * transShadow * skFall * (float)pPass.crymtLightPbr.y * 2.5));\n"
+                              "      float transShadow = (float)pPass.crymtLightPbr.z;\n"
+                              "      float transFall = (pLight.nType == LT_DIRECTIONAL) ? skFall : pow(saturate((float)pLight.fFallOff), 1.5);\n"
+                              "      cDiff_lin += skDiffLight_lin * (sssCol_lin * ((float)backLit * (float)backMask * transShadow * transFall * (float)pPass.crymtLightPbr.y * 2.5));\n"
                               "    }\n"
                               "    float3 cSpec_lin = skSpecLight_lin * ((float)dvDual * (float3)skF_k * skSpecMask_k * (float)NoL * 3.14159265 * (float)sh * skFall);\n"
                               "    pPass.cDiffuseAcc.xyz += (half3)cDiff_lin;\n"

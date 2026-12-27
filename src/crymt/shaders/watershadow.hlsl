@@ -7,13 +7,13 @@ SamplerState pointClamp : register(s0);
 
 cbuffer C : register(b0)
 {
-  float4 meta[18]; // 0..15: 4 row-major cascade matrices, 16: (count, strength, ambientFloor, magic), 17: (sunValid, 0, 0, 0)
+  float4 meta[20]; // 0..15: 4 row-major cascade matrices, 16: (count, strength, ambientFloor, magic), 17: texelM[0..3], 18: lightFar[0..3], 19: biasM[0..3]
 };
 
 [numthreads(8, 8, 1)]
 void waterShadow(uint3 id : SV_DispatchThreadID)
 {
-  if (id.y == 0 && id.x < 72)
+  if (id.y == 0 && id.x < 80)
     outAtlas[int2(id.x, 2048)] = meta[id.x >> 2][id.x & 3];
   if (id.x >= 2048 || id.y >= 2048)
     return;

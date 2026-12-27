@@ -22,7 +22,7 @@
         }
         if (errors)
             errors->Release();
-        // b0: meta[18] (cascade matrices + params); t0..t3: sun cascades; u0: 2048x2049 R32_FLOAT atlas.
+        // b0: meta[20] (cascade matrices + params + texelM/lightFar/biasM); t0..t3: sun cascades; u0: 2048x2049 R32_FLOAT atlas.
         D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kVfogCascades, 0, 0, 0},
                                             {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, kVfogCascades}};
         D3D12_ROOT_PARAMETER params[2]{};
@@ -174,7 +174,13 @@
         f[66] = s.waterShadow >= 2 ? 0.20f : 0.34f;
         f[67] = 4243.0f;
         for (int c = 0; c < picked; c++)
+        {
+            const SunMap& sm = m_sunMaps[picks[c].index];
+            const double bias = std::min(std::max(0.08 + 0.002 * picks[c].width, 0.08), 0.35);
             f[68 + c] = static_cast<float>(2.0 * picks[c].width / 1024.0);
+            f[72 + c] = static_cast<float>(sm.lightFar);
+            f[76 + c] = static_cast<float>(bias);
+        }
         const D3D12_GPU_VIRTUAL_ADDRESS metaCb = up.res->GetGPUVirtualAddress() + up.offset;
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
