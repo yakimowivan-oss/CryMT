@@ -2418,6 +2418,7 @@ private:
     }
     float m_giOceanLevel = -1e9f, m_giFrameTime = 0.0f, m_giTime = 0.0f, m_giFarZ = 2000.0f;
     float m_giShift[2] = {};
+    float m_giPrevShift[2] = {};
     float m_giOceanParams0[4] = {}, m_giOceanParams1[4] = {};
     uint32_t m_giOceanParamsValid = 0, m_giSplashCount = 0;
     float m_giSplashes[8][4] = {};

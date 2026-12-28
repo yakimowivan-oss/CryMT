@@ -165,24 +165,19 @@ float EvalRoofMask(float3 worldPos)
     return saturate(roof);
 }
 
-bool NearRejectDynamicHistory(float2 curUv, float curZ, float2 prevUv, float prevZ)
+// Reproject 3P moving objects via NearPrevObjMv instead of hard-resetting history to 0.
+// Returns trust weight in [0, 1]; attenuates static-wall history only on true foreground disocclusions.
+float NearReprojectDynamicHistory(float2 curUv, float curZ, inout float2 prevUv, inout float prevExpectedZ, out float relMovePx)
 {
+    relMovePx = 0.0;
     if (AoParams.w <= 1e-4)
-        return false;
+        return 1.0;
     const int2 lim = Size - 1;
     const float2 fSize = (float2)Size;
-    const float2 camMv = prevUv - curUv;
-
-    const int2 prevPx = clamp((int2)(prevUv * fSize), int2(0, 0), lim);
-    const float4 omvP = NearPrevObjMv.Load(int3(prevPx, 0));
-    if (omvP.w > 0.25 && omvP.w < 1.75)
-    {
-        const float2 objMvP = (omvP.w > 0.75) ? omvP.xy : (omvP.xy / max(AoParams.w, 0.05));
-        const float objZP = omvP.z * SunView.w;
-        if (all(isfinite(objMvP)) && objZP <= prevZ + 0.06 * prevZ + 0.12 &&
-            length((objMvP - camMv) * fSize) > 1.25)
-            return true;
-    }
+    const float2 dJitter = Params.zw - PrevParams.xy;
+    const float2 camMvUnjit = (prevUv - PrevParams.xy) - (curUv - Params.zw);
+    const float camMovePx = length(camMvUnjit * fSize);
+    const float prevCamZ = prevExpectedZ;
 
     const int2 curPx = clamp((int2)(curUv * fSize), int2(0, 0), lim);
     const float4 omvC = NearPrevObjMv.Load(int3(curPx, 0));
@@ -190,11 +185,46 @@ bool NearRejectDynamicHistory(float2 curUv, float curZ, float2 prevUv, float pre
     {
         const float2 objMvC = (omvC.w > 0.75) ? omvC.xy : (omvC.xy / max(AoParams.w, 0.05));
         const float objZC = omvC.z * SunView.w;
-        if (all(isfinite(objMvC)) && abs(objZC - curZ) < 0.08 * curZ + 0.12 &&
-            length(objMvC * fSize) < 3.5 && length(camMv * fSize) > 1.5)
-            return true;
+        const float objPxC = length(objMvC * fSize);
+        if (all(isfinite(objMvC)) && abs(objZC - curZ) < 0.08 * curZ + 0.15 &&
+            ((camMovePx < 3.0 && objPxC < 24.0) || (camMovePx >= 3.0 && objPxC < 3.5)))
+        {
+            const float2 newUv = curUv + objMvC - dJitter;
+            if (all(newUv >= 0.0) && all(newUv <= 1.0))
+            {
+                prevUv = newUv;
+                prevExpectedZ = objZC;
+                relMovePx = length((objMvC - camMvUnjit) * fSize);
+                return lerp(1.0, 0.65, saturate((relMovePx - 2.5) / 10.0));
+            }
+        }
     }
-    return false;
+
+    const int2 prevPx = clamp((int2)(prevUv * fSize), int2(0, 0), lim);
+    const float4 omvP = NearPrevObjMv.Load(int3(prevPx, 0));
+    if (omvP.w > 0.25 && omvP.w < 1.75)
+    {
+        const float2 objMvP = (omvP.w > 0.75) ? omvP.xy : (omvP.xy / max(AoParams.w, 0.05));
+        const float objZP = omvP.z * SunView.w;
+        if (all(isfinite(objMvP)))
+        {
+            const float relPx = length((objMvP - camMvUnjit) * fSize);
+            if (abs(objZP - prevCamZ) < 0.08 * prevCamZ + 0.15)
+            {
+                const float2 newUv = curUv + objMvP - dJitter;
+                if (all(newUv >= 0.0) && all(newUv <= 1.0))
+                {
+                    prevUv = newUv;
+                    prevExpectedZ = objZP;
+                    relMovePx = relPx;
+                    return lerp(1.0, 0.65, saturate((relPx - 2.5) / 10.0));
+                }
+            }
+            if (objZP < prevCamZ - (0.04 * prevCamZ + 0.08) && relPx > 1.25)
+                return saturate(1.0 - (relPx - 1.0) / 1.5);
+        }
+    }
+    return 1.0;
 }
 
 float2 Sample1PObjMv(float2 uv)
@@ -241,38 +271,17 @@ float EvalLocalGtao(float2 uv, float zDist, bool is1P, float hw0)
             }
             if (AoParams.w > 1e-4)
             {
-                const int2 lim = Size - 1;
-                const float2 fSize = (float2)Size;
-                const int2 curPx = clamp((int2)(uv * fSize), int2(0, 0), lim);
-                const float4 omvC = NearPrevObjMv.Load(int3(curPx, 0));
-                if (omvC.w > 0.25 && omvC.w < 1.75)
-                {
-                    const float2 objMvC = (omvC.w > 0.75) ? omvC.xy : (omvC.xy / max(AoParams.w, 0.05));
-                    const float objZC = omvC.z * SunView.w;
-                    if (all(isfinite(objMvC)) && abs(objZC - zDist) < 0.08 * zDist + 0.12 &&
-                        length(objMvC * fSize) < 3.5 && length((aoUv - uv) * fSize) > 1.5)
-                    {
-                        aoUv = saturate(uv + objMvC);
-                        prevRefZ = objZC;
-                    }
-                }
-                const int2 prevPx = clamp((int2)(aoUv * fSize), int2(0, 0), lim);
-                const float4 omvP = NearPrevObjMv.Load(int3(prevPx, 0));
-                if (omvP.w > 0.25 && omvP.w < 1.75)
-                {
-                    const float2 objMvP = (omvP.w > 0.75) ? omvP.xy : (omvP.xy / max(AoParams.w, 0.05));
-                    const float objZP = omvP.z * SunView.w;
-                    if (all(isfinite(objMvP)) && objZP <= prevRefZ + 0.06 * prevRefZ + 0.12 &&
-                        length((objMvP - (aoUv - uv)) * fSize) > 1.25)
-                        return 1.0;
-                }
+                float relPx = 0.0;
+                const float trust = NearReprojectDynamicHistory(uv, zDist, aoUv, prevRefZ, relPx);
+                if (trust <= 0.05)
+                    return 1.0;
             }
         }
     }
     aoUv = saturate(aoUv);
     // gtaoBlur stores WorldProj depth of (hw * 10.0) for 1P and world Z for world pixels in NearAoTex.y
     const float zRef = is1P ? (WorldProj.w / max(hw0 * 10.0 + WorldProj.z, 1e-5)) : prevRefZ;
-    const float2 tc = aoUv * (float2)aoSize - 0.5;
+    const float2 tc = (aoUv * (float2)Size - 0.5) / (float)aoScale;
     const int2 t0 = (int2)floor(tc);
     const float2 f = tc - (float2)t0;
     const int2 lim = Size - 1;
@@ -570,6 +579,9 @@ void nearTemporal(uint3 id : SV_DispatchThreadID)
     {
         const float2 uv = (p + 0.5) * InvSize;
         float2 prevUv = uv;
+        float prevExpectedZ = curZ;
+        float histTrust = 1.0;
+        float relMovePx = 0.0;
         bool onScreen = true;
         if (is1P)
         {
@@ -582,10 +594,15 @@ void nearTemporal(uint3 id : SV_DispatchThreadID)
             const float4 prevClip = mul(float4(P0, 1.0), Reproj);
             if (prevClip.w > 1e-4)
             {
+                prevExpectedZ = prevClip.w;
                 prevUv = float2(prevClip.x / prevClip.w * 0.5 + 0.5 + PrevParams.x,
                                 0.5 - prevClip.y / prevClip.w * 0.5 + PrevParams.y);
-                onScreen = all(prevUv >= 0.0) && all(prevUv <= 1.0) &&
-                           !NearRejectDynamicHistory(uv, curZ, prevUv, prevClip.w);
+                onScreen = all(prevUv >= 0.0) && all(prevUv <= 1.0);
+                if (onScreen)
+                {
+                    histTrust = NearReprojectDynamicHistory(uv, curZ, prevUv, prevExpectedZ, relMovePx);
+                    onScreen = histTrust > 0.01 && all(prevUv >= 0.0) && all(prevUv <= 1.0);
+                }
             }
             else
                 onScreen = false;
@@ -595,7 +612,7 @@ void nearTemporal(uint3 id : SV_DispatchThreadID)
             const float2 fPos = prevUv * Size - 0.5;
             const int2 base = (int2)floor(fPos);
             const float2 fracUv = fPos - base;
-            const float prevTol = is1P ? (0.015 * curZ + 0.004) : (0.04 * curZ + 0.02);
+            const float prevTol = is1P ? (0.015 * curZ + 0.004) : (0.04 * prevExpectedZ + 0.02);
             float4 hSum = 0.0;
             float wSum = 0.0;
             [unroll] for (int j = 0; j < 4; j++)
@@ -603,7 +620,7 @@ void nearTemporal(uint3 id : SV_DispatchThreadID)
                 const int2 o = int2(j & 1, j >> 1);
                 const int2 q = clamp(base + o, int2(0, 0), Size - 1);
                 const float4 hq = NearHistIn.Load(int3(q, 0));
-                if (hq.z == 0.0 || (hq.z < 0.0) != is1P || abs(abs(hq.z) - curZ) > prevTol)
+                if (hq.z == 0.0 || (hq.z < 0.0) != is1P || abs(abs(hq.z) - prevExpectedZ) > prevTol)
                     continue;
                 const float bw = (o.x ? fracUv.x : 1.0 - fracUv.x) * (o.y ? fracUv.y : 1.0 - fracUv.y);
                 hSum += hq * bw;
@@ -612,12 +629,15 @@ void nearTemporal(uint3 id : SV_DispatchThreadID)
             if (wSum > 0.05)
             {
                 const float4 prev = hSum / wSum;
-                const float2 cLo = max(0.0, m1 - 1.5 * sigma);
-                const float2 cHi = min(1.0, m1 + 1.5 * sigma);
+                const float2 pad = (!is1P && prev.w >= 3.0) ? 0.012 : 0.0;
+                const float2 cLo = max(0.0, m1 - (1.5 * sigma + pad));
+                const float2 cHi = min(1.0, m1 + (1.5 * sigma + pad));
                 const float2 prevClamped = clamp(prev.xy, cLo, cHi);
-                histLen = min(prev.w + 1.0, is1P ? 4.0 : 12.0);
-                const float alpha = max(1.0 / histLen, is1P ? 0.30 : 0.10);
-                curOcc = lerp(prevClamped, raw.xy, alpha);
+                const float fastAnimT = saturate((relMovePx - 2.5) / 10.0);
+                const float maxLen = is1P ? 4.0 : lerp(12.0, 5.0, fastAnimT);
+                histLen = min(prev.w + 1.0, maxLen);
+                const float alpha = max(1.0 / histLen, is1P ? 0.30 : lerp(0.10, 0.25, fastAnimT));
+                curOcc = lerp(prevClamped, raw.xy, lerp(1.0, alpha, histTrust));
             }
         }
     }

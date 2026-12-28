@@ -308,7 +308,8 @@ static bool MicroShadowOn() { return MicroShadowMode() > 0; }
         // The VisAreas near the camera for the trace (t11, VisInside): uploaded before the descriptors and any state.
         constexpr UINT kProbeOptionsIdx = 1 + 16 * 10;     // [161]: GI v2's options (kGiShader kProbeOptions)
         constexpr UINT kProbeOriginIdx = kProbeOptionsIdx + 1; // [162..166]: 5 cascades' probe origins
-        constexpr UINT kVisFloat4s = kProbeOriginIdx + 5;
+        constexpr UINT kGiJitterIdx = kProbeOriginIdx + 5; // [167]: (curShiftU, curShiftV, prevShiftU, prevShiftV)
+        constexpr UINT kVisFloat4s = kGiJitterIdx + 1;
         const UploadAlloc visUp = FrameUpload(kVisFloat4s * 16, 256);
         if (visUp.cpu)
         {
@@ -560,6 +561,16 @@ static bool MicroShadowOn() { return MicroShadowMode() > 0; }
             memcpy(m_giPrevView, m_giView, sizeof(m_giPrevView));
             memcpy(m_giPrevProj, m_giProj, sizeof(m_giPrevProj));
             memcpy(m_giPrevCamPos, m_giCamPos, sizeof(m_giPrevCamPos));
+            m_giPrevShift[0] = m_giShift[0];
+            m_giPrevShift[1] = m_giShift[1];
+        }
+        if (visUp.cpu)
+        {
+            auto* jf = reinterpret_cast<float*>(visUp.cpu) + kGiJitterIdx * 4;
+            jf[0] = m_giShift[0];
+            jf[1] = m_giShift[1];
+            jf[2] = m_giPrevShift[0];
+            jf[3] = m_giPrevShift[1];
         }
         ReprojDouble(m_giView, m_giCamPos, m_giPrevView, m_giPrevCamPos, m_giPrevProj, reproj);
         const GiSettings& s = Gi();
@@ -607,6 +618,8 @@ static bool MicroShadowOn() { return MicroShadowMode() > 0; }
         memcpy(m_giPrevProj, m_giProj, sizeof(m_giPrevProj));
         memcpy(m_giPrevCamPos, m_giCamPos, sizeof(m_giPrevCamPos));
         memcpy(m_giPrevToWorld, toWorld, sizeof(m_giPrevToWorld));
+        m_giPrevShift[0] = m_giShift[0];
+        m_giPrevShift[1] = m_giShift[1];
         const UINT groupsX = (m_giW + 7) / 8, groupsY = (m_giH + 7) / 8;
         m_list->SetComputeRootSignature(m_giRoot);
         m_list->SetComputeRoot32BitConstants(0, kGiConstants, c, 0);

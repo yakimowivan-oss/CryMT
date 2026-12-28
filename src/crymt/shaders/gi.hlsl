@@ -54,6 +54,7 @@ Buffer<float4> visAreas : register(t11); // [0].x count; per area 10: x, y box, 
 // After the 16 areas, [161]: GI v2's options, x 1 the precise rays (CRYMT_GI_PROBEPRECISE, the panel's "Probe rays").
 static const int kProbeOptions = 161;
 static const int kProbeOriginBase = 162;
+static const int kGiJitter = 167;
 Texture3D<float> roofTex : register(t12); // cover above per cell of level 0 at half its resolution (RoofAt)
 Texture3D<float4> l1Tex : register(t13);  // the levels' light direction g (CRYMT_GI_DIRLIGHT 1, visAreas[0].z): out towards w
 Texture3D<float4> l1Tex1 : register(t14); // the colour times 1 + g.w
@@ -170,6 +171,10 @@ float3 ViewPosAt(float2 uv, float d)
 }
 
 float3 ViewPos(float2 uv) { return ViewPosAt(uv, depthTex.SampleLevel(pointClamp, uv, 0)); }
+float2 GiCurShift() { return visAreas[kGiJitter].xy; }
+float2 GiPrevShift() { return visAreas[kGiJitter].zw; }
+float3 ViewPosAtUnjit(float2 uv, float d) { return ViewPosAt(uv - GiCurShift(), d); }
+float3 ViewPosUnjit(float2 uv) { return ViewPosAtUnjit(uv, depthTex.SampleLevel(pointClamp, uv, 0)); }
 
 float2 OctEncode(float3 n)
 {
@@ -1364,10 +1369,10 @@ void trace(uint3 id : SV_DispatchThreadID)
     float d0 = depthTex.SampleLevel(pointClamp, uv, 0);
     if (d0 >= kWeaponDepth && d0 < 0.99999)
     {
-        float3 P = ViewPos(uv);
+        float3 P = ViewPosUnjit(uv);
         float2 px = GiScale() / fullSize; // one GI texel: smoother normals than neighbouring depth pixels
-        float3 pr = ViewPos(uv + float2(px.x, 0)), pl = ViewPos(uv - float2(px.x, 0));
-        float3 pd = ViewPos(uv + float2(0, px.y)), pu = ViewPos(uv - float2(0, px.y));
+        float3 pr = ViewPosUnjit(uv + float2(px.x, 0)), pl = ViewPosUnjit(uv - float2(px.x, 0));
+        float3 pd = ViewPosUnjit(uv + float2(0, px.y)), pu = ViewPosUnjit(uv - float2(0, px.y));
         // A thin feature in front (a grass blade, twig, leaf edge a texel or two wide): the neighbours on both sides along
         // x or y lie farther by a step. Its normal from depth is arbitrary (both differences cross to what is behind),
         // so its occlusion was chance: the cones lifted along it started inside the bush (black) or outside it (full
@@ -1383,8 +1388,8 @@ void trace(uint3 id : SV_DispatchThreadID)
         if (((uint)options & 8) == 0)
         {
             float2 wide = px * 3;
-            float3 wr = ViewPos(uv + float2(wide.x, 0)), wl = ViewPos(uv - float2(wide.x, 0));
-            float3 wd = ViewPos(uv + float2(0, wide.y)), wu = ViewPos(uv - float2(0, wide.y));
+            float3 wr = ViewPosUnjit(uv + float2(wide.x, 0)), wl = ViewPosUnjit(uv - float2(wide.x, 0));
+            float3 wd = ViewPosUnjit(uv + float2(0, wide.y)), wu = ViewPosUnjit(uv - float2(0, wide.y));
             float3 sx = wr - wl, sy = wd - wu;
             float mx = length((wr + wl) * 0.5 - P) / max(length(sx), 1e-5);
             float my = length((wd + wu) * 0.5 - P) / max(length(sy), 1e-5);
@@ -1597,27 +1602,19 @@ void trace(uint3 id : SV_DispatchThreadID)
     outTex[id.xy] = thin ? float4(result.rgb, -1 - result.a) : result;
 }
 
-// Reject static-world camera reprojection when either the history texel at prevUv belonged to a world-moving object last
-// frame, or the current pixel belongs to a camera-attached moving interior (e.g. a driving vehicle dashboard where
-// objMv ~ 0 on screen while static reproj shifts prevUv across crevices). `radius` carries prevOmbShutter (> 0 when bound).
-bool RejectDynamicHistory(float2 curUv, float curZ, float2 prevUv, float prevZ)
+// Reproject 3P moving objects via previous frame's object-MV buffer instead of hard-resetting history to 0,
+// while smoothly attenuating static-wall history only on true foreground disocclusions. `radius` carries prevOmbShutter.
+float ReprojectDynamicHistory(float2 curUv, float curZ, inout float2 prevUv, inout float prevExpectedZ)
 {
     if (radius <= 1e-4)
-        return false;
+        return 1.0;
     const int2 lim = int2(fullSize) - 1;
     const float farZ = depthParams.y / max(1.0 + depthParams.x, 1e-7);
-    const float2 camMv = prevUv - curUv;
-
-    const int2 prevPx = clamp(int2(prevUv * fullSize), 0, lim);
-    const float4 omvP = giPrevObjMvTex.Load(int3(prevPx, 0));
-    if (omvP.w > 0.25 && omvP.w < 1.75)
-    {
-        const float2 objMvP = (omvP.w > 0.75) ? omvP.xy : (omvP.xy / max(radius, 0.05));
-        const float objZP = omvP.z * farZ;
-        if (all(isfinite(objMvP)) && objZP <= prevZ + 0.06 * prevZ + 0.12 &&
-            length((objMvP - camMv) * fullSize) > 1.25)
-            return true;
-    }
+    const float2 curShift = GiCurShift();
+    const float2 prevShift = GiPrevShift();
+    const float2 camMvUnjit = (prevUv - prevShift) - (curUv - curShift);
+    const float camMovePx = length(camMvUnjit * fullSize);
+    const float prevCamZ = prevExpectedZ;
 
     const int2 curPx = clamp(int2(curUv * fullSize), 0, lim);
     const float4 omvC = giPrevObjMvTex.Load(int3(curPx, 0));
@@ -1625,11 +1622,45 @@ bool RejectDynamicHistory(float2 curUv, float curZ, float2 prevUv, float prevZ)
     {
         const float2 objMvC = (omvC.w > 0.75) ? omvC.xy : (omvC.xy / max(radius, 0.05));
         const float objZC = omvC.z * farZ;
-        if (all(isfinite(objMvC)) && abs(objZC - curZ) < 0.08 * curZ + 0.12 &&
-            length(objMvC * fullSize) < 3.5 && length(camMv * fullSize) > 1.5)
-            return true;
+        const float objPxC = length(objMvC * fullSize);
+        if (all(isfinite(objMvC)) && abs(objZC - curZ) < 0.08 * curZ + 0.15 &&
+            ((camMovePx < 3.0 && objPxC < 24.0) || (camMovePx >= 3.0 && objPxC < 3.5)))
+        {
+            const float2 newUv = curUv + objMvC - curShift + prevShift;
+            if (all(newUv >= 0.0) && all(newUv <= 1.0))
+            {
+                prevUv = newUv;
+                prevExpectedZ = objZC;
+                const float relPx = length((objMvC - camMvUnjit) * fullSize);
+                return lerp(1.0, 0.60, saturate((relPx - 2.5) / 10.0));
+            }
+        }
     }
-    return false;
+
+    const int2 prevPx = clamp(int2(prevUv * fullSize), 0, lim);
+    const float4 omvP = giPrevObjMvTex.Load(int3(prevPx, 0));
+    if (omvP.w > 0.25 && omvP.w < 1.75)
+    {
+        const float2 objMvP = (omvP.w > 0.75) ? omvP.xy : (omvP.xy / max(radius, 0.05));
+        const float objZP = omvP.z * farZ;
+        if (all(isfinite(objMvP)))
+        {
+            const float relPx = length((objMvP - camMvUnjit) * fullSize);
+            if (abs(objZP - prevCamZ) < 0.08 * prevCamZ + 0.15)
+            {
+                const float2 newUv = curUv + objMvP - curShift + prevShift;
+                if (all(newUv >= 0.0) && all(newUv <= 1.0))
+                {
+                    prevUv = newUv;
+                    prevExpectedZ = objZP;
+                    return lerp(1.0, 0.60, saturate((relPx - 2.5) / 10.0));
+                }
+            }
+            if (objZP < prevCamZ - (0.04 * prevCamZ + 0.08) && relPx > 1.25)
+                return saturate(1.0 - (relPx - 1.0) / 1.5);
+        }
+    }
+    return 1.0;
 }
 
 // 5x5 depth+normal-aware blur of the raw result, then temporal blend with reprojected history.
@@ -1647,7 +1678,7 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
         const int2 gp = clamp(gBase + int2(lx, ly), 0, int2(giSize) - 1);
         const float2 duv = GiDepthUv(gp);
         const float dd = depthTex.SampleLevel(pointClamp, duv, 0);
-        float3 vp = ViewPosAt(duv, dd);
+        float3 vp = ViewPosAtUnjit(duv, dd);
         if (dd < kWeaponDepth || dd >= 0.99999)
             vp.xy = float2(1e9, 0.0); // invalid surface normal marker while preserving real Z distance in vp.z
         g_filtPos[ly][lx] = vp;
@@ -1772,9 +1803,9 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
         weightsD = 0;
         hasD = false;
     }
-    float3 V = ViewPos(GiDepthUv(id.xy));
+    float3 V = ViewPosUnjit(GiDepthUv(id.xy));
     float4 prevClip = mul(float4(V.xy, -V.z, 1), reproj);
-    float2 prevUv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5;
+    float2 prevUv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5 + GiPrevShift();
     if (occlusion > 0.5)
     {
         const int2 bpx = clamp(int2(GiDepthUv(id.xy) * fullSize), 0, int2(fullSize) - 1);
@@ -1789,25 +1820,28 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
     // weighted bilinearly; else as before: any of the 2x2 at this distance, the history filtered bilinearly whatever theirs.
     const bool byRange = ((uint)visAreas[kProbeOptions].x & 4) != 0;
     const float2 curDepthUv = GiDepthUv(id.xy);
+    float prevExpectedZ = prevClip.w;
+    float histTrust = 1.0;
+    if (!anyLeafC && prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
+        histTrust = ReprojectDynamicHistory(curDepthUv, zc, prevUv, prevExpectedZ);
     float4 previous = 0;
-    if (prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1) &&
-        (anyLeafC || !RejectDynamicHistory(curDepthUv, zc, prevUv, prevClip.w)))
+    if (prevClip.w > 0 && histTrust > 0.01 && all(prevUv >= 0) && all(prevUv <= 1))
     {
         // Seen last frame if one of the 2x2 texels the history is filtered from was at this distance (one texel
         // alone misses on distant slopes, where the distance changes fast from row to row).
         const float2 tp = prevUv * giSize - 0.5;
         int2 p0 = int2(floor(tp));
         const float2 fr = tp - p0;
-        float tolerance = (0.04 * prevClip.w + 0.05) * (leafC ? leafLoose : 1);
+        float tolerance = (0.04 * prevExpectedZ + 0.05) * (leafC ? leafLoose : 1);
         float hw = 0;
         [unroll] for (int j = 0; j < 4; j++)
         {
             const int2 o = int2(j & 1, j >> 1);
             const int2 t = clamp(p0 + o, 0, int2(giSize) - 1);
             const float dp = distPrev[t];
-            const bool here = abs(dp - prevClip.w) < tolerance;
+            const bool here = abs(dp - prevExpectedZ) < tolerance;
             if (here)
-                history = temporal;
+                history = temporal * histTrust;
             if (byRange && (here || (dp > zmin - tolerance && dp < zmax + tolerance)))
             {
                 const float bw = (o.x ? fr.x : 1 - fr.x) * (o.y ? fr.y : 1 - fr.y) + 1e-3;
@@ -1817,7 +1851,7 @@ void filter(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV
         }
         if (byRange)
         {
-            history = hw > 0 ? temporal : 0;
+            history = hw > 0 ? temporal * histTrust : 0;
             previous /= max(hw, 1e-4);
         }
         else
@@ -1891,7 +1925,7 @@ void upsample(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : 
         const int lx = (int)(uIdx & 15);
         const int2 fp = clamp(uBase + int2(lx, ly), 0, int2(fullSize) - 1);
         const float dd = depthTex.Load(int3(fp, 0));
-        g_upPos[ly][lx] = (dd < kWeaponDepth || dd >= 0.99999) ? float3(0, 0, -1) : ViewPosAt((fp + 0.5) / fullSize, dd);
+        g_upPos[ly][lx] = (dd < kWeaponDepth || dd >= 0.99999) ? float3(0, 0, -1) : ViewPosAtUnjit((fp + 0.5) / fullSize, dd);
     }
     GroupMemoryBarrierWithGroupSync();
     const int f = GiScale();
@@ -2366,12 +2400,12 @@ void gtao(uint3 id : SV_DispatchThreadID)
         distOut[id.xy] = saturate(1 - vis / 2) * (bounce >= 0 ? bounce : 0.95);
         return;
     }
-    float3 P = ViewPosAt(uv, d0);
+    float3 P = ViewPosAtUnjit(uv, d0);
     int2 lim = int2(fullSize) - 1;
-    float3 pr = ViewPosAt((min(px + int2(1, 0), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(1, 0), lim), 0)));
-    float3 pl = ViewPosAt((max(px - int2(1, 0), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(1, 0), 0), 0)));
-    float3 pd = ViewPosAt((min(px + int2(0, 1), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(0, 1), lim), 0)));
-    float3 pu = ViewPosAt((max(px - int2(0, 1), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(0, 1), 0), 0)));
+    float3 pr = ViewPosAtUnjit((min(px + int2(1, 0), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(1, 0), lim), 0)));
+    float3 pl = ViewPosAtUnjit((max(px - int2(1, 0), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(1, 0), 0), 0)));
+    float3 pd = ViewPosAtUnjit((min(px + int2(0, 1), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(0, 1), lim), 0)));
+    float3 pu = ViewPosAtUnjit((max(px - int2(0, 1), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(0, 1), 0), 0)));
     float3 dx = abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl;
     float3 dy = abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu;
     float3 N = normalize(cross(dx, dy));
@@ -2406,7 +2440,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
     {
         float a = (k + rot) * (3.14159265 / slices);
         float2 dir = float2(cos(a), sin(a));
-        float3 dvec = ViewPosAt(uv + dir / fullSize, d0) - P; // the slice's direction at this depth
+        float3 dvec = ViewPosAtUnjit(uv + dir / fullSize, d0) - P; // the slice's direction at this depth
         float3 ortho = dvec - dot(dvec, Vv) * Vv;
         float3 axis = normalize(cross(ortho, Vv));
         float3 pn = N - axis * dot(N, axis);
@@ -2433,7 +2467,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
                 float m = srcTex.Load(int3(spx, 0)).x;
                 if (((uint)options & 4194304) ? m > 0.5 : (m > 0.5 && m < 0.8 && grassOpacity <= 0))
                     continue;
-                float3 dv = ViewPosAt((spx + 0.5) / fullSize, sd) - P;
+                float3 dv = ViewPosAtUnjit((spx + 0.5) / fullSize, sd) - P;
                 float dist = length(dv);
                 float wgt = saturate(dist * falloffMul + falloffAdd) * (m > 0.5 && m < 0.8 ? grassOpacity : 1);
                 float shc = lerp(side == 0 ? low0 : low1, dot(dv / max(dist, 1e-5), Vv), wgt);
@@ -2587,9 +2621,9 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
     if (temporal > 0 && AoHistory())
     {
         const float2 curUv = (pc + 0.5) / fullSize;
-        float3 V = ViewPosAt(curUv, dc);
+        float3 V = ViewPosAtUnjit(curUv, dc);
         float4 prevClip = mul(float4(V.xy, -V.z, 1), reproj);
-        float2 prevUv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5;
+        float2 prevUv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5 + GiPrevShift();
         // Wind-bent vegetation by its own move (t44, motionParams.w 1; z: per 1/60 s to this frame), as the DLSS vectors have it.
         if (motionParams.w > 0.5)
         {
@@ -2597,18 +2631,20 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
             if (all(abs(bent) < 0.1) && all(bent == bent))
                 prevUv += bent;
         }
-        const bool dynReject = !anyFoliageC && prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1) &&
-                               RejectDynamicHistory(curUv, zc, prevUv, prevClip.w);
-        if (!dynReject && prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
+        float prevExpectedZ = prevClip.w;
+        float histTrust = 1.0;
+        if (!anyFoliageC && prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
+            histTrust = ReprojectDynamicHistory(curUv, zc, prevUv, prevExpectedZ);
+        if (histTrust > 0.01 && prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
         {
             // Bilinear over the 2x2 texels around, each only where its stored distance matches (a point sample at half size
             // moved in texel steps: the history swam); none matching: a disocclusion, this frame's alone.
-            const float2 tp = prevUv * aoSize - 0.5;
+            const float2 tp = (prevUv * fullSize - 0.5) / (float)aoS;
             const int2 t0 = int2(floor(tp));
             const float2 fr = tp - t0;
             const float slopeZ = min(abs(zR - zc), abs(zc - zL)) + min(abs(zD - zc), abs(zc - zU));
-            const float solidTol = 0.015 * prevClip.w + 0.015 + 1.5 * slopeZ;
-            const float folTol = (0.04 * prevClip.w + 0.05) * (leafC ? aoLoose : 1);
+            const float solidTol = 0.015 * prevExpectedZ + 0.015 + 1.5 * slopeZ;
+            const float folTol = (0.04 * prevExpectedZ + 0.05) * (leafC ? aoLoose : 1);
             const float tol = anyFoliageC ? folTol : solidTol;
             float hsum = 0, hw = 0;
             [unroll] for (int j = 0; j < 4; j++)
@@ -2618,7 +2654,7 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
                 const float2 h = historyTex.Load(int3(t, 0)).xy;
                 // Keep 3x3 range tolerance strictly on foliage (leaves/grass edges under DLAA jitter); solid surfaces use
                 // one-sided planar slope tolerance so silhouettes and vehicle crevices never leak across depth discontinuities.
-                const bool same = abs(h.y - prevClip.w) < tol ||
+                const bool same = abs(h.y - prevExpectedZ) < tol ||
                                   (anyFoliageC && motionParams.x > 0.5 && h.y > zmin - tol && h.y < zmax + tol);
                 const float bw = (o.x ? fr.x : 1 - fr.x) * (o.y ? fr.y : 1 - fr.y) * (same ? 1.0 : 0.0);
                 hsum += h.x * bw;
@@ -2626,9 +2662,9 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
             }
             // the weight: visAreas[kProbeOptions].w (CRYMT_GI_GTAOHISTORY / the AO page's "Накопление GTAO"; was 0.9)
             const float baseW = visAreas[kProbeOptions].w > 0 ? visAreas[kProbeOptions].w : 0.9;
-            const float camMovePx = anyFoliageC ? 0.0 : length((prevUv - curUv) * fullSize);
+            const float camMovePx = anyFoliageC ? 0.0 : length(((prevUv - GiPrevShift()) - (curUv - GiCurShift())) * fullSize);
             const float moveT = saturate(camMovePx / 18.0);
-            const float w = anyFoliageC ? baseW : lerp(baseW, min(baseW, 0.65), moveT);
+            const float w = anyFoliageC ? baseW : lerp(baseW, min(baseW, 0.65), moveT) * histTrust;
             const float spread = (anyFoliageC ? motionParams.y : lerp(motionParams.y, 0.75, moveT)) * sigma +
                                  (anyFoliageC ? 0.03 : lerp(0.03, 0.01, moveT));
             if (hw > 0.05)
@@ -2664,7 +2700,7 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
         }
         else
         {
-            float2 tc = (id.xy + 0.5) * 0.5 - 0.5;
+            float2 tc = float2(id.xy) / float(aoS);
             int2 t0 = int2(floor(tc));
             float2 f = tc - t0;
             float sum = 0, weights = 0;
@@ -2672,7 +2708,7 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
             {
                 int2 o = int2(j & 1, j >> 1);
                 int2 t = clamp(t0 + o, 0, aoSize - 1);
-                float td = depthTex.Load(int3(min(t * 2, lim), 0));
+                float td = depthTex.Load(int3(min(t * aoS, lim), 0));
                 if (td <= 0 || td >= kWeaponDepth)
                     continue;
                 float tz = depthParams.y / (td * 10.0 + depthParams.x);
@@ -2691,9 +2727,10 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
         return;
     }
     float z = depthParams.y / (d + depthParams.x);
-    int2 aoSize = int2((fullSize + 1) / 2);
+    int aoS = AoScale();
+    int2 aoSize = int2((fullSize + aoS - 1) / aoS);
     int2 lim = int2(fullSize) - 1;
-    float2 tc = (id.xy + 0.5) * 0.5 - 0.5;
+    float2 tc = float2(id.xy) / float(aoS);
     int2 t0 = int2(floor(tc));
     float2 f = tc - t0;
     float sum = 0, weights = 0;
@@ -2702,11 +2739,11 @@ void gtaoApply(uint3 id : SV_DispatchThreadID)
         int2 o = int2(j & 1, j >> 1);
         int2 t = clamp(t0 + o, 0, aoSize - 1);
         float bil = (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y);
-        float w = bil * (exp(-abs(ZAt(min(t * 2, lim)) - z) / (0.02 * z + 0.05)) + 1e-3);
+        float w = bil * (exp(-abs(ZAt(min(t * aoS, lim)) - z) / (0.02 * z + 0.05)) + 1e-3);
         sum += srcTex.Load(int3(t, 0)).x * w;
         weights += w;
     }
-    float ao = saturate((AoScale() == 1 ? srcTex.Load(int3(id.xy, 0)).x : sum / max(weights, 1e-5)) * motionParams.y);
+    float ao = saturate((aoS == 1 ? srcTex.Load(int3(id.xy, 0)).x : sum / max(weights, 1e-5)) * motionParams.y);
     float4 g = outTex[id.xy];
     float flags = floor(g.a * 0.5);
     float share = g.a - 2 * flags;
