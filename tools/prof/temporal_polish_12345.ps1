@@ -256,7 +256,7 @@ try {
         $resC = Run-Step $tagClean $cmdClean @{ CRYMT_CAPTURE_STREAM_AO = '1'; CRYMT_GI_STARTTIME = '12.00' } 240 '60'
 
         $sweepCmd = $wallSetup +
-                    "crymt_wait 1.5;crymt_capture 2;crymt_wait 0.4;" +
+                    "crymt_wait 1.5;" +
                     "#tp_i=0 tp_occ=System.GetEntityByName([[Skin_Vanilla_NK]]) function tp_move() tp_i=tp_i+1 if tp_occ then tp_occ:SetPos({x=107.8+tp_i*0.14,y=109.55,z=0.0}) end if tp_i<40 then Script.SetTimer(1,tp_move) end end;" +
                     "crymt_gictl stream 1;#tp_move();crymt_capture 32;crymt_wait 1.2;crymt_gictl stream 0;crymt_wait 0.2;quit"
 
