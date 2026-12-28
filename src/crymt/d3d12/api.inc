@@ -132,6 +132,7 @@
             const auto env = [](const PS12* p) {
                 return p && (p->cloudFrameSlot >= 0 || p->cloudMaskSlot >= 0 || p->envCubeSlot >= 0 || p->env2DSlot >= 0 || p->envSamplerSlot >= 0 || p->envCubeSamplerSlot >= 0 ||
                              p->pbrSlot >= 0 || p->pbrEmisSlot >= 0 || p->skinLutSlot >= 0 || p->paramsSlot >= 0 ||
+                             p->waterShadowSlot >= 0 || p->fplusSlot >= 0 || p->sssSlot >= 0 ||
                              p->foamSlot >= 0 || p->foamSecSlot >= 0 || p->waterFluidSlot >= 0 || p->riverFluidSlot >= 0);
             };
             if (env(v) || env(m_ps))

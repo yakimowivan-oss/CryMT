@@ -1275,19 +1275,16 @@ half3 CryMT_WetEnv(float3 reflDir, half mipLevel, half3 fallbackSky)
 const char* const kWaterShadowDecl = R"(#ifndef CRYMT_WATER_SHADOW_DECL
 #define CRYMT_WATER_SHADOW_DECL
 #if D3D10
-sampler2D CryMT_WaterShadowSampler = sampler_state
+Texture2D CryMT_WaterShadowSampler : register(t24);
+
+float CryMT_WSLoad(float fx, float fy)
 {
-  Texture = Textures/CryMT/vfogp.dds;
-  MinFilter = POINT;
-  MagFilter = POINT;
-  MipFilter = POINT;
-  AddressU = Clamp;
-  AddressV = Clamp;
-};
+  return CryMT_WaterShadowSampler.Load(int3(clamp((int)floor(fx), 0, 2047), clamp((int)floor(fy), 0, 2048), 0)).r;
+}
 
 float CryMT_WSFloat(float x)
 {
-  return tex2Dlod(CryMT_WaterShadowSampler, float4((x + 0.5) / 2048.0, 2048.5 / 2049.0, 0, 0)).r;
+  return CryMT_WSLoad(x + 0.5, 2048.5);
 }
 
 // Sun cascade visibility at posFromEye (world position minus main camera eye) from CryMT's 2048x2049 atlas.
@@ -1326,10 +1323,10 @@ half CryMT_WaterShadow(float3 posFromEye, out half outStr, out half outFloor)
         float2 uv2 = clamp(uv + float2(-1.15, -0.42) / 1024.0, 0.5 / 1024.0, 1023.5 / 1024.0);
         float2 uv3 = clamp(uv + float2( 0.42, -1.15) / 1024.0, 0.5 / 1024.0, 1023.5 / 1024.0);
         half lit = 0.0;
-        lit += (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + uv0.x * 1024.0) / 2048.0, (ty + uv0.y * 1024.0) / 2049.0, 0, 0)).r) ? 0.25 : 0.0;
-        lit += (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + uv1.x * 1024.0) / 2048.0, (ty + uv1.y * 1024.0) / 2049.0, 0, 0)).r) ? 0.25 : 0.0;
-        lit += (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + uv2.x * 1024.0) / 2048.0, (ty + uv2.y * 1024.0) / 2049.0, 0, 0)).r) ? 0.25 : 0.0;
-        lit += (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + uv3.x * 1024.0) / 2048.0, (ty + uv3.y * 1024.0) / 2049.0, 0, 0)).r) ? 0.25 : 0.0;
+        lit += (clip.z <= CryMT_WSLoad((tx + uv0.x * 1024.0), (ty + uv0.y * 1024.0))) ? 0.25 : 0.0;
+        lit += (clip.z <= CryMT_WSLoad((tx + uv1.x * 1024.0), (ty + uv1.y * 1024.0))) ? 0.25 : 0.0;
+        lit += (clip.z <= CryMT_WSLoad((tx + uv2.x * 1024.0), (ty + uv2.y * 1024.0))) ? 0.25 : 0.0;
+        lit += (clip.z <= CryMT_WSLoad((tx + uv3.x * 1024.0), (ty + uv3.y * 1024.0))) ? 0.25 : 0.0;
         if (c == (int)count - 1)
         {
           float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
@@ -1392,15 +1389,15 @@ half CryMT_GlassShadow(float3 posFromEye, float3 geomN, float3 shadeN, float3 li
         float3 px = clamp(float3(i0.x - 0.5, i0.x + 0.5, i0.x + 1.5), 0.5, 1023.5);
         float3 py = clamp(float3(i0.y - 0.5, i0.y + 0.5, i0.y + 1.5), 0.5, 1023.5);
         float lit = 0.0;
-        lit += wy.x * (wx.x * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.x) / 2048.0, (ty + py.x) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
-                     + wx.y * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.y) / 2048.0, (ty + py.x) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
-                     + wx.z * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.z) / 2048.0, (ty + py.x) / 2049.0, 0, 0)).r ? 1.0 : 0.0));
-        lit += wy.y * (wx.x * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.x) / 2048.0, (ty + py.y) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
-                     + wx.y * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.y) / 2048.0, (ty + py.y) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
-                     + wx.z * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.z) / 2048.0, (ty + py.y) / 2049.0, 0, 0)).r ? 1.0 : 0.0));
-        lit += wy.z * (wx.x * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.x) / 2048.0, (ty + py.z) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
-                     + wx.y * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.y) / 2048.0, (ty + py.z) / 2049.0, 0, 0)).r ? 1.0 : 0.0)
-                     + wx.z * (clip.z <= tex2Dlod(CryMT_WaterShadowSampler, float4((tx + px.z) / 2048.0, (ty + py.z) / 2049.0, 0, 0)).r ? 1.0 : 0.0));
+        lit += wy.x * (wx.x * (clip.z <= CryMT_WSLoad((tx + px.x), (ty + py.x)) ? 1.0 : 0.0)
+                     + wx.y * (clip.z <= CryMT_WSLoad((tx + px.y), (ty + py.x)) ? 1.0 : 0.0)
+                     + wx.z * (clip.z <= CryMT_WSLoad((tx + px.z), (ty + py.x)) ? 1.0 : 0.0));
+        lit += wy.y * (wx.x * (clip.z <= CryMT_WSLoad((tx + px.x), (ty + py.y)) ? 1.0 : 0.0)
+                     + wx.y * (clip.z <= CryMT_WSLoad((tx + px.y), (ty + py.y)) ? 1.0 : 0.0)
+                     + wx.z * (clip.z <= CryMT_WSLoad((tx + px.z), (ty + py.y)) ? 1.0 : 0.0));
+        lit += wy.z * (wx.x * (clip.z <= CryMT_WSLoad((tx + px.x), (ty + py.z)) ? 1.0 : 0.0)
+                     + wx.y * (clip.z <= CryMT_WSLoad((tx + px.y), (ty + py.z)) ? 1.0 : 0.0)
+                     + wx.z * (clip.z <= CryMT_WSLoad((tx + px.z), (ty + py.z)) ? 1.0 : 0.0));
         if (c == (int)count - 1)
         {
           float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
@@ -1450,10 +1447,10 @@ half CryMT_SkinSunTrans(float3 posFromEye)
         float2 st = clamp(uv * 1024.0 - 0.5, 0.0, 1022.999);
         float2 ij = floor(st);
         float2 fr = st - ij;
-        float d00 = tex2Dlod(CryMT_WaterShadowSampler, float4((tx + ij.x + 0.5) / 2048.0, (ty + ij.y + 0.5) / 2049.0, 0, 0)).r;
-        float d10 = tex2Dlod(CryMT_WaterShadowSampler, float4((tx + ij.x + 1.5) / 2048.0, (ty + ij.y + 0.5) / 2049.0, 0, 0)).r;
-        float d01 = tex2Dlod(CryMT_WaterShadowSampler, float4((tx + ij.x + 0.5) / 2048.0, (ty + ij.y + 1.5) / 2049.0, 0, 0)).r;
-        float d11 = tex2Dlod(CryMT_WaterShadowSampler, float4((tx + ij.x + 1.5) / 2048.0, (ty + ij.y + 1.5) / 2049.0, 0, 0)).r;
+        float d00 = CryMT_WSLoad((tx + ij.x + 0.5), (ty + ij.y + 0.5));
+        float d10 = CryMT_WSLoad((tx + ij.x + 1.5), (ty + ij.y + 0.5));
+        float d01 = CryMT_WSLoad((tx + ij.x + 0.5), (ty + ij.y + 1.5));
+        float d11 = CryMT_WSLoad((tx + ij.x + 1.5), (ty + ij.y + 1.5));
         float t00 = max(curM - d00 * lightFar, 0.0);
         float t10 = max(curM - d10 * lightFar, 0.0);
         float t01 = max(curM - d01 * lightFar, 0.0);
@@ -1523,7 +1520,7 @@ half CryMT_WaterVolumeShadow(float3 surfRelEye, float3 rayDir, float volDepth, f
             float4 clip = clip0 + clipStep * t;
             float2 uv = float2(clip.x / max(clip.w, 1e-4) * 0.5 + 0.5, 0.5 - clip.y / max(clip.w, 1e-4) * 0.5);
             float2 tuv = clamp(uv + kOff[i] / 1024.0, 0.5 / 1024.0, 1023.5 / 1024.0);
-            float d = tex2Dlod(CryMT_WaterShadowSampler, float4((tx + tuv.x * 1024.0) / 2048.0, (ty + tuv.y * 1024.0) / 2049.0, 0, 0)).r;
+            float d = CryMT_WSLoad((tx + tuv.x * 1024.0), (ty + tuv.y * 1024.0));
             half hit = (clip.z > 0.0 && clip.z < 1.0 && clip.z <= d) ? 1.0 : 0.0;
             accVis += hit * w;
             accW += w;
@@ -2839,19 +2836,20 @@ bool CryMT_MatSsrActive()
 const char* const kSssCoreDecl = R"(#ifndef CRYMT_SSS_DECL
 #define CRYMT_SSS_DECL
 #if D3D10
-#ifndef CRYMT_SSS_SAMPLER_DECL
-#define CRYMT_SSS_SAMPLER_DECL
-// CryMT's screen-space shadows for the sun (Bend Studio's, made by the D3D12 back end after the z-prepass), in place of
-// Textures/CryMT/sss.dds (whose red is zero everywhere: no shadow).
-sampler2D CryMT_SSSSampler = sampler_state
+#ifndef CRYMT_SSS_CORE_TEX_DECL
+#define CRYMT_SSS_CORE_TEX_DECL
+// CryMT's screen-space shadows and local GTAO (Bend Studio's, D3D12 back end), bound at t26 without consuming a sampler slot.
+Texture2D CryMT_SSSTex : register(t26);
+
+float4 CryMT_LoadSSS(float4 screenProj)
 {
-  Texture = Textures/CryMT/sss.dds;
-  MinFilter = POINT;
-  MagFilter = POINT;
-  MipFilter = POINT;
-  AddressU = Clamp;
-  AddressV = Clamp;
-};
+  uint w = 0, h = 0;
+  CryMT_SSSTex.GetDimensions(w, h);
+  if (w == 0 || h == 0)
+    return 0;
+  float2 uv = saturate(screenProj.xy / max(screenProj.w, 1e-5));
+  return CryMT_SSSTex.Load(int3(min((uint)(uv.x * (float)w), w - 1), min((uint)(uv.y * (float)h), h - 1), 0));
+}
 #endif
 
 // The sun's shadow from the screen's shadow mask (red) taken with the screen-space shadows: the deferred shadow pass
@@ -2859,29 +2857,29 @@ sampler2D CryMT_SSSSampler = sampler_state
 // end's reach (CRYMT_SSS_REACH, the AO page).
 half CryMT_SunShadow(half mask, float4 screenProj)
 {
-  return max(mask, tex2Dproj(CryMT_SSSSampler, screenProj).r);
+  return max(mask, CryMT_LoadSSS(screenProj).r);
 }
 
 half CryMT_ContactShadow(float4 screenProj)
 {
-  return tex2Dproj(CryMT_SSSSampler, screenProj).r;
+  return CryMT_LoadSSS(screenProj).r;
 }
 
 half CryMT_LocalContactShadow(float4 screenProj)
 {
-  float4 s = tex2Dproj(CryMT_SSSSampler, screenProj);
+  float4 s = CryMT_LoadSSS(screenProj);
   return s.a > 0.5 ? s.g : 0;
 }
 
 half CryMT_RoofMask(float4 screenProj)
 {
-  float4 s = tex2Dproj(CryMT_SSSSampler, screenProj);
+  float4 s = CryMT_LoadSSS(screenProj);
   return s.a > 0.5 ? s.b : 0;
 }
 
 half CryMT_LocalGtao(float4 screenProj)
 {
-  float4 s = tex2Dproj(CryMT_SSSSampler, screenProj);
+  float4 s = CryMT_LoadSSS(screenProj);
   return s.a > 0.5 ? saturate((s.a - 0.5) * 2.0) : 1.0;
 }
 #else
@@ -3093,20 +3091,12 @@ int CryMT_LightsNum(int n)
   return (int)clamp(f, 0, 32);
 }
 
-sampler2D CryMT_FPlusSampler = sampler_state
-{
-  Texture = Textures/CryMT/fplus.dds;
-  MinFilter = POINT;
-  MagFilter = POINT;
-  MipFilter = POINT;
-  AddressU = Clamp;
-  AddressV = Clamp;
-};
+Texture2D CryMT_FPlusSampler : register(t25);
 
 float4 CryMT_FPlusTexel(float t)
 {
-  float row = floor(t / 1024);
-  return tex2Dlod(CryMT_FPlusSampler, float4((t - row * 1024 + 0.5) / 1024, (row + 0.5) / 128, 0, 0));
+  int it = clamp((int)floor(t + 0.5), 0, 131071);
+  return CryMT_FPlusSampler.Load(int3(it & 1023, it >> 10, 0));
 }
 
 CryMT_FPlusTile CryMT_FPlusAt(float4 screenProj)
@@ -9065,6 +9055,52 @@ std::wstring InstallGi()
                               "  }\n"
                               "#endif\n") &&
                       Replace(skin,
+                              "  // Output constant fresnel term (using pow2 and bias = 0)\n"
+                              "  pPass.pCustom.fFresnel =  GetFresnelTex( pPass.fNdotE , 0 ).y;",
+                              "  // Output constant fresnel term (using pow2 and bias = 0)\n"
+                              "#if D3D10\n"
+                              "  {\n"
+                              "    half skFn = 1.0 - saturate(pPass.fNdotE);\n"
+                              "    pPass.pCustom.fFresnel = skFn * skFn;\n"
+                              "  }\n"
+                              "#else\n"
+                              "  pPass.pCustom.fFresnel =  GetFresnelTex( pPass.fNdotE , 0 ).y;\n"
+                              "#endif") &&
+                      Replace(skin,
+                              "    #if %ENVIRONMENT_MAP         \n"
+                              "      #if %_TT3_TCUBE    \n"
+                              "        cReflectMap =  GetEnvironmentCMap(envMapSamplerCUBE, pPass.vReflVec.xyz);\n"
+                              "      #else    \n"
+                              "        // Xform reflection to eye-space (required for correct spherical env. mapping...)\n"
+                              "        float3 vReflectES = ( mul( (float3x3)mCamera, pPass.vReflVec.xyz ) );                                 // 3 alu\n"
+                              "        \n"
+                              "        float m = - 2.828 * sqrt( vReflectES.z + 1.0 );                                                 // 3 alu\n"
+                              "        vReflectES.xy = (vReflectES.xy / m ) + 0.5;                                                     // 2 alu  \n"
+                              "        \n"
+                              "        cReflectMap.xyz = GetEnvironment2DMap(envMapSampler, vReflectES.xy).xyz;        \n"
+                              "      #endif    \n",
+                              "    #if %ENVIRONMENT_MAP         \n"
+                              "      #if !D3D10 || !%WRINKLE_BLENDING\n"
+                              "      #if %_TT3_TCUBE    \n"
+                              "        cReflectMap =  GetEnvironmentCMap(envMapSamplerCUBE, pPass.vReflVec.xyz);\n"
+                              "      #else    \n"
+                              "        // Xform reflection to eye-space (required for correct spherical env. mapping...)\n"
+                              "        float3 vReflectES = ( mul( (float3x3)mCamera, pPass.vReflVec.xyz ) );                                 // 3 alu\n"
+                              "        \n"
+                              "        float m = - 2.828 * sqrt( vReflectES.z + 1.0 );                                                 // 3 alu\n"
+                              "        vReflectES.xy = (vReflectES.xy / m ) + 0.5;                                                     // 2 alu  \n"
+                              "        \n"
+                              "        cReflectMap.xyz = GetEnvironment2DMap(envMapSampler, vReflectES.xy).xyz;        \n"
+                              "      #endif    \n"
+                              "      #endif    \n") &&
+                      Replace(skin,
+                              "    pPass.pCustom.cRim =smoothstep_opt_tex(0.5, pPass.pCustom.fFresnel) * pPass.pCustom.fRimMultiplier * cReflectMap;",
+                              "#if D3D10\n"
+                              "    pPass.pCustom.cRim = smoothstep_opt(0.5, pPass.pCustom.fFresnel) * pPass.pCustom.fRimMultiplier * cReflectMap;\n"
+                              "#else\n"
+                              "    pPass.pCustom.cRim =smoothstep_opt_tex(0.5, pPass.pCustom.fFresnel) * pPass.pCustom.fRimMultiplier * cReflectMap;\n"
+                              "#endif") &&
+                      Replace(skin,
                               "      #endif    \n"
                               "    #endif  \n"
                               "      \n"
@@ -9079,8 +9115,8 @@ std::wstring InstallGi()
                               "                          ? max((float3)skLiveEnv.rgb, 0.0) : max((float3)cReflectMap.xyz, 0.0);\n"
                               "        float3 skEnvLin = pow(skEnvG, 2.2);\n"
                               "        float skEnvLum = dot(skEnvLin, float3(0.2126, 0.7152, 0.0722));\n"
-                              "        float3 skEnvDesat = lerp(skEnvLum.xxx, skEnvLin, 0.18);\n"
-                              "        float3 skEnvNorm = (skEnvLum > 1e-4) ? clamp(skEnvDesat / max(skEnvLum, 0.04), 0.78, 1.22) : float3(1.0, 1.0, 1.0);\n"
+                              "        float3 skEnvDesat = lerp(float3(skEnvLum, skEnvLum, skEnvLum), skEnvLin, 0.18);\n"
+                              "        float3 skEnvNorm = lerp(float3(1.0, 1.0, 1.0), clamp(skEnvDesat / max(skEnvLum, 0.04), 0.78, 1.22), saturate(skEnvLum * 250.0));\n"
                               "        cReflectMap.xyz = (half3)lerp(float3(1.0, 1.0, 1.0), skEnvNorm, 0.16 * saturate(skEnvLum * 2.5));\n"
                               "      }\n"
                               "#endif\n"
@@ -9150,12 +9186,13 @@ std::wstring InstallGi()
                               "    float skFuzzMask = saturate(0.35 + skGlossLum);\n"
                               "    float3 skFuzzTint = lerp(float3(1.0, 1.0, 1.0), max(pow(saturate((float3)pPass.cDiffuseMap.xyz), 2.2), float3(0.18, 0.14, 0.11)), 0.18);\n"
                               "    skSpec_lin += skDiffLight_lin * skFuzzTint * (0.035 * skFuzzMask * skFuzzView * skFuzzFwd * skNoL_spec * skSpecSh * skCav2 * skFall);\n"
-                              "    // Lit-only dielectric rim (0 in shadow/airplane interior; light-colored when %ENVIRONMENT_MAP is off, <=16% desat env tint when on)\n"
+                              "    // Lit-only dielectric rim (0 in shadow/airplane interior; light-colored when ENVIRONMENT_MAP is off, <=0.16 desat env tint when on)\n"
                               "    float skRimPow = max((float)RimPow, 0.5);\n"
-                              "    float3 skRimRaw = max((float3)pPass.pCustom.cRim.xyz, 0.0);\n"
+                              "    float3 skRimRaw = max((float3)pPass.pCustom.cRim, 0.0);\n"
                               "    float skRimPeak = max(skRimRaw.x, max(skRimRaw.y, skRimRaw.z));\n"
-                              "    float3 skRimEnvTint = (skRimPeak > 1e-5) ? (skRimRaw / skRimPeak) : float3(1.0, 1.0, 1.0);\n"
-                              "    float skRimFres = saturate((float)smoothstep_opt_tex(0.5, pPass.pCustom.fFresnel));\n"
+                              "    float3 skRimEnvTint = lerp(float3(1.0, 1.0, 1.0), skRimRaw / max(skRimPeak, 1e-4), saturate(skRimPeak * 1000.0));\n"
+                              "    float skRimX = saturate((float)pPass.pCustom.fFresnel * 2.0);\n"
+                              "    float skRimFres = skRimX * skRimX * (3.0 - 2.0 * skRimX);\n"
                               "    float skRimAmt = min((float)pPass.pCustom.fRimMultiplier, 4.5) * (skGlossLum * skMatSpecLum);\n"
                               "    float skRimCap = 0.045 * (1.0 - 0.45 * skR1);\n"
                               "    float skRimF = skRimCap * (skRimAmt / (skRimAmt + 0.35));\n"

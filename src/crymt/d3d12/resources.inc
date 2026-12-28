@@ -1005,7 +1005,9 @@ public:
     FogRayConstant fogRayConstants[FogRayVarCount]{};
     bool fogInvObjectColumns = false;
     int vfogParamSlot = -1; // ... its CryMT_VFogParamSampler slot (the parameters, with the mark)
-    int waterShadowSlot = -1; // CryMT_WaterShadowSampler (sun shadow atlas on water)
+    int waterShadowSlot = -1; // CryMT_WaterShadowSampler (sun shadow atlas on water/glass/skin, t24)
+    int fplusSlot = -1;       // CryMT_FPlusSampler (Forward+ tile list texture, t25)
+    int sssSlot = -1;         // CryMT_SSSTex (screen-space shadows / local GTAO, t26)
     bool waterVolInto = false; // CryMT: WaterVolumeIntoPS (underwater fog pass with cFogColorDensity)
     int waterFluidSlot = -1;  // CryMT_WaterFluidSampler (interactive ocean ripples & foam)
     int waterFluidSamplerSlot = -1; // CryMT_WaterFluidSampler sampler slot (forced linear clamp in VS & PS)
@@ -1165,6 +1167,13 @@ public:
                 vfogParamSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_WaterShadowSampler") == 0)
                 waterShadowSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_FPlusSampler") == 0)
+                fplusSlot = static_cast<int>(b.BindPoint);
+            if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_SSSTex") == 0)
+            {
+                sssSlot = static_cast<int>(b.BindPoint);
+                sunMask = true;
+            }
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "zoomSampler") == 0)
                 opticZoomSlot = static_cast<int>(b.BindPoint);
             if (b.Type == D3D10_SIT_TEXTURE && b.Name && strcmp(b.Name, "CryMT_WaterFluidSampler") == 0)
@@ -1204,7 +1213,9 @@ public:
                 hasPvol = true;
             if (b.Type == D3D10_SIT_TEXTURE && b.BindPoint >= 16 && b.Name &&
                 strcmp(b.Name, "CryMT_ParamsTex") != 0 && strcmp(b.Name, "CryMT_SkinLutTex") != 0 &&
-                strcmp(b.Name, "CryMT_PbrEmisTex") != 0 && strcmp(b.Name, "CryMT_PbrSampler") != 0)
+                strcmp(b.Name, "CryMT_PbrEmisTex") != 0 && strcmp(b.Name, "CryMT_PbrSampler") != 0 &&
+                strcmp(b.Name, "CryMT_WaterShadowSampler") != 0 && strcmp(b.Name, "CryMT_FPlusSampler") != 0 &&
+                strcmp(b.Name, "CryMT_SSSTex") != 0)
             {
                 static int overflowLogged = 0;
                 if (overflowLogged++ < 12)

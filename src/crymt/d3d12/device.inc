@@ -931,7 +931,8 @@ bool Device::ApplyOnce(bool indexed)
             }
         }
     }
-    if (m_ps && g_sssPlaceholder && m_sssTriedFrame != m_frame && m_zTargetFrame == m_frame && PsReads(g_sssPlaceholder))
+    if (m_ps && m_sssTriedFrame != m_frame && m_zTargetFrame == m_frame &&
+        (m_ps->sssSlot >= 0 || (g_sssPlaceholder && PsReads(g_sssPlaceholder))))
     {
         m_sssTriedFrame = m_frame;
         if ((Gi().contactShadows && Gi().sss && m_sssSun) || LocalCsOn() || m_rainWet > 0.005f || RainForceOn() || MicroShadowOn())
@@ -939,6 +940,7 @@ bool Device::ApplyOnce(bool indexed)
             PassName("CryMT SSS");
             RunSss();
             PassNameEnd();
+            m_stage[kPS].srvDirty = true;
         }
     }
     // The materials' SSR: once a frame, before the scene's fog pass (the opaque scene is done), when they wrote their
@@ -1014,6 +1016,7 @@ bool Device::ApplyOnce(bool indexed)
             PassName("CryMT WaterShadow");
             RunWaterShadow();
             PassNameEnd();
+            m_stage[kPS].srvDirty = true;
         }
     }
     if (m_ps && m_ps->postParamSlot >= 0 && m_ps->baseMapSlot >= 0 && m_ps->baseMapSlot < static_cast<int>(kTableSrvs) &&
@@ -1882,6 +1885,8 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             Require(m_foliageSrv->info, kSrvState);
         if (s == kPS && v->info == g_sssPlaceholder && m_sssFrame == m_frame && !isBoundOutput(&m_sss))
             Require(&m_sss, kSrvState);
+        if (s == kPS && m_ps && m_ps->sssSlot >= 0 && m_sssFrame == m_frame && m_sss.res && !isBoundOutput(&m_sss))
+            Require(&m_sss, kSrvState);
         if (s == kPS && v->info == g_hizPlaceholder && m_hizFrame == m_frame && !isBoundOutput(&m_hiz))
             Require(&m_hiz, kSrvState);
         if (s == kPS && v->info == g_ssrPartPlaceholder && m_ssrPrevOn && LastParticleLayer() && !isBoundOutput(LastParticleLayer()->info))
@@ -1890,7 +1895,9 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
             Require(&m_ssrBlur, kSrvState);
         if (s == kPS && g_pbrHqCount.load(std::memory_order_relaxed) && PbrFilesOn() && m_ps &&
             static_cast<int>(i) != m_ps->pbrSlot && static_cast<int>(i) != m_ps->pbrEmisSlot &&
-            static_cast<int>(i) != m_ps->skinLutSlot && static_cast<int>(i) != m_ps->paramsSlot)
+            static_cast<int>(i) != m_ps->skinLutSlot && static_cast<int>(i) != m_ps->paramsSlot &&
+            static_cast<int>(i) != m_ps->waterShadowSlot && static_cast<int>(i) != m_ps->fplusSlot &&
+            static_cast<int>(i) != m_ps->sssSlot)
         {
             if (ID3D10ShaderResourceView* hq = v->info->pbrHqView.load(std::memory_order_acquire))
             {
@@ -2096,7 +2103,9 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                 h = m_pvolCpu;
             if (s == kPS && g_pbrHqCount.load(std::memory_order_relaxed) && PbrFilesOn() && m_ps &&
                 static_cast<int>(i) != m_ps->pbrSlot && static_cast<int>(i) != m_ps->pbrEmisSlot &&
-                static_cast<int>(i) != m_ps->skinLutSlot && static_cast<int>(i) != m_ps->paramsSlot)
+                static_cast<int>(i) != m_ps->skinLutSlot && static_cast<int>(i) != m_ps->paramsSlot &&
+                static_cast<int>(i) != m_ps->waterShadowSlot && static_cast<int>(i) != m_ps->fplusSlot &&
+                static_cast<int>(i) != m_ps->sssSlot)
             {
                 if (ID3D10ShaderResourceView* hq = v->info->pbrHqView.load(std::memory_order_acquire))
                 {
@@ -2133,6 +2142,11 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     src[m_ps->baseMapSlot] = m_wpnDofSrv;
                 if (static_cast<UINT>(m_ps->paramsSlot) < kTableSrvs)
                     src[m_ps->paramsSlot] = (!m_engineCubePass && m_paramsCpu.ptr) ? m_paramsCpu : g_nullSrv;
+                if (static_cast<UINT>(m_ps->fplusSlot) < kTableSrvs)
+                    src[m_ps->fplusSlot] = m_fplusCpu.ptr ? m_fplusCpu : g_nullSrv;
+                if (static_cast<UINT>(m_ps->sssSlot) < kTableSrvs)
+                    src[m_ps->sssSlot] = optic1pLit ? m_optic1pSssSrv
+                        : ((m_sssFrame == m_frame && !isBoundOutput(&m_sss) && m_sssSrv.ptr) ? m_sssSrv : g_nullSrv);
                 if (static_cast<UINT>(m_ps->pbrSlot) < kTableSrvs)
                     src[m_ps->pbrSlot] = pbrView ? pbrView->cpu : g_nullSrv;
                 if (static_cast<UINT>(m_ps->pbrEmisSlot) < kTableSrvs)
@@ -2305,6 +2319,11 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
                     src[m_ps->baseMapSlot] = m_wpnDofSrv;
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->paramsSlot)
                     src[i] = (!m_engineCubePass && m_paramsCpu.ptr) ? m_paramsCpu : g_nullSrv;
+                if (s == kPS && m_ps && static_cast<int>(i) == m_ps->fplusSlot)
+                    src[i] = m_fplusCpu.ptr ? m_fplusCpu : g_nullSrv;
+                if (s == kPS && m_ps && static_cast<int>(i) == m_ps->sssSlot)
+                    src[i] = optic1pLit ? m_optic1pSssSrv
+                        : ((m_sssFrame == m_frame && !isBoundOutput(&m_sss) && m_sssSrv.ptr) ? m_sssSrv : g_nullSrv);
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->pbrSlot)
                     src[i] = pbrView ? pbrView->cpu : g_nullSrv;
                 if (s == kPS && m_ps && static_cast<int>(i) == m_ps->pbrEmisSlot)

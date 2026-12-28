@@ -1198,7 +1198,7 @@
             UpdatePostParams();
             UpdatePbrParams();
         }
-        if (info->valid && g_fplusPlaceholder)
+        if (info->valid)
             UpdateFPlus(info);
         g_wantPassMatrices.store(Gi().on && ((Gi().geometry && (Gi().shadowGeometry || Gi().cubeGeometry || Gi().cubeInject)) ||
                                              ((Gi().vfog || Gi().vfogVolumes) && Gi().vfogSun > 0)),
