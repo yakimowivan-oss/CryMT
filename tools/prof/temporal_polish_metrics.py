@@ -105,6 +105,26 @@ def linear_z(hw_depth, proj):
     return np.clip(z, 0.0, 1e4)
 
 
+def highpass_7x7(img, mask):
+    """Masked 7x7 box high-pass so macro cylindrical shading does not bias skin pore optical flow."""
+    m = mask.astype(np.float32)
+    num = img * m
+    # Separable 7-tap sum via edge-padded slicing (zero wrap-around)
+    k = 3
+    p_num = np.pad(num, k, mode='constant')
+    p_den = np.pad(m, k, mode='constant')
+    cs_n = np.cumsum(p_num, axis=0)
+    cs_d = np.cumsum(p_den, axis=0)
+    h_n = np.vstack([cs_n[2 * k], cs_n[2 * k + 1 :] - cs_n[: -(2 * k + 1)]])
+    h_d = np.vstack([cs_d[2 * k], cs_d[2 * k + 1 :] - cs_d[: -(2 * k + 1)]])
+    cs_n = np.cumsum(h_n, axis=1)
+    cs_d = np.cumsum(h_d, axis=1)
+    s_n = np.hstack([cs_n[:, 2 * k : 2 * k + 1], cs_n[:, 2 * k + 1 :] - cs_n[:, : -(2 * k + 1)]])
+    s_d = np.hstack([cs_d[:, 2 * k : 2 * k + 1], cs_d[:, 2 * k + 1 :] - cs_d[:, : -(2 * k + 1)]])
+    mean = s_n / np.maximum(s_d, 1e-6)
+    return np.where(mask, img - mean, 0.0)
+
+
 def exact_shift(a, b, mask=None):
     """Unbiased subpixel shift (dx, dy) such that b(x, y) approx a(x - dx, y - dy)."""
     h, w = a.shape
@@ -312,7 +332,12 @@ def cmd_mv(args):
                         b_raw = l_cur[y : y + T, x : x + T]
                         if a_raw[mm].std() < 0.008:
                             continue
-                        dx, dy, pk = exact_shift(a_raw, b_raw, mm)
+                        if key == 'skin':
+                            a_in = highpass_7x7(a_raw, mm)
+                            b_in = highpass_7x7(b_raw, mm)
+                            dx, dy, pk = exact_shift(a_in, b_in, mm)
+                        else:
+                            dx, dy, pk = exact_shift(a_raw, b_raw, mm)
                         if pk < 0.25:
                             continue
                         mag = np.hypot(dx, dy)

@@ -122,6 +122,7 @@ function Get-Det1HfPairCmd() {
            "#ItemSystem.GiveItem([[M4A1]],g_localActor.id,true);#g_localActor.actor:SelectItemByNameRemote([[M4A1]]);crymt_wait 3.0;" +
            "#g_localActor:SetAngles({x=0.04,y=0,z=0.35});crymt_wait 1.5;" +
            "crymt_capture 10;crymt_wait 2.5;" +
+           "crymt_capture 10;crymt_wait 2.5;" +
            "#g_localActor.inventory:Destroy();crymt_wait 0.6;" +
            "#ItemSystem.GiveItem([[AK74]],g_localActor.id,true);#g_localActor.actor:SelectItemByNameRemote([[AK74]]);crymt_wait 3.0;" +
            "#g_localActor:SetAngles({x=0.04,y=0,z=0.35});crymt_wait 1.5;" +
