@@ -30,29 +30,29 @@ static const float kOffsets[13] = {
 // Green softly follows red in the near zone to avoid olive halos on the lit side of shadows;
 // red tail remains warmer in shadow at 7.5 mm (100%) / 15 mm (200%).
 static const float3 kWeights[13] = {
-    float3(0.0110000f, 0.0007000f, 0.0001000f), // -1.00
-    float3(0.0210000f, 0.0033000f, 0.0009000f), // -0.75
-    float3(0.0360000f, 0.0120000f, 0.0040000f), // -0.54
-    float3(0.0560000f, 0.0340000f, 0.0150000f), // -0.37
-    float3(0.0840000f, 0.0760000f, 0.0460000f), // -0.23
-    float3(0.1120000f, 0.1340000f, 0.1240000f), // -0.11
-    float3(0.3600000f, 0.4800000f, 0.6200000f), //  0.00
-    float3(0.1120000f, 0.1340000f, 0.1240000f), // +0.11
-    float3(0.0840000f, 0.0760000f, 0.0460000f), // +0.23
-    float3(0.0560000f, 0.0340000f, 0.0150000f), // +0.37
-    float3(0.0360000f, 0.0120000f, 0.0040000f), // +0.54
-    float3(0.0210000f, 0.0033000f, 0.0009000f), // +0.75
-    float3(0.0110000f, 0.0007000f, 0.0001000f)  // +1.00
+    float3(0.0072187f, 0.0004308f, 0.0000579f), // -1.00
+    float3(0.0137813f, 0.0020308f, 0.0005211f), // -0.75
+    float3(0.0236250f, 0.0073846f, 0.0023158f), // -0.54
+    float3(0.0367500f, 0.0209231f, 0.0086842f), // -0.37
+    float3(0.0551250f, 0.0467692f, 0.0266316f), // -0.23
+    float3(0.0735000f, 0.0824615f, 0.0717894f), // -0.11
+    float3(0.5800000f, 0.6800000f, 0.7800000f), //  0.00
+    float3(0.0735000f, 0.0824615f, 0.0717894f), // +0.11
+    float3(0.0551250f, 0.0467692f, 0.0266316f), // +0.23
+    float3(0.0367500f, 0.0209231f, 0.0086842f), // +0.37
+    float3(0.0236250f, 0.0073846f, 0.0023158f), // +0.54
+    float3(0.0137813f, 0.0020308f, 0.0005211f), // +0.75
+    float3(0.0072187f, 0.0004308f, 0.0000579f)  // +1.00
 };
 
 // Hue-preserving symmetric sqrt(Albedo) factor (Jimenez et al. 2015):
 // prevents dark pores, stubble, and eyebrows from hitting per-channel floors that skew R:G:B toward green.
 float3 SafeHalfAlbedo(float3 albLin)
 {
-    const float3 a = sqrt(max(clamp(albLin, 0.0f, 4.0f), 0.0f));
+    const float3 a = pow(max(clamp(albLin, 0.0f, 4.0f), 1e-6f), 0.82f);
     const float peak = max(a.r, max(a.g, a.b));
-    const float scale = (peak < 0.025f) ? (0.025f / max(peak, 1e-4f)) : 1.0f;
-    return max(a * scale, float3(1e-3f, 1e-3f, 1e-3f));
+    const float scale = (peak < 0.003f) ? (0.003f / max(peak, 1e-5f)) : 1.0f;
+    return max(a * scale, float3(2e-4f, 2e-4f, 2e-4f));
 }
 
 bool HasFlag(uint bit)
@@ -157,8 +157,10 @@ void ssssHoriz(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 
     const float z0 = ReadDepthMeters(p, is1p0);
     const float projX = is1p0 ? WeaponProj.x : WorldProj.x;
-    const float radMeters = SsssParams.x * (0.45f + 0.55f * sssAmt0);
-    const float radPx = min(radMeters * (abs(projX) * 0.5f) * (float)Size.x / max(z0, 0.12f), SsssParams.y);
+    const float radScale1p = is1p0 ? 0.45f : 1.0f;
+    const float radMeters = SsssParams.x * radScale1p * (0.45f + 0.55f * sssAmt0);
+    const float maxRadPx = is1p0 ? (SsssParams.y * 0.55f) : SsssParams.y;
+    const float radPx = min(radMeters * (abs(projX) * 0.5f) * (float)Size.x / max(z0, 0.12f), maxRadPx);
     const float lodFade = smoothstep(0.25f, 0.90f, radPx) * saturate(SsssParams.w);
     if (lodFade <= 0.001f || sssAmt0 <= 0.001f)
     {
@@ -266,8 +268,10 @@ float4 ssssVertPS(VsOut IN) : SV_Target0
     const float sssAmt0 = saturate((enc - 0.05f) / 0.95f);
 
     const float projY = is1p0 ? WeaponProj.y : WorldProj.y;
-    const float radMeters = SsssParams.x * (0.45f + 0.55f * sssAmt0);
-    const float radPx = min(radMeters * (abs(projY) * 0.5f) * (float)Size.y / max(z0, 0.12f), SsssParams.y);
+    const float radScale1p = is1p0 ? 0.45f : 1.0f;
+    const float radMeters = SsssParams.x * radScale1p * (0.45f + 0.55f * sssAmt0);
+    const float maxRadPx = is1p0 ? (SsssParams.y * 0.55f) : SsssParams.y;
+    const float radPx = min(radMeters * (abs(projY) * 0.5f) * (float)Size.y / max(z0, 0.12f), maxRadPx);
     const float lodFade = smoothstep(0.25f, 0.90f, radPx) * saturate(SsssParams.w);
 
     const int2 maxP = int2(Size) - 1;
