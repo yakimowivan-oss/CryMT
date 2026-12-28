@@ -1012,7 +1012,8 @@ public:
             m_barriers.push_back(Transition(m_dlssMvec, D3D12_RESOURCE_STATE_COPY_SOURCE, kSrvState));
             if (seq && MvSequenceLevel() != 2)
             {
-                if (m_ombCopyFrame == m_frame && m_ombCopy.res)
+                const bool lite3 = MvSequenceLevel() == 3;
+                if (!lite3 && m_ombCopyFrame == m_frame && m_ombCopy.res)
                 {
                     Require(&m_ombCopy, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     FlushBarriers();
@@ -1030,17 +1031,31 @@ public:
                     FlushBarriers();
                     RecordDump(m_foliageSrv->info->res, named("foliage"), 4);
                 }
-                if (m_biasSrv && m_biasFrame == m_frame && m_biasSrv->info)
+                if (!lite3 && m_biasSrv && m_biasFrame == m_frame && m_biasSrv->info)
                 {
                     Require(m_biasSrv->info, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     FlushBarriers();
                     RecordDump(m_biasSrv->info->res, named("bias"), 9);
                 }
-                if (m_bendSrv && m_bendFrame == m_frame && m_bendSrv->info)
+                if (!lite3 && m_bendSrv && m_bendFrame == m_frame && m_bendSrv->info)
                 {
                     Require(m_bendSrv->info, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     FlushBarriers();
                     RecordDump(m_bendSrv->info->res, named("bend"), 3);
+                }
+                if (MvSeqExt() || lite3)
+                {
+                    if (depth && depth->res && depth->samples == 1)
+                        RecordDepthDump(depth, named("depth"));
+                    if (!lite3 && m_sss.res && m_sssFrame == m_frame)
+                    {
+                        const D3D12_RESOURCE_STATES prevSt = m_sss.state;
+                        Require(&m_sss, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        FlushBarriers();
+                        RecordDump(m_sss.res, named("sss"), 12);
+                        Require(&m_sss, prevSt);
+                        FlushBarriers();
+                    }
                 }
             }
         }
@@ -1170,7 +1185,7 @@ public:
                 m_list->CopyResource(t->res, m_dlssOut);
                 m_note.fixed++;
             }
-        if (dumpScene)
+        if (dumpScene && MvSequenceLevel() != 3)
         {
             char name[32];
             snprintf(name, sizeof(name), "mv%02d_out", m_seqDumpIndex);

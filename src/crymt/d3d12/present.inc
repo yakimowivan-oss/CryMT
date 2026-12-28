@@ -582,11 +582,16 @@ HRESULT Device::PresentFrame(IDXGISwapChain3* chain, ID3D12Resource* target, Tex
     if (g_capture.window < g_capture.starts.size() &&
         (g_capture.byFrame ? ::CryMTWorldFrame() : ProcessMilliseconds()) >= g_capture.starts[g_capture.window])
     {
-        D3D12_RESOURCE_DESC rd = backbuffer->Desc12();
+        const bool skipBb = (MvSequenceLevel() == 3) || (MvSeqExt() && (g_capture.done + 1 < g_capture.count));
+        ID3D12Resource* buffer = nullptr;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
-        UINT64 total = 0;
-        g.dev->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
-        ID3D12Resource* buffer = CreateBufferResource(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!skipBb)
+        {
+            D3D12_RESOURCE_DESC rd = backbuffer->Desc12();
+            UINT64 total = 0;
+            g.dev->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
+            buffer = CreateBufferResource(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         if (buffer)
         {
             Require(backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE);

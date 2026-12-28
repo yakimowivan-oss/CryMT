@@ -30,7 +30,168 @@
         int kind;
     };
     std::vector<PendingDump> m_dumps;
+    std::vector<ID3D12Resource*> m_dumpRbPool;
     std::string m_dumpTag;
+
+    static bool MvSeqExt()
+    {
+        static const bool on = [] {
+            wchar_t v[8] = {};
+            return GetEnvironmentVariableW(L"CRYMT_MVSEQ_EXT", v, 8) && _wtoi(v) != 0;
+        }();
+        return on;
+    }
+
+    ID3D12Resource* AcquireDumpRb(UINT64 total)
+    {
+        for (size_t i = 0; i < m_dumpRbPool.size(); i++)
+        {
+            if (m_dumpRbPool[i] && m_dumpRbPool[i]->GetDesc().Width >= total)
+            {
+                ID3D12Resource* rb = m_dumpRbPool[i];
+                m_dumpRbPool[i] = m_dumpRbPool.back();
+                m_dumpRbPool.pop_back();
+                return rb;
+            }
+        }
+        return CreateBufferResource(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+
+    void ReleaseDumpRb(ID3D12Resource* rb)
+    {
+        if (!rb)
+            return;
+        if (MvSequenceLevel() == 3 && m_dumpRbPool.size() < 96)
+            m_dumpRbPool.push_back(rb);
+        else
+            rb->Release();
+    }
+
+    ID3D12RootSignature* m_dumpDepthRoot = nullptr;
+    ID3D12PipelineState* m_dumpDepthPso = nullptr;
+    ID3D12Resource* m_dumpDepthTex = nullptr;
+    UINT m_dumpDepthW = 0, m_dumpDepthH = 0;
+    bool m_dumpDepthFailed = false;
+
+    bool RecordDepthDump(TextureCore* depth, const char* name)
+    {
+        if (!depth || !depth->res || m_dumpDepthFailed)
+            return false;
+        const UINT w = depth->width, h = depth->height;
+        if (!m_dumpDepthPso)
+        {
+            static const char kSrc[] =
+                "Texture2D<float> S : register(t0);\n"
+                "RWTexture2D<float> D : register(u0);\n"
+                "[numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID) {\n"
+                "  uint tw, th; D.GetDimensions(tw, th);\n"
+                "  if (id.x < tw && id.y < th) D[id.xy] = S.Load(int3(id.xy, 0));\n"
+                "}\n";
+            using CompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*, UINT, UINT, ID3DBlob**, ID3DBlob**);
+            HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+            auto compile = compiler ? reinterpret_cast<CompileFn>(CachedCompileProc(compiler)) : nullptr;
+            if (!compile || !g_serializeRoot)
+            {
+                m_dumpDepthFailed = true;
+                return false;
+            }
+            ID3DBlob *code = nullptr, *err = nullptr;
+            if (FAILED(compile(kSrc, strlen(kSrc), "CryMT_DumpDepth", nullptr, nullptr, "main", "cs_5_0", 1 << 15, 0, &code, &err)))
+            {
+                if (err) err->Release();
+                if (code) code->Release();
+                m_dumpDepthFailed = true;
+                return false;
+            }
+            D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+            ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+            ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1};
+            D3D12_ROOT_PARAMETER param{};
+            param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            param.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            param.DescriptorTable = {2, ranges};
+            D3D12_ROOT_SIGNATURE_DESC rsd{};
+            rsd.NumParameters = 1;
+            rsd.pParameters = &param;
+            ID3DBlob* rsBlob = nullptr;
+            HRESULT hr = g_serializeRoot(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &err);
+            if (SUCCEEDED(hr))
+                hr = g.dev->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), __uuidof(ID3D12RootSignature),
+                                                reinterpret_cast<void**>(&m_dumpDepthRoot));
+            if (SUCCEEDED(hr))
+            {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+                pd.pRootSignature = m_dumpDepthRoot;
+                pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+                hr = g.dev->CreateComputePipelineState(&pd, __uuidof(ID3D12PipelineState), reinterpret_cast<void**>(&m_dumpDepthPso));
+            }
+            if (rsBlob) rsBlob->Release();
+            if (err) err->Release();
+            code->Release();
+            if (FAILED(hr) || !m_dumpDepthPso)
+            {
+                m_dumpDepthFailed = true;
+                return false;
+            }
+        }
+        if (!m_dumpDepthTex || m_dumpDepthW != w || m_dumpDepthH != h)
+        {
+            if (m_dumpDepthTex)
+                DeferRelease(m_dumpDepthTex);
+            m_dumpDepthTex = nullptr;
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = w;
+            rd.Height = h;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1;
+            rd.Format = DXGI_FORMAT_R32_FLOAT;
+            rd.SampleDesc.Count = 1;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (FAILED(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                      __uuidof(ID3D12Resource), reinterpret_cast<void**>(&m_dumpDepthTex))))
+            {
+                m_dumpDepthTex = nullptr;
+                return false;
+            }
+            m_dumpDepthW = w;
+            m_dumpDepthH = h;
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+        while (!m_srvRing.TryAlloc(2, cpu, gpu))
+        {
+            Submit();
+            WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+            PollFence();
+            m_srvRing.Reclaim();
+        }
+        const D3D12_RESOURCE_STATES prevSt = depth->state;
+        Require(depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        FlushBarriers();
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DepthSrvFormat(depth->format);
+        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.Texture2D.MipLevels = 1;
+        g.dev->CreateShaderResourceView(depth->res, &sd, cpu);
+        g.dev->CreateUnorderedAccessView(m_dumpDepthTex, nullptr, nullptr, {cpu.ptr + g.srvInc});
+        m_list->SetComputeRootSignature(m_dumpDepthRoot);
+        m_list->SetPipelineState(m_dumpDepthPso);
+        m_list->SetComputeRootDescriptorTable(0, gpu);
+        m_list->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+        D3D12_RESOURCE_BARRIER b = Transition(m_dumpDepthTex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        m_list->ResourceBarrier(1, &b);
+        RecordDump(m_dumpDepthTex, name, 10);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        m_list->ResourceBarrier(1, &b);
+        Require(depth, prevSt);
+        FlushBarriers();
+        RestoreListState();
+        return true;
+    }
 
     // ---- Voxel snapshot (crymt_voxsnap <name>, measuring the grid's stability): right after a voxel update, levels
     // 0..kVoxGeomLevels-1 (the grid, the geometry stamps, the screen's "seen") read back; after the present's wait written
@@ -182,10 +343,11 @@
         const bool r16f = rd.Format == DXGI_FORMAT_R16_FLOAT;
         const bool r32f = rd.Format == DXGI_FORMAT_R32_FLOAT;
         const bool raw = kind == 11; // the texels as they are (GI v2's probe atlases)
+        const bool rawRgba8 = kind == 12 && rgba8; // 4-channel RGBA8 raw (e.g. NearSssOut)
         if (r16f && !raw)
             kind = 9; // one half per texel, raw (the DLSS bias mask)
         if (r32f && !raw)
-            kind = 10; // one float per texel, raw (the GI's distances)
+            kind = 10; // one float per texel, raw (the GI's distances or scene depth)
         if (rd.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && rd.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS && !rg && !r8 && !rgba8 && !r16f &&
             !r32f)
         {
@@ -194,13 +356,13 @@
         }
         if (rg && !raw)
             kind = 3; // motion vectors
-        if ((r8 || rgba8) && kind != 6 && !raw)
+        if ((r8 || rgba8) && kind != 6 && !raw && !rawRgba8)
             kind = r8 ? 4 : 5; // one channel (the screen-space shadows; the shadow mask's red: the sun)
         PendingDump d{nullptr, {}, name, kind};
         UINT64 total = 0;
         g.dev->GetCopyableFootprints(&rd, sub, 1, 0, &d.fp, nullptr, nullptr, &total);
         d.fp.Offset = 0;
-        d.rb = CreateBufferResource(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+        d.rb = AcquireDumpRb(total);
         if (!d.rb)
             return;
         D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
@@ -293,6 +455,24 @@
                 if (f)
                     fclose(f);
                 Log("capture: %s mean %.4f, over 0.5 %.2f%% (%ux%u)", d.name.c_str(), sum / 255.0 / (double(w) * h), 100.0 * over / (double(w) * h), w, h);
+                d.rb->Unmap(0, nullptr);
+                p = nullptr;
+            }
+            else if (d.kind == 12 && SUCCEEDED(d.rb->Map(0, nullptr, &p)) && p)
+            {
+                // Full 4-channel RGBA8 raw: <name>.rgba (width, height, then the rows).
+                const UINT w = d.fp.Footprint.Width, h = d.fp.Footprint.Height;
+                char path[MAX_PATH];
+                snprintf(path, sizeof(path), "%s%s_%s.rgba", CryMTCapture("").c_str(), m_dumpTag.c_str(), d.name.c_str());
+                FILE* f = nullptr;
+                if (fopen_s(&f, path, "wb") == 0 && f)
+                {
+                    fwrite(&w, 4, 1, f);
+                    fwrite(&h, 4, 1, f);
+                    for (UINT y = 0; y < h; y++)
+                        fwrite(static_cast<const uint8_t*>(p) + static_cast<size_t>(y) * d.fp.Footprint.RowPitch, 1, static_cast<size_t>(w) * 4, f);
+                    fclose(f);
+                }
                 d.rb->Unmap(0, nullptr);
                 p = nullptr;
             }
@@ -411,13 +591,16 @@
                     // raw only (the motion blur target of a motion vector sequence)
                 }
                 else if (d.kind == 0)
-                    ppm("", [&](UINT x, UINT y, uint8_t* o) {
-                        for (int c = 0; c < 3; c++)
-                        {
-                            const float v = at(x, y, c);
-                            o[c] = v == v ? byte(1.0f - std::exp(-v)) : 255;
-                        }
-                    });
+                {
+                    if (!MvSeqExt() && MvSequenceLevel() != 3)
+                        ppm("", [&](UINT x, UINT y, uint8_t* o) {
+                            for (int c = 0; c < 3; c++)
+                            {
+                                const float v = at(x, y, c);
+                                o[c] = v == v ? byte(1.0f - std::exp(-v)) : 255;
+                            }
+                        });
+                }
                 else
                     ppm("_occ", [&](UINT x, UINT y, uint8_t* o) {
                         const float a = at(x, y, 3);
@@ -448,7 +631,7 @@
                 }
                 d.rb->Unmap(0, nullptr);
             }
-            d.rb->Release();
+            ReleaseDumpRb(d.rb);
         }
         if (!m_dumps.empty())
             Log("capture: %zu dumps written (%s)", m_dumps.size(), m_dumpTag.c_str());
