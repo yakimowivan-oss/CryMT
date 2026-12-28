@@ -1800,7 +1800,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     }
     EnvView envSub[2] = {};
     EnvView envAll;
-    const bool allowEnvAll = (!m_ps->refractive || (m_ps->isGlass && EnvEngineOn())) && !m_ps->noEnv;
+    const bool allowEnvAll = ((!m_ps->refractive || (m_ps->isGlass && EnvEngineOn())) && !m_ps->noEnv) || m_ps->isSkin;
     if (s == kPS && m_ps && (m_ps->wetLayer || useTruePbrHdrCube || ((!g_giControl.active || g_giControl.envAll) && allowEnvAll)))
     {
         if (useTruePbrHdrCube)

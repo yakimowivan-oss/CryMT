@@ -71,6 +71,7 @@ const char* const kEnvAll = R"(#if D3D10
 #if !%TEMP_TERRAIN
 #ifndef CRYMT_IS_FROZEN
 #ifndef CRYMT_IS_ICE
+#ifndef CRYMT_IS_SKIN
   // CryMT: an environment reflection where the material has none (CryMT_EnvSampler; black without CRYMT_ENVMAP).
   if (pPass.nReflectionMapping == 0 && pPass.nQuality != QUALITY_LOW)
   {
@@ -88,6 +89,7 @@ const char* const kEnvAll = R"(#if D3D10
     pPass.cEnvironment = crymtCube * (0.04 + 0.96 * crymtF) * 0.35;
     pPass.nReflectionMapping = 3;
   }
+#endif
 #endif
 #endif
 #endif
@@ -1456,11 +1458,16 @@ half CryMT_SkinSunTrans(float3 posFromEye)
         float t10 = max(curM - d10 * lightFar, 0.0);
         float t01 = max(curM - d01 * lightFar, 0.0);
         float t11 = max(curM - d11 * lightFar, 0.0);
-        float v00 = (d00 >= 0.9999) ? 0.0 : (smoothstep(0.0018, 0.0045, t00) * exp(-max(t00 - 0.0035, 0.0) * 90.0) * (1.0 - smoothstep(0.013, 0.025, t00)));
-        float v10 = (d10 >= 0.9999) ? 0.0 : (smoothstep(0.0018, 0.0045, t10) * exp(-max(t10 - 0.0035, 0.0) * 90.0) * (1.0 - smoothstep(0.013, 0.025, t10)));
-        float v01 = (d01 >= 0.9999) ? 0.0 : (smoothstep(0.0018, 0.0045, t01) * exp(-max(t01 - 0.0035, 0.0) * 90.0) * (1.0 - smoothstep(0.013, 0.025, t01)));
-        float v11 = (d11 >= 0.9999) ? 0.0 : (smoothstep(0.0018, 0.0045, t11) * exp(-max(t11 - 0.0035, 0.0) * 90.0) * (1.0 - smoothstep(0.013, 0.025, t11)));
-        res = (half)lerp(lerp(v00, v10, fr.x), lerp(v01, v11, fr.x), fr.y);
+        float v00 = exp(-t00 * 42.0) * (1.0 - smoothstep(0.022, 0.042, t00));
+        float v10 = exp(-t10 * 42.0) * (1.0 - smoothstep(0.022, 0.042, t10));
+        float v01 = exp(-t01 * 42.0) * (1.0 - smoothstep(0.022, 0.042, t01));
+        float v11 = exp(-t11 * 42.0) * (1.0 - smoothstep(0.022, 0.042, t11));
+        float w00 = (1.0 - fr.x) * (1.0 - fr.y) * (d00 < 0.9999 ? 1.0 : 0.0);
+        float w10 = fr.x * (1.0 - fr.y) * (d10 < 0.9999 ? 1.0 : 0.0);
+        float w01 = (1.0 - fr.x) * fr.y * (d01 < 0.9999 ? 1.0 : 0.0);
+        float w11 = fr.x * fr.y * (d11 < 0.9999 ? 1.0 : 0.0);
+        float wSum = w00 + w10 + w01 + w11;
+        res = (wSum > 1e-4) ? (half)((v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11) / wSum) : (half)(-1.0);
         break;
       }
     }
@@ -3776,6 +3783,17 @@ half CryMT_GGX_DV(half NoH, half NoV, half NoL, half r)
   return (half)min(D * V, 1024.0);
 }
 
+// Beckmann NDF for Kelemen-Szirmay-Kalos skin specular (d'Eon, GPU Gems 3 Ch. 14).
+float CryMT_SkinBeckmannD(float NoH, float m)
+{
+  if (NoH <= 1e-3)
+    return 0.0;
+  float nh2 = NoH * NoH;
+  float m2 = max(m * m, 1e-4);
+  float ex = (nh2 - 1.0) / max(nh2 * m2, 1e-5);
+  return (ex > -80.0) ? (exp(ex) / max(3.14159265 * m2 * nh2 * nh2, 1e-5)) : 0.0;
+}
+
 // Schlick Fresnel with micro-occlusion f90 (Lagarde 2014).
 half3 CryMT_SchlickF90(half3 F0, half VoH)
 {
@@ -4310,15 +4328,24 @@ const char* const kPbrRoughness = R"(
   else if (pPass.crymtLightPbr.w > 1.5)
   {
     pPass.crymtPbr = CryMT_PbrRA(pPass.IN.baseTC.xy);
-    float crymtSkinBaseR = clamp(sqrt(sqrt(2.0 / (max((float)pPass.fSpecPow, 1.0) + 2.0))), 0.34, 0.78);
-    float crymtSkinOil = saturate(dot((float3)pPass.cGlossMap.xyz, float3(0.3333, 0.3333, 0.3333)) * 2.2);
+    float crymtGlossLum = dot((float3)pPass.cGlossMap.xyz, float3(0.3333, 0.3333, 0.3333));
+    float crymtGlossT = saturate(crymtGlossLum * 1.6);
+    float crymtGlossCurve = (crymtGlossT > 1e-4) ? pow(crymtGlossT, 1.35) : 0.0;
     float crymtSkinR = (pPass.crymtPbr.z > 0.5)
-      ? clamp((float)pPass.crymtPbr.x, 0.24, 0.92)
-      : clamp(lerp(max(crymtSkinBaseR, 0.66), min(crymtSkinBaseR, 0.40), crymtSkinOil), 0.34, 0.76);
+      ? clamp((float)pPass.crymtPbr.x, 0.42, 0.90)
+      : lerp(0.76, 0.52, crymtGlossCurve);
     float crymtSkinInvSb = (pPass.crymtPbr.z > 0.5)
       ? (1.0 / clamp(CryMT_PbrStockBrightness(pPass.IN.baseTC.xy), 0.1, 1.0))
       : 2.0;
     pPass.crymtTruePbr.xy = half2(crymtSkinR, crymtSkinInvSb);
+    float crymtSkPbrAo = lerp(1.0, (float)pPass.crymtPbr.y, (float)pPass.crymtPbr.z);
+#if %_RT_NEAREST
+    float crymtSkCav = lerp(1.0, crymtSkPbrAo, 0.60);
+#else
+    float crymtSkLocGtao = (float)CryMT_LocalGtao(pPass.IN.screenProj);
+    float crymtSkCav = crymtSkPbrAo * lerp(1.0, crymtSkLocGtao, 0.45);
+#endif
+    pPass.crymtSkinCurv = (half)crymtSkCav;
   }
 #endif
 )";
@@ -7871,7 +7898,8 @@ std::wstring InstallGi()
                               "        {\n"
                               "          half crymtLocalGtao = CryMT_LocalGtao(pPass.IN.screenProj);\n"
                               "#if %_RT_NEAREST\n"
-                              "          half crymt1pGtao = lerp(1.0, max(crymtLocalGtao, 0.18), 0.75);\n"
+                              "          half crymt1pGtaoW = (crymtIsSkin > 0.5 && pPass.crymtLightPbr.x > 0.5) ? 0.25 : 0.75;\n"
+                              "          half crymt1pGtao = lerp(1.0, max(crymtLocalGtao, 0.18), crymt1pGtaoW);\n"
                               "          if (crymtMsMode == 2)\n"
                               "          {\n"
                               "            half crymtGiOpen = saturate(1.0 - CryMT_GIShare(CryMT_GI(pPass.IN.screenProj).w));\n"
@@ -7901,7 +7929,7 @@ std::wstring InstallGi()
                               "        if (nType == LT_DIRECTIONAL)\n"
                               "        {\n"
                               "          half crySunT = CryMT_SkinSunTrans(pPass.IN.vView.xyz);\n"
-                              "          pPass.crymtLightPbr.z = (crySunT >= 0.0) ? (crySunT * saturate(1.0 - fOcclShadow * 0.85)) : 0.0;\n"
+                              "          pPass.crymtLightPbr.z = (crySunT >= 0.0) ? crySunT : fOcclShadow;\n"
                               "        }\n"
                               "        else\n"
                               "        {\n"
@@ -8100,11 +8128,7 @@ std::wstring InstallGi()
                                           "  if (pPass.crymtLightPbr.w > 1.5 && pPass.crymtLightPbr.x > 0.5)\n"
                                           "  {\n"
                                           "    float skPbrAo = lerp(1.0, (float)pPass.crymtPbr.y, (float)pPass.crymtPbr.z);\n"
-                                          "    float skCavOcc = skPbrAo;\n"
-                                          "#if %_RT_AMBIENT\n"
-                                          "    float skLocGtao = (float)CryMT_LocalGtao(pPass.IN.screenProj);\n"
-                                          "    skCavOcc = skPbrAo * lerp(1.0, skLocGtao, 0.45);\n"
-                                          "#endif\n"
+                                          "    float skCavOcc = saturate((float)pPass.crymtSkinCurv);\n"
                                           "    float3 skMatDif = (pPass.nQuality != QUALITY_LOW) ? (float3)MatDifColor.xyz : float3(1.0, 1.0, 1.0);\n"
                                           "    float3 skDiffuseG = max(((float3)pPass.cAmbientAcc.xyz * skCavOcc + (float3)pPass.cDiffuseAcc.xyz) * (float3)pPass.cDiffuseMap.xyz * skMatDif, 0.0);\n"
                                           "    float3 skDiffLin = pow(skDiffuseG, 2.2);\n"
@@ -8140,7 +8164,7 @@ std::wstring InstallGi()
                     Replace(frag, "    pPass.cAmbientAcc.xyz += ((1.f-vAO.z)*8.f); // positive fill lights\n  }\n#endif",
                             "    pPass.cAmbientAcc.xyz += ((1.f-vAO.z)*8.f); // positive fill lights\n  }\n#endif\n#endif") &&
                     Replace(frag, "    pPass.cAOMapVal = vAO.x*vAO.y*vAO.w;",
-                            "  #if %GRASS\n    pPass.cAOMapVal = vAO.x * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: grass keeps the engine's SSAO\n  #elif %LEAVES\n    pPass.cAOMapVal = CryMT_LeavesSSAOMix(pPass.IN.screenProj, vAO.x) * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: leaves by the panel's mode\n  #elif %_RT_NEAREST\n    pPass.cAOMapVal = vAO.x * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: keep engine SSAO on 1P weapon/hands\n  #else\n    pPass.cAOMapVal = CryMT_GISSAOMix(pPass.IN.screenProj, vAO.x) * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI\n  #endif") &&
+                            "  #if %GRASS\n    pPass.cAOMapVal = vAO.x * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: grass keeps the engine's SSAO\n  #elif %LEAVES\n    pPass.cAOMapVal = CryMT_LeavesSSAOMix(pPass.IN.screenProj, vAO.x) * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: leaves by the panel's mode\n  #elif %_RT_NEAREST\n    #ifdef CRYMT_IS_SKIN\n      half crymt1pTao = (pPass.crymtLightPbr.x > 0.5) ? 1.0 : CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y);\n      pPass.cAOMapVal = vAO.x * crymt1pTao * vAO.w;\n    #else\n      pPass.cAOMapVal = vAO.x * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI: keep engine SSAO on 1P weapon/hands\n    #endif\n  #else\n    pPass.cAOMapVal = CryMT_GISSAOMix(pPass.IN.screenProj, vAO.x) * CryMT_GITerrainAOMix(pPass.IN.screenProj, vAO.y) * vAO.w; // CryMT GI\n  #endif") &&
                     Replace(terrain, "AmbientOp.xyz * IN.Color.a * (vAO.x * vAO.y * vAO.w)); // ambient",
                             "CryMT_GIAmbient(AmbientOp.xyz * CryMT_GIBakedMix(IN.screenProj, IN.Color.a, 16), IN.screenProj) * "
                             "(CryMT_GISSAOMix(IN.screenProj, vAO.x) * CryMT_GITerrainAOMix(IN.screenProj, vAO.y) * vAO.w)); // ambient (CryMT GI)") &&
@@ -8950,7 +8974,7 @@ std::wstring InstallGi()
                     Replace(skin, "#include \"CommonZPass.cfi\"\n", std::string("#include \"CommonZPass.cfi\"\n") + kSkinZPass) &&
                     (!pbrLight ||
                      (Replace(skin, "void frag_unify_parameters( inout fragPass pPass )\n",
-                              "#define CRYMT_IS_SKIN 1\n"
+                              std::string("#define CRYMT_IS_SKIN 1\n") + kEnvSamplerDecl + kGiCoreDecl + kEnvBoxDecl + kPbrLite +
                               "#if D3D10\n"
                               "Texture2D CryMT_SkinLutTex : register(t21);\n"
                               "#endif\n\n"
@@ -8974,6 +8998,30 @@ std::wstring InstallGi()
                               "  pPass.crymtSkinSssTex = pPass.pCustom.cSubsurfaceMap.xyz;\n"
                               "  // Apply sub-surface multiplier\n") &&
                       Replace(skin,
+                              "  pPass.pCustom.cSubsurfaceMap.xyz *= pPass.pCustom.fSubsurfaceMultiplier;  \n",
+                              "  pPass.pCustom.cSubsurfaceMap.xyz *= pPass.pCustom.fSubsurfaceMultiplier;  \n"
+                              "#if D3D10\n"
+                              "  if (CryMT_SkinPbrOn())\n"
+                              "  {\n"
+                              "    float3 skDiffSafe = max((float3)pPass.cDiffuseMap.xyz, float3(1e-4, 1e-4, 1e-4));\n"
+                              "    half skSssMulSafe = min(max(pPass.pCustom.fSubsurfaceMultiplier, 0.0), 2.0);\n"
+                              "    half3 skDermalFloor = (half3)(pow(skDiffSafe, 1.25) * float3(0.32, 0.13, 0.08)) * skSssMulSafe;\n"
+                              "    pPass.pCustom.cSubsurfaceMap.xyz = max(pPass.pCustom.cSubsurfaceMap.xyz, skDermalFloor);\n"
+                              "  }\n"
+                              "#endif\n") &&
+                      Replace(skin,
+                              "    // Pre-computed rim term\n",
+                              "#if D3D10\n"
+                              "    if (CryMT_SkinPbrOn())\n"
+                              "    {\n"
+                              "      float3 skRimDir = CryMT_BoxDir(CryMT_EnvSampler, pPass.vReflVec.xyz, pPass.IN.vView.xyz);\n"
+                              "      half4 skLiveEnv = texCUBElod(CryMT_EnvSampler, float4(skRimDir, 5.0));\n"
+                              "      if (skLiveEnv.a > 0.5 || dot(skLiveEnv.rgb, half3(1.0, 1.0, 1.0)) > 1e-4)\n"
+                              "        cReflectMap.xyz = skLiveEnv.rgb;\n"
+                              "    }\n"
+                              "#endif\n"
+                              "    // Pre-computed rim term\n") &&
+                      Replace(skin,
                               "  // Subsurface scattering aproximation (just simple wrapped diffuse shading)    \n"
                               "  half fWrappedNdotL = saturate( (pLight.fNdotL*0.5 + 0.5)  );\n"
                               "  \n"
@@ -8989,43 +9037,76 @@ std::wstring InstallGi()
                               "#if D3D10\n"
                               "  if (pPass.crymtLightPbr.x > 0.5)\n"
                               "  {\n"
-                              "    // CryMT HumanSkin 2007+ direct specular: physical Dual-Lobe GGX + Smith G + achromatic Schlick Fresnel (0 in shadow).\n"
+                              "    // CryMT HumanSkin 2007+ direct specular: Dual-Lobe Kelemen-Beckmann + dry Peach-Fuzz + live cRim (0 in shadow/collar).\n"
                               "    float skSb = 1.0 / max((float)pPass.crymtTruePbr.y, 1e-3);\n"
                               "    float skFall = pow(saturate((float)pLight.fFallOff), 2.2);\n"
                               "    float3 skSpecLight_lin = pow(max((float3)pLight.cSpecular.xyz * (float3)pLight.cFilter * skSb, 0.0), 2.2);\n"
-                              "    half skR1 = pPass.crymtTruePbr.x;\n"
-                              "    half skR2 = clamp(skR1 * 0.50, 0.26, 0.44);\n"
-                              "    half skNoV = max(saturate(pPass.fNdotE), 1e-4);\n"
-                              "    half skNoL = pLight.fNdotL;\n"
-                              "    half skVoH = saturate(dot(pPass.vView.xyz, vHalf.xyz));\n"
-                              "    half skDvDual = 0.82 * CryMT_GGX_DV(fNdotH, skNoV, skNoL, skR1) + 0.18 * CryMT_GGX_DV(fNdotH, skNoV, skNoL, skR2);\n"
-                              "    float skF0 = 0.028;\n"
-                              "    float skF90 = 0.38;\n"
-                              "    float skFc = 1.0 - (float)skVoH;\n"
+                              "    float3 skDiffLight_lin = pow(max((float3)pLight.cDiffuse.xyz * (float3)pLight.cFilter * skSb, 0.0), 2.2);\n"
+                              "    float skR1 = (float)pPass.crymtTruePbr.x;\n"
+                              "    float skR2 = clamp(skR1 * 0.62, 0.36, 0.55);\n"
+                              "    float skNoV = max(saturate((float)pPass.fNdotE), 1e-4);\n"
+                              "    float3 skNgRaw = (float3)pPass.mTangentToWS[2];\n"
+                              "    float skNgLen2 = dot(skNgRaw, skNgRaw);\n"
+                              "    // Do NOT flip skNg by vNormal sign: mTangentToWS[2] is the true vertex normal!\n"
+                              "    float3 skNg = (skNgLen2 > 1e-6) ? (skNgRaw * rsqrt(skNgLen2)) : (float3)pPass.vNormal.xyz;\n"
+                              "    float skNoL_geom = smoothstep(0.02, 0.18, dot(skNg, (float3)pLight.vLight.xyz));\n"
+                              "    float skNoL_sharp = saturate(dot((float3)pPass.vNormal.xyz, (float3)pLight.vLight.xyz));\n"
+                              "    float skNoL_spec = skNoL_sharp * skNoL_geom;\n"
+                              "    float skNoH = saturate((float)fNdotH);\n"
+                              "    float skVoH = saturate(dot((float3)pPass.vView.xyz, (float3)vHalf.xyz));\n"
+                              "    float skCav = saturate((float)pPass.crymtSkinCurv);\n"
+                              "    float skCav2 = skCav * skCav;\n"
+                              "    float skRawSh = saturate((float)pLight.fOcclShadow);\n"
+                              "    float skSpecSh = smoothstep(0.22, 0.80, skRawSh) * skRawSh;\n"
+                              "    // Dual-Lobe Kelemen-Beckmann (dry frontal pores, no 1024 silhouette explosion)\n"
+                              "    float skD = 0.92 * CryMT_SkinBeckmannD(skNoH, skR1) + 0.08 * CryMT_SkinBeckmannD(skNoH, skR2);\n"
+                              "    float skF0 = 0.022;\n"
+                              "    float skOmR = 1.0 - skR1;\n"
+                              "    float skF90 = lerp(0.08, 0.28, skOmR * skOmR);\n"
+                              "    float skFc = 1.0 - skVoH;\n"
                               "    float skFc2 = skFc * skFc;\n"
-                              "    float skFres = skF0 + (skF90 - skF0) * (skFc2 * skFc2 * skFc);\n"
+                              "    float skFc5 = skFc2 * skFc2 * skFc;\n"
+                              "    float skFres = skF0 + (skF90 - skF0) * skFc5 * skCav2;\n"
+                              "    float skKelemen = skD * skFres / max(4.0 * skVoH * skVoH, 0.12);\n"
                               "    float skGlossLum = dot((float3)pPass.cGlossMap.xyz, float3(0.3333, 0.3333, 0.3333));\n"
                               "    float skMatSpecLum = (pPass.nQuality != QUALITY_LOW) ? dot((float3)MatSpecColor.xyz, float3(0.3333, 0.3333, 0.3333)) : 0.22;\n"
                               "    float skSpecMask = (pPass.crymtPbr.z > 0.5)\n"
-                              "      ? (clamp(skGlossLum / 0.192, 0.35, 1.80) * clamp((float)pPass.pCustom.fSpecularMultiplier / 0.28, 0.55, 1.50))\n"
-                              "      : clamp(skGlossLum * (skMatSpecLum / 0.21) * ((float)pPass.pCustom.fSpecularMultiplier / 0.38) * 2.2, 0.0, 1.75);\n"
-                              "    half skSh = saturate(pLight.fOcclShadow);\n"
-                              "    float3 skSpec_lin = skSpecLight_lin * ((float)skDvDual * skFres * skSpecMask * (float)skNoL * 3.14159265 * (float)skSh * skFall);\n"
-                              "    float3 skRimG = max((float3)(cRim * cK) * skGlossLum * skMatSpecLum, 0.0);\n"
-                              "    skSpec_lin += pow(skRimG, 2.2) * 0.35;\n"
+                              "      ? min(clamp(skGlossLum / 0.192, 0.35, 0.95) * clamp((float)pPass.pCustom.fSpecularMultiplier / 0.30, 0.55, 0.95), 0.88)\n"
+                              "      : clamp(smoothstep(0.0, 0.04, skGlossLum) * (0.22 + 0.78 * saturate(skGlossLum * 1.45)) *\n"
+                              "              clamp(skMatSpecLum / 0.24, 0.50, 1.25) * clamp((float)pPass.pCustom.fSpecularMultiplier / 0.38, 0.45, 1.20) * 0.82, 0.0, 0.80);\n"
+                              "    float3 skSpec_lin = skSpecLight_lin * (skKelemen * skSpecMask * skNoL_spec * 3.14159265 * skSpecSh * skFall);\n"
+                              "    // Dry Peach-Fuzz / Velvet Sheen strictly on lit contour (0 head-on, 0 in shadow/collar)\n"
+                              "    float skOmV = 1.0 - skNoV;\n"
+                              "    float skFuzzView = skOmV * skOmV;\n"
+                              "    skFuzzView *= skFuzzView;\n"
+                              "    float skVdotML = saturate(dot((float3)pPass.vView.xyz, -(float3)pLight.vLight.xyz));\n"
+                              "    float skFuzzFwd = lerp(0.65, 1.35, skVdotML * skVdotML);\n"
+                              "    float3 skFuzzTint = lerp(float3(1.0, 1.0, 1.0), max(pow(saturate((float3)pPass.cDiffuseMap.xyz), 2.2), float3(0.18, 0.14, 0.11)), 0.18);\n"
+                              "    skSpec_lin += skDiffLight_lin * skFuzzTint * (0.11 * skFuzzView * skFuzzFwd * skNoL_spec * skSpecSh * skCav2 * skFall);\n"
+                              "    // Lit-only live cubemap cRim (0 in shadow/airplane interior without direct light)\n"
+                              "    float skRimPow = max((float)RimPow, 0.5);\n"
+                              "    float3 skRimClamp = min(max((float3)pPass.pCustom.cRim, 0.0), 2.5);\n"
+                              "    float3 skRimBaseG = skRimClamp * pow(max(skNoH, 1e-4), skRimPow) * max((float3)pLight.cDiffuse.xyz * (float3)pLight.cFilter, 0.0);\n"
+                              "    skSpec_lin += pow(skRimBaseG, 2.2) * (skNoL_spec * skSpecSh * skCav2 * skFall * 0.18);\n"
+                              "    // Backlighting translucency (ears / nose / fingers against sun, 0 under cap visor on flat forehead)\n"
                               "    if (pPass.crymtLightPbr.y > 0.001)\n"
                               "    {\n"
-                              "      half3 skTransN = pPass.bDiffuseBump ? normalize(pPass.vNormalDiffuse.xyz) : pPass.vNormal.xyz;\n"
-                              "      half3 transH = normalize(pLight.vLight.xyz + skTransN * 0.25);\n"
-                              "      half backLit = pow(saturate(dot(pPass.vView.xyz, -transH)), 4.0);\n"
-                              "      half backMask = saturate((-0.05 - cryRawNdotL) / 0.45);\n"
-                              "      half3 sssRaw = saturate(pPass.crymtSkinSssTex);\n"
-                              "      half pinkClean = lerp(0.45, 1.0, saturate((sssRaw.r - max(sssRaw.g, sssRaw.b)) * 2.5));\n"
-                              "      half edgeThin = 1.0 - 0.80 * smoothstep(0.50, 0.88, saturate(pPass.fNdotE));\n"
-                              "      half rawSss = saturate(pPass.pCustom.fSubsurfaceMultiplier * 0.5);\n"
-                              "      half3 sssBack = sssRaw * (rawSss * pinkClean * edgeThin);\n"
-                              "      half transShadow = pPass.crymtLightPbr.z;\n"
-                              "      cDiffuse.xyz += pLight.cDiffuse.xyz * (sssBack * (backLit * backMask * transShadow * pPass.crymtLightPbr.y * 1.15));\n"
+                              "      float3 skTransN = pPass.bDiffuseBump ? normalize((float3)pPass.vNormalDiffuse.xyz) : (float3)pPass.vNormal.xyz;\n"
+                              "      float3 transH = normalize((float3)pLight.vLight.xyz + skTransN * 0.25);\n"
+                              "      float vDotTrans = saturate(dot((float3)pPass.vView.xyz, -transH));\n"
+                              "      float backLit = 0.72 * pow(max(vDotTrans, 1e-4), 3.2) + 0.28 * skVdotML;\n"
+                              "      float backMask = saturate((0.12 - (float)cryRawNdotL) / 0.55);\n"
+                              "      float3 sssRaw = saturate((float3)pPass.crymtSkinSssTex);\n"
+                              "      float thinChroma = saturate((sssRaw.r - max(sssRaw.g, sssRaw.b) * 1.12) * 3.2);\n"
+                              "      float thinW = (thinChroma * thinChroma) * smoothstep(0.24, 0.34, sssRaw.r);\n"
+                              "      float thinMask = lerp(0.12 * skRawSh, 1.0, thinW);\n"
+                              "      float rawSss = clamp((float)pPass.pCustom.fSubsurfaceMultiplier, 0.0, 1.5);\n"
+                              "      float3 sssRuby = float3(sssRaw.r, sssRaw.r * 0.22 + sssRaw.g * 0.18, sssRaw.r * 0.07 + sssRaw.b * 0.10);\n"
+                              "      float3 skMatDifComp = (pPass.nQuality != QUALITY_LOW) ? max((float3)MatDifColor.xyz, float3(0.25, 0.25, 0.25)) : float3(1.0, 1.0, 1.0);\n"
+                              "      float3 skAlbComp = 1.0 / (skMatDifComp * max(sqrt(max((float3)pPass.cDiffuseMap.xyz, float3(0.08, 0.06, 0.05))), float3(0.22, 0.22, 0.22)));\n"
+                              "      float transVis = saturate((float)pPass.crymtLightPbr.z) * thinMask;\n"
+                              "      float3 transAdd = (float3)pLight.cDiffuse.xyz * sssRuby * skAlbComp * (rawSss * backLit * backMask * transVis * (float)pPass.crymtLightPbr.y * 2.8);\n"
+                              "      cDiffuse.xyz += (half3)min(transAdd, 16.0);\n"
                               "    }\n"
                               "    pPass.cDiffuseAcc.xyz += cDiffuse.xyz * cK;\n"
                               "    pPass.cSpecularAcc.xyz += (half3)min(skSpec_lin, 16384.0);\n"
