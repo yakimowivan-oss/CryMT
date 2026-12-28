@@ -199,11 +199,11 @@ try {
             $na = $modeInfo.noAnim
             # Use the level's existing Skin_MW4_T1_AR (114.8, 129.5) with explicit looping standing idle animation
             # (root strictly stationary, camera fixed 2.5m in front with c_shakeMult=0 and e_wind=0).
-            $cmd = "crymt_waitlevel;ai_SystemUpdate 0;ai_IgnorePlayer 1;e_particles 0;r_MotionBlur 0;c_shakeMult 0;e_wind 0;e_vegetation_bending 0;e_vegetation_wind 0;crymt_gictl panel 0;" +
+            $cmd = "crymt_gictl stream 0;crymt_waitlevel;ai_SystemUpdate 0;ai_IgnorePlayer 1;e_particles 0;r_MotionBlur 0;c_shakeMult 0;e_wind 0;e_vegetation_bending 0;e_vegetation_wind 0;crymt_gictl panel 0;" +
                    "e_time_of_day 10.50;cl_fov 45;#g_localActor:EnablePhysics(false);#g_localActor.inventory:Destroy();" +
                    "goto 114.80 127.00 0.05;#g_gameRules.game:MovePlayer(g_localActor.id,{x=114.80,y=127.00,z=0.05},{x=0.0,y=0,z=0.0});#g_localActor:SetAngles({x=0.0,y=0,z=0.0});" +
                    "crymt_wait 1.4;#local e=System.GetEntityByName([[Skin_MW4_T1_AR]]) if e then e:SetAngles({x=0,y=0,z=3.14159}) e:StartAnimation(0,[[combat_idle_rifle_01]],0,0.0,1.0,true) end;" +
-                   "ca_NoAnim $na;crymt_wait 0.4;crymt_gictl stream 1;crymt_capture 16;crymt_wait 1.2;crymt_gictl stream 0;ca_NoAnim 0;crymt_wait 0.2;quit"
+                   "ca_NoAnim $na;crymt_wait 0.4;crymt_gictl stream 1;crymt_capture 16;crymt_wait 2.5;crymt_gictl stream 0;ca_NoAnim 0;crymt_wait 0.2;quit"
             $res = Run-Step $tag $cmd @{ CRYMT_CAPTURE_STREAM_AO = '1' } 240 '60'
             $aoRaw = Join-Path $play "${tag}_aostream.raw"
             if ($res.KeyTag) {
@@ -240,7 +240,7 @@ try {
     if (Want 'trail') {
         # Spawn concrete_wall_simple_16m_high.cgf at (110, 110, 0) facing -Y, camera at (110, 106.2, 0.2),
         # move occluder (Skin_Vanilla_NK) across x=107.8 -> 112.2 at y=109.55 (0.45m in front of wall).
-        $wallSetup = "crymt_waitlevel;ai_SystemUpdate 0;ai_IgnorePlayer 1;e_particles 0;r_MotionBlur 0;c_shakeMult 0;e_wind 0;e_vegetation_bending 0;e_vegetation_wind 0;crymt_gictl panel 0;" +
+        $wallSetup = "crymt_gictl stream 0;crymt_waitlevel;ai_SystemUpdate 0;ai_IgnorePlayer 1;e_particles 0;r_MotionBlur 0;c_shakeMult 0;e_wind 0;e_vegetation_bending 0;e_vegetation_wind 0;crymt_gictl panel 0;" +
                      "e_time_of_day 12.00;cl_fov 60;#g_localActor:EnablePhysics(false);#g_localActor.inventory:Destroy();" +
                      "#local w=System.SpawnEntity({class=[[BasicEntity]],position={x=110.0,y=110.0,z=0.0},name=[[TP_Wall]]}) if w then w:LoadObject(0,[[objects/library/architecture/village/wall/concrete_wall_simple_16m_high.cgf]]) w:SetAngles({x=0,y=0,z=0}) end;" +
                      "#local occ=System.GetEntityByName([[Skin_Vanilla_NK]]) if occ then occ:SetPos({x=107.5,y=109.55,z=0.0}) occ:SetAngles({x=0,y=0,z=3.14159}) end;" +
@@ -258,7 +258,7 @@ try {
         $sweepCmd = $wallSetup +
                     "crymt_wait 1.5;" +
                     "#tp_i=0 tp_occ=System.GetEntityByName([[Skin_Vanilla_NK]]) function tp_move() tp_i=tp_i+1 if tp_occ then tp_occ:SetPos({x=107.8+tp_i*0.14,y=109.55,z=0.0}) end if tp_i<40 then Script.SetTimer(1,tp_move) end end;" +
-                    "crymt_gictl stream 1;#tp_move();crymt_capture 32;crymt_wait 1.2;crymt_gictl stream 0;crymt_wait 0.2;quit"
+                    "crymt_gictl stream 1;#tp_move();crymt_capture 32;crymt_wait 3.5;crymt_gictl stream 0;crymt_wait 0.5;quit"
 
         $resH = Run-Step $tagHist $sweepCmd @{ CRYMT_CAPTURE_STREAM_AO = '1'; CRYMT_GI_STARTTIME = '12.00'; CRYMT_GI_GTAOHISTORY = '1' } 240 '60'
         $resI = Run-Step $tagInst $sweepCmd @{ CRYMT_CAPTURE_STREAM_AO = '1'; CRYMT_GI_STARTTIME = '12.00'; CRYMT_GI_GTAOHISTORY = '0' } 240 '60'
