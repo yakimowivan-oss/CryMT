@@ -255,7 +255,7 @@
         }
         m_reflDraws++;
         m_reflScene = m_rtv[0]->info;
-        if (m_matSsrTriedFrame == m_frame) // after the main pass: the first-person weapon and hands (their late pass)
+        if (m_matSsrTriedFrame == m_frame || m_vfogTriedFrame == m_frame) // after the main pass: the first-person weapon and hands (their late pass)
         {
             m_reflLateFrame = m_frame;
             m_stats.reflLateDraws++;

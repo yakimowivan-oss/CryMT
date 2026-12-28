@@ -651,15 +651,37 @@ ID3D12PipelineState* Device::Pso(bool indexed)
     if (numRtv >= 5 && k.rtv[1] == DXGI_FORMAT_UNKNOWN && k.rtv[2] == DXGI_FORMAT_UNKNOWN &&
         k.rtv[3] == DXGI_FORMAT_R16G16B16A16_FLOAT && k.rtv[4] == DXGI_FORMAT_R16G16B16A16_FLOAT)
     {
-        // The materials' reflection targets (BindReflTargets): written as they are; the empty slots between never.
+        // The materials' reflection targets (BindReflTargets): written as they are; for additive multi-light HumanSkin
+        // passes (ONE + ONE on RT0), accumulate extra-light linear specular in RT3 and mask RT4 to keep base-pass albedo.
         const D3D12_RENDER_TARGET_BLEND_DESC first = r.blend.RenderTarget[0];
+        const bool skinAdd = m_ps && m_ps->isSkin && first.BlendEnable &&
+                             first.BlendOp == D3D12_BLEND_OP_ADD && first.DestBlend == D3D12_BLEND_ONE;
         r.blend.IndependentBlendEnable = TRUE;
         for (int i = 1; i < 8; i++)
         {
             r.blend.RenderTarget[i] = first;
-            r.blend.RenderTarget[i].BlendEnable = FALSE;
             r.blend.RenderTarget[i].LogicOpEnable = FALSE;
-            r.blend.RenderTarget[i].RenderTargetWriteMask = i == 3 || i == 4 ? D3D12_COLOR_WRITE_ENABLE_ALL : 0;
+            if (skinAdd && i == 3)
+            {
+                r.blend.RenderTarget[i].BlendEnable = TRUE;
+                r.blend.RenderTarget[i].SrcBlend = first.SrcBlend;
+                r.blend.RenderTarget[i].DestBlend = D3D12_BLEND_ONE;
+                r.blend.RenderTarget[i].BlendOp = D3D12_BLEND_OP_ADD;
+                r.blend.RenderTarget[i].SrcBlendAlpha = D3D12_BLEND_ONE;
+                r.blend.RenderTarget[i].DestBlendAlpha = D3D12_BLEND_ONE;
+                r.blend.RenderTarget[i].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                r.blend.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            }
+            else if (skinAdd && i == 4)
+            {
+                r.blend.RenderTarget[i].BlendEnable = FALSE;
+                r.blend.RenderTarget[i].RenderTargetWriteMask = 0;
+            }
+            else
+            {
+                r.blend.RenderTarget[i].BlendEnable = FALSE;
+                r.blend.RenderTarget[i].RenderTargetWriteMask = (i == 3 || i == 4) ? D3D12_COLOR_WRITE_ENABLE_ALL : 0;
+            }
         }
     }
     r.sampleMask = m_sampleMask;
@@ -927,6 +949,12 @@ bool Device::ApplyOnce(bool indexed)
         static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_reflH)
     {
         m_matSsrTriedFrame = m_frame;
+        if (SkinSsssActive() && m_reflRtv[0] && m_reflRtv[1])
+        {
+            PassName("CryMT Skin SSSS");
+            RunSkinSsss(false, nullptr, nullptr, nullptr, {}, {}, m_reflRtv[0]->cpu, m_reflRtv[1]->cpu, nullptr, {}, MatSsrMode() > 0);
+            PassNameEnd();
+        }
         if (MatSsrMode() > 0)
         {
             if (!m_opticSeen1P)
@@ -1148,7 +1176,11 @@ bool Device::ApplyOnce(bool indexed)
                 RunOptic1pLighting();
                 PassNameEnd();
             }
-            const bool want1pRefl = m_ps && m_ps->reflOut && MatSsrMode() > 0 && (m_ps->wetLayer || !isBlended);
+            const bool isSkinAdd = isBlended && m_ps && m_ps->isSkin &&
+                                   m_blend->d12.RenderTarget[0].BlendOp == D3D12_BLEND_OP_ADD &&
+                                   m_blend->d12.RenderTarget[0].DestBlend == D3D12_BLEND_ONE;
+            const bool want1pRefl = m_ps && m_ps->reflOut && (MatSsrMode() > 0 || SkinSsssActive()) &&
+                                    (m_ps->wetLayer || !isBlended || isSkinAdd);
             if (want1pRefl)
                 ClearOptic1pReflIfNeeded(opticRt);
             if (m_optic1pColor.res && m_optic1pDepth.res)
@@ -1195,12 +1227,16 @@ bool Device::ApplyOnce(bool indexed)
     // The particles' layer for the water's SSR (SV_Target2) beside the bias mask.
     if (wantOpticOm != 1 && wantOpticOm != 4 && wantOpticOm != 3 && m_ps && m_ps->particleLayer && m_biasRtv && m_rtv[1] == m_biasRtv && !m_rtv[2])
         BindParticleLayer();
-    // The materials' reflection targets (their SSR, SV_Target3 and 4) beside the scene's colour, for opaque draws;
-    // any other draw: off again.
+    // The materials' reflection targets (their SSR, SV_Target3 and 4) beside the scene's colour, for opaque draws and
+    // additive multi-light HumanSkin passes; any other draw: off again.
+    const bool isWorldBlended = m_blend && m_blend->d12.RenderTarget[0].BlendEnable;
+    const bool isWorldSkinAdd = isWorldBlended && m_ps && m_ps->isSkin &&
+                                m_blend->d12.RenderTarget[0].BlendOp == D3D12_BLEND_OP_ADD &&
+                                m_blend->d12.RenderTarget[0].DestBlend == D3D12_BLEND_ONE;
     if (wantOpticOm != 1 && wantOpticOm != 4 && wantOpticOm != 3 && m_ps && m_ps->reflOut && !m_engineCubePass && m_rtv[0] && !m_rtv[1] && !m_rtv[2] && m_rtv[0]->format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
         m_rtv[0]->samples == 1 && m_foliageW && static_cast<const TextureCore*>(m_rtv[0]->info)->width == m_foliageW &&
-        static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH && (m_ps->wetLayer || !(m_blend && m_blend->d12.RenderTarget[0].BlendEnable)) &&
-        MatSsrMode() > 0)
+        static_cast<const TextureCore*>(m_rtv[0]->info)->height == m_foliageH && (m_ps->wetLayer || !isWorldBlended || isWorldSkinAdd) &&
+        (MatSsrMode() > 0 || SkinSsssActive()))
         BindReflTargets();
     else if (wantOpticOm == 1 || wantOpticOm == 4 || wantOpticOm == 3)
     {
@@ -1211,12 +1247,22 @@ bool Device::ApplyOnce(bool indexed)
         // The materials drawn after the main pass (the first-person weapon and hands, the wet layer): their own pass
         // once they are done, at the first other draw into the same scene target.
         if (m_reflLateFrame == m_frame && m_matSsrLateFrame != m_frame && m_rtv[0] && m_rtv[0]->info == m_reflScene &&
-            !m_engineCubePass && MatSsrMode() > 0)
+            !m_engineCubePass && (MatSsrMode() > 0 || SkinSsssActive()))
         {
             m_matSsrLateFrame = m_frame;
-            PassName("CryMT materials SSR (late)");
-            RunMatSsr(false, true); // the targets hold only what was drawn after the main pass (cleared there)
-            PassNameEnd();
+            if (SkinSsssActive() && m_reflRtv[0] && m_reflRtv[1])
+            {
+                TextureCore* hwTex = (m_dsv && m_dsv->info && !m_dsv->info->buffer) ? static_cast<TextureCore*>(m_dsv->info) : m_sssHwTex;
+                PassName("CryMT Skin SSSS (late)");
+                RunSkinSsss(true, nullptr, nullptr, nullptr, {}, {}, m_reflRtv[0]->cpu, m_reflRtv[1]->cpu, hwTex, {}, MatSsrMode() > 0);
+                PassNameEnd();
+            }
+            if (MatSsrMode() > 0)
+            {
+                PassName("CryMT materials SSR (late)");
+                RunMatSsr(false, true); // the targets hold only what was drawn after the main pass (cleared there)
+                PassNameEnd();
+            }
         }
         UnbindReflTargets();
     }

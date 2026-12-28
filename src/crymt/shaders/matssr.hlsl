@@ -291,6 +291,12 @@ float HiZConfidence(float3 hit, float2 uv, float nearZ, float3 r)
 // k and the roughness of a pixel; + 2 marks a physical .pbr material (legacy), + 4 marks True PBR v2 (linear HDR).
 float4 LoadK(int3 p, out bool physical, out bool truePbr)
 {
+    if (reflDir.Load(p).w < -0.01)
+    {
+        physical = false;
+        truePbr = false;
+        return 0;
+    }
     float4 kr = reflK.Load(p);
     truePbr = kr.a > 3.5;
     physical = kr.a > 1.5;

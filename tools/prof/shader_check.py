@@ -42,6 +42,9 @@ ALL = {
     'kMatSsrShader ': (['trace', 'resolve', 'temporal', 'voxSpec'], 'cs_5_0'),
     'kSsrBlurShader': (['downFirst', 'downNext', 'copyScene'], 'cs_5_0'),
     'kSsmsShader': (['prefilter', 'down', 'up', 'composite'], 'cs_5_0'),
+    'kSkinSsssShader': (['ssssHoriz'], 'cs_5_0'),
+    'kSkinSsssShader ': (['ssssVs'], 'vs_5_0'),
+    'kSkinSsssShader  ': (['ssssVertPS', 'ssssClearPS'], 'ps_5_0'),
     'kTaaShader': (['main', 'sharpen'], 'cs_5_0'),
 }
 

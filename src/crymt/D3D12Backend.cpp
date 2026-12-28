@@ -435,6 +435,11 @@ const char* const kSsmsShader =
 #include "shaders/ssms.hlsl"
     ;
 
+// 2-pass Separable Screen-Space SSS for HumanSkin (Device::RunSkinSsss, d3d12/skin_ssss.inc).
+const char* const kSkinSsssShader =
+#include "shaders/skin_ssss.hlsl"
+    ;
+
 // FSR's depth input copied into R32F (Device::RunFsr, d3d12/fsr.inc).
 const char* const kFsrDepthShader =
 #include "shaders/fsr.hlsl"
@@ -677,6 +682,7 @@ public:
 #include "d3d12/sss.inc"
 #include "d3d12/hiz.inc"
 #include "d3d12/matssr.inc"
+#include "d3d12/skin_ssss.inc"
 #include "d3d12/smaa.inc"
 #include "d3d12/fsr.inc"
 #include "d3d12/taa.inc"
@@ -789,13 +795,34 @@ public:
 
     void SceneDone(const DlssSceneInfo* info)
     {
+        if (m_matSsrTriedFrame != m_frame && m_reflFrame == m_frame && !m_engineCubePass && m_rtv[0] &&
+            m_rtv[0]->info == m_reflScene && SkinSsssActive() && m_reflRtv[0] && m_reflRtv[1])
+        {
+            m_matSsrTriedFrame = m_frame;
+            PassName("CryMT Skin SSSS (SceneDone)");
+            RunSkinSsss(false, nullptr, nullptr, nullptr, {}, {}, m_reflRtv[0]->cpu, m_reflRtv[1]->cpu, nullptr, {}, MatSsrMode() > 0);
+            PassNameEnd();
+            static const FLOAT kZero[4] = {};
+            ClearRenderTargetView(m_reflRtv[0], kZero);
+            ClearRenderTargetView(m_reflRtv[1], kZero);
+        }
         if (m_reflLateFrame == m_frame && m_matSsrLateFrame != m_frame && m_rtv[0] && m_rtv[0]->info == m_reflScene &&
-            !m_engineCubePass && MatSsrMode() > 0)
+            !m_engineCubePass && (MatSsrMode() > 0 || SkinSsssActive()))
         {
             m_matSsrLateFrame = m_frame;
-            PassName("CryMT materials SSR (late)");
-            RunMatSsr(false, true);
-            PassNameEnd();
+            if (SkinSsssActive() && m_reflRtv[0] && m_reflRtv[1])
+            {
+                TextureCore* hwTex = (m_dsv && m_dsv->info && !m_dsv->info->buffer) ? static_cast<TextureCore*>(m_dsv->info) : m_sssHwTex;
+                PassName("CryMT Skin SSSS (late)");
+                RunSkinSsss(true, nullptr, nullptr, nullptr, {}, {}, m_reflRtv[0]->cpu, m_reflRtv[1]->cpu, hwTex, {}, MatSsrMode() > 0);
+                PassNameEnd();
+            }
+            if (MatSsrMode() > 0)
+            {
+                PassName("CryMT materials SSR (late)");
+                RunMatSsr(false, true);
+                PassNameEnd();
+            }
         }
         const UINT expectW = info && info->sceneVp[2] > 0 ? static_cast<UINT>(info->sceneVp[2]) : m_sceneExpectW;
         const UINT expectH = info && info->sceneVp[3] > 0 ? static_cast<UINT>(info->sceneVp[3]) : m_sceneExpectH;
@@ -1480,6 +1507,15 @@ private:
     float m_sssPrevView[16] = {}, m_sssPrevProj[16] = {}, m_sssPrevCamPos[4] = {};
     bool m_sssHavePrev = false;
     ID3D12RootSignature* m_nearSssRoot = nullptr;
+    // 2-pass Separable Screen-Space SSS (d3d12/skin_ssss.inc).
+    ID3D12RootSignature* m_skinSsssRoot = nullptr;
+    ID3D12PipelineState* m_skinSsssHorizPso = nullptr;
+    ID3D12PipelineState* m_skinSsssVertPso = nullptr;
+    ID3D12PipelineState* m_skinSsssClearPso = nullptr;
+    DXGI_FORMAT m_skinSsssVertFmt = DXGI_FORMAT_UNKNOWN;
+    bool m_skinSsssFailed = false;
+    TextureCore m_skinSsssPing{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_skinSsssPingSrv{}, m_skinSsssPingUav{};
     ID3D12PipelineState* m_nearTracePso = nullptr;
     ID3D12PipelineState* m_nearTempPso = nullptr;
     ID3D12PipelineState* m_nearAtrousPso = nullptr;
@@ -2266,13 +2302,25 @@ private:
         m_opticCompositesFrame++;
         m_stats.optic1pComposites++;
         if (m_optic1pReflHasDrawsFrame == m_frame && m_optic1pReflAppliedFrame != m_frame &&
-            MatSsrMode() > 0 && m_optic1pRefl[0].res && m_optic1pRefl[1].res &&
+            (MatSsrMode() > 0 || SkinSsssActive()) && m_optic1pRefl[0].res && m_optic1pRefl[1].res &&
             m_optic1pReflSrv[0].ptr && m_optic1pReflSrv[1].ptr)
         {
             m_optic1pReflAppliedFrame = m_frame;
-            PassName("CryMT Optic1P MatSSR");
-            RunMatSsr(true, true, targetRtv, &m_optic1pRefl[0], &m_optic1pRefl[1], m_optic1pReflSrv[0], m_optic1pReflSrv[1]);
-            PassNameEnd();
+            if (SkinSsssActive())
+            {
+                PassName("CryMT Optic1P Skin SSSS");
+                RunSkinSsss(true, targetRtv, &m_optic1pRefl[0], &m_optic1pRefl[1],
+                            m_optic1pReflSrv[0], m_optic1pReflSrv[1],
+                            m_optic1pReflRtv[0], m_optic1pReflRtv[1],
+                            &m_optic1pDepth, m_optic1pDepthSrv, MatSsrMode() > 0);
+                PassNameEnd();
+            }
+            if (MatSsrMode() > 0)
+            {
+                PassName("CryMT Optic1P MatSSR");
+                RunMatSsr(true, true, targetRtv, &m_optic1pRefl[0], &m_optic1pRefl[1], m_optic1pReflSrv[0], m_optic1pReflSrv[1]);
+                PassNameEnd();
+            }
         }
         return true;
     }
@@ -3221,6 +3269,11 @@ public:
         relObj(m_nearTempPso);
         relObj(m_nearAtrousPso);
         relObj(m_nearSssRoot);
+        relObj(m_skinSsssPing.res);
+        relObj(m_skinSsssHorizPso);
+        relObj(m_skinSsssVertPso);
+        relObj(m_skinSsssClearPso);
+        relObj(m_skinSsssRoot);
         for (int i = 0; i < 3; i++)
             relObj(m_eyeRoofRb[i]);
         relObj(m_wpnDofTex.res);

@@ -81,6 +81,7 @@
         bool pbrLightFresnel = true;       // CRYMT_PBR_LIGHTFRESNEL=0: ... the view's Fresnel on Illum's lights (not per light)
         bool truePbr = true;               // CRYMT_TRUEPBR=0: True PBR v2 for .pbr materials off (legacy PBR-lite)
         bool skinPbr = true;               // CRYMT_SKINPBR=0: HumanSkin Pre-Integrated SSS + Dual-Lobe GGX off (stock skin)
+        int skinSsss = 100;                // CRYMT_SKIN_SSSS: HumanSkin 2-pass Separable Screen-Space SSS radius/strength, percent (0..200; 0 off)
         int envShape = 100;                // CRYMT_PBR_ENV_STRENGTH: ... the environment BRDF's strength, percent (0 25 50 75 100)
         int suitEnv = 0;                   // CRYMT_SUIT_ENV (4 8 16 32): the nanosuit's reflection strength, as a level 0..3 (x4 .. x32);
                                            // default x8 (the user, 2026-11-18)
@@ -307,6 +308,8 @@
             v.pbrLightFresnel = !(GetEnvironmentVariableW(L"CRYMT_PBR_LIGHTFRESNEL", text, 32) && wcscmp(text, L"0") == 0);
             v.truePbr = !(GetEnvironmentVariableW(L"CRYMT_TRUEPBR", text, 32) && wcscmp(text, L"0") == 0);
             v.skinPbr = !(GetEnvironmentVariableW(L"CRYMT_SKINPBR", text, 32) && wcscmp(text, L"0") == 0);
+            if (GetEnvironmentVariableW(L"CRYMT_SKIN_SSSS", text, 32))
+                v.skinSsss = std::min(std::max(_wtoi(text), 0), 200);
             if (GetEnvironmentVariableW(L"CRYMT_PBR_ENV_STRENGTH", text, 32))
                 v.envShape = std::min(std::max(_wtoi(text), 0), 100);
             if (GetEnvironmentVariableW(L"CRYMT_SUIT_ENV", text, 32))
@@ -571,6 +574,7 @@
         g.pbrLightFresnel = g_giControl.pbrLightFresnel >= 0 ? g_giControl.pbrLightFresnel != 0 : b.pbrLightFresnel;
         g.truePbr = g_giControl.truePbr >= 0 ? g_giControl.truePbr != 0 : b.truePbr;
         g.skinPbr = g_giControl.skinPbr >= 0 ? g_giControl.skinPbr != 0 : b.skinPbr;
+        g.skinSsss = g_giControl.skinSsss >= 0 ? std::min(std::max(g_giControl.skinSsss.load(), 0), 200) : b.skinSsss;
         g.envShape = g_giControl.envShape >= 0 ? g_giControl.envShape.load() : b.envShape;
         g.suitEnv = g_giControl.suitEnv >= 0 ? std::min(g_giControl.suitEnv.load(), 3) : b.suitEnv;
         g.gtaoFull = g_giControl.gtaoFull >= 0 ? g_giControl.gtaoFull != 0 : b.gtaoFull;
