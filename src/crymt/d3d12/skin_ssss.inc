@@ -272,9 +272,10 @@
         putF(10, m_sssWeaponProj[2]);
         putF(11, m_sssWeaponProj[3]);
         const float ssssScale = std::min(std::max(Gi().skinSsss, 0), 200) / 100.0f;
-        putF(12, 0.0055f * ssssScale);                          // world scatter radius in meters (5.5 mm at 100%)
-        putF(13, 14.0f * (static_cast<float>(h) / 1440.0f));    // max pixel radius cap (prevents 1P blowup)
-        putF(14, 0.0045f);                                      // bilateral depth rejection falloff (4.5 mm)
+        const float maxPx1440 = 18.0f + 12.0f * std::min(std::max(ssssScale - 1.0f, 0.0f), 1.0f);
+        putF(12, 0.016f * ssssScale);                                 // world scatter radius in meters (16 mm at 100%, 32 mm at 200%)
+        putF(13, maxPx1440 * (static_cast<float>(h) / 1440.0f));      // max pixel radius cap (18 px <=100%, up to 30 px at 200% on 1440p)
+        putF(14, 0.018f);                                             // slope-compensated bilateral depth falloff (18 mm)
         putF(15, ssssScale);
 
         // Pass H (CS): read scene + COLOR3 + COLOR4 + depth + foliage -> write m_skinSsssPing.
@@ -333,6 +334,6 @@
             Log("skin SSSS: pass %s at frame %llu (%ux%u, lin=%d fol=%d hw=%d clear=%d, rad=%.1fmm)",
                 nearestOnly ? "1P" : "world", static_cast<unsigned long long>(m_frame), w, h,
                 hasLin ? 1 : 0, hasFol ? 1 : 0, hasHw ? 1 : 0, clearSkinRefl ? 1 : 0,
-                ssssScale * 5.5f);
+                ssssScale * 16.0f);
         }
     }

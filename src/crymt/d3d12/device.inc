@@ -1692,7 +1692,7 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     if (s == kPS && !st.srvDirty && st.truePbrHdrBound)
     {
         const bool stillValid = m_ps && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) && paramsBound &&
-                                (m_ps->isSkin ? Gi().skinPbr
+                                (m_ps->isSkin ? false
                                               : ((!m_ps->refractive || m_ps->isGlass) && !m_ps->noEnv && Gi().truePbr && m_paramsTruePbr));
         if (!stillValid)
         {
@@ -1778,9 +1778,9 @@ void Device::ApplyStage(Stage s, uint32_t cbMask, UINT srvEnd, UINT samplerEnd)
     }
     else
         pbrView = nullptr;
-    const bool useSkinHdrCube = s == kPS && m_ps && m_ps->isSkin &&
-                                Gi().skinPbr && EnvEngineOn() && m_hdrPrefCubeReady && !isBoundOutput(&m_hdrPrefCube) &&
-                                paramsBound;
+    // HumanSkin 2007+ keeps each material's authored environment texture (e.g. beach_blur.dds) for cRim only;
+    // never replace it with the linear HDR IBL cubemap.
+    const bool useSkinHdrCube = false;
     const bool useTruePbrHdrCube = s == kPS && (st.srvDirty
         ? (useSkinHdrCube ||
            ((pbrView != nullptr) && m_ps && !m_ps->isSkin && (!m_ps->refractive || m_ps->isGlass) && !m_ps->noEnv &&

@@ -22,24 +22,26 @@ cbuffer SkinSsssC : register(b0)
     float4 SsssParams;  // x = radiusMeters, y = maxRadiusPx, z = depthFalloffMeters, w = strength (0..2)
 };
 
-static const float kOffsets[11] = {
-    -1.00f, -0.72f, -0.48f, -0.28f, -0.12f, 0.00f, 0.12f, 0.28f, 0.48f, 0.72f, 1.00f
+static const float kOffsets[13] = {
+    -1.00f, -0.75f, -0.54f, -0.37f, -0.23f, -0.11f, 0.00f, 0.11f, 0.23f, 0.37f, 0.54f, 0.75f, 1.00f
 };
 
-// Normalized epidermal-spike + dermal-tail 11-tap separable skin diffusion weights (exact unit sum per channel).
-// 1D center = (0.425, 0.646, 0.779) -> 2D center = (0.180, 0.417, 0.607) preserves crisp pores while scattering 5.5 mm terminators.
-static const float3 kWeights[11] = {
-    float3(0.0051300f, 0.0000036f, 0.0000000f), // -1.00
-    float3(0.0373087f, 0.0009786f, 0.0000004f), // -0.72
-    float3(0.0714143f, 0.0162245f, 0.0005590f), // -0.48
-    float3(0.0898972f, 0.0638221f, 0.0220926f), // -0.28
-    float3(0.0838272f, 0.0961531f, 0.0879335f), // -0.12
-    float3(0.4248452f, 0.6456362f, 0.7788290f), // +0.00
-    float3(0.0838272f, 0.0961531f, 0.0879335f), // +0.12
-    float3(0.0898972f, 0.0638221f, 0.0220926f), // +0.28
-    float3(0.0714143f, 0.0162245f, 0.0005590f), // +0.48
-    float3(0.0373087f, 0.0009786f, 0.0000004f), // +0.72
-    float3(0.0051300f, 0.0000036f, 0.0000000f)  // +1.00
+// Normalized 13-tap 2-component separable skin diffusion weights (exact unit sum per channel).
+// 1D center = (0.320, 0.520, 0.680) preserves sharp pores/wrinkles on single-normal heads while scattering 16..32 mm dermal tails.
+static const float3 kWeights[13] = {
+    float3(0.0110000f, 0.0002000f, 0.0000000f), // -1.00
+    float3(0.0250000f, 0.0011000f, 0.0001000f), // -0.75
+    float3(0.0450000f, 0.0072000f, 0.0008000f), // -0.54
+    float3(0.0660000f, 0.0285000f, 0.0061000f), // -0.37
+    float3(0.0890000f, 0.0710000f, 0.0330000f), // -0.23
+    float3(0.1040000f, 0.1320000f, 0.1200000f), // -0.11
+    float3(0.3200000f, 0.5200000f, 0.6800000f), //  0.00
+    float3(0.1040000f, 0.1320000f, 0.1200000f), // +0.11
+    float3(0.0890000f, 0.0710000f, 0.0330000f), // +0.23
+    float3(0.0660000f, 0.0285000f, 0.0061000f), // +0.37
+    float3(0.0450000f, 0.0072000f, 0.0008000f), // +0.54
+    float3(0.0250000f, 0.0011000f, 0.0001000f), // +0.75
+    float3(0.0110000f, 0.0002000f, 0.0000000f)  // +1.00
 };
 
 static const float3 kAlbFloor = float3(0.035f, 0.030f, 0.025f);
@@ -146,39 +148,82 @@ void ssssHoriz(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 
     const float z0 = ReadDepthMeters(p, is1p0);
     const float projX = is1p0 ? WeaponProj.x : WorldProj.x;
-    const float radMeters = SsssParams.x * (0.35f + 0.65f * sssAmt0);
+    const float radMeters = SsssParams.x * (0.45f + 0.55f * sssAmt0);
     const float radPx = min(radMeters * (abs(projX) * 0.5f) * (float)Size.x / max(z0, 0.12f), SsssParams.y);
-    const float lodFade = smoothstep(0.35f, 1.10f, radPx);
+    const float lodFade = smoothstep(0.25f, 0.90f, radPx) * saturate(SsssParams.w);
     if (lodFade <= 0.001f || sssAmt0 <= 0.001f)
     {
         PingOut[p] = 0;
         return;
     }
 
-    const float3 irrad0 = ReadIrrad(p, alb0.rgb);
-    float3 acc = kWeights[5] * irrad0;
-    float3 wSum = kWeights[5];
-    const float invFalloff = 1.0f / max(SsssParams.z, 1e-4f);
     const int2 maxP = int2(Size) - 1;
+    const float pxSizeM = z0 / max(abs(projX) * 0.5f * (float)Size.x, 1.0f);
+    const float maxSlope = 4.0f * pxSizeM;
+    float4 albM, albP;
+    bool is1pM, is1pP;
+    float sssM, sssP;
+    const int2 pM = clamp(p + int2(-1, 0), int2(0, 0), maxP);
+    const int2 pP = clamp(p + int2(1, 0), int2(0, 0), maxP);
+    const bool okM = (pM.x != p.x) && IsSkinPixel(pM, albM, is1pM, sssM) && (is1pM == is1p0);
+    const bool okP = (pP.x != p.x) && IsSkinPixel(pP, albP, is1pP, sssP) && (is1pP == is1p0);
+    const float zM = okM ? ReadDepthMeters(pM, is1pM) : z0;
+    const float zP = okP ? ReadDepthMeters(pP, is1pP) : z0;
+    const bool validM = okM && (abs(zM - z0) < 0.025f);
+    const bool validP = okP && (abs(zP - z0) < 0.025f);
+    float slopeX = 0.0f;
+    if (validM && validP)
+        slopeX = clamp(0.5f * (zP - zM), -maxSlope, maxSlope);
+    else if (validP)
+        slopeX = clamp(zP - z0, -maxSlope, maxSlope);
+    else if (validM)
+        slopeX = clamp(z0 - zM, -maxSlope, maxSlope);
 
-    [unroll] for (int k = 0; k < 11; k++)
+    const float3 irrad0 = ReadIrrad(p, alb0.rgb);
+    float3 acc = kWeights[6] * irrad0;
+    float3 wSum = kWeights[6];
+    const float invFalloff = 1.0f / max(SsssParams.z, 1e-4f);
+
+    [unroll] for (int k = 0; k < 13; k++)
     {
-        if (k == 5)
+        if (k == 6)
             continue;
-        const int2 q = clamp(int2(round((float2)p + float2(kOffsets[k] * radPx, 0.0f))), int2(0, 0), maxP);
-        float4 albQ;
-        bool is1pQ;
-        float sssQ;
-        if (!IsSkinPixel(q, albQ, is1pQ, sssQ) || is1pQ != is1p0)
-            continue;
-        const float zQ = ReadDepthMeters(q, is1pQ);
-        const float wb = exp(-abs(zQ - z0) * invFalloff);
-        const float3 w = kWeights[k] * wb;
-        acc += w * ReadIrrad(q, albQ.rgb);
-        wSum += w;
+        const float coord = clamp((float)p.x + kOffsets[k] * radPx, 0.0f, (float)maxP.x);
+        const int x0 = (int)floor(coord);
+        const int x1 = min(x0 + 1, maxP.x);
+        const float fx = coord - (float)x0;
+        const float tw[2] = { 1.0f - fx, fx };
+        const int xs[2] = { x0, x1 };
+
+        [unroll] for (int j = 0; j < 2; j++)
+        {
+            if (tw[j] <= 1e-4f)
+                continue;
+            const int2 q = int2(xs[j], p.y);
+            if (q.x == p.x)
+            {
+                const float3 w = kWeights[k] * tw[j];
+                acc += w * irrad0;
+                wSum += w;
+                continue;
+            }
+            float4 albQ;
+            bool is1pQ;
+            float sssQ;
+            if (!IsSkinPixel(q, albQ, is1pQ, sssQ) || is1pQ != is1p0)
+                continue;
+            const float zQ = ReadDepthMeters(q, is1pQ);
+            const float expectedZ = z0 + slopeX * (float)(q.x - p.x);
+            const float planeErr = max(abs(zQ - expectedZ) - 0.002f, 0.0f);
+            const float absDiff = abs(zQ - z0);
+            const float wb = exp(-planeErr * invFalloff) * (1.0f - smoothstep(0.030f, 0.055f, absDiff));
+            const float3 w = kWeights[k] * (tw[j] * wb);
+            acc += w * ReadIrrad(q, albQ.rgb);
+            wSum += w;
+        }
     }
 
-    const float3 irradFilt = acc + max(1.0f - wSum, 0.0f) * irrad0;
+    const float3 irradFilt = acc / max(wSum, float3(1e-4f, 1e-4f, 1e-4f));
     const float3 irradH = lerp(irrad0, irradFilt, lodFade);
     PingOut[p] = float4(irradH, is1p0 ? -z0 : z0);
 }
@@ -212,30 +257,69 @@ float4 ssssVertPS(VsOut IN) : SV_Target0
     const float sssAmt0 = saturate((enc - 0.05f) / 0.95f);
 
     const float projY = is1p0 ? WeaponProj.y : WorldProj.y;
-    const float radMeters = SsssParams.x * (0.35f + 0.65f * sssAmt0);
+    const float radMeters = SsssParams.x * (0.45f + 0.55f * sssAmt0);
     const float radPx = min(radMeters * (abs(projY) * 0.5f) * (float)Size.y / max(z0, 0.12f), SsssParams.y);
-    const float lodFade = smoothstep(0.35f, 1.10f, radPx);
+    const float lodFade = smoothstep(0.25f, 0.90f, radPx) * saturate(SsssParams.w);
 
-    float3 acc = kWeights[5] * irrad0;
-    float3 wSum = kWeights[5];
-    const float invFalloff = 1.0f / max(SsssParams.z, 1e-4f);
     const int2 maxP = int2(Size) - 1;
+    const float pxSizeM = z0 / max(abs(projY) * 0.5f * (float)Size.y, 1.0f);
+    const float maxSlope = 4.0f * pxSizeM;
+    const int2 pM = clamp(p + int2(0, -1), int2(0, 0), maxP);
+    const int2 pP = clamp(p + int2(0, 1), int2(0, 0), maxP);
+    const float4 pingM = (pM.y != p.y) ? PingTex.Load(int3(pM, 0)) : float4(0, 0, 0, 0);
+    const float4 pingP = (pP.y != p.y) ? PingTex.Load(int3(pP, 0)) : float4(0, 0, 0, 0);
+    const bool validM = (pingM.a != 0.0f) && ((pingM.a < 0.0f) == is1p0) && (abs(abs(pingM.a) - z0) < 0.025f);
+    const bool validP = (pingP.a != 0.0f) && ((pingP.a < 0.0f) == is1p0) && (abs(abs(pingP.a) - z0) < 0.025f);
+    float slopeY = 0.0f;
+    if (validM && validP)
+        slopeY = clamp(0.5f * (abs(pingP.a) - abs(pingM.a)), -maxSlope, maxSlope);
+    else if (validP)
+        slopeY = clamp(abs(pingP.a) - z0, -maxSlope, maxSlope);
+    else if (validM)
+        slopeY = clamp(z0 - abs(pingM.a), -maxSlope, maxSlope);
 
-    [unroll] for (int k = 0; k < 11; k++)
+    float3 acc = kWeights[6] * irrad0;
+    float3 wSum = kWeights[6];
+    const float invFalloff = 1.0f / max(SsssParams.z, 1e-4f);
+
+    [unroll] for (int k = 0; k < 13; k++)
     {
-        if (k == 5)
+        if (k == 6)
             continue;
-        const int2 q = clamp(int2(round((float2)p + float2(0.0f, kOffsets[k] * radPx))), int2(0, 0), maxP);
-        const float4 pingQ = PingTex.Load(int3(q, 0));
-        if (pingQ.a == 0.0f || (pingQ.a < 0.0f) != is1p0)
-            continue;
-        const float wb = exp(-abs(abs(pingQ.a) - z0) * invFalloff);
-        const float3 w = kWeights[k] * wb;
-        acc += w * pingQ.rgb;
-        wSum += w;
+        const float coord = clamp((float)p.y + kOffsets[k] * radPx, 0.0f, (float)maxP.y);
+        const int y0 = (int)floor(coord);
+        const int y1 = min(y0 + 1, maxP.y);
+        const float fy = coord - (float)y0;
+        const float tw[2] = { 1.0f - fy, fy };
+        const int ys[2] = { y0, y1 };
+
+        [unroll] for (int j = 0; j < 2; j++)
+        {
+            if (tw[j] <= 1e-4f)
+                continue;
+            const int2 q = int2(p.x, ys[j]);
+            if (q.y == p.y)
+            {
+                const float3 w = kWeights[k] * tw[j];
+                acc += w * irrad0;
+                wSum += w;
+                continue;
+            }
+            const float4 pingQ = PingTex.Load(int3(q, 0));
+            if (pingQ.a == 0.0f || (pingQ.a < 0.0f) != is1p0)
+                continue;
+            const float zQ = abs(pingQ.a);
+            const float expectedZ = z0 + slopeY * (float)(q.y - p.y);
+            const float planeErr = max(abs(zQ - expectedZ) - 0.002f, 0.0f);
+            const float absDiff = abs(zQ - z0);
+            const float wb = exp(-planeErr * invFalloff) * (1.0f - smoothstep(0.030f, 0.055f, absDiff));
+            const float3 w = kWeights[k] * (tw[j] * wb);
+            acc += w * pingQ.rgb;
+            wSum += w;
+        }
     }
 
-    const float3 irradFilt = acc + max(1.0f - wSum, 0.0f) * irrad0;
+    const float3 irradFilt = acc / max(wSum, float3(1e-4f, 1e-4f, 1e-4f));
     const float3 irradV = lerp(irrad0, irradFilt, lodFade);
     const float3 albDemod = max(clamp(alb0.rgb, 0.0f, 1.0f), kAlbFloor);
     const float3 outLin = irradV * albDemod + spec0;
