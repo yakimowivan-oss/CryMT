@@ -41,6 +41,7 @@ void Dx12VoxBounds(const float* box); // the next packets' object in the world (
 // CryMT.cpp: pass names for frame debuggers (RenderDoc, PIX).
 void PassNameBegin(uintptr_t renderer, uint32_t filter, const char* tag);
 void PassNameEnd();
+bool CryMTVisualMotionBlur(); // CryMT.cpp: true when visual object motion blur post is active
 
 namespace zpass
 {
@@ -1426,6 +1427,9 @@ bool ComputeMotionBlurDataDouble(uintptr_t r, double f, float out12[12], float* 
     if (!obj)
         return false;
     const bool camSpace = (*reinterpret_cast<const uint32_t*>(r + kRdObjFlagsB) & 0x400u) != 0;
+    const float* curProj = **reinterpret_cast<float* const* const*>(r + kProjStackOffset);
+    const bool weapProj = curProj && std::fabs(curProj[14]) > 1e-5f && std::fabs(curProj[14]) < 0.12f;
+    const bool is1P = camSpace || weapProj;
     const auto mulObjView = [](const float* obj34, const float* view44, bool zeroViewTrans, double mv[4][4]) {
         const double m[4][4] = {
             {obj34[0], obj34[4], obj34[8], 0.0},
@@ -1450,12 +1454,12 @@ bool ComputeMotionBlurDataDouble(uintptr_t r, double f, float out12[12], float* 
     // current jitter (p[8], p[9]) identical in both HPosition and HPositionPrev so jitter cancels identically.
     struct ProjHist { int frame = -1; double cur0 = 0.0, cur5 = 0.0, prev0 = 0.0, prev5 = 0.0; };
     static ProjHist hist[2];
-    const float* curProj = **reinterpret_cast<float* const* const*>(r + kProjStackOffset);
     const int frame = *reinterpret_cast<const int*>(r + kFrameIdAllOffset);
     double rx = 1.0, ry = 1.0;
     if (curProj && std::fabs(curProj[0]) > 1e-4 && std::fabs(curProj[5]) > 1e-4)
     {
-        ProjHist& h = hist[camSpace ? 1 : 0];
+        ProjHist& h = hist[is1P ? 1 : 0];
+        bool sameProjBucket = true;
         if (frame != h.frame)
         {
             if (h.frame >= 0 && frame == h.frame + 1)
@@ -1472,16 +1476,23 @@ bool ComputeMotionBlurDataDouble(uintptr_t r, double f, float out12[12], float* 
             h.cur5 = curProj[5];
             h.frame = frame;
         }
-        const double candX = h.prev0 / h.cur0;
-        const double candY = h.prev5 / h.cur5;
-        if (candX > 0.5 && candX < 2.0 && candY > 0.5 && candY < 2.0)
+        else if (h.cur0 > 1e-4 && std::fabs(curProj[0] - h.cur0) > 0.02 * h.cur0)
         {
-            rx = candX;
-            ry = candY;
-            for (int i = 0; i < 4; i++)
+            sameProjBucket = false;
+        }
+        if (sameProjBucket)
+        {
+            const double candX = h.prev0 / curProj[0];
+            const double candY = h.prev5 / curProj[5];
+            if (candX > 0.5 && candX < 2.0 && candY > 0.5 && candY < 2.0)
             {
-                mvPrev[i][0] *= rx;
-                mvPrev[i][1] *= ry;
+                rx = candX;
+                ry = candY;
+                for (int i = 0; i < 4; i++)
+                {
+                    mvPrev[i][0] *= rx;
+                    mvPrev[i][1] *= ry;
+                }
             }
         }
     }
@@ -1565,7 +1576,12 @@ void WriteMotionBlurShutter(uintptr_t params, int count, void* dst, int stage, u
         if (type == g_tFogContrib && g_tFogContrib >= 0)
         {
             const bool camSpace = (*reinterpret_cast<const uint32_t*>(r + kRdObjFlagsB) & 0x400u) != 0;
-            alignas(16) const float v[4] = {fEff, -777.0f, camSpace ? 1.0f : 0.0f, 0.0f};
+            const float* curProj = **reinterpret_cast<float* const* const*>(r + kProjStackOffset);
+            const bool weapProj = curProj && std::fabs(curProj[14]) > 1e-5f && std::fabs(curProj[14]) < 0.12f;
+            const bool is1P = camSpace || weapProj;
+            const bool visOmb = CryMTVisualMotionBlur();
+            const float fBones = visOmb ? std::min(std::max(fRaw, 0.05f), 1.0f) : 1.0f;
+            alignas(16) const float v[4] = {fEff, -777.0f, is1P ? 1.0f : 0.0f, fBones};
             if (dst)
             {
                 if (count != 1)

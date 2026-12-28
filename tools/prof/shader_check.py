@@ -13,7 +13,7 @@ FXC = r'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe'
 # Every shader, its entry points and target, as the back end compiles them.
 ALL = {
     'kGiShader': (['trace', 'filter', 'motion', 'upsample', 'camera', 'exposure', 'sanitize', 'sanitizeOut', 'gtao', 'gtaoBlur',
-                   'gtaoApply', 'pvolume', 'envmap', 'probes'], 'cs_5_0'),
+                   'gtaoApply', 'pvolume', 'envmap', 'probes', 'skinBias1P'], 'cs_5_0'),
     'kVoxShader': (['update', 'view', 'downsample', 'light', 'roof', 'inject'], 'cs_5_0'),
     'kProbeViewShader': (['vsSphere', 'vsLine'], 'vs_5_0'),
     'kProbeViewShader ': (['psSphere', 'psLine'], 'ps_5_0'),

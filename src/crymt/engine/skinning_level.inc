@@ -611,6 +611,7 @@ bool CapturePose(PoseEntry& e, void* (*alloc)(size_t))
                      havePrev ? 1 : 0, live[2] ? 1 : 0, live[3] ? 1 : 0, maxDx, maxDy, maxDz, maxDq);
         }
     }
+    const bool visOmb = g_mbVisualBlur && *g_mbVisualBlur != 0;
     for (int k = 2; k < 4; k++)
     {
         if (!e.bones)
@@ -619,12 +620,14 @@ bool CapturePose(PoseEntry& e, void* (*alloc)(size_t))
             continue;
         }
         const void* src = nullptr;
-        if (havePrev && prevIt->second.quats[k - 2].size() >= bytes)
+        if (visOmb)
+            src = live[k] ? live[k] : (havePrev && prevIt->second.quats[k - 2].size() >= bytes ? prevIt->second.quats[k - 2].data() : live[k - 2]);
+        else if (havePrev && prevIt->second.quats[k - 2].size() >= bytes)
             src = prevIt->second.quats[k - 2].data();
-        else if (live[k - 2])
-            src = live[k - 2];
-        else
+        else if (live[k])
             src = live[k];
+        else
+            src = live[k - 2];
         if (!src)
         {
             e.quats[k] = nullptr;

@@ -197,6 +197,19 @@ bool NearRejectDynamicHistory(float2 curUv, float curZ, float2 prevUv, float pre
     return false;
 }
 
+float2 Sample1PObjMv(float2 uv)
+{
+    if (AoParams.w <= 1e-4)
+        return 0.0;
+    const int2 px = clamp((int2)(uv * (float2)Size), int2(0, 0), Size - 1);
+    const float4 omv = NearPrevObjMv.Load(int3(px, 0));
+    if (omv.w <= 1.75)
+        return 0.0;
+    const float ow = omv.w - 2.0;
+    const float2 mv = (ow > 0.75) ? omv.xy : (omv.xy / max(AoParams.w, 0.05));
+    return (all(isfinite(mv)) && all(abs(mv) < 0.45)) ? mv : 0.0;
+}
+
 float EvalLocalGtao(float2 uv, float zDist, bool is1P, float hw0)
 {
     const float aoStr = VoxGridMin0.w;
@@ -212,7 +225,7 @@ float EvalLocalGtao(float2 uv, float zDist, bool is1P, float hw0)
     {
         if (is1P)
         {
-            aoUv = uv - (Params.zw - PrevParams.xy);
+            aoUv = uv + Sample1PObjMv(uv) - (Params.zw - PrevParams.xy);
         }
         else if (zDist > 0.02 && zDist < 500.0)
         {
@@ -560,7 +573,7 @@ void nearTemporal(uint3 id : SV_DispatchThreadID)
         bool onScreen = true;
         if (is1P)
         {
-            prevUv = uv - (Params.zw - PrevParams.xy);
+            prevUv = uv + Sample1PObjMv(uv) - (Params.zw - PrevParams.xy);
             onScreen = all(prevUv >= 0.0) && all(prevUv <= 1.0);
         }
         else

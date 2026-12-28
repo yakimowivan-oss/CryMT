@@ -435,7 +435,7 @@
         const UINT aoH = (h + aoScale - 1u) / aoScale;
         const bool haveAo = !only1P && Gi().on && Gi().replaceSsao && Gi().gtao > 0 && m_giFullW == w && m_giFullH == h &&
                             m_aoHist[m_aoCur] && m_aoHistState[m_aoCur] == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        const bool prevObjMvOk = !only1P && g_objectMotion && m_objMvSrv && m_objMvSrv->info &&
+        const bool prevObjMvOk = g_objectMotion && m_objMvSrv && m_objMvSrv->info &&
                                  m_objMvFrame != ~0ull && m_objMvFrame + 1 == m_frame &&
                                  m_objMvW == w && m_objMvH == h;
         cb.voxGridMin0[3] = haveAo ? (Gi().gtao * GtaoAmount()) : 0.0f;

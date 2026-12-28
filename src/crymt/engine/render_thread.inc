@@ -2519,6 +2519,115 @@ void MotionBlurGates()
                     animPatched++;
                 }
             }
+            // Clamp CryAnimation's m_arrMBSkinQuat NLerp shutter factor (xmm8):
+            // when visual OMB is off (*g_mbVisualBlur == 0), force 1.0f so previous-frame bones are exact;
+            // when visual OMB is on, clamp to [0.05f, 1.0f] so high FPS never extrapolates bones past prev pose.
+            struct MbQuatSite
+            {
+                uintptr_t siteRva, resumeRva;
+                const char* tag;
+            };
+            static const uint8_t kMbQuatExpect[14] = {0x48, 0x8B, 0xB3, 0x90, 0x12, 0x00, 0x00, 0x48, 0x2B, 0xB3, 0x88, 0x12, 0x00, 0x00};
+            static const MbQuatSite kMbQuatSites[] = {
+                {0x65E9u, 0x65F7u, "6156"},
+                {0x65F9u, 0x6607u, "6729"},
+            };
+            for (const MbQuatSite& ms : kMbQuatSites)
+            {
+                auto* site = reinterpret_cast<uint8_t*>(anim + ms.siteRva);
+                if (memcmp(site, kMbQuatExpect, 14) != 0)
+                    continue;
+                const uintptr_t siteAddr = anim + ms.siteRva;
+                const uintptr_t resumeAddr = anim + ms.resumeRva;
+                uint8_t* mpage = nullptr;
+                for (uintptr_t off = 0x10000; off < 0x40000000 && !mpage; off += 0x10000)
+                {
+                    for (int dir = 0; dir < 2 && !mpage; dir++)
+                    {
+                        const uintptr_t cand = dir == 0 ? (siteAddr + off) : (siteAddr > off ? siteAddr - off : 0);
+                        if (!cand)
+                            continue;
+                        if (!inRel32(static_cast<int64_t>(cand) - static_cast<int64_t>(siteAddr + 5)) ||
+                            !inRel32(static_cast<int64_t>(resumeAddr) - static_cast<int64_t>(cand + 0x41)))
+                            continue;
+                        mpage = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+                        if (mpage)
+                        {
+                            const uintptr_t ma = reinterpret_cast<uintptr_t>(mpage);
+                            if (!inRel32(static_cast<int64_t>(ma) - static_cast<int64_t>(siteAddr + 5)) ||
+                                !inRel32(static_cast<int64_t>(resumeAddr) - static_cast<int64_t>(ma + 0x41)))
+                            {
+                                VirtualFree(mpage, 0, MEM_RELEASE);
+                                mpage = nullptr;
+                            }
+                        }
+                    }
+                }
+                if (mpage)
+                {
+                    const uintptr_t ma = reinterpret_cast<uintptr_t>(mpage);
+                    const uintptr_t visAddr = reinterpret_cast<uintptr_t>(g_mbVisualBlur);
+                    // 0x00: push rax (1)
+                    mpage[0x00] = 0x50;
+                    // 0x01: movabs rax, g_mbVisualBlur (10)
+                    mpage[0x01] = 0x48;
+                    mpage[0x02] = 0xB8;
+                    memcpy(mpage + 0x03, &visAddr, 8);
+                    // 0x0B: cmp dword ptr [rax], 0 (3)
+                    mpage[0x0B] = 0x83;
+                    mpage[0x0C] = 0x38;
+                    mpage[0x0D] = 0x00;
+                    // 0x0E: jne +0x0B -> 0x1B (2)
+                    mpage[0x0E] = 0x75;
+                    mpage[0x0F] = 0x0B;
+                    // 0x10: movss xmm8, [rip + 0x2B] -> 0x44 (const 1.0f) (9)
+                    static const uint8_t kMovXmm8[5] = {0xF3, 0x44, 0x0F, 0x10, 0x05};
+                    memcpy(mpage + 0x10, kMovXmm8, 5);
+                    const int32_t rel1a = 0x2B;
+                    memcpy(mpage + 0x15, &rel1a, 4);
+                    // 0x19: jmp +0x12 -> 0x2D (2)
+                    mpage[0x19] = 0xEB;
+                    mpage[0x1A] = 0x12;
+                    // 0x1B: maxss xmm8, [rip + 0x24] -> 0x48 (const 0.05f) (9)
+                    static const uint8_t kMaxXmm8[5] = {0xF3, 0x44, 0x0F, 0x5F, 0x05};
+                    memcpy(mpage + 0x1B, kMaxXmm8, 5);
+                    const int32_t rel005 = 0x24;
+                    memcpy(mpage + 0x20, &rel005, 4);
+                    // 0x24: minss xmm8, [rip + 0x17] -> 0x44 (const 1.0f) (9)
+                    static const uint8_t kMinXmm8[5] = {0xF3, 0x44, 0x0F, 0x5D, 0x05};
+                    memcpy(mpage + 0x24, kMinXmm8, 5);
+                    const int32_t rel1b = 0x17;
+                    memcpy(mpage + 0x29, &rel1b, 4);
+                    // 0x2D: pop rax (1)
+                    mpage[0x2D] = 0x58;
+                    // 0x2E: original 14 bytes
+                    memcpy(mpage + 0x2E, kMbQuatExpect, 14);
+                    // 0x3C: jmp resumeAddr (5, ends 0x41)
+                    mpage[0x3C] = 0xE9;
+                    const int32_t relRes = static_cast<int32_t>(static_cast<int64_t>(resumeAddr) - static_cast<int64_t>(ma + 0x41));
+                    memcpy(mpage + 0x3D, &relRes, 4);
+                    // 0x44: 1.0f, 0x48: 0.05f
+                    const float c1 = 1.0f, c005 = 0.05f;
+                    memcpy(mpage + 0x44, &c1, 4);
+                    memcpy(mpage + 0x48, &c005, 4);
+                    DWORD mold = 0;
+                    VirtualProtect(mpage, 4096, PAGE_EXECUTE_READ, &mold);
+                    FlushInstructionCache(GetCurrentProcess(), mpage, 0x4C);
+                    uint8_t jmpSite[14];
+                    memset(jmpSite, 0x90, sizeof(jmpSite));
+                    jmpSite[0] = 0xE9;
+                    const int32_t relStub = static_cast<int32_t>(static_cast<int64_t>(ma) - static_cast<int64_t>(siteAddr + 5));
+                    memcpy(jmpSite + 1, &relStub, 4);
+                    if (VirtualProtect(site, 14, PAGE_EXECUTE_READWRITE, &mold))
+                    {
+                        memcpy(site, jmpSite, 14);
+                        VirtualProtect(site, 14, mold, &mold);
+                        FlushInstructionCache(GetCurrentProcess(), site, 14);
+                        FocusLog("CryAnimation m_arrMBSkinQuat clamp patched (%s at %p -> %p)", ms.tag, site, mpage);
+                    }
+                }
+                break;
+            }
         }
         // Static CGF attachments (Cry3DEngine CStatObj::RenderObjectInternal): bypass the 0.001f matrix delta threshold
         // when FOB_CAMERA_SPACE (0x400) is set, so 1P weapon attachments always copy pPrevMatrix -> obj+0x54 and set obj+0x89=0x80.

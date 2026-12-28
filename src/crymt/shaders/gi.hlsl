@@ -2856,4 +2856,52 @@ void exposure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         distOut[uint2(0, 0)] = previous > 0 && temporal < 1 ? exp2(lerp(log2(previous), log2(target), bounce)) : target;
     }
 }
+
+// Eroded DLSS BiasCurrentColorHint for 1P weapon hands (HumanSkin in weapon depth):
+// preserves fine skin pores against recursive bilinear DLAA blur during gentle breathing sway
+// while keeping finger silhouettes and depth boundaries strictly at 0.0 (no stair-stepping).
+// t0 depth, t1 foliage/material mask (0.30 = skin), t2 existing water/particle bias (if motionParams.y > 0.5),
+// u0 R16F bias out, radius = skinBiasStrength (default 0.16).
+bool Is1PSkinTexel(int2 p, float dRef, int2 lim)
+{
+    p = clamp(p, 0, lim);
+    const float d = depthTex.Load(int3(p, 0));
+    if (d <= 0.0 || d >= kWeaponDepth || abs(d - dRef) >= 0.0015)
+        return false;
+    const float f = srcTex.Load(int3(p, 0)).x;
+    return abs(f - 0.30) < 0.025;
+}
+
+[numthreads(8, 8, 1)]
+void skinBias1P(uint3 id : SV_DispatchThreadID)
+{
+    const int2 sz = int2(fullSize);
+    if (id.x >= (uint)sz.x || id.y >= (uint)sz.y)
+        return;
+    const int2 p = int2(id.xy);
+    const int2 lim = sz - 1;
+    const float baseBias = motionParams.y > 0.5 ? historyTex.Load(int3(p, 0)).x : 0.0;
+    const float d0 = depthTex.Load(int3(p, 0));
+    const float f0 = srcTex.Load(int3(p, 0)).x;
+    if (!(d0 > 0.0 && d0 < kWeaponDepth && abs(f0 - 0.30) < 0.025))
+    {
+        outTex[p] = float4(baseBias, 0, 0, 0);
+        return;
+    }
+    const bool cardOk = Is1PSkinTexel(p + int2(-1, 0), d0, lim) &&
+                        Is1PSkinTexel(p + int2(1, 0), d0, lim) &&
+                        Is1PSkinTexel(p + int2(0, -1), d0, lim) &&
+                        Is1PSkinTexel(p + int2(0, 1), d0, lim);
+    float skinBias = 0.0;
+    if (cardOk)
+    {
+        int diagOk = 0;
+        diagOk += Is1PSkinTexel(p + int2(-1, -1), d0, lim) ? 1 : 0;
+        diagOk += Is1PSkinTexel(p + int2(1, -1), d0, lim) ? 1 : 0;
+        diagOk += Is1PSkinTexel(p + int2(-1, 1), d0, lim) ? 1 : 0;
+        diagOk += Is1PSkinTexel(p + int2(1, 1), d0, lim) ? 1 : 0;
+        skinBias = radius * (0.5 + 0.125 * (float)diagOk);
+    }
+    outTex[p] = float4(max(baseBias, skinBias), 0, 0, 0);
+}
 )CRYMT"

@@ -308,11 +308,11 @@
             Log("GI: no shader compiler");
             return false;
         }
-        constexpr int kEntries = 14;
+        constexpr int kEntries = 15;
         ID3DBlob* code[kEntries] = {};
         ID3DBlob* errors = nullptr;
         const char* entries[kEntries] = {"trace", "filter", "motion", "upsample", "camera", "exposure", "sanitize", "sanitizeOut", "gtao", "gtaoBlur", "gtaoApply",
-                                         "pvolume", "envmap", "probes"};
+                                         "pvolume", "envmap", "probes", "skinBias1P"};
         for (int i = 0; i < kEntries; i++)
             if (FAILED(compile(kGiShader, strlen(kGiShader), "CryMT_GI", nullptr, nullptr, entries[i], "cs_5_0", 1 << 15 /* OPTIMIZATION_LEVEL3 */, 0,
                                &code[i], &errors)))
@@ -357,7 +357,7 @@
         pd.pRootSignature = m_giRoot;
         HRESULT hr = S_OK;
         ID3D12PipelineState** psos[kEntries] = {&m_giPso, &m_giPsoFilter, &m_mvPso, &m_giPsoUpsample, &m_giPsoCamera, &m_expPso, &m_sanPso,
-                                                &m_sanOutPso, &m_aoPso, &m_aoBlurPso, &m_aoApplyPso, &m_pvolPso, &m_envPso, &m_giPsoProbes};
+                                                &m_sanOutPso, &m_aoPso, &m_aoBlurPso, &m_aoApplyPso, &m_pvolPso, &m_envPso, &m_giPsoProbes, &m_skinBiasPso};
         for (int i = 0; i < kEntries; i++)
         {
             pd.CS = {code[i]->GetBufferPointer(), code[i]->GetBufferSize()};

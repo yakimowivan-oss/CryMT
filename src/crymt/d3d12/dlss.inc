@@ -17,7 +17,8 @@
         DeferRelease(m_dlssMvec);
         DeferRelease(m_dlssIn);
         DeferRelease(m_dlssOut2);
-        m_dlssOut = m_dlssMvec = m_dlssIn = m_dlssOut2 = nullptr;
+        DeferRelease(m_dlssSkinBias);
+        m_dlssOut = m_dlssMvec = m_dlssIn = m_dlssOut2 = m_dlssSkinBias = nullptr;
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC d{};
@@ -41,6 +42,11 @@
         if (SUCCEEDED(hr))
             hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_RENDER_TARGET, &zero, __uuidof(ID3D12Resource),
                                                 reinterpret_cast<void**>(&m_dlssMvec));
+        d.Format = DXGI_FORMAT_R16_FLOAT;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (SUCCEEDED(hr))
+            hr = g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, __uuidof(ID3D12Resource),
+                                                reinterpret_cast<void**>(&m_dlssSkinBias));
         if (FAILED(hr))
         {
             Log("DLSS targets %ux%u failed %08lx", width, height, static_cast<unsigned long>(hr));
@@ -208,6 +214,61 @@
         m_barriers.push_back(Transition(m_dlssIn, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState));
         RestoreListState();
         return true;
+    }
+
+    // Eroded 1P skin DLSS bias hint (CRYMT_DLSS_SKINBIAS=<0..100>, default 16 -> 0.16): keeps fine pores crisp while
+    // leaving silhouettes strictly at 0.0 and preserving any water/particle bias via max().
+    ID3D12Resource* RunSkinBias1P(TextureCore* depth, Srv12* waterBias, UINT width, UINT height)
+    {
+        static const float strength = [] {
+            wchar_t text[16] = {};
+            if (GetEnvironmentVariableW(L"CRYMT_DLSS_SKINBIAS", text, 16))
+                return std::min(std::max(static_cast<float>(_wtoi(text)) * 0.01f, 0.0f), 0.50f);
+            return 0.18f;
+        }();
+        if (strength <= 0.0f || !m_dlssSkinBias || !m_foliageSrv || m_foliageFrame != m_frame || m_foliageW != width || m_foliageH != height ||
+            !EnsureGiPipeline() || !m_skinBiasPso)
+            return nullptr;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+        while (!m_srvRing.TryAlloc(6, cpu, gpu))
+        {
+            Submit();
+            WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
+            PollFence();
+            m_srvRing.Reclaim();
+        }
+        Require(depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        Require(m_foliageSrv->info, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (waterBias)
+            Require(waterBias->info, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        FlushBarriers();
+        const auto at = [&](int i) { return D3D12_CPU_DESCRIPTOR_HANDLE{cpu.ptr + i * g.srvInc}; };
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = DepthSrvFormat(depth->format);
+        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sd.Texture2D.MipLevels = 1;
+        g.dev->CreateShaderResourceView(depth->res, &sd, at(0));
+        g.dev->CreateShaderResourceView(m_foliageSrv->info->res, nullptr, at(1));
+        if (waterBias)
+            g.dev->CreateShaderResourceView(waterBias->info->res, nullptr, at(2));
+        else
+            g.dev->CreateShaderResourceView(m_foliageSrv->info->res, nullptr, at(2)); // not read
+        for (int i = 3; i < 6; i++)
+            g.dev->CreateUnorderedAccessView(m_dlssSkinBias, nullptr, nullptr, at(i));
+        float c[kGiConstants] = {static_cast<float>(width), static_cast<float>(height)};
+        c[8] = strength;
+        c[33] = waterBias ? 1.0f : 0.0f;
+        m_list->SetComputeRootSignature(m_giRoot);
+        m_list->SetComputeRoot32BitConstants(0, kGiConstants, c, 0);
+        m_list->SetPipelineState(m_skinBiasPso);
+        m_list->SetComputeRootDescriptorTable(1, gpu);
+        m_list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+        m_barriers.push_back(Transition(m_dlssSkinBias, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState));
+        FlushBarriers();
+        RestoreListState();
+        return m_dlssSkinBias;
     }
 
     bool RunMotion(const DlssSceneInfo& info, TextureCore* color, TextureCore* depth)

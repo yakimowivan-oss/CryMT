@@ -624,7 +624,8 @@ public:
         DeferRelease(m_dlssMvec);
         DeferRelease(m_dlssIn);
         DeferRelease(m_dlssOut2);
-        m_dlssOut = m_dlssMvec = m_dlssIn = m_dlssOut2 = nullptr;
+        DeferRelease(m_dlssSkinBias);
+        m_dlssOut = m_dlssMvec = m_dlssIn = m_dlssOut2 = m_dlssSkinBias = nullptr;
         m_dlssWidth = m_dlssHeight = 0;
         m_dlssFormat = DXGI_FORMAT_UNKNOWN;
     }
@@ -1013,7 +1014,7 @@ public:
             if (seq && MvSequenceLevel() != 2)
             {
                 const bool lite3 = MvSequenceLevel() == 3;
-                if (!lite3 && m_ombCopyFrame == m_frame && m_ombCopy.res)
+                if (!lite3 && !MvSeqExt() && m_ombCopyFrame == m_frame && m_ombCopy.res)
                 {
                     Require(&m_ombCopy, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     FlushBarriers();
@@ -1066,9 +1067,31 @@ public:
             return !(GetEnvironmentVariableW(L"CRYMT_DLSS_BIAS", v, 8) && _wtoi(v) == 0);
         }();
         Srv12* bias = biasOn && m_biasSrv && m_biasFrame == m_frame && m_biasW == color->width && m_biasH == color->height ? m_biasSrv : nullptr;
-        if (bias)
+        ID3D12Resource* skinBiasRes = (!taa && !useFsr && dlaa && biasOn) ? RunSkinBias1P(depth, bias, color->width, color->height) : nullptr;
+        ID3D12Resource* biasRes = skinBiasRes ? skinBiasRes : (bias ? bias->info->res : nullptr);
+        if (dumpScene && skinBiasRes)
+        {
+            const bool seq = MvSequence();
+            if (seq && MvSequenceLevel() != 2 && MvSequenceLevel() != 3)
+            {
+                char name[32];
+                snprintf(name, sizeof(name), "mv%02d_skinbias", m_seqDumpIndex);
+                FlushBarriers();
+                D3D12_RESOURCE_BARRIER bb = Transition(skinBiasRes, kSrvState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                m_list->ResourceBarrier(1, &bb);
+                RecordDump(skinBiasRes, name, 9);
+                D3D12_RESOURCE_BARRIER ba = Transition(skinBiasRes, D3D12_RESOURCE_STATE_COPY_SOURCE, kSrvState);
+                m_list->ResourceBarrier(1, &ba);
+            }
+        }
+        if (bias && !skinBiasRes)
         {
             Require(bias->info, kSrvState);
+            FlushBarriers();
+            m_stats.biasGiven++;
+        }
+        else if (skinBiasRes)
+        {
             FlushBarriers();
             m_stats.biasGiven++;
         }
@@ -1091,7 +1114,7 @@ public:
         }
         const dlss::Images images{sanitized ? m_dlssIn : color->res, sanitized ? kSrvState : color->state, depth->res, depth->state, m_dlssMvec, kSrvState,
                                   m_dlssOut, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, color->width, color->height, motion,
-                                  exposure ? m_dlssExposure : nullptr, kSrvState, bias ? bias->info->res : nullptr, kSrvState,
+                                  exposure ? m_dlssExposure : nullptr, kSrvState, biasRes, kSrvState,
                                   compare ? m_dlssOut2 : nullptr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
         bool done;
         if (taa)
@@ -1126,6 +1149,8 @@ public:
         }
         if (exposure)
             m_barriers.push_back(Transition(m_dlssExposure, kSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        if (skinBiasRes)
+            m_barriers.push_back(Transition(m_dlssSkinBias, kSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         if (sanitized)
             m_barriers.push_back(Transition(m_dlssIn, kSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         if (!done)
@@ -2661,6 +2686,7 @@ private:
     ID3D12PipelineState* m_expPso = nullptr;
     ID3D12PipelineState* m_sanPso = nullptr;
     ID3D12PipelineState* m_sanOutPso = nullptr;
+    ID3D12PipelineState* m_skinBiasPso = nullptr;
     ID3D12PipelineState* m_aoPso = nullptr;      // GTAO passes (gtao, gtaoBlur, gtaoApply)
     ID3D12PipelineState* m_aoBlurPso = nullptr;
     ID3D12PipelineState* m_aoApplyPso = nullptr;
@@ -2752,6 +2778,7 @@ private:
     int m_aoCur = 0;
     ID3D12Resource* m_dlssIn = nullptr; // CRYMT_DLSS_CLAMP: the sanitized colour (unordered access between frames)
     ID3D12Resource* m_dlssExposure = nullptr; // 1x1 R32F, unordered access between frames
+    ID3D12Resource* m_dlssSkinBias = nullptr; // R16F eroded 1P skin bias hint for DLSS
     uint64_t m_giFrame = 0, m_giLastRun = 0;
     bool m_giInScene = false; // between the frame's camera (kOpCamera) and SceneDone
     const ResourceInfo* m_giSceneDepth = nullptr; // the depth buffer bound at the last SceneDone (the scene's)

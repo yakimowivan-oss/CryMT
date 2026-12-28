@@ -1806,6 +1806,7 @@ void WriteTrace()
 
 // The world frame counter (EndEf3D dispatches since start; the same frame of a timedemo in every run), for capture.
 uint64_t CryMTWorldFrame() { return g_frame; }
+bool CryMTVisualMotionBlur() { return g_mbVisualBlur && *g_mbVisualBlur != 0; }
 // Top-level flushes the render thread began (the D3D12 back end's GI log tags its voxel draws with it).
 uint32_t g_topFlushSerial;
 uint32_t CryMTTopFlush() { return g_topFlushSerial; }
