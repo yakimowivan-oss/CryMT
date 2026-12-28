@@ -62,8 +62,8 @@ function Run-Step([string]$tag, [string]$cmd, [hashtable]$envExtra, [int]$limit 
         CRYMT_MVSEQ = '1'
         CRYMT_MVSEQ_EXT = '1'
         CRYMT_GI_STARTTIME = '10.50'
-        CRYMT_D3D12DEBUG = $DebugLayer
     }
+    if ($DebugLayer -eq '1') { $envAll['CRYMT_D3D12DEBUG'] = '1' }
     if ($PakOverride) {
         $envAll['CRYMT_PAK_RESTORE'] = '0'
         $envAll['CRYMT_PAK_KEEP'] = '1'
