@@ -2400,12 +2400,15 @@ void gtao(uint3 id : SV_DispatchThreadID)
         distOut[id.xy] = saturate(1 - vis / 2) * (bounce >= 0 ? bounce : 0.95);
         return;
     }
-    float3 P = ViewPosAtUnjit(uv, d0);
+    const float foliage = srcTex.Load(int3(px, 0)).x; // 1 leaves, 0.6 grass, 0.3 skin
+    const bool leafPx = foliage > 0.5;
+    const float2 gtaoShift = leafPx ? float2(0.0, 0.0) : GiCurShift();
+    float3 P = ViewPosAt(uv - gtaoShift, d0);
     int2 lim = int2(fullSize) - 1;
-    float3 pr = ViewPosAtUnjit((min(px + int2(1, 0), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(1, 0), lim), 0)));
-    float3 pl = ViewPosAtUnjit((max(px - int2(1, 0), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(1, 0), 0), 0)));
-    float3 pd = ViewPosAtUnjit((min(px + int2(0, 1), lim) + 0.5) / fullSize, depthTex.Load(int3(min(px + int2(0, 1), lim), 0)));
-    float3 pu = ViewPosAtUnjit((max(px - int2(0, 1), 0) + 0.5) / fullSize, depthTex.Load(int3(max(px - int2(0, 1), 0), 0)));
+    float3 pr = ViewPosAt((min(px + int2(1, 0), lim) + 0.5) / fullSize - gtaoShift, depthTex.Load(int3(min(px + int2(1, 0), lim), 0)));
+    float3 pl = ViewPosAt((max(px - int2(1, 0), 0) + 0.5) / fullSize - gtaoShift, depthTex.Load(int3(max(px - int2(1, 0), 0), 0)));
+    float3 pd = ViewPosAt((min(px + int2(0, 1), lim) + 0.5) / fullSize - gtaoShift, depthTex.Load(int3(min(px + int2(0, 1), lim), 0)));
+    float3 pu = ViewPosAt((max(px - int2(0, 1), 0) + 0.5) / fullSize - gtaoShift, depthTex.Load(int3(max(px - int2(0, 1), 0), 0)));
     float3 dx = abs(pr.z - P.z) < abs(P.z - pl.z) ? pr - P : P - pl;
     float3 dy = abs(pd.z - P.z) < abs(P.z - pu.z) ? pd - P : P - pu;
     float3 N = normalize(cross(dx, dy));
@@ -2440,7 +2443,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
     {
         float a = (k + rot) * (3.14159265 / slices);
         float2 dir = float2(cos(a), sin(a));
-        float3 dvec = ViewPosAtUnjit(uv + dir / fullSize, d0) - P; // the slice's direction at this depth
+        float3 dvec = ViewPosAt(uv + dir / fullSize - gtaoShift, d0) - P; // the slice's direction at this depth
         float3 ortho = dvec - dot(dvec, Vv) * Vv;
         float3 axis = normalize(cross(ortho, Vv));
         float3 pn = N - axis * dot(N, axis);
@@ -2467,7 +2470,7 @@ void gtao(uint3 id : SV_DispatchThreadID)
                 float m = srcTex.Load(int3(spx, 0)).x;
                 if (((uint)options & 4194304) ? m > 0.5 : (m > 0.5 && m < 0.8 && grassOpacity <= 0))
                     continue;
-                float3 dv = ViewPosAtUnjit((spx + 0.5) / fullSize, sd) - P;
+                float3 dv = ViewPosAt((spx + 0.5) / fullSize - gtaoShift, sd) - P;
                 float dist = length(dv);
                 float wgt = saturate(dist * falloffMul + falloffAdd) * (m > 0.5 && m < 0.8 ? grassOpacity : 1);
                 float shc = lerp(side == 0 ? low0 : low1, dot(dv / max(dist, 1e-5), Vv), wgt);
@@ -2491,8 +2494,6 @@ void gtao(uint3 id : SV_DispatchThreadID)
     // the depth out of tree crowns at 20-30 m, the user 2026-11-26; grass and the rest as they were: grass darker else).
     const uint leafBits = asuint(motionParams.y);
     const float leafShade = (leafBits & 127) / 100.0, leafFar = ((leafBits >> 7) & 127) / 100.0;
-    const float foliage = srcTex.Load(int3(px, 0)).x; // 1 leaves, 0.6 grass, 0.3 skin
-    const bool leafPx = foliage > 0.5;
     // (>> 14 & 127: the grass's quarters sit above at 2^21; read with them, 9929ff4 to 2026-11-26, the leaves' far weakenings
     // started at 286 m with the grass at 50 % - never -, and grass at 0 lightened the far crowns: the user saw it.)
     const float zf = foliage >= 0.8 ? max(P.z - (float)((leafBits >> 14) & 127), 0) : P.z;
@@ -2588,12 +2589,94 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
     const float maskValC = giFoliageTex.Load(int3(pc, 0));
     const bool anyFoliageC = maskValC > 0.5;
     const bool leafC = aoLoose != 0 && maskValC > 0.8;
-    [unroll] for (int y = -2; y <= 1; y++)
-        [unroll] for (int x = -2; x <= 1; x++)
+    if (anyFoliageC)
+    {
+        [unroll] for (int y = -2; y <= 1; y++)
+            [unroll] for (int x = -2; x <= 1; x++)
+            {
+                int2 t = clamp(int2(id.xy) + int2(x, y), 0, aoSize - 1);
+                int2 p = min(t * aoS, lim);
+                float d = depthTex.Load(int3(p, 0));
+                if (d < kWeaponDepth || d >= 0.99999)
+                    continue;
+                const float zp = ZAt(p);
+                if (x == -1 && y == 0) zL = zp;
+                if (x == 1 && y == 0) zR = zp;
+                if (x == 0 && y == -1) zU = zp;
+                if (x == 0 && y == 1) zD = zp;
+                if (x >= -1 && y >= -1)
+                {
+                    zmin = min(zmin, zp);
+                    zmax = max(zmax, zp);
+                }
+                float tz = 0.02 * zc + 0.05;
+                if (leafC && giFoliageTex.Load(int3(p, 0)) > 0.8)
+                    tz *= aoLoose;
+                float w = exp(-abs(zp - zc) / tz);
+                float v = srcTex.Load(int3(t, 0)).x;
+                sum += v * w;
+                sum2 += v * v * w;
+                weights += w;
+            }
+        float current = weights > 0 ? sum / weights : 0;
+        float sigma = weights > 0 ? sqrt(max(sum2 / weights - current * current, 0)) : 0;
+        float result = current;
+        if (temporal > 0 && AoHistory())
         {
-            int2 t = clamp(int2(id.xy) + int2(x, y), 0, aoSize - 1);
-            int2 p = min(t * aoS, lim);
-            float d = depthTex.Load(int3(p, 0));
+            const float2 curUv = (pc + 0.5) / fullSize;
+            float3 V = ViewPosAt(curUv, dc);
+            float4 prevClip = mul(float4(V.xy, -V.z, 1), reproj);
+            float2 prevUv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5;
+            // Wind-bent vegetation by its own move (t44, motionParams.w 1; z: per 1/60 s to this frame), as the DLSS vectors have it.
+            if (motionParams.w > 0.5)
+            {
+                const float2 bent = giBendTex.Load(int3(pc, 0)).xy * motionParams.z;
+                if (all(abs(bent) < 0.1) && all(bent == bent))
+                    prevUv += bent;
+            }
+            if (prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
+            {
+                // Bilinear over the 2x2 texels around, each only where its stored distance matches (a point sample at half size
+                // moved in texel steps: the history swam); none matching: a disocclusion, this frame's alone.
+                const float2 tp = prevUv * aoSize - 0.5;
+                const int2 t0 = int2(floor(tp));
+                const float2 fr = tp - t0;
+                const float folTol = (0.04 * prevClip.w + 0.05) * (leafC ? aoLoose : 1);
+                float hsum = 0, hw = 0;
+                [unroll] for (int j = 0; j < 4; j++)
+                {
+                    const int2 o = int2(j & 1, j >> 1);
+                    const int2 t = clamp(t0 + o, 0, aoSize - 1);
+                    const float2 h = historyTex.Load(int3(t, 0)).xy;
+                    const bool same = abs(h.y - prevClip.w) < folTol ||
+                                      (motionParams.x > 0.5 && h.y > zmin - folTol && h.y < zmax + folTol);
+                    const float bw = (o.x ? fr.x : 1 - fr.x) * (o.y ? fr.y : 1 - fr.y) * (same ? 1.0 : 0.0);
+                    hsum += h.x * bw;
+                    hw += bw;
+                }
+                // the weight: visAreas[kProbeOptions].w (CRYMT_GI_GTAOHISTORY / the AO page's "Накопление GTAO"; was 0.9)
+                const float baseW = visAreas[kProbeOptions].w > 0 ? visAreas[kProbeOptions].w : 0.9;
+                const float spread = motionParams.y * sigma + 0.03;
+                if (hw > 0.05)
+                    result = lerp(current, clamp(hsum / hw, current - spread, current + spread), baseW * saturate(hw * 2));
+            }
+        }
+        outTex[id.xy] = float4(result, zc, 0, 0);
+        return;
+    }
+
+    // Solid surfaces & characters (!anyFoliageC): centered 5x5 de-Bayer (0.5 weight on outer ring),
+    // narrow 3x3 clamp statistics, 12-tap cross Catmull-Rom bicubic history, and asymmetric dark-trail release.
+    float sum3 = 0, sum3Sq = 0, w3 = 0;
+    float min3 = 1e9, max3 = -1e9;
+    bool hasBox3 = false;
+    int folCount5 = 0;
+    [unroll] for (int y = -2; y <= 2; y++)
+        [unroll] for (int x = -2; x <= 2; x++)
+        {
+            const int2 t = clamp(int2(id.xy) + int2(x, y), 0, aoSize - 1);
+            const int2 p = min(t * aoS, lim);
+            const float d = depthTex.Load(int3(p, 0));
             if (d < kWeaponDepth || d >= 0.99999)
                 continue;
             const float zp = ZAt(p);
@@ -2601,74 +2684,138 @@ void gtaoBlur(uint3 id : SV_DispatchThreadID)
             if (x == 1 && y == 0) zR = zp;
             if (x == 0 && y == -1) zU = zp;
             if (x == 0 && y == 1) zD = zp;
-            if (x >= -1 && y >= -1)
-            {
-                zmin = min(zmin, zp);
-                zmax = max(zmax, zp);
-            }
-            float tz = 0.02 * zc + 0.05;
-            if (leafC && giFoliageTex.Load(int3(p, 0)) > 0.8)
-                tz *= aoLoose;
-            float w = exp(-abs(zp - zc) / tz);
-            float v = srcTex.Load(int3(t, 0)).x;
+            const float tz = 0.02 * zc + 0.05;
+            const float dw = exp(-abs(zp - zc) / tz);
+            const float maskS = giFoliageTex.Load(int3(p, 0));
+            if (maskS > 0.5) folCount5++;
+            const float sw = ((abs(x) == 2) ? 0.5 : 1.0) * ((abs(y) == 2) ? 0.5 : 1.0);
+            const float w = dw * sw;
+            const float v = srcTex.Load(int3(t, 0)).x;
             sum += v * w;
-            sum2 += v * v * w;
             weights += w;
+            if (abs(x) <= 1 && abs(y) <= 1)
+            {
+                sum3 += v * dw;
+                sum3Sq += v * v * dw;
+                w3 += dw;
+                if (abs(zp - zc) < tz)
+                {
+                    min3 = min(min3, v);
+                    max3 = max(max3, v);
+                    hasBox3 = true;
+                }
+            }
         }
+    const bool nearFoliage = folCount5 >= 2;
+    const float folNear = saturate((float)folCount5 / 3.0);
     float current = weights > 0 ? sum / weights : 0;
-    float sigma = weights > 0 ? sqrt(max(sum2 / weights - current * current, 0)) : 0;
+    float mean3 = w3 > 0 ? sum3 / w3 : current;
+    float sigma3 = w3 > 0 ? sqrt(max(sum3Sq / w3 - mean3 * mean3, 0)) : 0;
     float result = current;
     if (temporal > 0 && AoHistory())
     {
         const float2 curUv = (pc + 0.5) / fullSize;
-        float3 V = ViewPosAtUnjit(curUv, dc);
+        float3 V = nearFoliage ? ViewPosAt(curUv, dc) : ViewPosAtUnjit(curUv, dc);
         float4 prevClip = mul(float4(V.xy, -V.z, 1), reproj);
-        float2 prevUv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5 + GiPrevShift();
-        // Wind-bent vegetation by its own move (t44, motionParams.w 1; z: per 1/60 s to this frame), as the DLSS vectors have it.
-        if (motionParams.w > 0.5)
-        {
-            const float2 bent = giBendTex.Load(int3(pc, 0)).xy * motionParams.z;
-            if (all(abs(bent) < 0.1) && all(bent == bent))
-                prevUv += bent;
-        }
+        float2 prevUv = float2(prevClip.x, -prevClip.y) / prevClip.w * 0.5 + 0.5 + (nearFoliage ? float2(0.0, 0.0) : GiPrevShift());
         float prevExpectedZ = prevClip.w;
         float histTrust = 1.0;
-        if (!anyFoliageC && prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
+        if (!nearFoliage && prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
             histTrust = ReprojectDynamicHistory(curUv, zc, prevUv, prevExpectedZ);
         if (histTrust > 0.01 && prevClip.w > 0 && all(prevUv >= 0) && all(prevUv <= 1))
         {
-            // Bilinear over the 2x2 texels around, each only where its stored distance matches (a point sample at half size
-            // moved in texel steps: the history swam); none matching: a disocclusion, this frame's alone.
-            const float2 tp = (prevUv * fullSize - 0.5) / (float)aoS;
+            const float2 tp = nearFoliage ? (prevUv * aoSize - 0.5) : ((prevUv * fullSize - 0.5) / (float)aoS);
             const int2 t0 = int2(floor(tp));
             const float2 fr = tp - t0;
             const float slopeZ = min(abs(zR - zc), abs(zc - zL)) + min(abs(zD - zc), abs(zc - zU));
             const float solidTol = 0.015 * prevExpectedZ + 0.015 + 1.5 * slopeZ;
-            const float folTol = (0.04 * prevExpectedZ + 0.05) * (leafC ? aoLoose : 1);
-            const float tol = anyFoliageC ? folTol : solidTol;
             float hsum = 0, hw = 0;
+            float h2x2[4];
+            float min2x2 = 1e9, max2x2 = -1e9;
+            bool all4Same = true;
             [unroll] for (int j = 0; j < 4; j++)
             {
                 const int2 o = int2(j & 1, j >> 1);
                 const int2 t = clamp(t0 + o, 0, aoSize - 1);
                 const float2 h = historyTex.Load(int3(t, 0)).xy;
-                // Keep 3x3 range tolerance strictly on foliage (leaves/grass edges under DLAA jitter); solid surfaces use
-                // one-sided planar slope tolerance so silhouettes and vehicle crevices never leak across depth discontinuities.
-                const bool same = abs(h.y - prevExpectedZ) < tol ||
-                                  (anyFoliageC && motionParams.x > 0.5 && h.y > zmin - tol && h.y < zmax + tol);
+                const bool same = abs(h.y - prevExpectedZ) < solidTol;
+                h2x2[j] = h.x;
+                if (same)
+                {
+                    min2x2 = min(min2x2, h.x);
+                    max2x2 = max(max2x2, h.x);
+                }
+                else
+                    all4Same = false;
                 const float bw = (o.x ? fr.x : 1 - fr.x) * (o.y ? fr.y : 1 - fr.y) * (same ? 1.0 : 0.0);
                 hsum += h.x * bw;
                 hw += bw;
             }
-            // the weight: visAreas[kProbeOptions].w (CRYMT_GI_GTAOHISTORY / the AO page's "Накопление GTAO"; was 0.9)
-            const float baseW = visAreas[kProbeOptions].w > 0 ? visAreas[kProbeOptions].w : 0.9;
-            const float camMovePx = anyFoliageC ? 0.0 : length(((prevUv - GiPrevShift()) - (curUv - GiCurShift())) * fullSize);
-            const float moveT = saturate(camMovePx / 18.0);
-            const float w = anyFoliageC ? baseW : lerp(baseW, min(baseW, 0.65), moveT) * histTrust;
-            const float spread = (anyFoliageC ? motionParams.y : lerp(motionParams.y, 0.75, moveT)) * sigma +
-                                 (anyFoliageC ? 0.03 : lerp(0.03, 0.01, moveT));
             if (hw > 0.05)
-                result = lerp(current, clamp(hsum / hw, current - spread, current + spread), w * saturate(hw * 2));
+            {
+                float hVal = hsum / hw;
+                if (!nearFoliage && all4Same && ((fr.x > 0.01 && fr.x < 0.99) || (fr.y > 0.01 && fr.y < 0.99)))
+                {
+                    const float edgeTol = solidTol * 1.5;
+                    const float2 h_m1_0 = historyTex.Load(int3(clamp(t0 + int2(-1, 0), 0, aoSize - 1), 0)).xy;
+                    const float2 h_2_0  = historyTex.Load(int3(clamp(t0 + int2( 2, 0), 0, aoSize - 1), 0)).xy;
+                    const float2 h_m1_1 = historyTex.Load(int3(clamp(t0 + int2(-1, 1), 0, aoSize - 1), 0)).xy;
+                    const float2 h_2_1  = historyTex.Load(int3(clamp(t0 + int2( 2, 1), 0, aoSize - 1), 0)).xy;
+                    const float2 h_0_m1 = historyTex.Load(int3(clamp(t0 + int2( 0,-1), 0, aoSize - 1), 0)).xy;
+                    const float2 h_0_2  = historyTex.Load(int3(clamp(t0 + int2( 0, 2), 0, aoSize - 1), 0)).xy;
+                    const float2 h_1_m1 = historyTex.Load(int3(clamp(t0 + int2( 1,-1), 0, aoSize - 1), 0)).xy;
+                    const float2 h_1_2  = historyTex.Load(int3(clamp(t0 + int2( 1, 2), 0, aoSize - 1), 0)).xy;
+                    const bool edgesOk =
+                        abs(h_m1_0.y - prevExpectedZ) < edgeTol && abs(h_2_0.y - prevExpectedZ) < edgeTol &&
+                        abs(h_m1_1.y - prevExpectedZ) < edgeTol && abs(h_2_1.y - prevExpectedZ) < edgeTol &&
+                        abs(h_0_m1.y - prevExpectedZ) < edgeTol && abs(h_0_2.y - prevExpectedZ) < edgeTol &&
+                        abs(h_1_m1.y - prevExpectedZ) < edgeTol && abs(h_1_2.y - prevExpectedZ) < edgeTol;
+                    if (edgesOk)
+                    {
+                        const float2 f2 = fr * fr, f3 = f2 * fr;
+                        const float2 cw0 = -0.5 * f3 + f2 - 0.5 * fr;
+                        const float2 cw1 =  1.5 * f3 - 2.5 * f2 + 1.0;
+                        const float2 cw2 = -1.5 * f3 + 2.0 * f2 + 0.5 * fr;
+                        const float2 cw3 =  0.5 * f3 - 0.5 * f2;
+                        const float w00 = cw1.x * cw1.y, w10 = cw2.x * cw1.y, w01 = cw1.x * cw2.y, w11 = cw2.x * cw2.y;
+                        const float wm10 = cw0.x * cw1.y, w20 = cw3.x * cw1.y, wm11 = cw0.x * cw2.y, w21 = cw3.x * cw2.y;
+                        const float w0m1 = cw1.x * cw0.y, w02 = cw1.x * cw3.y, w1m1 = cw2.x * cw0.y, w12 = cw2.x * cw3.y;
+                        const float bicSum =
+                            h2x2[0] * w00 + h2x2[1] * w10 + h2x2[2] * w01 + h2x2[3] * w11 +
+                            h_m1_0.x * wm10 + h_2_0.x * w20 + h_m1_1.x * wm11 + h_2_1.x * w21 +
+                            h_0_m1.x * w0m1 + h_0_2.x * w02 + h_1_m1.x * w1m1 + h_1_2.x * w12;
+                        const float cwSum = w00 + w10 + w01 + w11 + wm10 + w20 + wm11 + w21 + w0m1 + w02 + w1m1 + w12;
+                        hVal = clamp(bicSum / max(cwSum, 1e-4), min2x2, max2x2);
+                    }
+                }
+                const float baseW = visAreas[kProbeOptions].w > 0 ? visAreas[kProbeOptions].w : 0.9;
+                const float camMovePx = nearFoliage ? 0.0 : length(((prevUv - GiPrevShift()) - (curUv - GiCurShift())) * fullSize);
+                const float moveT = saturate(camMovePx / 18.0);
+                const float pad = lerp(lerp(0.004, 0.0025, moveT), lerp(0.03, 0.01, moveT), folNear);
+                const float kCl = lerp(lerp(min(motionParams.y, 1.25), 0.65, moveT), lerp(motionParams.y, 0.75, moveT), folNear);
+                const float spread = kCl * sigma3 + pad;
+                float lo = current - spread;
+                float hi = current + spread;
+                if (hasBox3 && !nearFoliage)
+                {
+                    const float boxPad = 0.5 * sigma3 + pad;
+                    lo = max(lo, min3 - boxPad);
+                    hi = min(hi, max3 + boxPad);
+                }
+                const float refHi = max(current, mean3);
+                const float trailThresh = (camMovePx > 0.05 ? 0.50 : 0.70) * sigma3 + 0.005;
+                const float excessDark = hVal - (refHi + trailThresh);
+                float wEff = lerp(baseW, min(baseW, 0.65), moveT) * histTrust * saturate(hw * 2.0);
+                if (excessDark > 0.0 && folNear < 0.99)
+                {
+                    const float releaseT = saturate(excessDark / max(0.020 + 0.65 * sigma3, 1e-4)) * (1.0 - folNear);
+                    hi = lerp(hi, min(hi, refHi + 0.30 * sigma3 + 0.003), releaseT);
+                    wEff *= lerp(1.0, 0.08, releaseT);
+                }
+                const float clLo = max(lo, 0.0);
+                const float clHi = clamp(hi, clLo, 1.0);
+                result = lerp(current, clamp(hVal, clLo, clHi), wEff);
+            }
         }
     }
     outTex[id.xy] = float4(result, zc, 0, 0);
