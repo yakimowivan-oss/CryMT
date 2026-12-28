@@ -84,7 +84,7 @@
     }
 
     // FSR into m_dlssOut (unordered access before and after), from colourIn (shader-resource state) and the scene's depth.
-    bool RunFsr(ID3D12Resource* colourIn, TextureCore* depth, bool exposure, Srv12* bias, const DlssSceneInfo& info)
+    bool RunFsr(ID3D12Resource* colourIn, TextureCore* depth, bool exposure, ID3D12Resource* biasRes, const DlssSceneInfo& info)
     {
         const UINT w = depth->width, h = depth->height;
         if (!fsr::ContextFits(w, h, exposure))
@@ -123,7 +123,7 @@
         D3D12_RESOURCE_BARRIER b = Transition(m_fsrDepth, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState);
         m_list->ResourceBarrier(1, &b);
         const fsr::Images images{colourIn, m_fsrDepth, m_dlssMvec, exposure ? m_dlssExposure : nullptr,
-                                 bias ? bias->info->res : nullptr, m_dlssOut, w, h};
+                                 biasRes, m_dlssOut, w, h};
         const bool done = fsr::Dispatch(g.dev, m_list, images, info);
         b = Transition(m_fsrDepth, kSrvState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         m_list->ResourceBarrier(1, &b);

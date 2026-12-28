@@ -1452,6 +1452,8 @@ void PatchRenderSceneVtable(uintptr_t base)
             VirtualProtect(&from[k], 8, old, &old);
         }
     }
+    g_prevPoseGate.mainTid = g_mainThread;
+    g_prevPoseGate.tracked = (patched > 0 && worldPatched > 0) ? 1u : 0u;
     char line[96];
     sprintf_s(line, "RenderScene vtable entries patched=%d RenderWorld=%d", patched, worldPatched);
     SetupLog(line);

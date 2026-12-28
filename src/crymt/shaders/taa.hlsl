@@ -200,7 +200,11 @@ void main(uint3 id : SV_DispatchThreadID)
         if (weapon)
             alpha = max(alpha, 0.25);
         if (biasOn > 0.5)
-            alpha = max(alpha, saturate(biasTex.Load(int3(p, 0))) * 0.9);
+        {
+            const float b = saturate(biasTex.Load(int3(p, 0)));
+            if (b > 1.0e-4)
+                alpha = max(alpha, min(weapon ? (0.25 + b * 0.68) : (0.10 + b * 0.90), 0.90));
+        }
         result = lerp(clipped, centre, alpha);
         if (staticShare > 0.0 && !weapon && spd < 0.1 && velDiff < 0.2 && velDisocc < 0.35)
         {

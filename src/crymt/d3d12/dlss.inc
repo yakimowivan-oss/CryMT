@@ -216,22 +216,32 @@
         return true;
     }
 
-    // Eroded 1P skin DLSS bias hint (CRYMT_DLSS_SKINBIAS=<0..100>, default 16 -> 0.16): keeps fine pores crisp while
-    // leaving silhouettes strictly at 0.0 and preserving any water/particle bias via max().
-    ID3D12Resource* RunSkinBias1P(TextureCore* depth, Srv12* waterBias, UINT width, UINT height)
+    // Speed-gated eroded reactive/bias hint shared by DLAA, FSR 3.1 and TAA:
+    //   CRYMT_DLSS_SKINBIAS=<0..100>   (default 34 -> 0.34, all interior 1P geometry: gloves, sleeves, weapons, skin)
+    //   CRYMT_DLSS_SKINBIAS3P=<0..100> (default 28 -> 0.28, interior 3P HumanSkin faces)
+    // Silhouettes stay strictly at 0.0; water/particle bias is preserved via max().
+    ID3D12Resource* RunSkinBias1P(TextureCore* depth, Srv12* waterBias, const DlssSceneInfo& info, UINT width, UINT height)
     {
-        static const float strength = [] {
+        static const float strength1P = [] {
             wchar_t text[16] = {};
             if (GetEnvironmentVariableW(L"CRYMT_DLSS_SKINBIAS", text, 16))
-                return std::min(std::max(static_cast<float>(_wtoi(text)) * 0.01f, 0.0f), 0.50f);
-            return 0.18f;
+                return std::min(std::max(static_cast<float>(_wtoi(text)) * 0.01f, 0.0f), 0.65f);
+            return 0.34f;
         }();
-        if (strength <= 0.0f || !m_dlssSkinBias || !m_foliageSrv || m_foliageFrame != m_frame || m_foliageW != width || m_foliageH != height ||
+        static const float strength3P = [] {
+            wchar_t text[16] = {};
+            if (GetEnvironmentVariableW(L"CRYMT_DLSS_SKINBIAS3P", text, 16))
+                return std::min(std::max(static_cast<float>(_wtoi(text)) * 0.01f, 0.0f), 0.65f);
+            return 0.28f;
+        }();
+        if ((strength1P <= 0.0f && strength3P <= 0.0f) || !m_dlssSkinBias || !m_dlssMvec || m_dlssWidth != width || m_dlssHeight != height ||
             !EnsureGiPipeline() || !m_skinBiasPso)
             return nullptr;
+        const bool haveFoliage = m_foliageSrv && m_foliageSrv->info && m_foliageFrame == m_frame && m_foliageW == width && m_foliageH == height;
+        const UINT needDesc = 6 + kGiVoxTable + 1; // table 1 (6) + table 2 (t3..t45 + u3) keeping root sig at 64 DWORD
         D3D12_CPU_DESCRIPTOR_HANDLE cpu;
         D3D12_GPU_DESCRIPTOR_HANDLE gpu;
-        while (!m_srvRing.TryAlloc(6, cpu, gpu))
+        while (!m_srvRing.TryAlloc(needDesc, cpu, gpu))
         {
             Submit();
             WaitFence(m_srvRing.OldestFence() ? m_srvRing.OldestFence() : g.signaled);
@@ -239,31 +249,36 @@
             m_srvRing.Reclaim();
         }
         Require(depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Require(m_foliageSrv->info, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (haveFoliage)
+            Require(m_foliageSrv->info, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (waterBias)
             Require(waterBias->info, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         FlushBarriers();
-        const auto at = [&](int i) { return D3D12_CPU_DESCRIPTOR_HANDLE{cpu.ptr + i * g.srvInc}; };
+        const auto at = [&](UINT i) { return D3D12_CPU_DESCRIPTOR_HANDLE{cpu.ptr + i * g.srvInc}; };
         D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = DepthSrvFormat(depth->format);
         sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sd.Texture2D.MipLevels = 1;
         g.dev->CreateShaderResourceView(depth->res, &sd, at(0));
-        g.dev->CreateShaderResourceView(m_foliageSrv->info->res, nullptr, at(1));
-        if (waterBias)
-            g.dev->CreateShaderResourceView(waterBias->info->res, nullptr, at(2));
-        else
-            g.dev->CreateShaderResourceView(m_foliageSrv->info->res, nullptr, at(2)); // not read
-        for (int i = 3; i < 6; i++)
+        g.dev->CreateShaderResourceView(m_dlssMvec, nullptr, at(1));
+        g.dev->CreateShaderResourceView(haveFoliage ? m_foliageSrv->info->res : m_dlssMvec, nullptr, at(2));
+        for (UINT i = 3; i < 6; i++)
             g.dev->CreateUnorderedAccessView(m_dlssSkinBias, nullptr, nullptr, at(i));
-        float c[kGiConstants] = {static_cast<float>(width), static_cast<float>(height)};
-        c[8] = strength;
+        for (UINT i = 0; i < kGiVoxTable - 1; i++)
+            g.dev->CopyDescriptorsSimple(1, at(6 + i), g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g.dev->CreateShaderResourceView(waterBias ? waterBias->info->res : m_dlssMvec, nullptr, at(6 + kGiVoxTable - 1));
+        g.dev->CreateUnorderedAccessView(m_dlssSkinBias, nullptr, nullptr, at(6 + kGiVoxTable)); // u3 unused
+        float c[kGiConstants] = {static_cast<float>(width), static_cast<float>(height), 0.0f, 0.0f, 0.0f, 0.0f, info.proj[10], info.proj[14]};
+        c[8] = strength1P;
+        c[9] = strength3P;
+        c[32] = haveFoliage ? 1.0f : 0.0f;
         c[33] = waterBias ? 1.0f : 0.0f;
         m_list->SetComputeRootSignature(m_giRoot);
         m_list->SetComputeRoot32BitConstants(0, kGiConstants, c, 0);
         m_list->SetPipelineState(m_skinBiasPso);
         m_list->SetComputeRootDescriptorTable(1, gpu);
+        m_list->SetComputeRootDescriptorTable(2, {gpu.ptr + 6 * g.srvInc});
         m_list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
         m_barriers.push_back(Transition(m_dlssSkinBias, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kSrvState));
         FlushBarriers();

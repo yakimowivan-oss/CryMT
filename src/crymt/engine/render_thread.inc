@@ -2488,6 +2488,128 @@ void MotionBlurGates()
             FlushInstructionCache(GetCurrentProcess(), cmp, 5);
             entPatched = true;
         }
+        // Helper: allocate a 4 KB RWX page within +-0x7FF00000 (rel32) of target addresses.
+        const auto allocNearAll = [&](uintptr_t anchor, const auto& okCand) -> uint8_t* {
+            for (uintptr_t off = 0x10000; off < 0x7FF00000ull; off += 0x10000)
+            {
+                for (int dir = 0; dir < 2; dir++)
+                {
+                    const uintptr_t cand = dir == 0 ? (anchor + off) : (anchor > off ? anchor - off : 0);
+                    if (!cand || !okCand(cand))
+                        continue;
+                    auto* p = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+                    if (p)
+                    {
+                        if (okCand(reinterpret_cast<uintptr_t>(p)))
+                            return p;
+                        VirtualFree(p, 0, MEM_RELEASE);
+                    }
+                }
+            }
+            return nullptr;
+        };
+        // Guard CEntityObject::m_PrevMatrix (+0x38) against overwrites from EnvCubeUpdate (g_rtTid), shadow cascades (0x8),
+        // water/scope recursive scenes (mainSceneDepth != 1), and Sandbox X preview windows (mainInWorld == 0).
+        if (ent)
+        {
+            struct PrevMatSite
+            {
+                uintptr_t siteRva, resumeRva, skipRva;
+                const char* tag;
+            };
+            static const uint8_t kPrevMatExpect[7] = {0x80, 0x8F, 0xA7, 0x00, 0x00, 0x00, 0x02}; // or byte ptr [rdi+0xA7], 2
+            static const PrevMatSite kPrevMatSites[] = {
+                {0x70EA1u, 0x70EA8u, 0x70EDAu, "6156"},
+                {0x71111u, 0x71118u, 0x7114Au, "6729"},
+            };
+            for (const PrevMatSite& ps : kPrevMatSites)
+            {
+                auto* site = reinterpret_cast<uint8_t*>(ent + ps.siteRva);
+                if (memcmp(site, kPrevMatExpect, sizeof(kPrevMatExpect)) != 0)
+                    continue;
+                const uintptr_t siteAddr = ent + ps.siteRva;
+                const uintptr_t resumeAddr = ent + ps.resumeRva;
+                const uintptr_t skipAddr = ent + ps.skipRva;
+                uint8_t* ppage = allocNearAll(siteAddr, [&](uintptr_t a) {
+                    return inRel32(static_cast<int64_t>(a) - static_cast<int64_t>(siteAddr + 5)) &&
+                           inRel32(static_cast<int64_t>(resumeAddr) - static_cast<int64_t>(a + 128)) &&
+                           inRel32(static_cast<int64_t>(skipAddr) - static_cast<int64_t>(a + 128));
+                });
+                if (ppage)
+                {
+                    uint8_t code[128];
+                    size_t n = 0;
+                    const auto emit = [&](std::initializer_list<uint8_t> bs) {
+                        for (uint8_t b : bs)
+                            code[n++] = b;
+                    };
+                    const auto emitPtr = [&](const void* ptr) {
+                        const uintptr_t v = reinterpret_cast<uintptr_t>(ptr);
+                        memcpy(code + n, &v, 8);
+                        n += 8;
+                    };
+                    const auto emitJcc32 = [&](uint8_t op1) -> size_t {
+                        code[n++] = 0x0F;
+                        code[n++] = op1;
+                        const size_t pos = n;
+                        memset(code + n, 0, 4);
+                        n += 4;
+                        return pos;
+                    };
+                    const auto patchRel32 = [&](size_t pos, size_t target) {
+                        const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(pos + 4));
+                        memcpy(code + pos, &rel, 4);
+                    };
+                    const auto emitJmpAbs = [&](uintptr_t dst) {
+                        const uintptr_t cur = reinterpret_cast<uintptr_t>(ppage) + n;
+                        code[n++] = 0xE9;
+                        const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(dst) - static_cast<int64_t>(cur + 5));
+                        memcpy(code + n, &rel, 4);
+                        n += 4;
+                    };
+                    emit({0x50, 0x51});                                           // push rax; push rcx
+                    emit({0x48, 0xB9});                                           // movabs rcx, &g_prevPoseGate
+                    emitPtr(&g_prevPoseGate);
+                    emit({0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00}); // mov rax, gs:[0x30]
+                    emit({0x8B, 0x40, 0x48});                                     // mov eax, [rax+0x48] (GetCurrentThreadId)
+                    emit({0x3B, 0x01});                                           // cmp eax, [rcx+0x00] (mainTid)
+                    const size_t jSkip1 = emitJcc32(0x85);                        // jne .skip
+                    emit({0x83, 0x79, 0x0C, 0x00});                               // cmp dword [rcx+0x0C], 0 (tracked)
+                    const size_t jAllow = emitJcc32(0x84);                        // je .allow
+                    emit({0x83, 0x79, 0x04, 0x00});                               // cmp dword [rcx+0x04], 0 (mainInWorld)
+                    const size_t jSkip2 = emitJcc32(0x84);                        // je .skip
+                    emit({0x83, 0x79, 0x08, 0x01});                               // cmp dword [rcx+0x08], 1 (mainSceneDepth)
+                    const size_t jSkip3 = emitJcc32(0x85);                        // jne .skip
+                    const size_t lAllow = n;
+                    emit({0x59, 0x58});                                           // pop rcx; pop rax
+                    memcpy(code + n, kPrevMatExpect, sizeof(kPrevMatExpect));
+                    n += sizeof(kPrevMatExpect);
+                    emitJmpAbs(resumeAddr);
+                    const size_t lSkip = n;
+                    emit({0x59, 0x58});                                           // pop rcx; pop rax
+                    emitJmpAbs(skipAddr);
+                    patchRel32(jAllow, lAllow);
+                    patchRel32(jSkip1, lSkip);
+                    patchRel32(jSkip2, lSkip);
+                    patchRel32(jSkip3, lSkip);
+                    memcpy(ppage, code, n);
+                    DWORD pold = 0;
+                    VirtualProtect(ppage, 4096, PAGE_EXECUTE_READ, &pold);
+                    FlushInstructionCache(GetCurrentProcess(), ppage, n);
+                    uint8_t jmpSite[7] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
+                    const int32_t relStub = static_cast<int32_t>(reinterpret_cast<int64_t>(ppage) - static_cast<int64_t>(siteAddr + 5));
+                    memcpy(jmpSite + 1, &relStub, 4);
+                    if (VirtualProtect(site, 7, PAGE_EXECUTE_READWRITE, &pold))
+                    {
+                        memcpy(site, jmpSite, 7);
+                        VirtualProtect(site, 7, pold, &pold);
+                        FlushInstructionCache(GetCurrentProcess(), site, 7);
+                        FocusLog("CryEntitySystem m_PrevMatrix guard patched (%s at %p -> %p, %zu B)", ps.tag, site, ppage, n);
+                    }
+                }
+                break;
+            }
+        }
         // Skinned characters & attachments (CryAnimation CSkinInstance::Render + CCharInstance::Render):
         // keep m_nMotionBlurAmount = 0x80 and valid m_PrevMatrix even when r_MotionBlur == 0 or root matrix is still.
         const auto anim = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"CryAnimation.dll"));
@@ -2519,111 +2641,115 @@ void MotionBlurGates()
                     animPatched++;
                 }
             }
-            // Clamp CryAnimation's m_arrMBSkinQuat NLerp shutter factor (xmm8):
-            // when visual OMB is off (*g_mbVisualBlur == 0), force 1.0f so previous-frame bones are exact;
-            // when visual OMB is on, clamp to [0.05f, 1.0f] so high FPS never extrapolates bones past prev pose.
-            struct MbQuatSite
+            // Guard CAttachment::m_PrevWQuatT (+0x6C..0x84) inside CAttachmentManager::DrawAttachments using the exact
+            // same main-world primary-scene predicate (plus SRendParams dwFObjFlags bit 0x8 via [r12+0x54]).
+            // Note: skinning_level.inc now always feeds exact 1-frame prevIt->second.quats (fBones = 1.0), so the old
+            // m_arrMBSkinQuat clamp trampoline at 0x65E9 / 0x65F9 is no longer needed.
+            struct AttPrevSite
             {
-                uintptr_t siteRva, resumeRva;
+                uintptr_t siteRva, resumeRva, skipRva;
                 const char* tag;
             };
-            static const uint8_t kMbQuatExpect[14] = {0x48, 0x8B, 0xB3, 0x90, 0x12, 0x00, 0x00, 0x48, 0x2B, 0xB3, 0x88, 0x12, 0x00, 0x00};
-            static const MbQuatSite kMbQuatSites[] = {
-                {0x65E9u, 0x65F7u, "6156"},
-                {0x65F9u, 0x6607u, "6729"},
+            static const uint8_t kAttPrevExpect[21] = {
+                0x89, 0x47, 0x6C,                                           // mov [rdi+0x6C], eax
+                0x8B, 0x41, 0x04,                                           // mov eax, [rcx+0x04]
+                0x89, 0x47, 0x70,                                           // mov [rdi+0x70], eax
+                0x8B, 0x41, 0x08,                                           // mov eax, [rcx+0x08]
+                0xF3, 0x0F, 0x11, 0x84, 0x24, 0xBC, 0x01, 0x00, 0x00,       // movss [rsp+0x1BC], xmm0
             };
-            for (const MbQuatSite& ms : kMbQuatSites)
+            static const AttPrevSite kAttPrevSites[] = {
+                {0x15BB5u, 0x15BCAu, 0x15BF2u, "6156"},
+                {0x15C25u, 0x15C3Au, 0x15C62u, "6729"},
+            };
+            for (const AttPrevSite& as : kAttPrevSites)
             {
-                auto* site = reinterpret_cast<uint8_t*>(anim + ms.siteRva);
-                if (memcmp(site, kMbQuatExpect, 14) != 0)
+                auto* site = reinterpret_cast<uint8_t*>(anim + as.siteRva);
+                if (memcmp(site, kAttPrevExpect, sizeof(kAttPrevExpect)) != 0)
                     continue;
-                const uintptr_t siteAddr = anim + ms.siteRva;
-                const uintptr_t resumeAddr = anim + ms.resumeRva;
-                uint8_t* mpage = nullptr;
-                for (uintptr_t off = 0x10000; off < 0x40000000 && !mpage; off += 0x10000)
+                const uintptr_t siteAddr = anim + as.siteRva;
+                const uintptr_t resumeAddr = anim + as.resumeRva;
+                const uintptr_t skipAddr = anim + as.skipRva;
+                uint8_t* apage = allocNearAll(siteAddr, [&](uintptr_t a) {
+                    return inRel32(static_cast<int64_t>(a) - static_cast<int64_t>(siteAddr + 5)) &&
+                           inRel32(static_cast<int64_t>(resumeAddr) - static_cast<int64_t>(a + 144)) &&
+                           inRel32(static_cast<int64_t>(skipAddr) - static_cast<int64_t>(a + 144));
+                });
+                if (apage)
                 {
-                    for (int dir = 0; dir < 2 && !mpage; dir++)
-                    {
-                        const uintptr_t cand = dir == 0 ? (siteAddr + off) : (siteAddr > off ? siteAddr - off : 0);
-                        if (!cand)
-                            continue;
-                        if (!inRel32(static_cast<int64_t>(cand) - static_cast<int64_t>(siteAddr + 5)) ||
-                            !inRel32(static_cast<int64_t>(resumeAddr) - static_cast<int64_t>(cand + 0x41)))
-                            continue;
-                        mpage = static_cast<uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(cand), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
-                        if (mpage)
-                        {
-                            const uintptr_t ma = reinterpret_cast<uintptr_t>(mpage);
-                            if (!inRel32(static_cast<int64_t>(ma) - static_cast<int64_t>(siteAddr + 5)) ||
-                                !inRel32(static_cast<int64_t>(resumeAddr) - static_cast<int64_t>(ma + 0x41)))
-                            {
-                                VirtualFree(mpage, 0, MEM_RELEASE);
-                                mpage = nullptr;
-                            }
-                        }
-                    }
-                }
-                if (mpage)
-                {
-                    const uintptr_t ma = reinterpret_cast<uintptr_t>(mpage);
-                    const uintptr_t visAddr = reinterpret_cast<uintptr_t>(g_mbVisualBlur);
-                    // 0x00: push rax (1)
-                    mpage[0x00] = 0x50;
-                    // 0x01: movabs rax, g_mbVisualBlur (10)
-                    mpage[0x01] = 0x48;
-                    mpage[0x02] = 0xB8;
-                    memcpy(mpage + 0x03, &visAddr, 8);
-                    // 0x0B: cmp dword ptr [rax], 0 (3)
-                    mpage[0x0B] = 0x83;
-                    mpage[0x0C] = 0x38;
-                    mpage[0x0D] = 0x00;
-                    // 0x0E: jne +0x0B -> 0x1B (2)
-                    mpage[0x0E] = 0x75;
-                    mpage[0x0F] = 0x0B;
-                    // 0x10: movss xmm8, [rip + 0x2B] -> 0x44 (const 1.0f) (9)
-                    static const uint8_t kMovXmm8[5] = {0xF3, 0x44, 0x0F, 0x10, 0x05};
-                    memcpy(mpage + 0x10, kMovXmm8, 5);
-                    const int32_t rel1a = 0x2B;
-                    memcpy(mpage + 0x15, &rel1a, 4);
-                    // 0x19: jmp +0x12 -> 0x2D (2)
-                    mpage[0x19] = 0xEB;
-                    mpage[0x1A] = 0x12;
-                    // 0x1B: maxss xmm8, [rip + 0x24] -> 0x48 (const 0.05f) (9)
-                    static const uint8_t kMaxXmm8[5] = {0xF3, 0x44, 0x0F, 0x5F, 0x05};
-                    memcpy(mpage + 0x1B, kMaxXmm8, 5);
-                    const int32_t rel005 = 0x24;
-                    memcpy(mpage + 0x20, &rel005, 4);
-                    // 0x24: minss xmm8, [rip + 0x17] -> 0x44 (const 1.0f) (9)
-                    static const uint8_t kMinXmm8[5] = {0xF3, 0x44, 0x0F, 0x5D, 0x05};
-                    memcpy(mpage + 0x24, kMinXmm8, 5);
-                    const int32_t rel1b = 0x17;
-                    memcpy(mpage + 0x29, &rel1b, 4);
-                    // 0x2D: pop rax (1)
-                    mpage[0x2D] = 0x58;
-                    // 0x2E: original 14 bytes
-                    memcpy(mpage + 0x2E, kMbQuatExpect, 14);
-                    // 0x3C: jmp resumeAddr (5, ends 0x41)
-                    mpage[0x3C] = 0xE9;
-                    const int32_t relRes = static_cast<int32_t>(static_cast<int64_t>(resumeAddr) - static_cast<int64_t>(ma + 0x41));
-                    memcpy(mpage + 0x3D, &relRes, 4);
-                    // 0x44: 1.0f, 0x48: 0.05f
-                    const float c1 = 1.0f, c005 = 0.05f;
-                    memcpy(mpage + 0x44, &c1, 4);
-                    memcpy(mpage + 0x48, &c005, 4);
-                    DWORD mold = 0;
-                    VirtualProtect(mpage, 4096, PAGE_EXECUTE_READ, &mold);
-                    FlushInstructionCache(GetCurrentProcess(), mpage, 0x4C);
-                    uint8_t jmpSite[14];
-                    memset(jmpSite, 0x90, sizeof(jmpSite));
-                    jmpSite[0] = 0xE9;
-                    const int32_t relStub = static_cast<int32_t>(static_cast<int64_t>(ma) - static_cast<int64_t>(siteAddr + 5));
+                    uint8_t code[144];
+                    size_t n = 0;
+                    const auto emit = [&](std::initializer_list<uint8_t> bs) {
+                        for (uint8_t b : bs)
+                            code[n++] = b;
+                    };
+                    const auto emitPtr = [&](const void* ptr) {
+                        const uintptr_t v = reinterpret_cast<uintptr_t>(ptr);
+                        memcpy(code + n, &v, 8);
+                        n += 8;
+                    };
+                    const auto emitJcc32 = [&](uint8_t op1) -> size_t {
+                        code[n++] = 0x0F;
+                        code[n++] = op1;
+                        const size_t pos = n;
+                        memset(code + n, 0, 4);
+                        n += 4;
+                        return pos;
+                    };
+                    const auto patchRel32 = [&](size_t pos, size_t target) {
+                        const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(pos + 4));
+                        memcpy(code + pos, &rel, 4);
+                    };
+                    const auto emitJmpAbs = [&](uintptr_t dst) {
+                        const uintptr_t cur = reinterpret_cast<uintptr_t>(apage) + n;
+                        code[n++] = 0xE9;
+                        const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(dst) - static_cast<int64_t>(cur + 5));
+                        memcpy(code + n, &rel, 4);
+                        n += 4;
+                    };
+                    // Execute the interleaved local stack store BEFORE touching rsp!
+                    memcpy(code + n, kAttPrevExpect + 12, 9);                     // movss [rsp+0x1BC], xmm0
+                    n += 9;
+                    emit({0x50, 0x52});                                           // push rax; push rdx
+                    emit({0x41, 0xF6, 0x44, 0x24, 0x54, 0x08});                   // test byte [r12+0x54], 8
+                    const size_t jSkip0 = emitJcc32(0x85);                        // jne .skip
+                    emit({0x48, 0xBA});                                           // movabs rdx, &g_prevPoseGate
+                    emitPtr(&g_prevPoseGate);
+                    emit({0x65, 0x48, 0x8B, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00}); // mov rax, gs:[0x30]
+                    emit({0x8B, 0x40, 0x48});                                     // mov eax, [rax+0x48]
+                    emit({0x3B, 0x02});                                           // cmp eax, [rdx+0x00] (mainTid)
+                    const size_t jSkip1 = emitJcc32(0x85);                        // jne .skip
+                    emit({0x83, 0x7A, 0x0C, 0x00});                               // cmp dword [rdx+0x0C], 0 (tracked)
+                    const size_t jAllow = emitJcc32(0x84);                        // je .allow
+                    emit({0x83, 0x7A, 0x04, 0x00});                               // cmp dword [rdx+0x04], 0 (mainInWorld)
+                    const size_t jSkip2 = emitJcc32(0x84);                        // je .skip
+                    emit({0x83, 0x7A, 0x08, 0x01});                               // cmp dword [rdx+0x08], 1 (mainSceneDepth)
+                    const size_t jSkip3 = emitJcc32(0x85);                        // jne .skip
+                    const size_t lAllow = n;
+                    emit({0x5A, 0x58});                                           // pop rdx; pop rax
+                    memcpy(code + n, kAttPrevExpect, 12);                         // mov [rdi+0x6C],eax; ...; mov eax,[rcx+8]
+                    n += 12;
+                    emitJmpAbs(resumeAddr);
+                    const size_t lSkip = n;
+                    emit({0x5A, 0x58});                                           // pop rdx; pop rax
+                    emitJmpAbs(skipAddr);
+                    patchRel32(jAllow, lAllow);
+                    patchRel32(jSkip0, lSkip);
+                    patchRel32(jSkip1, lSkip);
+                    patchRel32(jSkip2, lSkip);
+                    patchRel32(jSkip3, lSkip);
+                    memcpy(apage, code, n);
+                    DWORD aold = 0;
+                    VirtualProtect(apage, 4096, PAGE_EXECUTE_READ, &aold);
+                    FlushInstructionCache(GetCurrentProcess(), apage, n);
+                    uint8_t jmpSite[6] = {0xE9, 0, 0, 0, 0, 0x90};
+                    const int32_t relStub = static_cast<int32_t>(reinterpret_cast<int64_t>(apage) - static_cast<int64_t>(siteAddr + 5));
                     memcpy(jmpSite + 1, &relStub, 4);
-                    if (VirtualProtect(site, 14, PAGE_EXECUTE_READWRITE, &mold))
+                    if (VirtualProtect(site, 6, PAGE_EXECUTE_READWRITE, &aold))
                     {
-                        memcpy(site, jmpSite, 14);
-                        VirtualProtect(site, 14, mold, &mold);
-                        FlushInstructionCache(GetCurrentProcess(), site, 14);
-                        FocusLog("CryAnimation m_arrMBSkinQuat clamp patched (%s at %p -> %p)", ms.tag, site, mpage);
+                        memcpy(site, jmpSite, 6);
+                        VirtualProtect(site, 6, aold, &aold);
+                        FlushInstructionCache(GetCurrentProcess(), site, 6);
+                        FocusLog("CryAnimation attachment PrevWQuatT guard patched (%s at %p -> %p, %zu B)", as.tag, site, apage, n);
                     }
                 }
                 break;
@@ -2831,6 +2957,7 @@ void* __fastcall HookEndEf3D(void* self, void* a, void* b, void* c)
     if (!g_mainThread)
     {
         g_mainThread = GetCurrentThreadId();
+        g_prevPoseGate.mainTid = g_mainThread;
         CryMTCorePinConfirmMainThread(g_mainThread);
         // CryNetwork's GameSpy lookups: its import slot again, should the load-time patch have been bound over.
         if (const int hooked = HookGameSpyLookups(reinterpret_cast<uintptr_t>(GetModuleHandleW(L"CryNetwork.dll"))))

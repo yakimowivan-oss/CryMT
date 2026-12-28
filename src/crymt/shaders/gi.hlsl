@@ -69,7 +69,7 @@ Texture2D<float4> probeTex : register(t41);
 Texture2D<float4> probeDepthTex : register(t42);
 Texture2D<float> giFoliageTex : register(t43); // the z-prepass's foliage mask (1 leaves, 0.6 grass; null: none): the crowns' filter
 Texture2D<float2> giBendTex : register(t44);   // the bent vegetation's screen move (before minus now per 1/60 s; null: none), GTAO's history
-Texture2D<float4> giPrevObjMvTex : register(t45); // previous frame's exact object motion buffer (disocclusion rejection for vehicles/actors)
+Texture2D<float4> giPrevObjMvTex : register(t45); // previous frame's exact object motion buffer (also water/particle bias for skinBias1P)
 RWTexture2D<float4> probeDepthOut : register(u1);
 // The cones' light matched to the probes' past the probe grid (the user, 2026-11-14: near the probes lit, the cones
 // beyond were darker, a band in the picture). In the second table after the textures (u3). [0..2] / [3..5]: the sums of
@@ -3046,16 +3046,29 @@ void exposure(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 // while keeping finger silhouettes and depth boundaries strictly at 0.0 (no stair-stepping).
 // t0 depth, t1 foliage/material mask (0.30 = skin), t2 existing water/particle bias (if motionParams.y > 0.5),
 // u0 R16F bias out, radius = skinBiasStrength (default 0.16).
-bool Is1PSkinTexel(int2 p, float dRef, int2 lim)
+bool Is1PInteriorTexel(int2 p, float dRef, int2 lim)
 {
     p = clamp(p, 0, lim);
     const float d = depthTex.Load(int3(p, 0));
-    if (d <= 0.0 || d >= kWeaponDepth || abs(d - dRef) >= 0.0015)
+    return d > 0.0 && d < kWeaponDepth && abs(d - dRef) < 0.0015;
+}
+
+bool Is3PSkinTexel(int2 p, float zRef, int2 lim)
+{
+    p = clamp(p, 0, lim);
+    const float d = depthTex.Load(int3(p, 0));
+    if (d < kWeaponDepth || d >= 0.9999)
         return false;
-    const float f = srcTex.Load(int3(p, 0)).x;
+    const float z = depthParams.y / (d + depthParams.x);
+    if (abs(z - zRef) >= max(0.025, 0.035 * zRef))
+        return false;
+    const float f = historyTex.Load(int3(p, 0)).x;
     return abs(f - 0.30) < 0.025;
 }
 
+// Speed-gated eroded reactive/bias mask shared by DLAA, FSR 3.1, and TAA:
+// t0 depthTex, t1 m_dlssMvec (UV motion), t2 m_foliageSrv (0.30 = HumanSkin; valid if motionParams.x > 0.5),
+// t45 giPrevObjMvTex (reused as water/particle bias, valid if motionParams.y > 0.5), radius = strength1P, bounce = strength3P.
 [numthreads(8, 8, 1)]
 void skinBias1P(uint3 id : SV_DispatchThreadID)
 {
@@ -3064,28 +3077,55 @@ void skinBias1P(uint3 id : SV_DispatchThreadID)
         return;
     const int2 p = int2(id.xy);
     const int2 lim = sz - 1;
-    const float baseBias = motionParams.y > 0.5 ? historyTex.Load(int3(p, 0)).x : 0.0;
+    const float baseBias = motionParams.y > 0.5 ? giPrevObjMvTex.Load(int3(p, 0)).x : 0.0;
     const float d0 = depthTex.Load(int3(p, 0));
-    const float f0 = srcTex.Load(int3(p, 0)).x;
-    if (!(d0 > 0.0 && d0 < kWeaponDepth && abs(f0 - 0.30) < 0.025))
+    const float2 mv = srcTex.Load(int3(p, 0)).xy;
+    const float speedPx = length(mv * fullSize);
+    float charBias = 0.0;
+    if (d0 > 0.0 && d0 < kWeaponDepth)
     {
-        outTex[p] = float4(baseBias, 0, 0, 0);
-        return;
+        if (radius > 0.0 && speedPx > 0.025)
+        {
+            const bool cardOk = Is1PInteriorTexel(p + int2(-1, 0), d0, lim) &&
+                                Is1PInteriorTexel(p + int2(1, 0), d0, lim) &&
+                                Is1PInteriorTexel(p + int2(0, -1), d0, lim) &&
+                                Is1PInteriorTexel(p + int2(0, 1), d0, lim);
+            if (cardOk)
+            {
+                int diagOk = 0;
+                diagOk += Is1PInteriorTexel(p + int2(-1, -1), d0, lim) ? 1 : 0;
+                diagOk += Is1PInteriorTexel(p + int2(1, -1), d0, lim) ? 1 : 0;
+                diagOk += Is1PInteriorTexel(p + int2(-1, 1), d0, lim) ? 1 : 0;
+                diagOk += Is1PInteriorTexel(p + int2(1, 1), d0, lim) ? 1 : 0;
+                const float erosion = 0.60 + 0.10 * (float)diagOk;
+                const float move1P = smoothstep(0.025, 0.22, speedPx);
+                charBias = radius * move1P * erosion;
+            }
+        }
     }
-    const bool cardOk = Is1PSkinTexel(p + int2(-1, 0), d0, lim) &&
-                        Is1PSkinTexel(p + int2(1, 0), d0, lim) &&
-                        Is1PSkinTexel(p + int2(0, -1), d0, lim) &&
-                        Is1PSkinTexel(p + int2(0, 1), d0, lim);
-    float skinBias = 0.0;
-    if (cardOk)
+    else if (d0 >= kWeaponDepth && d0 < 0.9999 && motionParams.x > 0.5 && bounce > 0.0 && speedPx > 0.08)
     {
-        int diagOk = 0;
-        diagOk += Is1PSkinTexel(p + int2(-1, -1), d0, lim) ? 1 : 0;
-        diagOk += Is1PSkinTexel(p + int2(1, -1), d0, lim) ? 1 : 0;
-        diagOk += Is1PSkinTexel(p + int2(-1, 1), d0, lim) ? 1 : 0;
-        diagOk += Is1PSkinTexel(p + int2(1, 1), d0, lim) ? 1 : 0;
-        skinBias = radius * (0.5 + 0.125 * (float)diagOk);
+        const float f0 = historyTex.Load(int3(p, 0)).x;
+        if (abs(f0 - 0.30) < 0.025)
+        {
+            const float z0 = depthParams.y / (d0 + depthParams.x);
+            const bool cardOk = Is3PSkinTexel(p + int2(-1, 0), z0, lim) &&
+                                Is3PSkinTexel(p + int2(1, 0), z0, lim) &&
+                                Is3PSkinTexel(p + int2(0, -1), z0, lim) &&
+                                Is3PSkinTexel(p + int2(0, 1), z0, lim);
+            if (cardOk)
+            {
+                int diagOk = 0;
+                diagOk += Is3PSkinTexel(p + int2(-1, -1), z0, lim) ? 1 : 0;
+                diagOk += Is3PSkinTexel(p + int2(1, -1), z0, lim) ? 1 : 0;
+                diagOk += Is3PSkinTexel(p + int2(-1, 1), z0, lim) ? 1 : 0;
+                diagOk += Is3PSkinTexel(p + int2(1, 1), z0, lim) ? 1 : 0;
+                const float erosion = 0.60 + 0.10 * (float)diagOk;
+                const float move3P = smoothstep(0.08, 0.55, speedPx);
+                charBias = bounce * move3P * erosion;
+            }
+        }
     }
-    outTex[p] = float4(max(baseBias, skinBias), 0, 0, 0);
+    outTex[p] = float4(max(baseBias, charBias), 0, 0, 0);
 }
 )CRYMT"

@@ -1067,7 +1067,9 @@ public:
             return !(GetEnvironmentVariableW(L"CRYMT_DLSS_BIAS", v, 8) && _wtoi(v) == 0);
         }();
         Srv12* bias = biasOn && m_biasSrv && m_biasFrame == m_frame && m_biasW == color->width && m_biasH == color->height ? m_biasSrv : nullptr;
-        ID3D12Resource* skinBiasRes = (!taa && !useFsr && dlaa && biasOn) ? RunSkinBias1P(depth, bias, color->width, color->height) : nullptr;
+        ID3D12Resource* skinBiasRes = (motion && biasOn && (dlaa || useFsr || taa))
+                                          ? RunSkinBias1P(depth, bias, *info, color->width, color->height)
+                                          : nullptr;
         ID3D12Resource* biasRes = skinBiasRes ? skinBiasRes : (bias ? bias->info->res : nullptr);
         if (dumpScene && skinBiasRes)
         {
@@ -1124,7 +1126,7 @@ public:
                 Require(color, kSrvState);
                 FlushBarriers();
             }
-            done = RunTaa(sanitized ? m_dlssIn : color->res, color->format, depth, bias, *info);
+            done = RunTaa(sanitized ? m_dlssIn : color->res, color->format, depth, biasRes, *info);
         }
         else if (useFsr)
         {
@@ -1133,7 +1135,7 @@ public:
                 Require(color, kSrvState);
                 FlushBarriers();
             }
-            done = RunFsr(sanitized ? m_dlssIn : color->res, depth, exposure, bias, *info);
+            done = RunFsr(sanitized ? m_dlssIn : color->res, depth, exposure, biasRes, *info);
         }
         else
         {

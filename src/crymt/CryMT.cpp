@@ -645,6 +645,14 @@ uint64_t g_envCubeRoomFaces; // EnvCubeUpdate: faces drawn in a room with CryMT'
 // (Material Editor, the asset browser's previews and thumbnails: Sandbox X, 2026-11-19) flush objects of their own outside
 // it; the engine cube must not follow their cameras (EnvCubeUpdate, editor only). Flushes passed over: g_envCubeOffScene.
 std::atomic<bool> g_mainInWorld{false};
+struct PrevPoseGateState
+{
+    uint32_t mainTid;        // +0x00: g_mainThread
+    uint32_t mainInWorld;    // +0x04: 1 inside WorldPush..WorldPop on mainThread
+    uint32_t mainSceneDepth; // +0x08: ScenePush depth on mainThread (1 = primary scene)
+    uint32_t tracked;        // +0x0C: 1 once PatchRenderSceneVtable hooked SceneThunk & WorldThunk
+};
+PrevPoseGateState g_prevPoseGate{};
 uint64_t g_envCubeOffScene;
 uint64_t g_envCubeLightLists[4]; // EnvCubeUpdate: renders that changed the renderer's level 0..3 light list
 uint64_t g_cubePlayerHidden[4], g_cubePlayerMissed; // EnvCubeHidePlayer: faces by render nodes hidden (body, item, vehicle); no player found

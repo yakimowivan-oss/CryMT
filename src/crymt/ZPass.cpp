@@ -1579,9 +1579,8 @@ void WriteMotionBlurShutter(uintptr_t params, int count, void* dst, int stage, u
             const float* curProj = **reinterpret_cast<float* const* const*>(r + kProjStackOffset);
             const bool weapProj = curProj && std::fabs(curProj[14]) > 1e-5f && std::fabs(curProj[14]) < 0.12f;
             const bool is1P = camSpace || weapProj;
-            const bool visOmb = CryMTVisualMotionBlur();
-            const float fBones = visOmb ? std::min(std::max(fRaw, 0.05f), 1.0f) : 1.0f;
-            alignas(16) const float v[4] = {fEff, -777.0f, is1P ? 1.0f : 0.0f, fBones};
+            const float fVis = std::min(std::max(fRaw, 0.001f), 1.0f);
+            alignas(16) const float v[4] = {fEff, -777.0f, is1P ? 1.0f : 0.0f, fVis};
             if (dst)
             {
                 if (count != 1)

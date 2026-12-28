@@ -160,7 +160,7 @@
     }
 
     // TAA into m_dlssOut (unordered access before and after) from colourIn (shader-resource state).
-    bool RunTaa(ID3D12Resource* colourIn, DXGI_FORMAT colourFormat, TextureCore* depth, Srv12* bias, const DlssSceneInfo& info)
+    bool RunTaa(ID3D12Resource* colourIn, DXGI_FORMAT colourFormat, TextureCore* depth, ID3D12Resource* biasRes, const DlssSceneInfo& info)
     {
         const UINT w = depth->width, h = depth->height;
         if (!EnsureTaa(w, h, colourFormat))
@@ -247,15 +247,15 @@
         g.dev->CreateShaderResourceView(m_dlssMvec, nullptr, at(2));
         sd.Format = DepthSrvFormat(depth->format);
         g.dev->CreateShaderResourceView(depth->res, &sd, at(3));
-        if (bias)
-            g.dev->CreateShaderResourceView(bias->info->res, nullptr, at(4));
+        if (biasRes)
+            g.dev->CreateShaderResourceView(biasRes, nullptr, at(4));
         else
             g.dev->CopyDescriptorsSimple(1, at(4), g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         g.dev->CreateShaderResourceView(m_taaPrevMv, nullptr, at(5));
         g.dev->CreateUnorderedAccessView(m_dlssOut, nullptr, nullptr, at(6));
         g.dev->CreateUnorderedAccessView(m_taaHist[m_taaCur], nullptr, nullptr, at(7));
         const float c[16] = {static_cast<float>(w), static_cast<float>(h), 1.0f / w, 1.0f / h, reset ? 1.0f : 0.0f, feedback, gamma,
-                             bias ? 1.0f : 0.0f, debugView ? 1.0f : 0.0f, speed, info.jitterX, info.jitterY, sharpness, sharpen ? 0.0f : 1.0f,
+                             biasRes ? 1.0f : 0.0f, debugView ? 1.0f : 0.0f, speed, info.jitterX, info.jitterY, sharpness, sharpen ? 0.0f : 1.0f,
                              staticShare, 5.0f};
         PassName("CryMT TAA");
         m_list->SetComputeRootSignature(m_taaRoot);

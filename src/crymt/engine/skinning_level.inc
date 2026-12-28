@@ -611,7 +611,6 @@ bool CapturePose(PoseEntry& e, void* (*alloc)(size_t))
                      havePrev ? 1 : 0, live[2] ? 1 : 0, live[3] ? 1 : 0, maxDx, maxDy, maxDz, maxDq);
         }
     }
-    const bool visOmb = g_mbVisualBlur && *g_mbVisualBlur != 0;
     for (int k = 2; k < 4; k++)
     {
         if (!e.bones)
@@ -619,15 +618,9 @@ bool CapturePose(PoseEntry& e, void* (*alloc)(size_t))
             e.quats[k] = live[k];
             continue;
         }
-        const void* src = nullptr;
-        if (visOmb)
-            src = live[k] ? live[k] : (havePrev && prevIt->second.quats[k - 2].size() >= bytes ? prevIt->second.quats[k - 2].data() : live[k - 2]);
-        else if (havePrev && prevIt->second.quats[k - 2].size() >= bytes)
-            src = prevIt->second.quats[k - 2].data();
-        else if (live[k])
-            src = live[k];
-        else
-            src = live[k - 2];
+        const void* src = (havePrev && prevIt->second.quats[k - 2].size() >= bytes)
+                              ? prevIt->second.quats[k - 2].data()
+                              : (live[k - 2] ? live[k - 2] : live[k]);
         if (!src)
         {
             e.quats[k] = nullptr;
@@ -1257,12 +1250,19 @@ extern "C" void ScenePush(uintptr_t ret)
         }
     }
     s->ret[s->depth++] = ret;
+    if (GetCurrentThreadId() == g_mainThread)
+    {
+        g_prevPoseGate.mainTid = g_mainThread;
+        g_prevPoseGate.mainSceneDepth = static_cast<uint32_t>(s->depth);
+    }
 }
 
 extern "C" uintptr_t ScenePop()
 {
     auto* s = static_cast<PreStack*>(TlsGetValue(g_sceneTls));
     const uintptr_t ret = s->ret[--s->depth];
+    if (GetCurrentThreadId() == g_mainThread)
+        g_prevPoseGate.mainSceneDepth = static_cast<uint32_t>(s->depth);
     if (s->depth == 0 && GetCurrentThreadId() == g_mainThread && g_cloudHiddenSavedValid)
     {
         if (g_cloudHiddenPtr)
@@ -1320,6 +1320,8 @@ extern "C" void WorldPush(uintptr_t ret)
     if (s->depth == 0 && GetCurrentThreadId() == g_mainThread)
     {
         g_mainInWorld.store(true, std::memory_order_release);
+        g_prevPoseGate.mainTid = g_mainThread;
+        g_prevPoseGate.mainInWorld = 1u;
         if (g_levelWatch && !g_threadLevel)
             LevelWatchArm(false);
         WaitShadowPrep();
@@ -1341,7 +1343,10 @@ extern "C" uintptr_t WorldPop()
     auto* s = static_cast<PreStack*>(TlsGetValue(g_worldTls));
     const uintptr_t ret = s->ret[--s->depth];
     if (s->depth == 0 && GetCurrentThreadId() == g_mainThread)
+    {
         g_mainInWorld.store(false, std::memory_order_release);
+        g_prevPoseGate.mainInWorld = 0u;
+    }
     if (g_worldSync && GetCurrentThreadId() == g_mainThread)
         WaitIdlePublic(298);
     return ret;

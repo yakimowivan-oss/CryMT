@@ -320,7 +320,8 @@
                 Log("GI shader %s: %s", entries[i], errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
                 return false;
             }
-        // The second table: the voxel textures and the probes' atlases (t3..), then u3 the probes' light match (probeMatch).
+        // The second table: the voxel textures and the probes' atlases (t3..t45, incl. t45 reused by skinBias1P for waterBias),
+        // then u3 the probes' light match (probeMatch). Must stay at 3 params so 62 constants + 2 tables = 64 DWORD max.
         D3D12_DESCRIPTOR_RANGE ranges[4] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0, 0, 3},
                                             {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kGiVoxTable, 3, 0, 0},
                                             {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 3, 0, kGiVoxTable}};
@@ -329,7 +330,7 @@
         params[0].Constants.Num32BitValues = kGiConstants;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable = {2, ranges};
-        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; // the voxel grid levels (t3..t6), per axis (t7..t10)
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; // the voxel grid levels (t3..t6), per axis (t7..t10), ..., t45
         params[2].DescriptorTable = {2, ranges + 2};
         D3D12_STATIC_SAMPLER_DESC samplers[3]{};
         for (int i = 0; i < 3; i++)
