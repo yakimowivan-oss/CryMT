@@ -1456,10 +1456,10 @@ half CryMT_SkinSunTrans(float3 posFromEye)
         float t10 = max(curM - d10 * lightFar, 0.0);
         float t01 = max(curM - d01 * lightFar, 0.0);
         float t11 = max(curM - d11 * lightFar, 0.0);
-        float v00 = (d00 >= 0.9999) ? 1.0 : (exp(-t00 * 28.0) * (1.0 - smoothstep(0.05, 0.14, t00)));
-        float v10 = (d10 >= 0.9999) ? 1.0 : (exp(-t10 * 28.0) * (1.0 - smoothstep(0.05, 0.14, t10)));
-        float v01 = (d01 >= 0.9999) ? 1.0 : (exp(-t01 * 28.0) * (1.0 - smoothstep(0.05, 0.14, t01)));
-        float v11 = (d11 >= 0.9999) ? 1.0 : (exp(-t11 * 28.0) * (1.0 - smoothstep(0.05, 0.14, t11)));
+        float v00 = (d00 >= 0.9999) ? 1.0 : (exp(-t00 * 85.0) * (1.0 - smoothstep(0.012, 0.026, t00)));
+        float v10 = (d10 >= 0.9999) ? 1.0 : (exp(-t10 * 85.0) * (1.0 - smoothstep(0.012, 0.026, t10)));
+        float v01 = (d01 >= 0.9999) ? 1.0 : (exp(-t01 * 85.0) * (1.0 - smoothstep(0.012, 0.026, t01)));
+        float v11 = (d11 >= 0.9999) ? 1.0 : (exp(-t11 * 85.0) * (1.0 - smoothstep(0.012, 0.026, t11)));
         res = (half)lerp(lerp(v00, v10, fr.x), lerp(v01, v11, fr.x), fr.y);
         break;
       }
@@ -9093,8 +9093,9 @@ std::wstring InstallGi()
                               "      half backLit = pow(saturate(dot(pPass.vView.xyz, -transH)), 4.0);\n"
                               "      half backMask = saturate((-0.02 - cryRawNdotL) / 0.45);\n"
                               "      float3 sssRaw = saturate((float3)pPass.crymtSkinSssTex);\n"
-                              "      float thickSel = saturate((sssRaw.r - max(sssRaw.g, sssRaw.b) * 1.15) * 2.2);\n"
-                              "      float3 sssCol_lin = pow(sssRaw, 2.2) * ((float)rawSss * thickSel);\n"
+                              "      float pinkClean = lerp(0.45, 1.0, saturate((sssRaw.r - max(sssRaw.g, sssRaw.b)) * 2.5));\n"
+                              "      float edgeThin = 1.0 - 0.80 * smoothstep(0.50, 0.88, (float)NoV);\n"
+                              "      float3 sssCol_lin = pow(sssRaw, 2.2) * ((float)rawSss * pinkClean * edgeThin);\n"
                               "      float transShadow = (float)pPass.crymtLightPbr.z;\n"
                               "      float transFall = (pLight.nType == LT_DIRECTIONAL) ? skFall : pow(saturate((float)pLight.fFallOff), 1.5);\n"
                               "      cDiff_lin += skDiffLight_lin * (sssCol_lin * ((float)backLit * (float)backMask * transShadow * transFall * (float)pPass.crymtLightPbr.y * 2.2));\n"

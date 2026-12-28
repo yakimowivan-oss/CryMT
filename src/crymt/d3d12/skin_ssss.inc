@@ -105,7 +105,8 @@
         gd.pRootSignature = m_skinSsssRoot;
         gd.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
         gd.PS = {psVert->GetBufferPointer(), psVert->GetBufferSize()};
-        gd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        gd.BlendState.RenderTarget[0].RenderTargetWriteMask =
+            D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
         gd.SampleMask = UINT_MAX;
         gd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
         gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -131,6 +132,14 @@
             m_skinSsssFailed = true;
             Log("skin SSSS graphics PSO failed: 0x%08x", static_cast<unsigned>(hr));
             return false;
+        }
+        if (!m_skinSsssNullUav.ptr)
+        {
+            m_skinSsssNullUav = g_srvCpu.Alloc();
+            D3D12_UNORDERED_ACCESS_VIEW_DESC nud{};
+            nud.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            nud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            g.dev->CreateUnorderedAccessView(nullptr, nullptr, &nud, m_skinSsssNullUav);
         }
         m_skinSsssVertFmt = sceneFmt;
         Log("skin SSSS pipeline: ready (fmt %d)", static_cast<int>(sceneFmt));
@@ -241,12 +250,12 @@
         for (UINT i = 3; i <= 5; i++)
             g.dev->CopyDescriptorsSimple(1, at(1, i), g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         g.dev->CopyDescriptorsSimple(1, at(1, 6), m_skinSsssPingSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        g.dev->CopyDescriptorsSimple(1, at(1, 7), m_ssrNullUav.ptr ? m_ssrNullUav : m_skinSsssPingUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g.dev->CopyDescriptorsSimple(1, at(1, 7), m_skinSsssNullUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         // Table 2 (Clear PS): t0..t5 null (spec/alb are RTV), t6 ping SRV, u0 null UAV.
         for (UINT i = 0; i <= 5; i++)
             g.dev->CopyDescriptorsSimple(1, at(2, i), g_nullSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         g.dev->CopyDescriptorsSimple(1, at(2, 6), m_skinSsssPingSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        g.dev->CopyDescriptorsSimple(1, at(2, 7), m_ssrNullUav.ptr ? m_ssrNullUav : m_skinSsssPingUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        g.dev->CopyDescriptorsSimple(1, at(2, 7), m_skinSsssNullUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
         uint32_t k[16] = {};
         auto putF = [&](int i, float v) { memcpy(&k[i], &v, sizeof(v)); };
@@ -316,10 +325,11 @@
         }
 
         RestoreListState();
-        static int logged = 0;
-        if (logged < 4)
+        static int loggedWorld = 0, logged1P = 0;
+        int& logCnt = nearestOnly ? logged1P : loggedWorld;
+        if (logCnt < 2)
         {
-            logged++;
+            logCnt++;
             Log("skin SSSS: pass %s at frame %llu (%ux%u, lin=%d fol=%d hw=%d clear=%d, rad=%.1fmm)",
                 nearestOnly ? "1P" : "world", static_cast<unsigned long long>(m_frame), w, h,
                 hasLin ? 1 : 0, hasFol ? 1 : 0, hasHw ? 1 : 0, clearSkinRefl ? 1 : 0,

@@ -1515,7 +1515,7 @@ private:
     DXGI_FORMAT m_skinSsssVertFmt = DXGI_FORMAT_UNKNOWN;
     bool m_skinSsssFailed = false;
     TextureCore m_skinSsssPing{};
-    D3D12_CPU_DESCRIPTOR_HANDLE m_skinSsssPingSrv{}, m_skinSsssPingUav{};
+    D3D12_CPU_DESCRIPTOR_HANDLE m_skinSsssPingSrv{}, m_skinSsssPingUav{}, m_skinSsssNullUav{};
     ID3D12PipelineState* m_nearTracePso = nullptr;
     ID3D12PipelineState* m_nearTempPso = nullptr;
     ID3D12PipelineState* m_nearAtrousPso = nullptr;

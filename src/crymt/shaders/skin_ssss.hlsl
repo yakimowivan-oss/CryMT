@@ -26,19 +26,20 @@ static const float kOffsets[11] = {
     -1.00f, -0.72f, -0.48f, -0.28f, -0.12f, 0.00f, 0.12f, 0.28f, 0.48f, 0.72f, 1.00f
 };
 
-// Normalized 2-Gaussian separable skin diffusion weights (exact unit sum per channel).
+// Normalized epidermal-spike + dermal-tail 11-tap separable skin diffusion weights (exact unit sum per channel).
+// 1D center = (0.425, 0.646, 0.779) -> 2D center = (0.180, 0.417, 0.607) preserves crisp pores while scattering 5.5 mm terminators.
 static const float3 kWeights[11] = {
-    float3(0.0069907f, 0.0000055f, 0.0000000f), // -1.00
-    float3(0.0508405f, 0.0014828f, 0.0000001f), // -0.72
-    float3(0.0973432f, 0.0245870f, 0.0002539f), // -0.48
-    float3(0.1268125f, 0.1010201f, 0.0224683f), // -0.28
-    float3(0.1451619f, 0.2279906f, 0.2518656f), // -0.12
-    float3(0.1457024f, 0.2898280f, 0.4508242f), // +0.00
-    float3(0.1451619f, 0.2279906f, 0.2518656f), // +0.12
-    float3(0.1268125f, 0.1010201f, 0.0224683f), // +0.28
-    float3(0.0973432f, 0.0245870f, 0.0002539f), // +0.48
-    float3(0.0508405f, 0.0014828f, 0.0000001f), // +0.72
-    float3(0.0069907f, 0.0000055f, 0.0000000f)  // +1.00
+    float3(0.0051300f, 0.0000036f, 0.0000000f), // -1.00
+    float3(0.0373087f, 0.0009786f, 0.0000004f), // -0.72
+    float3(0.0714143f, 0.0162245f, 0.0005590f), // -0.48
+    float3(0.0898972f, 0.0638221f, 0.0220926f), // -0.28
+    float3(0.0838272f, 0.0961531f, 0.0879335f), // -0.12
+    float3(0.4248452f, 0.6456362f, 0.7788290f), // +0.00
+    float3(0.0838272f, 0.0961531f, 0.0879335f), // +0.12
+    float3(0.0898972f, 0.0638221f, 0.0220926f), // +0.28
+    float3(0.0714143f, 0.0162245f, 0.0005590f), // +0.48
+    float3(0.0373087f, 0.0009786f, 0.0000004f), // +0.72
+    float3(0.0051300f, 0.0000036f, 0.0000000f)  // +1.00
 };
 
 static const float3 kAlbFloor = float3(0.035f, 0.030f, 0.025f);
@@ -147,7 +148,8 @@ void ssssHoriz(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     const float projX = is1p0 ? WeaponProj.x : WorldProj.x;
     const float radMeters = SsssParams.x * (0.35f + 0.65f * sssAmt0);
     const float radPx = min(radMeters * (abs(projX) * 0.5f) * (float)Size.x / max(z0, 0.12f), SsssParams.y);
-    if (radPx < 0.55f || sssAmt0 <= 0.001f)
+    const float lodFade = smoothstep(0.35f, 1.10f, radPx);
+    if (lodFade <= 0.001f || sssAmt0 <= 0.001f)
     {
         PingOut[p] = 0;
         return;
@@ -176,7 +178,8 @@ void ssssHoriz(uint3 dtid : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         wSum += w;
     }
 
-    const float3 irradH = acc + max(1.0f - wSum, 0.0f) * irrad0;
+    const float3 irradFilt = acc + max(1.0f - wSum, 0.0f) * irrad0;
+    const float3 irradH = lerp(irrad0, irradFilt, lodFade);
     PingOut[p] = float4(irradH, is1p0 ? -z0 : z0);
 }
 
@@ -211,6 +214,7 @@ float4 ssssVertPS(VsOut IN) : SV_Target0
     const float projY = is1p0 ? WeaponProj.y : WorldProj.y;
     const float radMeters = SsssParams.x * (0.35f + 0.65f * sssAmt0);
     const float radPx = min(radMeters * (abs(projY) * 0.5f) * (float)Size.y / max(z0, 0.12f), SsssParams.y);
+    const float lodFade = smoothstep(0.35f, 1.10f, radPx);
 
     float3 acc = kWeights[5] * irrad0;
     float3 wSum = kWeights[5];
@@ -231,7 +235,8 @@ float4 ssssVertPS(VsOut IN) : SV_Target0
         wSum += w;
     }
 
-    const float3 irradV = acc + max(1.0f - wSum, 0.0f) * irrad0;
+    const float3 irradFilt = acc + max(1.0f - wSum, 0.0f) * irrad0;
+    const float3 irradV = lerp(irrad0, irradFilt, lodFade);
     const float3 albDemod = max(clamp(alb0.rgb, 0.0f, 1.0f), kAlbFloor);
     const float3 outLin = irradV * albDemod + spec0;
     return float4(pow(max(outLin, 0.0f), 1.0f / 2.2f), 1.0f);
