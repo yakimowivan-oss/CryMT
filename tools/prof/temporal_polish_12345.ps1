@@ -64,7 +64,10 @@ function Run-Step([string]$tag, [string]$cmd, [hashtable]$envExtra, [int]$limit 
         CRYMT_GI_STARTTIME = '10.50'
         CRYMT_D3D12DEBUG = $DebugLayer
     }
-    if ($PakOverride) { $envAll['CRYMT_PAK_RESTORE'] = '0' }
+    if ($PakOverride) {
+        $envAll['CRYMT_PAK_RESTORE'] = '0'
+        $envAll['CRYMT_PAK_KEEP'] = '1'
+    }
     foreach ($k in $envExtra.Keys) { $envAll[$k] = $envExtra[$k] }
     $beforeKeys = @(Get-ChildItem $play -Filter 'key_*' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
     try {
