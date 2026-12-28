@@ -4,6 +4,7 @@ param(
     [string]$Dll = 'D:\Games\Crysis-RE\build\CryMT.dll',
     [string]$OutRoot = 'D:\Games\Crysis-RE\logs\temporal_polish',
     [string]$DebugLayer = '0',
+    [string]$PakOverride = '',
     [switch]$KeepRaw
 )
 
@@ -12,6 +13,7 @@ $ErrorActionPreference = 'Stop'
 
 $play = 'D:\Games\Crysis\CryMT\logs\play'
 $iniPath = 'D:\Games\Crysis\CryMT\CryMT.ini'
+$livePakPath = 'D:\Games\Crysis\Game\zzCryMT.pak'
 $outDir = Join-Path $OutRoot $Label
 New-Item -ItemType Directory -Force $outDir | Out-Null
 
@@ -19,6 +21,11 @@ $procs = Get-Process Crysis,CryMTLauncher,SandboxX -ErrorAction SilentlyContinue
 if ($procs) { throw "Game/Launcher/SandboxX is running! Close it first." }
 if (-not (Test-Path 'D:\Games\Crysis\Bin64\dbghelp.dll')) { throw "Missing D:\Games\Crysis\Bin64\dbghelp.dll!" }
 if (-not (Test-Path $Dll)) { throw "Missing DLL: $Dll" }
+$origPakBytes = $null
+if ($PakOverride) {
+    if (-not (Test-Path $PakOverride)) { throw "Missing PakOverride: $PakOverride" }
+    if (Test-Path $livePakPath) { $origPakBytes = [IO.File]::ReadAllBytes($livePakPath) }
+}
 
 $onlySet = @($Only -split ',' | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
 function Want([string]$name) {
@@ -57,6 +64,7 @@ function Run-Step([string]$tag, [string]$cmd, [hashtable]$envExtra, [int]$limit 
         CRYMT_GI_STARTTIME = '10.50'
         CRYMT_D3D12DEBUG = $DebugLayer
     }
+    if ($PakOverride) { $envAll['CRYMT_PAK_RESTORE'] = '0' }
     foreach ($k in $envExtra.Keys) { $envAll[$k] = $envExtra[$k] }
     $beforeKeys = @(Get-ChildItem $play -Filter 'key_*' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
     try {
@@ -130,6 +138,10 @@ function Get-Det1HfPairCmd() {
 }
 
 try {
+    if ($PakOverride) {
+        Copy-Item $PakOverride $livePakPath -Force
+        Write-Host "Using PakOverride: $PakOverride -> $livePakPath (CRYMT_PAK_RESTORE=0)"
+    }
     # ---------------- DETECTOR 1: MV @ 60 FPS (both weapons in 1 launch) ----------------
     if (Want 'mv60') {
         $tag = "tp_${Label}_mv60"
@@ -187,8 +199,8 @@ try {
             $cmd = "crymt_waitlevel;ai_SystemUpdate 0;ai_IgnorePlayer 1;e_particles 0;r_MotionBlur 0;c_shakeMult 0;e_wind 0;e_vegetation_bending 0;e_vegetation_wind 0;crymt_gictl panel 0;" +
                    "e_time_of_day 10.50;cl_fov 45;#g_localActor:EnablePhysics(false);#g_localActor.inventory:Destroy();" +
                    "goto 114.80 127.00 0.05;#g_gameRules.game:MovePlayer(g_localActor.id,{x=114.80,y=127.00,z=0.05},{x=0.0,y=0,z=0.0});#g_localActor:SetAngles({x=0.0,y=0,z=0.0});" +
-                   "#local e=System.GetEntityByName([[Skin_MW4_T1_AR]]) if e then e:SetAngles({x=0,y=0,z=3.14159}) e:StartAnimation(0,[[combat_idle_rifle_01]],0,0.0,1.0,true) end;" +
-                   "ca_NoAnim $na;crymt_wait 1.8;crymt_gictl stream 1;crymt_capture 16;crymt_wait 5;crymt_gictl stream 0;ca_NoAnim 0;crymt_wait 0.5;quit"
+                   "crymt_wait 1.4;#local e=System.GetEntityByName([[Skin_MW4_T1_AR]]) if e then e:SetAngles({x=0,y=0,z=3.14159}) e:StartAnimation(0,[[combat_idle_rifle_01]],0,0.0,1.0,true) end;" +
+                   "ca_NoAnim $na;crymt_wait 0.4;crymt_gictl stream 1;crymt_capture 16;crymt_wait 1.2;crymt_gictl stream 0;ca_NoAnim 0;crymt_wait 0.2;quit"
             $res = Run-Step $tag $cmd @{ CRYMT_CAPTURE_STREAM_AO = '1' } 240 '60'
             $aoRaw = Join-Path $play "${tag}_aostream.raw"
             if ($res.KeyTag) {
@@ -241,9 +253,9 @@ try {
         $resC = Run-Step $tagClean $cmdClean @{ CRYMT_CAPTURE_STREAM_AO = '1'; CRYMT_GI_STARTTIME = '12.00' } 240 '60'
 
         $sweepCmd = $wallSetup +
-                    "crymt_wait 1.5;" +
+                    "crymt_wait 1.5;crymt_capture 2;crymt_wait 0.4;" +
                     "#tp_i=0 tp_occ=System.GetEntityByName([[Skin_Vanilla_NK]]) function tp_move() tp_i=tp_i+1 if tp_occ then tp_occ:SetPos({x=107.8+tp_i*0.14,y=109.55,z=0.0}) end if tp_i<40 then Script.SetTimer(1,tp_move) end end;" +
-                    "crymt_gictl stream 1;#tp_move();crymt_capture 32;crymt_wait 5;crymt_gictl stream 0;crymt_wait 0.2;quit"
+                    "crymt_gictl stream 1;#tp_move();crymt_capture 32;crymt_wait 1.2;crymt_gictl stream 0;crymt_wait 0.2;quit"
 
         $resH = Run-Step $tagHist $sweepCmd @{ CRYMT_CAPTURE_STREAM_AO = '1'; CRYMT_GI_STARTTIME = '12.00'; CRYMT_GI_GTAOHISTORY = '1' } 240 '60'
         $resI = Run-Step $tagInst $sweepCmd @{ CRYMT_CAPTURE_STREAM_AO = '1'; CRYMT_GI_STARTTIME = '12.00'; CRYMT_GI_GTAOHISTORY = '0' } 240 '60'
@@ -252,7 +264,9 @@ try {
         $histAo = Join-Path $play "${tagHist}_aostream.raw"
         $instAo = Join-Path $play "${tagInst}_aostream.raw"
         if ($resH.KeyTag) {
-            Run-Py @('trail', $play, $resH.KeyTag, $histAo, $cleanAo, $instAo, "${Label}_trail", '--out', $outDir)
+            $trailArgs = @('trail', $play, $resH.KeyTag, $histAo, $cleanAo, $instAo, "${Label}_trail", '--out', $outDir)
+            if ($resI.KeyTag) { $trailArgs += @('--inst-tag', $resI.KeyTag) }
+            Run-Py $trailArgs
         } else { Write-Host "ERROR: no keyTag for $tagHist" }
         if (-not $KeepRaw) {
             Clean-Tag $tagClean; Clean-Tag $tagHist; Clean-Tag $tagInst
@@ -260,6 +274,10 @@ try {
         }
     }
 } finally {
+    if ($PakOverride -and $null -ne $origPakBytes) {
+        [IO.File]::WriteAllBytes($livePakPath, $origPakBytes)
+        Write-Host "Restored $livePakPath"
+    }
     Restore-Ini
 }
 

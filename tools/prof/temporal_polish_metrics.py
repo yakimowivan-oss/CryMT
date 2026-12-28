@@ -521,8 +521,10 @@ def cmd_char(args):
                 save_heatmap(dm[y0:y1, x0:x1] * scale, os.path.join(args.out, f'{label}_sss_{cname}_heat20.png'), gain=20.0)
 
     if ao_frames:
-        # Take the last len(frames) frames of the AO stream aligned to capture end
-        ao_use = ao_frames[-len(frames):] if len(ao_frames) >= len(frames) else ao_frames
+        # Synchronize AO stream frames with captured mv{n:02d} indices (stream 1 starts with capture).
+        ao_use = [ao_frames[n] for n in frames if n < len(ao_frames)]
+        if len(ao_use) < 6:
+            ao_use = ao_frames[:len(frames)]
         if len(ao_use) >= 6:
             ah, aw = ao_use[0].shape
             roi_ao = roi[::2, ::2][:ah, :aw] if (ah * 2 >= H - 2 and aw * 2 >= W - 2) else roi[:ah, :aw]
@@ -546,14 +548,17 @@ def cmd_trail(args):
     if not ao_hist or not ao_clean or not frames or proj is None:
         sys.exit(f'Missing trail data: hist={len(ao_hist)} clean={len(ao_clean)} depth={len(frames)}')
 
-    N = min(len(frames), len(ao_hist))
-    ao_h = ao_hist[-N:]
+    valid_frames = [n for n in frames if n < len(ao_hist)]
+    if len(valid_frames) < 4:
+        valid_frames = frames[:min(len(frames), len(ao_hist))]
+    N = len(valid_frames)
+    ao_h = [ao_hist[n] for n in valid_frames]
     ah, aw = ao_h[0].shape
     clean_mean = np.mean(ao_clean[-min(8, len(ao_clean)):], axis=0)[:ah, :aw]
 
-    # Align depth to AO half-res
+    # Align depth strictly to the same captured frame indices as ao_h
     zs = []
-    for n in frames[-N:]:
+    for n in valid_frames:
         hw = read_r32(os.path.join(folder, f'{tag}_mv{n:02d}_depth.r32'))
         z = linear_z(hw, proj)
         zs.append(z[::2, ::2][:ah, :aw] if (ah * 2 >= z.shape[0] - 2) else z[:ah, :aw])
@@ -564,24 +569,62 @@ def cmd_trail(args):
     z_wall = np.median(zs, axis=0)
     wall_ok = (z_wall > 1.5) & (z_wall < 12.0)
 
+    # Identify occluder mask per frame: z significantly closer than wall
+    occ_mask = wall_ok[None, ...] & (zs < z_wall[None, ...] - 0.12)
+    occ_px = occ_mask.sum(axis=(1, 2))
+
     # Instantaneous ground truth if provided (same sweep with CRYMT_GI_GTAOHISTORY=0), else clean_mean
+    inst_shift = 0
     if len(ao_inst) >= 4:
-        # Match each hist frame to inst frame of closest sweep fraction (or exact index if lengths match)
         inst_arr = np.stack([a[:ah, :aw] for a in ao_inst], axis=0)
-        if len(ao_inst) == N:
-            ao_t = inst_arr
+        inst_frames = list_frames(folder, args.inst_tag, 'depth.r32') if args.inst_tag else []
+        if args.inst_tag and len(inst_frames) >= 4:
+            inst_mvinfo = read_mvinfo(os.path.join(folder, f'{args.inst_tag}_mvinfo.txt'))
+            inst_proj = inst_mvinfo.get(inst_frames[0], {}).get('proj') or proj
+            inst_valid = [n for n in inst_frames if n < len(ao_inst)]
+            if len(inst_valid) >= 4:
+                xs_grid = np.arange(aw, dtype=np.float32)[None, :]
+                def occ_cx(mask_2d):
+                    cnt = float(mask_2d.sum())
+                    if cnt <= 200.0:
+                        return None
+                    return float((mask_2d * xs_grid).sum() / cnt)
+                hist_cx = [occ_cx(occ_mask[t]) for t in range(N)]
+                inst_zs = []
+                for n in inst_valid:
+                    hw = read_r32(os.path.join(folder, f'{args.inst_tag}_mv{n:02d}_depth.r32'))
+                    z = linear_z(hw, inst_proj)
+                    inst_zs.append(z[::2, ::2][:ah, :aw] if (ah * 2 >= z.shape[0] - 2) else z[:ah, :aw])
+                inst_occ = [(wall_ok & (z < z_wall - 0.12)) for z in inst_zs]
+                inst_cx = [occ_cx(m) for m in inst_occ]
+                deltas = []
+                for t in range(N):
+                    if hist_cx[t] is None:
+                        continue
+                    best_j, best_d = None, 1e9
+                    for j in range(max(0, t - 3), min(len(inst_valid), t + 4)):
+                        if inst_cx[j] is None:
+                            continue
+                        d = abs(inst_cx[j] - hist_cx[t])
+                        if d < best_d:
+                            best_d = d
+                            best_j = j
+                    if best_j is not None:
+                        deltas.append(best_j - t)
+                if deltas:
+                    inst_shift = int(np.round(np.median(deltas)))
+                idx_list = [inst_valid[int(np.clip(t + inst_shift, 0, len(inst_valid) - 1))] for t in range(N)]
+                ao_t = inst_arr[idx_list]
+            else:
+                ao_t = inst_arr[[min(n, len(ao_inst) - 1) for n in valid_frames]]
         else:
-            idx_map = np.round(np.linspace(0, len(ao_inst) - 1, N)).astype(int)
-            ao_t = inst_arr[idx_map]
+            ao_t = inst_arr[[min(n, len(ao_inst) - 1) for n in valid_frames]]
         has_inst = True
     else:
         ao_t = np.broadcast_to(clean_mean[None, ...], ao_h.shape).copy()
         has_inst = False
 
-    # Identify occluder mask per frame: z significantly closer than wall
-    occ_mask = wall_ok[None, ...] & (zs < z_wall[None, ...] - 0.12)
-    occ_px = occ_mask.sum(axis=(1, 2))
-    print(f'=== DET3 TRAIL [{label}] N={N} ao_size={aw}x{ah} has_inst={has_inst} occ_px_range=[{occ_px.min()},{occ_px.max()}] wall_ao_mean={clean_mean[wall_ok].mean():.2f} ===')
+    print(f'=== DET3 TRAIL [{label}] N={N} ao_size={aw}x{ah} ao_len=({len(ao_hist)},{len(ao_inst)}) inst_shift={inst_shift:+d} has_inst={has_inst} occ_px_range=[{occ_px.min()},{occ_px.max()}] wall_ao_mean={clean_mean[wall_ok].mean():.2f} ===')
 
     # For each wall pixel that saw significant occlusion shadow (peak ao_h - clean_mean >= 10) AND cleared before end
     # Determine t_clear = last frame where pixel was occluded by geometry OR (for no-inst) instant AO elevated > clean+2
@@ -671,6 +714,7 @@ def main():
     pt.add_argument('clean_ao')
     pt.add_argument('inst_ao', default='')
     pt.add_argument('label')
+    pt.add_argument('--inst-tag', default='')
     pt.add_argument('--out', default='')
 
     args = p.parse_args()
