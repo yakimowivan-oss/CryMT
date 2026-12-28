@@ -26,25 +26,34 @@ static const float kOffsets[13] = {
     -1.00f, -0.75f, -0.54f, -0.37f, -0.23f, -0.11f, 0.00f, 0.11f, 0.23f, 0.37f, 0.54f, 0.75f, 1.00f
 };
 
-// Normalized 13-tap 2-component separable skin diffusion weights (exact unit sum per channel).
-// 1D center = (0.320, 0.520, 0.680) preserves sharp pores/wrinkles on single-normal heads while scattering 16..32 mm dermal tails.
+// Balanced 13-tap 2-component separable skin diffusion weights (exact unit sum per channel).
+// Green softly follows red in the near zone to avoid olive halos on the lit side of shadows;
+// red tail remains warmer in shadow at 7.5 mm (100%) / 15 mm (200%).
 static const float3 kWeights[13] = {
-    float3(0.0110000f, 0.0002000f, 0.0000000f), // -1.00
-    float3(0.0250000f, 0.0011000f, 0.0001000f), // -0.75
-    float3(0.0450000f, 0.0072000f, 0.0008000f), // -0.54
-    float3(0.0660000f, 0.0285000f, 0.0061000f), // -0.37
-    float3(0.0890000f, 0.0710000f, 0.0330000f), // -0.23
-    float3(0.1040000f, 0.1320000f, 0.1200000f), // -0.11
-    float3(0.3200000f, 0.5200000f, 0.6800000f), //  0.00
-    float3(0.1040000f, 0.1320000f, 0.1200000f), // +0.11
-    float3(0.0890000f, 0.0710000f, 0.0330000f), // +0.23
-    float3(0.0660000f, 0.0285000f, 0.0061000f), // +0.37
-    float3(0.0450000f, 0.0072000f, 0.0008000f), // +0.54
-    float3(0.0250000f, 0.0011000f, 0.0001000f), // +0.75
-    float3(0.0110000f, 0.0002000f, 0.0000000f)  // +1.00
+    float3(0.0110000f, 0.0007000f, 0.0001000f), // -1.00
+    float3(0.0210000f, 0.0033000f, 0.0009000f), // -0.75
+    float3(0.0360000f, 0.0120000f, 0.0040000f), // -0.54
+    float3(0.0560000f, 0.0340000f, 0.0150000f), // -0.37
+    float3(0.0840000f, 0.0760000f, 0.0460000f), // -0.23
+    float3(0.1120000f, 0.1340000f, 0.1240000f), // -0.11
+    float3(0.3600000f, 0.4800000f, 0.6200000f), //  0.00
+    float3(0.1120000f, 0.1340000f, 0.1240000f), // +0.11
+    float3(0.0840000f, 0.0760000f, 0.0460000f), // +0.23
+    float3(0.0560000f, 0.0340000f, 0.0150000f), // +0.37
+    float3(0.0360000f, 0.0120000f, 0.0040000f), // +0.54
+    float3(0.0210000f, 0.0033000f, 0.0009000f), // +0.75
+    float3(0.0110000f, 0.0007000f, 0.0001000f)  // +1.00
 };
 
-static const float3 kAlbFloor = float3(0.035f, 0.030f, 0.025f);
+// Hue-preserving symmetric sqrt(Albedo) factor (Jimenez et al. 2015):
+// prevents dark pores, stubble, and eyebrows from hitting per-channel floors that skew R:G:B toward green.
+float3 SafeHalfAlbedo(float3 albLin)
+{
+    const float3 a = sqrt(max(clamp(albLin, 0.0f, 4.0f), 0.0f));
+    const float peak = max(a.r, max(a.g, a.b));
+    const float scale = (peak < 0.025f) ? (0.025f / max(peak, 1e-4f)) : 1.0f;
+    return max(a * scale, float3(1e-3f, 1e-3f, 1e-3f));
+}
 
 bool HasFlag(uint bit)
 {
@@ -105,11 +114,11 @@ float ReadDepthMeters(int2 p, bool is1p)
 
 float3 ReadIrrad(int2 p, float3 albRgb)
 {
-    const float3 albDemod = max(clamp(albRgb, 0.0f, 1.0f), kAlbFloor);
+    const float3 albHalf = SafeHalfAlbedo(albRgb);
     const float3 totalLin = pow(max(SceneTex.Load(int3(p, 0)).rgb, 0.0f), 2.2f);
     const float3 specLin = max(SpecTex.Load(int3(p, 0)).rgb, 0.0f);
     const float3 diffLin = max(totalLin - specLin, 0.0f);
-    return min(diffLin / albDemod, 64.0f);
+    return min(diffLin / albHalf, 16384.0f);
 }
 
 groupshared uint g_tileHasSkin;
@@ -321,8 +330,8 @@ float4 ssssVertPS(VsOut IN) : SV_Target0
 
     const float3 irradFilt = acc / max(wSum, float3(1e-4f, 1e-4f, 1e-4f));
     const float3 irradV = lerp(irrad0, irradFilt, lodFade);
-    const float3 albDemod = max(clamp(alb0.rgb, 0.0f, 1.0f), kAlbFloor);
-    const float3 outLin = irradV * albDemod + spec0;
+    const float3 albHalf = SafeHalfAlbedo(alb0.rgb);
+    const float3 outLin = min(irradV * albHalf + spec0, 32768.0f);
     return float4(pow(max(outLin, 0.0f), 1.0f / 2.2f), 1.0f);
 }
 
