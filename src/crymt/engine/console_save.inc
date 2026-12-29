@@ -700,7 +700,8 @@ void RunTestCommands()
     }
     if (_stricmp(command, "crymt_pbrscan") == 0) // the .pbr companions again (an editor import while it runs)
     {
-        PbrScan();
+        FocusLog("frame %llu: crymt_pbrscan scheduled (async)", static_cast<unsigned long long>(g_frame));
+        PbrScanAsync();
         return;
     }
     if (_strnicmp(command, "crymt_envmode ", 14) == 0) // the materials' reflection: 0 the game's maps, 1 the voxel cube, 2 the engine's
@@ -1175,8 +1176,8 @@ void InstallParticleRays()
 
 void CmdPbrScan(void*)
 {
-    PbrScan();
-    FocusLog("console: crymt_pbrscan completed");
+    PbrScanAsync();
+    FocusLog("console: crymt_pbrscan scheduled (async)");
 }
 
 void CmdGiCtl(void* args)

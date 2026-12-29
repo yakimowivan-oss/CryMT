@@ -13,12 +13,13 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "Paths.h"
@@ -261,13 +262,63 @@ std::string PathKey(const char* path)
 
 using PbrTableKey = std::pair<std::string, uint8_t>; // (albedoKey, shaderKind: 0=Illum, 1=HumanSkin, 2=Glass)
 using PbrTable = std::map<PbrTableKey, PbrMaterial>;
-std::shared_ptr<const PbrTable> g_table; // replaced atomically under g_tableLock; old tables free once snapshots drop
-std::mutex g_tableLock;
-std::atomic<bool> g_scanned{false};
-std::atomic<int> g_scanSerial{0};
-std::wstring g_gameDir, g_modDir; // <game>\Game\ and the active mod's Game\ (empty without one), set by PbrScan
 
-void FindPbrFiles(const std::wstring& dir, std::vector<std::wstring>& out, int depth = 0)
+struct PbrFileEntry
+{
+    std::wstring path;
+    uint64_t mtime = 0;
+    uint64_t size = 0;
+};
+
+struct CachedPbrFile
+{
+    uint64_t mtime = 0;
+    uint64_t size = 0;
+    bool valid = false;
+    int skipped = 0;
+    int nonIllum = 0;
+    std::string error;
+    std::vector<PbrMaterial> materials;
+};
+
+// Heap-allocated singleton so process exit / DLL_PROCESS_DETACH never destroys locks or shared_ptr
+// while the background scan worker may still be alive or frozen by ExitProcess.
+struct PbrGlobalState
+{
+    SRWLOCK lock = SRWLOCK_INIT;
+    CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
+    SRWLOCK scanExecLock = SRWLOCK_INIT; // serializes fileCache access between worker and direct PbrScan()
+
+    std::shared_ptr<const PbrTable> table;
+    std::wstring gameDir;
+    std::wstring modDir;
+    int scanSerial = 0;
+    bool scanRequested = false;
+    bool scanning = false;
+    bool everStarted = false;
+    HANDLE worker = nullptr;
+
+    // Protected by scanExecLock only.
+    std::unordered_map<std::wstring, CachedPbrFile> fileCache;
+};
+
+PbrGlobalState& PbrState()
+{
+    static PbrGlobalState* s = new PbrGlobalState();
+    return *s;
+}
+
+inline uint64_t FileTimeToTicks(const FILETIME& ft)
+{
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+}
+
+inline float FiniteOr(double v, float fallback)
+{
+    return std::isfinite(v) ? static_cast<float>(v) : fallback;
+}
+
+void FindPbrFiles(const std::wstring& dir, std::vector<PbrFileEntry>& out, int depth = 0)
 {
     if (depth > 24)
         return;
@@ -286,28 +337,33 @@ void FindPbrFiles(const std::wstring& dir, std::vector<std::wstring>& out, int d
                 FindPbrFiles(dir + name + L"\\", out, depth + 1);
         }
         else if (name.size() > 4 && _wcsicmp(name.c_str() + name.size() - 4, L".pbr") == 0)
-            out.push_back(dir + name);
+        {
+            PbrFileEntry e;
+            e.path = dir + name;
+            e.mtime = FileTimeToTicks(f.ftLastWriteTime);
+            e.size = (static_cast<uint64_t>(f.nFileSizeHigh) << 32) | f.nFileSizeLow;
+            out.push_back(std::move(e));
+        }
     } while (FindNextFileW(h, &f));
     FindClose(h);
 }
 
 // The active mod's Game folder, or empty: -mod <name> on the command line (the name possibly quoted); else CRYMT_MOD=<name>
 // (a host that hands -mod to the engine itself: SandboxX.exe's own command line has none, 2026-11-26); else Sandbox X's
-// own mod (CRYMT_HOST=SandboxX, Mods\SandboxX\Game) when that folder is there. g_modSource says which.
-const char* g_modSource = "none";
+// own mod (CRYMT_HOST=SandboxX, Mods\SandboxX\Game) when that folder is there. modSource says which.
 std::wstring ModGameDirFromCommandLine(const std::wstring& gameRoot);
-std::wstring ModGameDir(const std::wstring& gameRoot)
+std::wstring ModGameDir(const std::wstring& gameRoot, const char*& modSource)
 {
     std::wstring dir = ModGameDirFromCommandLine(gameRoot);
     if (!dir.empty())
     {
-        g_modSource = "-mod";
+        modSource = "-mod";
         return dir;
     }
     wchar_t name[128] = {};
     if (GetEnvironmentVariableW(L"CRYMT_MOD", name, 128) > 0 && name[0])
     {
-        g_modSource = "CRYMT_MOD";
+        modSource = "CRYMT_MOD";
         return gameRoot + L"Mods\\" + name + L"\\Game\\";
     }
     wchar_t host[64] = {};
@@ -316,11 +372,11 @@ std::wstring ModGameDir(const std::wstring& gameRoot)
         dir = gameRoot + L"Mods\\SandboxX\\Game\\";
         if (GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES)
         {
-            g_modSource = "Sandbox X's mod";
+            modSource = "Sandbox X's mod";
             return dir;
         }
     }
-    g_modSource = "none";
+    modSource = "none";
     return std::wstring();
 }
 
@@ -357,17 +413,20 @@ std::string MapOf(const Json* j)
     return j && j->kind == Json::kObject ? j->Str("map") : std::string();
 }
 
-void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& materials, int& skipped, int& nonIllum, std::string& firstError)
+void ParsePbrFileToCache(const PbrFileEntry& entry, CachedPbrFile& out)
 {
+    out = CachedPbrFile{};
+    out.mtime = entry.mtime;
+    out.size = entry.size;
     char file[MAX_PATH] = {};
-    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, file, MAX_PATH, nullptr, nullptr);
+    WideCharToMultiByte(CP_UTF8, 0, entry.path.c_str(), -1, file, MAX_PATH, nullptr, nullptr);
     std::string text;
     Json root;
     bool parsedOk = false;
     bool openFailed = false;
     for (int attempt = 0; attempt < 3; attempt++)
     {
-        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        HANDLE h = CreateFileW(entry.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE)
         {
             if (GetLastError() == ERROR_SHARING_VIOLATION && attempt < 2)
@@ -379,10 +438,11 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
             break;
         }
         text.clear();
-        const DWORD size = GetFileSize(h, nullptr);
+        LARGE_INTEGER sizeEx{};
         DWORD got = 0;
-        if (size > 0 && size < (4u << 20))
+        if (GetFileSizeEx(h, &sizeEx) && sizeEx.QuadPart > 0 && sizeEx.QuadPart < (4LL << 20))
         {
+            const DWORD size = static_cast<DWORD>(sizeEx.QuadPart);
             text.resize(size);
             if (!ReadFile(h, &text[0], size, &got, nullptr) || got != size)
                 text.clear();
@@ -409,18 +469,17 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
     }
     if (openFailed)
     {
-        if (firstError.empty())
-            firstError = std::string(file) + ": cannot open";
+        out.error = std::string(file) + ": cannot open";
         return;
     }
     if (!parsedOk || root.Str("format") != "sbx-pbr" || root.Num("version", 0) < 1)
     {
-        if (firstError.empty())
-            firstError = std::string(file) + (parsedOk ? ": not an sbx-pbr file" : ": JSON error");
+        out.error = std::string(file) + (parsedOk ? ": not an sbx-pbr file" : ": JSON error");
         return;
     }
-    files++;
+    out.valid = true;
     const double stockBrightness = root.Num("stockBrightness", 0.5);
+    const std::string mtl = root.Str("mtl");
     const Json* list = root.Get("materials");
     for (size_t i = 0; list && list->kind == Json::kArray && i < list->items.size(); i++)
     {
@@ -431,21 +490,22 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
         const bool isGlass = _stricmp(shader.c_str(), "glass") == 0;
         if (!isIllum && !isSkin && !isGlass)
         {
-            nonIllum++; // Hair, Eye, Scopes, etc. keep their own look and must not overwrite Illum sharing albedo.map
+            out.nonIllum++; // Hair, Eye, Scopes, etc. keep their own look and must not overwrite Illum sharing albedo.map
             continue;
         }
         const std::string albedo = MapOf(m.Get("albedo"));
         if (albedo.empty())
         {
-            skipped++; // found by its diffuse texture: a material without one is not found (yet)
+            out.skipped++; // found by its diffuse texture: a material without one is not found (yet)
             continue;
         }
         PbrMaterial e;
         e.file = file;
-        e.mtl = root.Str("mtl");
+        e.mtl = mtl;
         e.albedo = albedo;
+        e.albedoKey = PathKey(albedo.c_str());
         e.material = m.Str("name");
-        e.stockBrightness = static_cast<float>(m.Num("stockBrightness", stockBrightness));
+        e.stockBrightness = FiniteOr(m.Num("stockBrightness", stockBrightness), 0.5f);
         e.shader = shader;
         e.alphaMode = m.Str("alphaMode");
         e.isSkin = isSkin;
@@ -463,7 +523,7 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
         if (const Json* rough = m.Get("roughness"))
         {
             e.roughnessMap = rough->Str("map");
-            e.roughness = static_cast<float>(rough->Num("value", -1));
+            e.roughness = FiniteOr(rough->Num("value", -1), -1.0f);
         }
         if (const Json* ao = m.Get("ao"))
             e.aoMap = ao->Str("map");
@@ -474,7 +534,7 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
             if (v && v->kind == Json::kArray && v->items.size() >= 3)
             {
                 for (int k = 0; k < 3; k++)
-                    e.emissive[k] = static_cast<float>(v->items[k].number);
+                    e.emissive[k] = FiniteOr(v->items[k].number, 0.0f);
             }
             else if (!e.emissiveMap.empty())
             {
@@ -482,20 +542,151 @@ void ReadPbrFile(const std::wstring& path, PbrTable& table, int& files, int& mat
             }
             const bool hasIntensity = em->Get("intensity") != nullptr || m.Get("intensity") != nullptr;
             if (hasIntensity)
-                e.intensity = static_cast<float>(em->Num("intensity", m.Num("intensity", 0)));
+                e.intensity = FiniteOr(em->Num("intensity", m.Num("intensity", 0)), 0.0f);
             else if (!e.emissiveMap.empty() || e.emissive[0] > 0.0f || e.emissive[1] > 0.0f || e.emissive[2] > 0.0f)
                 e.intensity = 100.0f;
         }
-        const PbrTableKey key{PathKey(albedo.c_str()), e.shaderKind};
-        const auto existing = table.find(key);
-        const bool hasData = PbrHasSurface(e) || PbrHasEmissive(e);
-        if (existing != table.end() && !hasData && (PbrHasSurface(existing->second) || PbrHasEmissive(existing->second)))
+        out.materials.push_back(std::move(e));
+    }
+}
+
+void RunPbrScanSync()
+{
+    PbrGlobalState& s = PbrState();
+    AcquireSRWLockExclusive(&s.scanExecLock);
+
+    LARGE_INTEGER freq{}, t0{}, t1{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+
+    std::wstring root = CryMTDirW(); // <game>\CryMT\ -> <game>\ .
+    const size_t up = root.size() > 1 ? root.find_last_of(L'\\', root.size() - 2) : std::wstring::npos;
+    if (up == std::wstring::npos)
+    {
+        ReleaseSRWLockExclusive(&s.scanExecLock);
+        return;
+    }
+    root.resize(up + 1);
+    const char* modSource = "none";
+    const std::wstring mod = ModGameDir(root, modSource);
+    {
+        AcquireSRWLockExclusive(&s.lock);
+        s.gameDir = root + L"Game\\";
+        s.modDir = mod;
+        ReleaseSRWLockExclusive(&s.lock);
+    }
+    std::vector<PbrFileEntry> entries;
+    for (const std::wstring& dir : {
+             root + L"Game\\Objects\\",
+             root + L"Game\\Materials\\",
+             mod.empty() ? std::wstring() : mod + L"Objects\\",
+             mod.empty() ? std::wstring() : mod + L"Materials\\",
+         })
+        if (!dir.empty())
+            FindPbrFiles(dir, entries);
+
+    std::unordered_set<std::wstring> seen;
+    seen.reserve(entries.size() * 2 + 1);
+    auto table = std::make_shared<PbrTable>();
+    int files = 0, cachedCount = 0, parsedCount = 0, materials = 0, skipped = 0, nonIllum = 0;
+    std::string firstError;
+
+    for (const auto& entry : entries)
+    {
+        seen.insert(entry.path);
+        auto it = s.fileCache.find(entry.path);
+        if (it != s.fileCache.end() && it->second.mtime == entry.mtime && it->second.size == entry.size)
         {
-            materials++;
+            cachedCount++;
+        }
+        else
+        {
+            CachedPbrFile parsed;
+            ParsePbrFileToCache(entry, parsed);
+            it = s.fileCache.insert_or_assign(entry.path, std::move(parsed)).first;
+            parsedCount++;
+        }
+        const CachedPbrFile& cf = it->second;
+        if (!cf.valid)
+        {
+            if (firstError.empty() && !cf.error.empty())
+                firstError = cf.error;
             continue;
         }
-        table[key] = std::move(e);
-        materials++;
+        files++;
+        skipped += cf.skipped;
+        nonIllum += cf.nonIllum;
+        for (const auto& e : cf.materials)
+        {
+            const PbrTableKey key{e.albedoKey, e.shaderKind};
+            const auto existing = table->find(key);
+            const bool hasData = PbrHasSurface(e) || PbrHasEmissive(e);
+            if (existing != table->end() && !hasData && (PbrHasSurface(existing->second) || PbrHasEmissive(existing->second)))
+            {
+                materials++;
+                continue;
+            }
+            (*table)[key] = e;
+            materials++;
+        }
+    }
+    for (auto it = s.fileCache.begin(); it != s.fileCache.end();)
+    {
+        if (seen.find(it->first) == seen.end())
+            it = s.fileCache.erase(it);
+        else
+            ++it;
+    }
+
+    int roughMaps = 0, aoMaps = 0, emissive = 0, glassCount = 0;
+    for (const auto& kv : *table)
+    {
+        roughMaps += !kv.second.roughnessMap.empty();
+        aoMaps += !kv.second.aoMap.empty();
+        emissive += !kv.second.emissiveMap.empty() || kv.second.intensity > 0;
+        glassCount += kv.second.isGlass;
+    }
+    std::shared_ptr<const PbrTable> oldTable;
+    {
+        AcquireSRWLockExclusive(&s.lock);
+        oldTable = std::move(s.table);
+        s.table = std::move(table);
+        s.scanSerial++;
+        s.everStarted = true;
+        ReleaseSRWLockExclusive(&s.lock);
+    }
+    oldTable.reset(); // free 7.6k map nodes & strings outside s.lock so main's PbrGetSnapshot never stalls
+
+    QueryPerformanceCounter(&t1);
+    const double ms = freq.QuadPart > 0 ? static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart) : 0.0;
+
+    char line[512];
+    snprintf(line, sizeof(line),
+             "pbr: %d of %zu .pbr files read (%d cached, %d parsed, %.0f ms, %s, mod by %s), %d materials (roughness maps %d, AO %d, emissive %d, glass %d), %d without a diffuse map, %d non-Illum%s%s",
+             files, entries.size(), cachedCount, parsedCount, ms, mod.empty() ? "game" : "game + mod", modSource, materials, roughMaps, aoMaps, emissive,
+             glassCount, skipped, nonIllum, firstError.empty() ? "" : "; first unread: ", firstError.empty() ? "" : firstError.c_str());
+    CryMTSetupLog(line);
+
+    ReleaseSRWLockExclusive(&s.scanExecLock);
+}
+
+DWORD WINAPI PbrScanWorkerMain(void*)
+{
+    PbrGlobalState& s = PbrState();
+    for (;;)
+    {
+        AcquireSRWLockExclusive(&s.lock);
+        while (!s.scanRequested)
+            SleepConditionVariableSRW(&s.cv, &s.lock, INFINITE, 0);
+        s.scanRequested = false;
+        s.scanning = true;
+        ReleaseSRWLockExclusive(&s.lock);
+
+        RunPbrScanSync();
+
+        AcquireSRWLockExclusive(&s.lock);
+        s.scanning = false;
+        ReleaseSRWLockExclusive(&s.lock);
     }
 }
 } // namespace
@@ -507,51 +698,43 @@ std::string PbrTextureKey(const char* name)
 
 void PbrScan()
 {
-    std::wstring root = CryMTDirW(); // <game>\CryMT\ -> <game>\ .
-    const size_t up = root.size() > 1 ? root.find_last_of(L'\\', root.size() - 2) : std::wstring::npos;
-    if (up == std::wstring::npos)
-        return;
-    root.resize(up + 1);
-    std::vector<std::wstring> paths;
-    const std::wstring mod = ModGameDir(root);
+    RunPbrScanSync();
+}
+
+void PbrScanAsync()
+{
+    PbrGlobalState& s = PbrState();
+    AcquireSRWLockExclusive(&s.lock);
+    s.scanRequested = true;
+    s.everStarted = true;
+    if (!s.worker)
     {
-        std::lock_guard<std::mutex> guard(g_tableLock);
-        g_gameDir = root + L"Game\\";
-        g_modDir = mod;
+        HANDLE h = CreateThread(nullptr, 256 * 1024, PbrScanWorkerMain, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        if (h)
+        {
+            SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+            s.worker = h;
+        }
+        else
+        {
+            // Failed to spawn worker: do not strand callers thinking a scan is queued.
+            s.scanRequested = false;
+            ReleaseSRWLockExclusive(&s.lock);
+            CryMTSetupLog("pbr: async scan thread creation failed");
+            return;
+        }
     }
-    for (const std::wstring& dir : {
-             root + L"Game\\Objects\\",
-             root + L"Game\\Materials\\",
-             mod.empty() ? std::wstring() : mod + L"Objects\\",
-             mod.empty() ? std::wstring() : mod + L"Materials\\",
-         })
-        if (!dir.empty())
-            FindPbrFiles(dir, paths);
-    auto table = std::make_shared<PbrTable>();
-    int files = 0, materials = 0, skipped = 0, nonIllum = 0;
-    std::string firstError;
-    for (const auto& p : paths)
-        ReadPbrFile(p, *table, files, materials, skipped, nonIllum, firstError);
-    int roughMaps = 0, aoMaps = 0, emissive = 0, glassCount = 0;
-    for (const auto& kv : *table)
-    {
-        roughMaps += !kv.second.roughnessMap.empty();
-        aoMaps += !kv.second.aoMap.empty();
-        emissive += !kv.second.emissiveMap.empty() || kv.second.intensity > 0;
-        glassCount += kv.second.isGlass;
-    }
-    {
-        std::lock_guard<std::mutex> guard(g_tableLock);
-        g_table = std::move(table);
-    }
-    g_scanned = true;
-    g_scanSerial++;
-    char line[512];
-    snprintf(line, sizeof(line),
-             "pbr: %d of %zu .pbr files read (%s, mod by %s), %d materials (roughness maps %d, AO %d, emissive %d, glass %d), %d without a diffuse map, %d non-Illum%s%s",
-             files, paths.size(), mod.empty() ? "game" : "game + mod", g_modSource, materials, roughMaps, aoMaps, emissive, glassCount, skipped, nonIllum,
-             firstError.empty() ? "" : "; first unread: ", firstError.empty() ? "" : firstError.c_str());
-    CryMTSetupLog(line);
+    ReleaseSRWLockExclusive(&s.lock);
+    WakeConditionVariable(&s.cv);
+}
+
+bool PbrScanBusy()
+{
+    PbrGlobalState& s = PbrState();
+    AcquireSRWLockShared(&s.lock);
+    const bool busy = s.scanRequested || s.scanning;
+    ReleaseSRWLockShared(&s.lock);
+    return busy;
 }
 
 const PbrMaterial* PbrSnapshot::Find(const char* name, uint8_t shaderKind) const
@@ -565,21 +748,26 @@ const PbrMaterial* PbrSnapshot::Find(const char* name, uint8_t shaderKind) const
 
 size_t PbrMaterialCount()
 {
-    std::lock_guard<std::mutex> guard(g_tableLock);
-    return g_table ? g_table->size() : 0;
+    PbrGlobalState& s = PbrState();
+    AcquireSRWLockShared(&s.lock);
+    const size_t n = s.table ? s.table->size() : 0;
+    ReleaseSRWLockShared(&s.lock);
+    return n;
 }
 
 PbrSnapshot PbrGetSnapshot()
 {
-    if (!g_scanned.load())
-        PbrScan();
+    PbrGlobalState& s = PbrState();
+    bool needStart = false;
     PbrSnapshot snap;
     std::shared_ptr<const PbrTable> table;
-    {
-        std::lock_guard<std::mutex> guard(g_tableLock);
-        snap.serial = g_scanSerial.load();
-        table = g_table;
-    }
+    AcquireSRWLockShared(&s.lock);
+    needStart = !s.everStarted;
+    snap.serial = s.scanSerial;
+    table = s.table;
+    ReleaseSRWLockShared(&s.lock);
+    if (needStart)
+        PbrScanAsync();
     if (table)
     {
         snap.list.reserve(table->size());
@@ -611,11 +799,11 @@ std::wstring PbrFilePath(const std::string& gamePath)
                 c = L'\\';
     }
     std::wstring game, mod;
-    {
-        std::lock_guard<std::mutex> guard(g_tableLock);
-        game = g_gameDir;
-        mod = g_modDir;
-    }
+    PbrGlobalState& s = PbrState();
+    AcquireSRWLockShared(&s.lock);
+    game = s.gameDir;
+    mod = s.modDir;
+    ReleaseSRWLockShared(&s.lock);
     for (const std::wstring& dir : {mod, game})
         if (!dir.empty() && GetFileAttributesW((dir + rel).c_str()) != INVALID_FILE_ATTRIBUTES)
             return dir + rel;

@@ -22,8 +22,10 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <set>
 #include <string>
 #include <map>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -254,7 +256,9 @@ uint64_t g_windowSum;
 uint64_t g_otherEndEf;
 double g_qpcToMs;
 char g_setupLog[8192]; // 2048 was full in long editor sessions (the .pbr scan's line was lost, 2026-11-26)
+SRWLOCK g_setupLogLock = SRWLOCK_INIT;
 uint64_t g_pbrLookups, g_pbrFound, g_pbrRegistered, g_pbrEmisRegistered; // PbrRegisterTick: albedo lookups, found loaded, _ra / emissive registrations
+uint64_t g_pbrIoLoaded, g_pbrIoFailed, g_pbrIoUnchanged, g_pbrTickMaxUs;
 
 struct TraceEntry
 {
@@ -1199,8 +1203,10 @@ int64_t Now()
 
 void SetupLog(const char* text)
 {
+    AcquireSRWLockExclusive(&g_setupLogLock);
     strncat_s(g_setupLog, text, _TRUNCATE);
     strncat_s(g_setupLog, "\n", _TRUNCATE);
+    ReleaseSRWLockExclusive(&g_setupLogLock);
 }
 
 // The build CryMT is made for (Crysis 1.2.1 64-bit, 6156): the modules it patches, by PE time stamp, image size and
@@ -1372,7 +1378,14 @@ void WriteStats()
     if (fopen_s(&f, CryMTLog("crymt_stats.txt").c_str(), "w") != 0 || !f)
         return;
     const double frames = g_frame ? static_cast<double>(g_frame) : 1.0;
-    fprintf(f, "%s", g_setupLog);
+    {
+        char setupCopy[sizeof(g_setupLog)];
+        AcquireSRWLockShared(&g_setupLogLock);
+        memcpy(setupCopy, g_setupLog, sizeof(setupCopy));
+        ReleaseSRWLockShared(&g_setupLogLock);
+        setupCopy[sizeof(setupCopy) - 1] = '\0';
+        fprintf(f, "%s", setupCopy);
+    }
     CryMTCorePinWriteStats(f);
     memfix::WriteStats(f);
     DlssWriteStats(f);
@@ -1425,11 +1438,14 @@ void WriteStats()
             Dx12PbrStats(&binds, &registered);
             Dx12PbrEmisStats(&emisBinds, &emisRegistered);
             fprintf(f, "pbr companions: %zu materials in .pbr files, %d diffuse textures registered, %llu draws took a _ra.dds; "
-                       "emissive %d registered, %llu draws; albedo lookups %llu, loaded by the game %llu, registrations %llu (emis %llu)\n",
+                       "emissive %d registered, %llu draws; albedo lookups %llu, loaded by the game %llu, registrations %llu (emis %llu); "
+                       "io loaded %llu unchanged %llu failed %llu, maxTick %.2f ms\n",
                     PbrMaterialCount(), registered, static_cast<unsigned long long>(binds), emisRegistered,
                     static_cast<unsigned long long>(emisBinds), static_cast<unsigned long long>(g_pbrLookups),
                     static_cast<unsigned long long>(g_pbrFound), static_cast<unsigned long long>(g_pbrRegistered),
-                    static_cast<unsigned long long>(g_pbrEmisRegistered));
+                    static_cast<unsigned long long>(g_pbrEmisRegistered),
+                    static_cast<unsigned long long>(g_pbrIoLoaded), static_cast<unsigned long long>(g_pbrIoUnchanged),
+                    static_cast<unsigned long long>(g_pbrIoFailed), static_cast<double>(g_pbrTickMaxUs) / 1000.0);
         }
         {
             uint64_t autoAll = 0;

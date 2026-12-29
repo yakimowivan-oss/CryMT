@@ -38,6 +38,7 @@
 #include "Dlss.h"
 #include "Fsr.h"
 #include "Paths.h"
+#include "Pbr.h"
 #include "DrawPacket.h"
 #include "Window.h"
 #include "GiControl.h"
@@ -3504,22 +3505,53 @@ ID3D10Device* Dx12CreateDevice(IDXGIAdapter* adapter, UINT flags)
     return device;
 }
 
-// A DDS file as a shader resource view of this device (the .pbr companions' _ra.dds / _emis.dds): BC1 (DXT1, sRGB when
-// asked), BC3 (DXT5), BC5 (ATI2 / BC5U), a DX10 header's format, or 32-bit BGRA; all mips. Null when it cannot.
-ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb)
+// Pure Win32 I/O + DDS header/mip validation (thread-safe, touches neither D3D12 nor the engine).
+// Formats: BC1 (DXT1, sRGB when asked), BC3 (DXT5), BC5 (ATI2 / BC5U), DX10 header format, or 32-bit BGRA.
+bool Dx12PbrReadDdsFile(const wchar_t* path, bool srgb, PbrDdsData& out)
 {
-    using namespace dx12;
-    if (!g_device || !path)
-        return nullptr;
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    out = PbrDdsData{};
+    if (!path || !*path)
+        return false;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE)
-        return nullptr;
-    std::vector<uint8_t> file(GetFileSize(h, nullptr));
-    DWORD got = 0;
-    const bool read = !file.empty() && file.size() < (256u << 20) && ReadFile(h, file.data(), static_cast<DWORD>(file.size()), &got, nullptr) && got == file.size();
+        return false;
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(h, &fileSize) || fileSize.QuadPart < 128 || fileSize.QuadPart >= (256LL << 20))
+    {
+        CloseHandle(h);
+        return false;
+    }
+    const size_t totalBytes = static_cast<size_t>(fileSize.QuadPart);
+    try
+    {
+        out.bytes.resize(totalBytes);
+    }
+    catch (const std::bad_alloc&)
+    {
+        CloseHandle(h);
+        return false;
+    }
+    size_t readTotal = 0;
+    while (readTotal < totalBytes)
+    {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(totalBytes - readTotal, 16u << 20));
+        DWORD got = 0;
+        if (!ReadFile(h, out.bytes.data() + readTotal, chunk, &got, nullptr) || got == 0)
+        {
+            CloseHandle(h);
+            out = PbrDdsData{};
+            return false;
+        }
+        readTotal += got;
+    }
     CloseHandle(h);
-    if (!read || file.size() < 128 || memcmp(file.data(), "DDS ", 4) != 0)
-        return nullptr;
+
+    const auto& file = out.bytes;
+    if (memcmp(file.data(), "DDS ", 4) != 0)
+    {
+        out = PbrDdsData{};
+        return false;
+    }
     const auto u32 = [&file](size_t at) { uint32_t v; memcpy(&v, &file[at], 4); return v; };
     const UINT height = u32(12), width = u32(16), mips = std::max(u32(28), 1u);
     const uint32_t pfFlags = u32(80), fourCC = u32(84), bits = u32(88);
@@ -3544,9 +3576,12 @@ ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb)
         format = srgb ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_B8G8R8A8_UNORM;
     const bool bc1 = format == DXGI_FORMAT_BC1_UNORM || format == DXGI_FORMAT_BC1_UNORM_SRGB || format == DXGI_FORMAT_BC4_UNORM;
     const bool bc = bc1 || (format >= DXGI_FORMAT_BC2_TYPELESS && format <= DXGI_FORMAT_BC5_SNORM) || (format >= DXGI_FORMAT_BC6H_TYPELESS && format <= DXGI_FORMAT_BC7_UNORM_SRGB);
-    if (format == DXGI_FORMAT_UNKNOWN || !width || !height || width > 16384 || height > 16384)
-        return nullptr;
-    std::vector<D3D10_SUBRESOURCE_DATA> init(mips);
+    if (format == DXGI_FORMAT_UNKNOWN || !width || !height || width > 16384 || height > 16384 || mips > 16)
+    {
+        out = PbrDdsData{};
+        return false;
+    }
+    out.subresources.resize(mips);
     size_t at = data;
     for (UINT m = 0; m < mips; m++)
     {
@@ -3554,11 +3589,31 @@ ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb)
         const UINT pitch = bc ? std::max((w + 3) / 4, 1u) * (bc1 ? 8 : 16) : w * 4;
         const UINT rows = bc ? std::max((hgt + 3) / 4, 1u) : hgt;
         if (at + static_cast<size_t>(pitch) * rows > file.size())
-            return nullptr;
-        init[m] = {&file[at], pitch, 0};
+        {
+            out = PbrDdsData{};
+            return false;
+        }
+        out.subresources[m] = {at, pitch};
         at += static_cast<size_t>(pitch) * rows;
     }
-    D3D10_TEXTURE2D_DESC d{width, height, mips, 1, format, {1, 0}, D3D10_USAGE_IMMUTABLE, D3D10_BIND_SHADER_RESOURCE, 0, 0};
+    out.width = width;
+    out.height = height;
+    out.mips = mips;
+    out.dxgiFormat = static_cast<uint32_t>(format);
+    return true;
+}
+
+// D3D12-only texture + SRV creation from pre-read DDS bytes (called on the main thread).
+ID3D10ShaderResourceView* Dx12PbrCreateDdsFromData(const PbrDdsData& dds)
+{
+    using namespace dx12;
+    if (!g_device || dds.bytes.empty() || !dds.width || !dds.height || !dds.mips || dds.subresources.size() != dds.mips)
+        return nullptr;
+    const DXGI_FORMAT format = static_cast<DXGI_FORMAT>(dds.dxgiFormat);
+    std::vector<D3D10_SUBRESOURCE_DATA> init(dds.mips);
+    for (UINT m = 0; m < dds.mips; m++)
+        init[m] = {dds.bytes.data() + dds.subresources[m].offset, dds.subresources[m].pitch, 0};
+    D3D10_TEXTURE2D_DESC d{dds.width, dds.height, dds.mips, 1, format, {1, 0}, D3D10_USAGE_IMMUTABLE, D3D10_BIND_SHADER_RESOURCE, 0, 0};
     ID3D10Texture2D* tex = nullptr;
     ID3D10ShaderResourceView* view = nullptr;
     if (FAILED(g_device->CreateTexture2D(&d, init.data(), &tex)) || !tex)
@@ -3566,6 +3621,13 @@ ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb)
     g_device->CreateShaderResourceView(tex, nullptr, &view);
     tex->Release(); // the view keeps it
     return view;
+}
+
+// A DDS file as a shader resource view of this device (the .pbr companions' _ra.dds / _emis.dds / water fluid maps).
+ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb)
+{
+    PbrDdsData dds;
+    return Dx12PbrReadDdsFile(path, srgb, dds) ? Dx12PbrCreateDdsFromData(dds) : nullptr;
 }
 
 // Constant 4x4 RGBA8 _ra view for .pbr materials specifying roughness {"value": r} without _ra.dds.

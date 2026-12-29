@@ -52,13 +52,11 @@ void PaceFrame()
     next = next == 0 || now - next > interval ? now + interval : next + interval;
 }
 
-// The .pbr companions (Pbr.cpp): every 64 frames on main, the albedo map of each .pbr material is asked from the renderer
-// by name (IRenderer::EF_LoadTexture, slot 104 in the Mod SDK's order, which CryMT's other slots match): loaded already,
-// it is the same CTexture the material draws with. Its device texture (+0x28) is registered with the D3D12 back end
-// against the companion's _ra.dds (Dx12PbrRegister checks it is one of the back end's 2D textures); again when the device
-// texture changes (streaming). The 3D engine's material manager did not hold the imports' materials (FindMaterial gave
-// null and its map never gained them, 2026-11-19), so materials are not looked up at all.
-ID3D10ShaderResourceView* Dx12PbrLoadDds(const wchar_t* path, bool srgb);
+// The .pbr companions (Pbr.cpp): albedo maps already loaded by the renderer are looked up on the main thread
+// (CTexture::ForName's lookup without its create-and-load path), while ALL disk I/O (.pbr scan and DDS reads) runs on
+// low-priority background workers with bounded memory backpressure. The main thread only creates D3D12 Texture2D+SRV
+// objects and binds them within a strict per-frame time/upload budget so loading thousands of PBR textures never stalls
+// the editor or triggers hang watchdogs.
 ID3D10ShaderResourceView* Dx12PbrCreateConstRA(float rough, float ao);
 bool Dx12PbrRegister(ID3D10Resource* diffuse, ID3D10ShaderResourceView* view, uint8_t shaderKind, float stockBrightness);
 bool Dx12PbrRegisterHq(ID3D10Resource* baseTex, ID3D10ShaderResourceView* hqView);
@@ -67,11 +65,14 @@ void Dx12PbrStats(uint64_t* binds, int* materials);
 namespace
 {
 const uint8_t* EngineEnv(); // below: gEnv where its module is at its own base
+
+using PbrRegKey = std::pair<std::string, uint8_t>; // (PbrTextureKey(albedo), shaderKind)
+
 struct PbrRegistration
 {
-    uintptr_t texture = 0;                     // the CTexture (one reference held for the run)
-    ID3D10Resource* deviceTexture = nullptr;   // what was registered
-    ID3D10ShaderResourceView* view = nullptr;  // the _ra.dds view currently registered on deviceTexture
+    uintptr_t texture = 0;                        // the CTexture (one reference held for the run)
+    ID3D10Resource* deviceTexture = nullptr;      // what was registered
+    ID3D10ShaderResourceView* view = nullptr;     // the _ra.dds view currently registered on deviceTexture
     ID3D10ShaderResourceView* emisView = nullptr; // _emis.dds (sRGB) view currently registered, or null for scalar
     float emisColor[3] = {};
     float emisIntensity = 0.0f;
@@ -81,15 +82,93 @@ struct PbrRegistration
     bool emisRegistered = false;
     uint8_t shaderKind = 0; // 0=Illum, 1=HumanSkin, 2=Glass
     bool isSkin = false;
-    bool hqDone = false;
+    bool hqAlbedoDone = false;
+    bool hqSpecDone = false;
+    bool inBindQueue = false;
+    int lastSerial = -1;
     int logs = 0;
-    uint64_t retryAt = 0;                      // a failed registration is tried again from this tick frame (as rarely as before: 64 frames)
+    uint64_t retryAt = 0; // a failed registration is tried again from this tick frame
 };
-std::map<std::pair<std::string, uint8_t>, PbrRegistration> g_pbrRegs; // keyed by (PbrTextureKey(albedo), shaderKind)
-std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrViewByPath; // _ra.dds (linear): kept for the run
-std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrEmisViewByPath; // _emis.dds (sRGB): kept for the run
-std::map<std::pair<std::wstring, uint64_t>, ID3D10ShaderResourceView*> g_pbrHqViewByPath;   // hqAlbedo / hqSpecular (BC7 sRGB): kept for the run
+
+struct PbrIoKey
+{
+    std::string gamePath;
+    bool srgb = false;
+
+    bool operator<(const PbrIoKey& o) const
+    {
+        if (srgb != o.srgb)
+            return srgb < o.srgb;
+        return gamePath < o.gamePath;
+    }
+    bool operator==(const PbrIoKey& o) const
+    {
+        return srgb == o.srgb && gamePath == o.gamePath;
+    }
+};
+
+struct PbrIoJob
+{
+    PbrIoKey key;
+    uint64_t knownStamp = 0;
+    int serial = 0;
+};
+
+struct PbrIoResult
+{
+    PbrIoKey key;
+    int serial = 0;
+    std::wstring resolvedPath;
+    uint64_t stamp = 0;
+    bool ok = false;
+    bool unchanged = false;
+    PbrDdsData data;
+};
+
+struct PbrAssetEntry
+{
+    std::wstring resolvedPath;
+    uint64_t stamp = 0;
+    ID3D10ShaderResourceView* view = nullptr;
+    int checkedSerial = -1;
+    bool failed = false;
+    bool notFound = false;
+};
+
+constexpr size_t kMaxPbrIoReadyBytes = 48u << 20;     // backpressure cap for decoded DDS bytes waiting for main
+constexpr double kPbrTickBudgetMs = 4.0;               // main-thread wall-clock budget per frame
+constexpr size_t kPbrTickMaxUploadBytes = 24u << 20;   // < 1/5 of g_initRing (128 MB) to avoid WaitFence on main
+
+struct PbrIoState
+{
+    SRWLOCK lock = SRWLOCK_INIT;
+    CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
+    std::deque<PbrIoJob> pending;
+    std::set<PbrIoKey> inflight;
+    std::deque<PbrIoResult> ready;
+    size_t readyBytes = 0;
+    size_t activeWorkers = 0;
+    bool workersStarted = false;
+};
+
+PbrIoState& PbrIo()
+{
+    // Heap-allocated so process exit / DLL_PROCESS_DETACH never destroys locks while workers are alive.
+    static PbrIoState* s = new PbrIoState();
+    return *s;
+}
+
+// Main-thread-only PBR registration state.
+std::map<PbrRegKey, PbrRegistration> g_pbrRegs; // only textures found loaded (LoadedTextureByName != 0)
+std::vector<PbrRegKey> g_pbrLoadedKeys;         // flat list of keys in g_pbrRegs for O(1) round-robin checks
+std::map<std::tuple<std::wstring, uint64_t, bool>, ID3D10ShaderResourceView*> g_pbrViewByKey; // (path, mtime, srgb)
 std::map<int, ID3D10ShaderResourceView*> g_pbrConstRaViews; // constant roughness -> 4x4 RGBA8 view
+std::map<PbrIoKey, PbrAssetEntry> g_pbrAssets;
+std::set<PbrIoKey> g_pbrPendingIo; // main-thread dedup: kept until DrainPbrIoReady processes the result
+std::map<PbrIoKey, std::vector<PbrRegKey>> g_pbrWaiters;
+std::deque<PbrRegKey> g_pbrReadyBindQueue;
+uint64_t g_pbrBatchLoaded = 0, g_pbrBatchUnchanged = 0, g_pbrBatchFailed = 0;
+bool g_pbrBatchActive = false;
 
 uint64_t FileWriteTicks(const std::wstring& path)
 {
@@ -97,6 +176,129 @@ uint64_t FileWriteTicks(const std::wstring& path)
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
         return 0;
     return (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+}
+
+DWORD WINAPI PbrIoWorkerMain(void*)
+{
+    PbrIoState& io = PbrIo();
+    for (;;)
+    {
+        PbrIoJob job;
+        AcquireSRWLockExclusive(&io.lock);
+        while (io.pending.empty() || io.readyBytes >= kMaxPbrIoReadyBytes)
+            SleepConditionVariableSRW(&io.cv, &io.lock, INFINITE, 0);
+        job = std::move(io.pending.front());
+        io.pending.pop_front();
+        io.activeWorkers++;
+        ReleaseSRWLockExclusive(&io.lock);
+
+        PbrIoResult res;
+        res.key = job.key;
+        res.serial = job.serial;
+        res.resolvedPath = PbrFilePath(job.key.gamePath);
+        if (!res.resolvedPath.empty())
+        {
+            res.stamp = FileWriteTicks(res.resolvedPath);
+            if (res.stamp != 0 && job.knownStamp != 0 && res.stamp == job.knownStamp)
+            {
+                res.ok = true;
+                res.unchanged = true;
+            }
+            else
+            {
+                res.ok = Dx12PbrReadDdsFile(res.resolvedPath.c_str(), job.key.srgb, res.data);
+            }
+        }
+
+        AcquireSRWLockExclusive(&io.lock);
+        io.readyBytes += res.data.bytes.size();
+        io.ready.push_back(std::move(res));
+        io.inflight.erase(job.key);
+        io.activeWorkers--;
+        ReleaseSRWLockExclusive(&io.lock);
+    }
+}
+
+void EnsurePbrIoWorkers()
+{
+    PbrIoState& io = PbrIo();
+    AcquireSRWLockExclusive(&io.lock);
+    if (!io.workersStarted)
+    {
+        io.workersStarted = true;
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        const int nWorkers = si.dwNumberOfProcessors <= 4 ? 1 : 2;
+        for (int i = 0; i < nWorkers; i++)
+        {
+            if (HANDLE h = CreateThread(nullptr, 256 * 1024, PbrIoWorkerMain, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr))
+                SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+    ReleaseSRWLockExclusive(&io.lock);
+}
+
+bool EnqueuePbrIoJob(const PbrIoKey& key, uint64_t knownStamp, int serial)
+{
+    EnsurePbrIoWorkers();
+    PbrIoState& io = PbrIo();
+    bool queued = false;
+    AcquireSRWLockExclusive(&io.lock);
+    if (io.inflight.find(key) == io.inflight.end())
+    {
+        io.inflight.insert(key);
+        io.pending.push_back({key, knownStamp, serial});
+        queued = true;
+    }
+    ReleaseSRWLockExclusive(&io.lock);
+    if (queued)
+        WakeConditionVariable(&io.cv);
+    return queued;
+}
+
+bool PbrIoBusy()
+{
+    PbrIoState& io = PbrIo();
+    AcquireSRWLockShared(&io.lock);
+    const bool busy = !io.pending.empty() || !io.ready.empty() || io.activeWorkers > 0;
+    ReleaseSRWLockShared(&io.lock);
+    return busy;
+}
+
+void QueuePbrBind(const PbrRegKey& regKey, PbrRegistration& reg)
+{
+    if (!reg.inBindQueue)
+    {
+        reg.inBindQueue = true;
+        g_pbrReadyBindQueue.push_back(regKey);
+    }
+}
+
+void AddPbrWaiter(const PbrIoKey& ioKey, const PbrRegKey& regKey)
+{
+    auto& waiters = g_pbrWaiters[ioKey];
+    for (const auto& existing : waiters)
+        if (existing == regKey)
+            return;
+    waiters.push_back(regKey);
+}
+
+// Requests a DDS asset without blocking. Returns true if the asset state is already resolved for `serial`
+// (either a valid cached view is ready or loading failed / file was not found).
+bool RequestPbrAsset(const std::string& gamePath, bool srgb, int serial, const PbrRegKey& regKey, PbrAssetEntry*& outEntry)
+{
+    const PbrIoKey ioKey{gamePath, srgb};
+    PbrAssetEntry& asset = g_pbrAssets[ioKey];
+    outEntry = &asset;
+    if (asset.checkedSerial == serial)
+        return true;
+    // If we already have a cached view from an earlier scan, register as a waiter for the stamp re-check
+    // and enqueue an async stamp check (0 bytes ReadFile when unchanged).
+    // Main-thread g_pbrPendingIo prevents re-reading the same DDS while its result is still queued in io.ready.
+    AddPbrWaiter(ioKey, regKey);
+    if (g_pbrPendingIo.insert(ioKey).second)
+        EnqueuePbrIoJob(ioKey, asset.view ? asset.stamp : 0, serial);
+    return false;
 }
 
 // The engine's texture of this name only when something has loaded it already: CTexture::ForName's own lookup (0x3813E590,
@@ -139,26 +341,345 @@ uintptr_t LoadedTextureByName(const char* name)
     return texture;
 }
 
-// Every 8th frame on main: materials whose albedo is not found yet are looked up, at most 64 a tick (round robin; a whole
-// pass right after a .pbr scan, i.e. a level load); found ones get their _ra.dds registered on the albedo's device texture.
+double PbrElapsedMs(int64_t t0)
+{
+    return static_cast<double>(Now() - t0) * g_qpcToMs;
+}
+
+// Binds ready PBR views (or queues missing DDS files for background I/O). Never performs disk I/O on the main thread.
+void TryBindPbrMaterial(const PbrMaterial& m, const PbrRegKey& regKey, PbrRegistration& reg, int serial, uint64_t frames)
+{
+    auto* device = *reinterpret_cast<ID3D10Resource* const*>(reg.texture + 0x28);
+    if (!device || frames < reg.retryAt)
+        return;
+    const bool wantRa = PbrHasSurface(m);
+    const bool wantEmis = PbrHasEmissive(m);
+    const bool devChanged = device != reg.deviceTexture;
+    const bool sbChanged = m.stockBrightness != reg.stockBrightness;
+    const bool serialChanged = serial != reg.lastSerial;
+    const bool checkRa = wantRa && (devChanged || !reg.raRegistered || serialChanged || sbChanged);
+    const bool checkEmis = wantEmis && (devChanged || !reg.emisRegistered || serialChanged || sbChanged ||
+                                        reg.emisIntensity != m.intensity ||
+                                        memcmp(reg.emisColor, m.emissive, sizeof(reg.emisColor)) != 0 ||
+                                        reg.emisHasMap != (!m.emissiveMap.empty()));
+    const bool checkHqAlbedo = (!reg.hqAlbedoDone || devChanged || serialChanged) && !m.hqAlbedo.empty();
+    const bool checkHqSpec = (!reg.hqSpecDone || devChanged || serialChanged) && !m.hqSpecular.empty() && !m.f0Map.empty();
+    if (!checkRa && !checkEmis && !checkHqAlbedo && !checkHqSpec)
+        return;
+
+    bool anyFailed = false;
+    bool pendingAny = false;
+
+    if (checkRa)
+    {
+        ID3D10ShaderResourceView* view = nullptr;
+        bool raReady = true;
+        bool raNotFound = false;
+        if (PbrHasRA(m))
+        {
+            const std::string& raPath = m.roughnessMap.empty() ? m.aoMap : m.roughnessMap;
+            PbrAssetEntry* asset = nullptr;
+            if (!RequestPbrAsset(raPath, false, serial, regKey, asset))
+            {
+                raReady = false;
+                pendingAny = true;
+            }
+            else
+            {
+                view = asset->view;
+                raNotFound = asset->notFound;
+            }
+        }
+        else if (m.roughness >= 0.0f)
+        {
+            const int rKey = std::min(std::max(static_cast<int>(lroundf(m.roughness * 255.0f)), 0), 255);
+            ID3D10ShaderResourceView*& cached = g_pbrConstRaViews[rKey];
+            if (!cached)
+                cached = Dx12PbrCreateConstRA(m.roughness, 1.0f);
+            view = cached;
+        }
+        if (raReady)
+        {
+            if (!devChanged && !sbChanged && view && view == reg.view && reg.raRegistered)
+            {
+                // unchanged _ra.dds on the same device texture
+            }
+            else
+            {
+                const bool ok = view && Dx12PbrRegister(device, view, m.shaderKind, m.stockBrightness);
+                if (ok)
+                {
+                    if (!reg.raRegistered || devChanged)
+                        g_pbrRegistered++;
+                    reg.view = view;
+                    reg.raRegistered = true;
+                }
+                else
+                    anyFailed = true;
+                if ((!ok && reg.logs < 3) || (ok && (g_pbrRegistered <= 20 || (m.isGlass && g_pbrRegistered <= 200))))
+                {
+                    reg.logs++;
+                    FocusLog("frame %llu: pbr%s %s: %s (texture %p, device %p, view %p)", static_cast<unsigned long long>(g_frame),
+                             m.shaderKind == 1 ? " [skin]" : (m.shaderKind == 2 ? " [glass]" : ""), m.albedo.c_str(),
+                             ok ? "registered" : raNotFound ? "its _ra.dds not found" : view ? "the device texture is not the back end's" : "_ra.dds not loaded",
+                             reinterpret_cast<void*>(reg.texture), static_cast<void*>(device), static_cast<void*>(view));
+                }
+            }
+        }
+    }
+
+    if (checkEmis)
+    {
+        const bool hasMap = !m.emissiveMap.empty();
+        ID3D10ShaderResourceView* emisView = nullptr;
+        bool emisReady = true;
+        bool emisNotFound = false;
+        bool mapOk = true;
+        if (hasMap)
+        {
+            PbrAssetEntry* asset = nullptr;
+            if (!RequestPbrAsset(m.emissiveMap, true, serial, regKey, asset))
+            {
+                emisReady = false;
+                pendingAny = true;
+            }
+            else
+            {
+                emisView = asset->view;
+                emisNotFound = asset->notFound;
+                mapOk = emisView != nullptr;
+            }
+        }
+        if (emisReady)
+        {
+            if (!devChanged && !sbChanged && reg.emisRegistered && reg.emisView == emisView && reg.emisHasMap == hasMap &&
+                reg.emisIntensity == m.intensity && memcmp(reg.emisColor, m.emissive, sizeof(reg.emisColor)) == 0)
+            {
+                // unchanged emissive on the same device texture
+            }
+            else
+            {
+                const bool ok = mapOk && Dx12PbrRegisterEmissive(device, emisView, m.emissive, m.intensity, hasMap, m.stockBrightness);
+                if (ok)
+                {
+                    if (!reg.emisRegistered || devChanged)
+                        g_pbrEmisRegistered++;
+                    reg.emisView = emisView;
+                    memcpy(reg.emisColor, m.emissive, sizeof(reg.emisColor));
+                    reg.emisIntensity = m.intensity;
+                    reg.emisHasMap = hasMap;
+                    reg.emisRegistered = true;
+                }
+                else
+                    anyFailed = true;
+                if ((!ok && reg.logs < 3) || (ok && g_pbrEmisRegistered <= 20))
+                {
+                    reg.logs++;
+                    FocusLog("frame %llu: pbr emissive %s: %s (hasMap %d, nits %.1f, device %p, view %p)",
+                             static_cast<unsigned long long>(g_frame), m.albedo.c_str(),
+                             ok ? "registered"
+                                : (hasMap && emisNotFound) ? "_emis.dds not found"
+                                : (hasMap && !emisView) ? "_emis.dds not loaded"
+                                : "the device texture is not the back end's",
+                             hasMap ? 1 : 0, m.intensity, static_cast<void*>(device), static_cast<void*>(emisView));
+                }
+            }
+        }
+    }
+
+    if (checkHqAlbedo)
+    {
+        PbrAssetEntry* asset = nullptr;
+        if (!RequestPbrAsset(m.hqAlbedo, true, serial, regKey, asset))
+            pendingAny = true;
+        else
+        {
+            reg.hqAlbedoDone = true;
+            if (asset->view)
+                Dx12PbrRegisterHq(device, asset->view);
+        }
+    }
+
+    if (checkHqSpec)
+    {
+        PbrAssetEntry* asset = nullptr;
+        if (!RequestPbrAsset(m.hqSpecular, true, serial, regKey, asset))
+            pendingAny = true;
+        else
+        {
+            reg.hqSpecDone = true;
+            if (asset->view)
+            {
+                const uintptr_t specTex = LoadedTextureByName(m.f0Map.c_str());
+                if (specTex)
+                {
+                    auto* specDev = *reinterpret_cast<ID3D10Resource* const*>(specTex + 0x28);
+                    if (specDev)
+                        Dx12PbrRegisterHq(specDev, asset->view);
+                    (*reinterpret_cast<void(__fastcall* const* const*)(uintptr_t)>(specTex))[1](specTex); // Release
+                }
+            }
+        }
+    }
+
+    if (reg.raRegistered || reg.emisRegistered)
+    {
+        reg.deviceTexture = device;
+        reg.stockBrightness = m.stockBrightness;
+    }
+    if (!pendingAny)
+    {
+        reg.lastSerial = serial;
+        if (anyFailed)
+            reg.retryAt = frames + 64;
+    }
+}
+
+void DrainPbrIoReady(int64_t t0)
+{
+    PbrIoState& io = PbrIo();
+    size_t uploadedBytes = 0;
+    size_t processed = 0;
+    bool freedReady = false;
+    for (;;)
+    {
+        if (processed > 0 && (PbrElapsedMs(t0) >= kPbrTickBudgetMs || uploadedBytes >= kPbrTickMaxUploadBytes))
+            break;
+        PbrIoResult res;
+        bool hasItem = false;
+        AcquireSRWLockExclusive(&io.lock);
+        if (!io.ready.empty())
+        {
+            res = std::move(io.ready.front());
+            io.ready.pop_front();
+            const size_t bytes = res.data.bytes.size();
+            io.readyBytes = io.readyBytes >= bytes ? io.readyBytes - bytes : 0;
+            freedReady = freedReady || bytes > 0;
+            hasItem = true;
+        }
+        ReleaseSRWLockExclusive(&io.lock);
+        if (!hasItem)
+            break;
+        processed++;
+
+        PbrAssetEntry& asset = g_pbrAssets[res.key];
+        g_pbrPendingIo.erase(res.key);
+        if (!res.ok)
+        {
+            asset.checkedSerial = res.serial;
+            asset.failed = true;
+            asset.notFound = res.resolvedPath.empty();
+            g_pbrIoFailed++;
+            g_pbrBatchFailed++;
+        }
+        else if (res.unchanged)
+        {
+            asset.checkedSerial = res.serial;
+            asset.failed = false;
+            asset.notFound = false;
+            g_pbrIoUnchanged++;
+            g_pbrBatchUnchanged++;
+        }
+        else
+        {
+            const auto viewKey = std::make_tuple(res.resolvedPath, res.stamp, res.key.srgb);
+            ID3D10ShaderResourceView*& cached = g_pbrViewByKey[viewKey];
+            if (!cached)
+            {
+                uploadedBytes += res.data.bytes.size();
+                cached = Dx12PbrCreateDdsFromData(res.data);
+            }
+            if (cached)
+            {
+                asset.resolvedPath = std::move(res.resolvedPath);
+                asset.stamp = res.stamp;
+                asset.view = cached;
+                asset.checkedSerial = res.serial;
+                asset.failed = false;
+                asset.notFound = false;
+                g_pbrIoLoaded++;
+                g_pbrBatchLoaded++;
+            }
+            else
+            {
+                asset.checkedSerial = res.serial;
+                asset.failed = true;
+                asset.notFound = false;
+                g_pbrIoFailed++;
+                g_pbrBatchFailed++;
+            }
+        }
+
+        const auto wit = g_pbrWaiters.find(res.key);
+        if (wit != g_pbrWaiters.end())
+        {
+            for (const PbrRegKey& regKey : wit->second)
+            {
+                const auto rit = g_pbrRegs.find(regKey);
+                if (rit != g_pbrRegs.end())
+                    QueuePbrBind(regKey, rit->second);
+            }
+            g_pbrWaiters.erase(wit);
+        }
+    }
+    if (freedReady)
+        WakeAllConditionVariable(&io.cv);
+}
+
+// Main-thread PBR tick: runs every frame while a scan, whole-pass sweep, or background DDS batch is active, and every
+// 8th frame when idle. Never reads files on the main thread and obeys kPbrTickBudgetMs / kPbrTickMaxUploadBytes.
 void PbrRegisterTick()
 {
     static uint64_t frames;
     static int doneSerial = -1;
-    static size_t cursor;
-    if (g_levelChange || (frames++ & 7) != 0)
+    static size_t cursor = 0;
+    static size_t wholePassCursor = 0;
+    static size_t loadedCursor = 0;
+    static bool inWholePass = false;
+    frames++;
+    if (g_levelChange)
         return;
+
+    const bool ioBusyBefore = PbrIoBusy();
+    const bool scanBusyBefore = PbrScanBusy();
+    const bool activeWork = inWholePass || ioBusyBefore || !g_pbrReadyBindQueue.empty() || scanBusyBefore;
+    if (!activeWork && (frames & 7) != 0)
+        return;
+
+    const int64_t t0 = Now();
     const PbrSnapshot snap = PbrGetSnapshot();
     const int serial = snap.serial;
     const auto& list = snap.list;
-    if (list.empty())
+    if (list.empty() || !EngineEnv() || !*reinterpret_cast<const uintptr_t*>(EngineEnv() + 0x18)) // gEnv->pRenderer
         return;
-    if (!EngineEnv() || !*reinterpret_cast<const uintptr_t*>(EngineEnv() + 0x18)) // gEnv->pRenderer
-        return;
-    const bool wholePass = serial != doneSerial;
-    doneSerial = serial;
-    if (wholePass)
+
+    if (activeWork || g_pbrBatchLoaded + g_pbrBatchUnchanged + g_pbrBatchFailed > 0)
+        g_pbrBatchActive = true;
+
+    // Phase A: drain completed background DDS reads and create D3D12 SRVs within budget.
+    DrainPbrIoReady(t0);
+
+    // Phase B: bind ready textures whose I/O finished.
+    while (!g_pbrReadyBindQueue.empty() && PbrElapsedMs(t0) < kPbrTickBudgetMs)
     {
+        const PbrRegKey regKey = g_pbrReadyBindQueue.front();
+        g_pbrReadyBindQueue.pop_front();
+        const auto rit = g_pbrRegs.find(regKey);
+        if (rit == g_pbrRegs.end())
+            continue;
+        rit->second.inBindQueue = false;
+        const PbrMaterial* m = snap.Find(regKey.first.c_str(), regKey.second);
+        if (m)
+            TryBindPbrMaterial(*m, regKey, rit->second, serial, frames);
+    }
+
+    // Phase C: when a new .pbr scan finished, unregister removed entries (in-memory only) and start a budgeted sweep.
+    if (serial != doneSerial)
+    {
+        doneSerial = serial;
+        wholePassCursor = 0;
+        inWholePass = true;
+        g_pbrBatchActive = true;
         for (auto& kv : g_pbrRegs)
         {
             if (!kv.second.deviceTexture)
@@ -182,178 +703,117 @@ void PbrRegisterTick()
                 kv.second.deviceTexture = nullptr;
         }
     }
-    int lookups = 0;
-    for (size_t n = 0; n < list.size(); n++)
+
+    // Phase D: budgeted sweep over .pbr materials (full pass after scan, or round-robin when idle).
+    if (inWholePass)
     {
-        const PbrMaterial* m = list[(cursor + n) % list.size()];
-        const bool wantRa = PbrHasSurface(*m);
-        const bool wantEmis = PbrHasEmissive(*m);
-        if ((!wantRa && !wantEmis) || m->albedo.empty())
-            continue;
-        PbrRegistration& reg = g_pbrRegs[{PbrTextureKey(m->albedo.c_str()), m->shaderKind}];
-        reg.isSkin = m->isSkin;
-        reg.shaderKind = m->shaderKind;
-        if (!reg.texture)
+        size_t steps = 0;
+        while (wholePassCursor < list.size())
         {
-            if (!wholePass && lookups >= 64)
+            if ((steps & 15) == 0 && steps > 0 && PbrElapsedMs(t0) >= kPbrTickBudgetMs)
+                break;
+            steps++;
+            const PbrMaterial* m = list[wholePassCursor++];
+            if ((!PbrHasSurface(*m) && !PbrHasEmissive(*m)) || m->albedo.empty())
+                continue;
+            const PbrRegKey regKey{m->albedoKey.empty() ? PbrTextureKey(m->albedo.c_str()) : m->albedoKey, m->shaderKind};
+            auto it = g_pbrRegs.find(regKey);
+            if (it == g_pbrRegs.end())
+            {
+                const uintptr_t tex = LoadedTextureByName(m->albedo.c_str());
+                if (!tex)
+                    continue;
+                PbrRegistration reg;
+                reg.texture = tex;
+                reg.isSkin = m->isSkin;
+                reg.shaderKind = m->shaderKind;
+                it = g_pbrRegs.emplace(regKey, reg).first;
+                g_pbrLoadedKeys.push_back(regKey);
+            }
+            else
+            {
+                it->second.isSkin = m->isSkin;
+                it->second.shaderKind = m->shaderKind;
+            }
+            TryBindPbrMaterial(*m, regKey, it->second, serial, frames);
+        }
+        if (wholePassCursor >= list.size())
+            inWholePass = false;
+    }
+    else
+    {
+        // Fast check of already-loaded textures for streaming deviceTexture swaps or retry deadlines.
+        const size_t loadedCount = g_pbrLoadedKeys.size();
+        const size_t maxLoadedChecks = std::min<size_t>(loadedCount, 256);
+        for (size_t i = 0; i < maxLoadedChecks; i++)
+        {
+            if ((i & 31) == 0 && i > 0 && PbrElapsedMs(t0) >= kPbrTickBudgetMs)
+                break;
+            const PbrRegKey& regKey = g_pbrLoadedKeys[loadedCursor % loadedCount];
+            loadedCursor = (loadedCursor + 1) % loadedCount;
+            auto it = g_pbrRegs.find(regKey);
+            if (it == g_pbrRegs.end() || !it->second.texture)
+                continue;
+            auto* device = *reinterpret_cast<ID3D10Resource* const*>(it->second.texture + 0x28);
+            if (!device || (device == it->second.deviceTexture && it->second.lastSerial == serial && frames < it->second.retryAt))
+                continue;
+            const PbrMaterial* m = snap.Find(regKey.first.c_str(), regKey.second);
+            if (m)
+                TryBindPbrMaterial(*m, regKey, it->second, serial, frames);
+        }
+
+        // Round-robin lookup of up to 64 not-yet-loaded .pbr albedo textures.
+        int lookups = 0;
+        for (size_t n = 0; n < list.size() && lookups < 64; n++)
+        {
+            if ((n & 15) == 0 && n > 0 && PbrElapsedMs(t0) >= kPbrTickBudgetMs)
             {
                 cursor = (cursor + n) % list.size();
                 break;
             }
-            lookups++;
-            reg.texture = LoadedTextureByName(m->albedo.c_str());
-            if (!reg.texture)
+            const size_t idx = (cursor + n) % list.size();
+            const PbrMaterial* m = list[idx];
+            if ((!PbrHasSurface(*m) && !PbrHasEmissive(*m)) || m->albedo.empty())
                 continue;
+            const PbrRegKey regKey{m->albedoKey.empty() ? PbrTextureKey(m->albedo.c_str()) : m->albedoKey, m->shaderKind};
+            if (g_pbrRegs.find(regKey) != g_pbrRegs.end())
+                continue;
+            lookups++;
+            const uintptr_t tex = LoadedTextureByName(m->albedo.c_str());
+            if (!tex)
+                continue;
+            PbrRegistration reg;
+            reg.texture = tex;
+            reg.isSkin = m->isSkin;
+            reg.shaderKind = m->shaderKind;
+            auto it = g_pbrRegs.emplace(regKey, reg).first;
+            g_pbrLoadedKeys.push_back(regKey);
+            TryBindPbrMaterial(*m, regKey, it->second, serial, frames);
+            if (n + 1 == list.size() || lookups >= 64)
+                cursor = (idx + 1) % list.size();
         }
-        auto* device = *reinterpret_cast<ID3D10Resource* const*>(reg.texture + 0x28);
-        if (!device || frames < reg.retryAt)
-            continue;
-        const bool devChanged = device != reg.deviceTexture;
-        const bool sbChanged = m->stockBrightness != reg.stockBrightness;
-        const bool checkRa = wantRa && (devChanged || !reg.raRegistered || wholePass || sbChanged);
-        const bool checkEmis = wantEmis && (devChanged || !reg.emisRegistered || wholePass || sbChanged ||
-                                            reg.emisIntensity != m->intensity ||
-                                            memcmp(reg.emisColor, m->emissive, sizeof(reg.emisColor)) != 0 ||
-                                            reg.emisHasMap != (!m->emissiveMap.empty()));
-        if (!checkRa && !checkEmis && (reg.hqDone || (m->hqAlbedo.empty() && m->hqSpecular.empty())))
-            continue;
-        bool anyFailed = false;
-        if (checkRa)
+    }
+
+    const double elapsedMs = PbrElapsedMs(t0);
+    const uint64_t elapsedUs = elapsedMs > 0.0 ? static_cast<uint64_t>(elapsedMs * 1000.0) : 0;
+    if (elapsedUs > g_pbrTickMaxUs)
+        g_pbrTickMaxUs = elapsedUs;
+
+    const bool stillBusy = inWholePass || PbrIoBusy() || !g_pbrReadyBindQueue.empty() || PbrScanBusy();
+    if (g_pbrBatchActive && !stillBusy)
+    {
+        if (g_pbrBatchLoaded + g_pbrBatchUnchanged + g_pbrBatchFailed > 0)
         {
-            ID3D10ShaderResourceView* view = nullptr;
-            std::wstring path;
-            if (PbrHasRA(*m))
-            {
-                path = PbrFilePath(m->roughnessMap.empty() ? m->aoMap : m->roughnessMap);
-                const uint64_t stamp = path.empty() ? 0 : FileWriteTicks(path);
-                ID3D10ShaderResourceView*& cached = g_pbrViewByPath[{path, stamp}];
-                if (!cached && !path.empty())
-                    cached = Dx12PbrLoadDds(path.c_str(), false);
-                view = cached;
-            }
-            else if (m->roughness >= 0.0f)
-            {
-                const int rKey = std::min(std::max(static_cast<int>(lroundf(m->roughness * 255.0f)), 0), 255);
-                ID3D10ShaderResourceView*& cached = g_pbrConstRaViews[rKey];
-                if (!cached)
-                    cached = Dx12PbrCreateConstRA(m->roughness, 1.0f);
-                view = cached;
-            }
-            if (!devChanged && !sbChanged && view && view == reg.view && reg.raRegistered)
-            {
-                // unchanged _ra.dds on the same device texture
-            }
-            else
-            {
-                const bool ok = view && Dx12PbrRegister(device, view, m->shaderKind, m->stockBrightness);
-                if (ok)
-                {
-                    if (!reg.raRegistered || devChanged)
-                        g_pbrRegistered++;
-                    reg.view = view;
-                    reg.raRegistered = true;
-                }
-                else
-                    anyFailed = true;
-                if ((!ok && reg.logs < 3) || (ok && (g_pbrRegistered <= 20 || (m->isGlass && g_pbrRegistered <= 200))))
-                {
-                    reg.logs++;
-                    FocusLog("frame %llu: pbr%s %s: %s (texture %p, device %p, view %p)", static_cast<unsigned long long>(g_frame),
-                             m->shaderKind == 1 ? " [skin]" : (m->shaderKind == 2 ? " [glass]" : ""), m->albedo.c_str(),
-                             ok ? "registered" : path.empty() ? "its _ra.dds not found" : view ? "the device texture is not the back end's" : "_ra.dds not loaded",
-                             reinterpret_cast<void*>(reg.texture), static_cast<void*>(device), static_cast<void*>(view));
-                }
-            }
+            FocusLog("frame %llu: pbr async batch done (loaded %llu, unchanged %llu, failed %llu, max tick %.2f ms, registered %llu)",
+                     static_cast<unsigned long long>(g_frame),
+                     static_cast<unsigned long long>(g_pbrBatchLoaded),
+                     static_cast<unsigned long long>(g_pbrBatchUnchanged),
+                     static_cast<unsigned long long>(g_pbrBatchFailed),
+                     static_cast<double>(g_pbrTickMaxUs) / 1000.0,
+                     static_cast<unsigned long long>(g_pbrRegistered));
         }
-        if (checkEmis)
-        {
-            const bool hasMap = !m->emissiveMap.empty();
-            std::wstring emisPath;
-            ID3D10ShaderResourceView* emisView = nullptr;
-            bool mapOk = true;
-            if (hasMap)
-            {
-                emisPath = PbrFilePath(m->emissiveMap);
-                const uint64_t stamp = emisPath.empty() ? 0 : FileWriteTicks(emisPath);
-                ID3D10ShaderResourceView*& cached = g_pbrEmisViewByPath[{emisPath, stamp}];
-                if (!cached && !emisPath.empty())
-                    cached = Dx12PbrLoadDds(emisPath.c_str(), true); // _emis.dds is sRGB
-                emisView = cached;
-                mapOk = emisView != nullptr;
-            }
-            if (!devChanged && !sbChanged && reg.emisRegistered && reg.emisView == emisView && reg.emisHasMap == hasMap &&
-                reg.emisIntensity == m->intensity && memcmp(reg.emisColor, m->emissive, sizeof(reg.emisColor)) == 0)
-            {
-                // unchanged emissive on the same device texture
-            }
-            else
-            {
-                const bool ok = mapOk && Dx12PbrRegisterEmissive(device, emisView, m->emissive, m->intensity, hasMap, m->stockBrightness);
-                if (ok)
-                {
-                    if (!reg.emisRegistered || devChanged)
-                        g_pbrEmisRegistered++;
-                    reg.emisView = emisView;
-                    memcpy(reg.emisColor, m->emissive, sizeof(reg.emisColor));
-                    reg.emisIntensity = m->intensity;
-                    reg.emisHasMap = hasMap;
-                    reg.emisRegistered = true;
-                }
-                else
-                    anyFailed = true;
-                if ((!ok && reg.logs < 3) || (ok && g_pbrEmisRegistered <= 20))
-                {
-                    reg.logs++;
-                    FocusLog("frame %llu: pbr emissive %s: %s (hasMap %d, nits %.1f, device %p, view %p)",
-                             static_cast<unsigned long long>(g_frame), m->albedo.c_str(),
-                             ok ? "registered"
-                                : (hasMap && emisPath.empty()) ? "_emis.dds not found"
-                                : (hasMap && !emisView) ? "_emis.dds not loaded"
-                                : "the device texture is not the back end's",
-                             hasMap ? 1 : 0, m->intensity, static_cast<void*>(device), static_cast<void*>(emisView));
-                }
-            }
-        }
-        if ((!reg.hqDone || devChanged) && (!m->hqAlbedo.empty() || (!m->hqSpecular.empty() && !m->f0Map.empty())))
-        {
-            reg.hqDone = true;
-            if (!m->hqAlbedo.empty())
-            {
-                const std::wstring hqPath = PbrFilePath(m->hqAlbedo);
-                if (!hqPath.empty())
-                {
-                    const uint64_t stamp = FileWriteTicks(hqPath);
-                    ID3D10ShaderResourceView*& hqView = g_pbrHqViewByPath[{hqPath, stamp}];
-                    if (!hqView)
-                        hqView = Dx12PbrLoadDds(hqPath.c_str(), true);
-                    if (hqView)
-                        Dx12PbrRegisterHq(device, hqView);
-                }
-            }
-            if (!m->hqSpecular.empty() && !m->f0Map.empty())
-            {
-                const std::wstring hqPath = PbrFilePath(m->hqSpecular);
-                const uintptr_t specTex = hqPath.empty() ? 0 : LoadedTextureByName(m->f0Map.c_str());
-                if (specTex)
-                {
-                    auto* specDev = *reinterpret_cast<ID3D10Resource* const*>(specTex + 0x28);
-                    const uint64_t stamp = FileWriteTicks(hqPath);
-                    ID3D10ShaderResourceView*& hqView = g_pbrHqViewByPath[{hqPath, stamp}];
-                    if (!hqView)
-                        hqView = Dx12PbrLoadDds(hqPath.c_str(), true);
-                    if (specDev && hqView)
-                        Dx12PbrRegisterHq(specDev, hqView);
-                    (*reinterpret_cast<void(__fastcall* const* const*)(uintptr_t)>(specTex))[1](specTex); // Release
-                }
-            }
-        }
-        if (reg.raRegistered || reg.emisRegistered)
-        {
-            reg.deviceTexture = device;
-            reg.stockBrightness = m->stockBrightness;
-        }
-        if (anyFailed)
-            reg.retryAt = frames + 64;
+        g_pbrBatchLoaded = g_pbrBatchUnchanged = g_pbrBatchFailed = 0;
+        g_pbrBatchActive = false;
     }
 }
 } // namespace
@@ -1109,7 +1569,7 @@ bool __fastcall HookLoadLevel(void* engine, const char* folder, const char* miss
     BeginLevelChange();
     Dx12PipelinesForLevel(folder);
     Dx12SetCloudLevel(folder);
-    PbrScan(); // the .pbr companions (Pbr.cpp): new imports since the last level
+    PbrScanAsync(); // the .pbr companions (Pbr.cpp): new imports since the last level (non-blocking)
     return g_origLoadLevel(engine, folder, mission);
 }
 
@@ -1118,7 +1578,7 @@ bool __fastcall HookInitLevelForEditor(void* engine, const char* folder, const c
     BeginLevelChange();
     Dx12PipelinesForLevel(folder);
     Dx12SetCloudLevel(folder);
-    PbrScan();
+    PbrScanAsync();
     return g_origInitLevelForEditor(engine, folder, mission);
 }
 
