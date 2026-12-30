@@ -69,6 +69,9 @@ struct PbrDdsData
 struct ID3D10ShaderResourceView;
 bool Dx12PbrReadDdsFile(const wchar_t* path, bool srgb, PbrDdsData& out);
 ID3D10ShaderResourceView* Dx12PbrCreateDdsFromData(const PbrDdsData& dds);
+// Clears all D3D12 PBR registrations/caches, releases caller-owned PBR SRVs while stream & GPU are idle,
+// and flushes deferred releases so VRAM is returned before the next level loads.
+void Dx12PbrClearAll(ID3D10ShaderResourceView* const* extraViews, size_t extraViewCount);
 
 // Finds the .pbr files under Game\Objects, Game\Materials and the active mod's matching folders and replaces the table.
 // PbrScanAsync runs in a background thread with coalescing; PbrScan runs synchronously.

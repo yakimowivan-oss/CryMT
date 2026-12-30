@@ -2863,6 +2863,14 @@ private:
     uint64_t m_stampedSerial = 0; // main lists up to this one are counted in gpuTicks
 
 public:
+    void ClearPbrCaches()
+    {
+        m_pbrViews.clear();
+        m_pbrGlassViews.clear();
+        m_pbrViewsSerial = ~0u;
+        m_pbrEmisScaleLast = -1.0f;
+        m_pbrEmisSerialLast = ~0u;
+    }
     ~Device()
     {
         for (auto& side : m_cloudPair)
@@ -3847,6 +3855,116 @@ bool Dx12PbrRegisterEmissive(ID3D10Resource* diffuse, ID3D10ShaderResourceView* 
     g_pbrEmisSerial.fetch_add(1, std::memory_order_release);
     key->pbrEmis.store(raw, std::memory_order_release);
     return true;
+}
+
+// Frees all PBR D3D12 registrations, retired emissive bindings, and caller-owned PBR SRVs while stream & GPU are idle.
+void Dx12PbrClearAll(ID3D10ShaderResourceView* const* extraViews, size_t extraViewCount)
+{
+    using namespace dx12;
+    auto queryLocalVramMb = []() -> double {
+        if (!g.factory || !g.dev)
+            return 0.0;
+        IDXGIAdapter3* a3 = nullptr;
+        if (FAILED(g.factory->EnumAdapterByLuid(g.dev->GetAdapterLuid(), __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&a3))) || !a3)
+            return 0.0;
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+        const HRESULT hr = a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
+        a3->Release();
+        return SUCCEEDED(hr) ? local.CurrentUsage / 1048576.0 : 0.0;
+    };
+    auto freeEmis = [](PbrEmisBinding& b) {
+        if (b.srcView)
+        {
+            b.srcView->Release();
+            b.srcView = nullptr;
+        }
+        if (b.bakedRes)
+        {
+            b.bakedRes->Release();
+            b.bakedRes = nullptr;
+        }
+        if (b.bakedSrv.ptr)
+        {
+            g_srvCpu.Free(b.bakedSrv);
+            b.bakedSrv = {};
+        }
+        for (D3D12_CPU_DESCRIPTOR_HANDLE h : b.bakedUavs)
+            if (h.ptr)
+                g_srvCpu.Free(h);
+        b.bakedUavs.clear();
+    };
+
+    ::D3DLayerExclusiveGuard excl;
+    const double vramBefore = queryLocalVramMb();
+    if (g_device)
+    {
+        g_device->WaitIdle();
+        g_device->ClearPbrCaches();
+    }
+
+    size_t nRa = 0, nSkin = 0, nGlass = 0, nHq = 0, nEmis = 0, nRet = 0;
+    {
+        std::lock_guard<std::mutex> guard(g_pbrLock);
+        nRa = g_pbrViews.size();
+        nSkin = g_pbrSkinViews.size();
+        nGlass = g_pbrGlassViews.size();
+        nHq = g_pbrHqViews.size();
+        nEmis = g_pbrEmisBindings.size();
+        nRet = g_pbrEmisRetired.size();
+
+        for (auto& kv : g_pbrViews)
+        {
+            const_cast<ResourceInfo*>(kv.first)->pbrView.store(nullptr, std::memory_order_release);
+            kv.second->Release();
+        }
+        g_pbrViews.clear();
+        for (auto& kv : g_pbrSkinViews)
+        {
+            const_cast<ResourceInfo*>(kv.first)->pbrSkinView.store(nullptr, std::memory_order_release);
+            kv.second->Release();
+        }
+        g_pbrSkinViews.clear();
+        for (auto& kv : g_pbrGlassViews)
+        {
+            const_cast<ResourceInfo*>(kv.first)->pbrGlassView.store(nullptr, std::memory_order_release);
+            kv.second->Release();
+        }
+        g_pbrGlassViews.clear();
+        for (auto& kv : g_pbrHqViews)
+        {
+            const_cast<ResourceInfo*>(kv.first)->pbrHqView.store(nullptr, std::memory_order_release);
+            kv.second->Release();
+        }
+        g_pbrHqViews.clear();
+        for (auto& kv : g_pbrEmisBindings)
+        {
+            const_cast<ResourceInfo*>(kv.first)->pbrEmis.store(nullptr, std::memory_order_release);
+            freeEmis(*kv.second);
+        }
+        g_pbrEmisBindings.clear();
+        for (auto& p : g_pbrEmisRetired)
+            if (p)
+                freeEmis(*p);
+        g_pbrEmisRetired.clear();
+
+        g_pbrCount.store(0);
+        g_pbrHqCount.store(0);
+        g_pbrEmisCount.store(0);
+        g_pbrSerial.fetch_add(1, std::memory_order_release);
+        g_pbrEmisSerial.fetch_add(1, std::memory_order_release);
+    }
+
+    for (size_t i = 0; i < extraViewCount; i++)
+        if (extraViews[i])
+            extraViews[i]->Release();
+
+    if (g_device)
+        g_device->WaitIdle(); // flush DeferRelease/DeferCall so VRAM is returned before the next level loads
+
+    const double vramAfter = queryLocalVramMb();
+    if (nRa + nSkin + nGlass + nHq + nEmis + nRet + extraViewCount > 0)
+        Log("pbr level unload: cleared %zu ra, %zu skin, %zu glass, %zu hq, %zu emis (+%zu retired), released %zu cached views; VRAM %.0f -> %.0f MB",
+            nRa, nSkin, nGlass, nHq, nEmis, nRet, extraViewCount, vramBefore, vramAfter);
 }
 
 // How many draws took a .pbr view, and how many materials are registered (crymt_stats).

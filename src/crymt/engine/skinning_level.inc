@@ -111,12 +111,14 @@ struct PbrIoJob
 {
     PbrIoKey key;
     uint64_t knownStamp = 0;
+    uint64_t generation = 0;
     int serial = 0;
 };
 
 struct PbrIoResult
 {
     PbrIoKey key;
+    uint64_t generation = 0;
     int serial = 0;
     std::wstring resolvedPath;
     uint64_t stamp = 0;
@@ -148,6 +150,7 @@ struct PbrIoState
     std::deque<PbrIoResult> ready;
     size_t readyBytes = 0;
     size_t activeWorkers = 0;
+    uint64_t generation = 1;
     bool workersStarted = false;
 };
 
@@ -169,6 +172,11 @@ std::map<PbrIoKey, std::vector<PbrRegKey>> g_pbrWaiters;
 std::deque<PbrRegKey> g_pbrReadyBindQueue;
 uint64_t g_pbrBatchLoaded = 0, g_pbrBatchUnchanged = 0, g_pbrBatchFailed = 0;
 bool g_pbrBatchActive = false;
+int g_pbrDoneSerial = -1;
+size_t g_pbrCursor = 0;
+size_t g_pbrWholePassCursor = 0;
+size_t g_pbrLoadedCursor = 0;
+bool g_pbrInWholePass = false;
 
 uint64_t FileWriteTicks(const std::wstring& path)
 {
@@ -194,6 +202,7 @@ DWORD WINAPI PbrIoWorkerMain(void*)
 
         PbrIoResult res;
         res.key = job.key;
+        res.generation = job.generation;
         res.serial = job.serial;
         res.resolvedPath = PbrFilePath(job.key.gamePath);
         if (!res.resolvedPath.empty())
@@ -211,9 +220,12 @@ DWORD WINAPI PbrIoWorkerMain(void*)
         }
 
         AcquireSRWLockExclusive(&io.lock);
-        io.readyBytes += res.data.bytes.size();
-        io.ready.push_back(std::move(res));
-        io.inflight.erase(job.key);
+        if (job.generation == io.generation)
+        {
+            io.readyBytes += res.data.bytes.size();
+            io.ready.push_back(std::move(res));
+            io.inflight.erase(job.key);
+        }
         io.activeWorkers--;
         ReleaseSRWLockExclusive(&io.lock);
     }
@@ -247,7 +259,7 @@ bool EnqueuePbrIoJob(const PbrIoKey& key, uint64_t knownStamp, int serial)
     if (io.inflight.find(key) == io.inflight.end())
     {
         io.inflight.insert(key);
-        io.pending.push_back({key, knownStamp, serial});
+        io.pending.push_back({key, knownStamp, io.generation, serial});
         queued = true;
     }
     ReleaseSRWLockExclusive(&io.lock);
@@ -547,7 +559,9 @@ void DrainPbrIoReady(int64_t t0)
             break;
         PbrIoResult res;
         bool hasItem = false;
+        uint64_t curGen = 0;
         AcquireSRWLockExclusive(&io.lock);
+        curGen = io.generation;
         if (!io.ready.empty())
         {
             res = std::move(io.ready.front());
@@ -560,6 +574,8 @@ void DrainPbrIoReady(int64_t t0)
         ReleaseSRWLockExclusive(&io.lock);
         if (!hasItem)
             break;
+        if (res.generation != curGen)
+            continue;
         processed++;
 
         PbrAssetEntry& asset = g_pbrAssets[res.key];
@@ -626,23 +642,82 @@ void DrainPbrIoReady(int64_t t0)
         WakeAllConditionVariable(&io.cv);
 }
 
+void ReleasePbrLevelCache()
+{
+    if (GetCurrentThreadId() != g_mainThread)
+        return;
+    {
+        PbrIoState& io = PbrIo();
+        AcquireSRWLockExclusive(&io.lock);
+        io.generation++;
+        io.pending.clear();
+        io.inflight.clear();
+        io.ready.clear();
+        io.readyBytes = 0;
+        ReleaseSRWLockExclusive(&io.lock);
+        WakeAllConditionVariable(&io.cv);
+    }
+    auto resetCursors = [] {
+        g_pbrDoneSerial = -1;
+        g_pbrCursor = 0;
+        g_pbrWholePassCursor = 0;
+        g_pbrLoadedCursor = 0;
+        g_pbrInWholePass = false;
+        g_pbrBatchActive = false;
+        g_pbrBatchLoaded = g_pbrBatchUnchanged = g_pbrBatchFailed = 0;
+    };
+    if (g_pbrRegs.empty() && g_pbrViewByKey.empty() && g_pbrConstRaViews.empty() && g_pbrAssets.empty() &&
+        g_pbrWaiters.empty() && g_pbrPendingIo.empty() && g_pbrReadyBindQueue.empty())
+    {
+        resetCursors();
+        return;
+    }
+    std::vector<ID3D10ShaderResourceView*> viewsToRelease;
+    viewsToRelease.reserve(g_pbrViewByKey.size() + g_pbrConstRaViews.size());
+    for (auto& kv : g_pbrViewByKey)
+        if (kv.second)
+            viewsToRelease.push_back(kv.second);
+    g_pbrViewByKey.clear();
+    for (auto& kv : g_pbrConstRaViews)
+        if (kv.second)
+            viewsToRelease.push_back(kv.second);
+    g_pbrConstRaViews.clear();
+
+    Dx12PbrClearAll(viewsToRelease.data(), viewsToRelease.size());
+
+    size_t releasedTextures = 0;
+    for (auto& kv : g_pbrRegs)
+    {
+        if (kv.second.texture)
+        {
+            (*reinterpret_cast<void(__fastcall* const* const*)(uintptr_t)>(kv.second.texture))[1](kv.second.texture); // Release
+            kv.second.texture = 0;
+            releasedTextures++;
+        }
+    }
+    g_pbrRegs.clear();
+    g_pbrLoadedKeys.clear();
+    g_pbrAssets.clear();
+    g_pbrPendingIo.clear();
+    g_pbrWaiters.clear();
+    g_pbrReadyBindQueue.clear();
+    resetCursors();
+    FocusLog("frame %llu: pbr level unload: released %zu engine textures, %zu cached views",
+             static_cast<unsigned long long>(g_frame), releasedTextures, viewsToRelease.size());
+}
+
 // Main-thread PBR tick: runs every frame while a scan, whole-pass sweep, or background DDS batch is active, and every
 // 8th frame when idle. Never reads files on the main thread and obeys kPbrTickBudgetMs / kPbrTickMaxUploadBytes.
 void PbrRegisterTick()
 {
     static uint64_t frames;
-    static int doneSerial = -1;
-    static size_t cursor = 0;
-    static size_t wholePassCursor = 0;
-    static size_t loadedCursor = 0;
-    static bool inWholePass = false;
     frames++;
     if (g_levelChange)
         return;
 
     const bool ioBusyBefore = PbrIoBusy();
     const bool scanBusyBefore = PbrScanBusy();
-    const bool activeWork = inWholePass || ioBusyBefore || !g_pbrReadyBindQueue.empty() || scanBusyBefore;
+    const bool activeWork = g_pbrInWholePass || ioBusyBefore || !g_pbrReadyBindQueue.empty() || scanBusyBefore;
     if (!activeWork && (frames & 7) != 0)
         return;
 
@@ -674,11 +749,11 @@ void PbrRegisterTick()
     }
 
     // Phase C: when a new .pbr scan finished, unregister removed entries (in-memory only) and start a budgeted sweep.
-    if (serial != doneSerial)
+    if (serial != g_pbrDoneSerial)
     {
-        doneSerial = serial;
-        wholePassCursor = 0;
-        inWholePass = true;
+        g_pbrDoneSerial = serial;
+        g_pbrWholePassCursor = 0;
+        g_pbrInWholePass = true;
         g_pbrBatchActive = true;
         for (auto& kv : g_pbrRegs)
         {
@@ -705,15 +780,15 @@ void PbrRegisterTick()
     }
 
     // Phase D: budgeted sweep over .pbr materials (full pass after scan, or round-robin when idle).
-    if (inWholePass)
+    if (g_pbrInWholePass)
     {
         size_t steps = 0;
-        while (wholePassCursor < list.size())
+        while (g_pbrWholePassCursor < list.size())
         {
             if ((steps & 15) == 0 && steps > 0 && PbrElapsedMs(t0) >= kPbrTickBudgetMs)
                 break;
             steps++;
-            const PbrMaterial* m = list[wholePassCursor++];
+            const PbrMaterial* m = list[g_pbrWholePassCursor++];
             if ((!PbrHasSurface(*m) && !PbrHasEmissive(*m)) || m->albedo.empty())
                 continue;
             const PbrRegKey regKey{m->albedoKey.empty() ? PbrTextureKey(m->albedo.c_str()) : m->albedoKey, m->shaderKind};
@@ -737,8 +812,8 @@ void PbrRegisterTick()
             }
             TryBindPbrMaterial(*m, regKey, it->second, serial, frames);
         }
-        if (wholePassCursor >= list.size())
-            inWholePass = false;
+        if (g_pbrWholePassCursor >= list.size())
+            g_pbrInWholePass = false;
     }
     else
     {
@@ -749,8 +824,8 @@ void PbrRegisterTick()
         {
             if ((i & 31) == 0 && i > 0 && PbrElapsedMs(t0) >= kPbrTickBudgetMs)
                 break;
-            const PbrRegKey& regKey = g_pbrLoadedKeys[loadedCursor % loadedCount];
-            loadedCursor = (loadedCursor + 1) % loadedCount;
+            const PbrRegKey& regKey = g_pbrLoadedKeys[g_pbrLoadedCursor % loadedCount];
+            g_pbrLoadedCursor = (g_pbrLoadedCursor + 1) % loadedCount;
             auto it = g_pbrRegs.find(regKey);
             if (it == g_pbrRegs.end() || !it->second.texture)
                 continue;
@@ -768,10 +843,10 @@ void PbrRegisterTick()
         {
             if ((n & 15) == 0 && n > 0 && PbrElapsedMs(t0) >= kPbrTickBudgetMs)
             {
-                cursor = (cursor + n) % list.size();
+                g_pbrCursor = (g_pbrCursor + n) % list.size();
                 break;
             }
-            const size_t idx = (cursor + n) % list.size();
+            const size_t idx = (g_pbrCursor + n) % list.size();
             const PbrMaterial* m = list[idx];
             if ((!PbrHasSurface(*m) && !PbrHasEmissive(*m)) || m->albedo.empty())
                 continue;
@@ -790,7 +865,7 @@ void PbrRegisterTick()
             g_pbrLoadedKeys.push_back(regKey);
             TryBindPbrMaterial(*m, regKey, it->second, serial, frames);
             if (n + 1 == list.size() || lookups >= 64)
-                cursor = (idx + 1) % list.size();
+                g_pbrCursor = (idx + 1) % list.size();
         }
     }
 
@@ -799,7 +874,7 @@ void PbrRegisterTick()
     if (elapsedUs > g_pbrTickMaxUs)
         g_pbrTickMaxUs = elapsedUs;
 
-    const bool stillBusy = inWholePass || PbrIoBusy() || !g_pbrReadyBindQueue.empty() || PbrScanBusy();
+    const bool stillBusy = g_pbrInWholePass || PbrIoBusy() || !g_pbrReadyBindQueue.empty() || PbrScanBusy();
     if (g_pbrBatchActive && !stillBusy)
     {
         if (g_pbrBatchLoaded + g_pbrBatchUnchanged + g_pbrBatchFailed > 0)
@@ -1559,6 +1634,7 @@ void BeginLevelChange()
 void __fastcall HookUnloadLevel(void* engine, bool force)
 {
     BeginLevelChange();
+    ReleasePbrLevelCache();
     g_levelChanges++;
     Dx12SetCloudLevel("");
     g_origUnloadLevel(engine, force);
@@ -1567,6 +1643,7 @@ void __fastcall HookUnloadLevel(void* engine, bool force)
 bool __fastcall HookLoadLevel(void* engine, const char* folder, const char* mission)
 {
     BeginLevelChange();
+    ReleasePbrLevelCache();
     Dx12PipelinesForLevel(folder);
     Dx12SetCloudLevel(folder);
     PbrScanAsync(); // the .pbr companions (Pbr.cpp): new imports since the last level (non-blocking)
@@ -1576,6 +1653,7 @@ bool __fastcall HookLoadLevel(void* engine, const char* folder, const char* miss
 bool __fastcall HookInitLevelForEditor(void* engine, const char* folder, const char* mission)
 {
     BeginLevelChange();
+    ReleasePbrLevelCache();
     Dx12PipelinesForLevel(folder);
     Dx12SetCloudLevel(folder);
     PbrScanAsync();
